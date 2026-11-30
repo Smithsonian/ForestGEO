@@ -8,6 +8,7 @@ import { AdapterMoment } from '@mui/x-date-pickers/AdapterMoment';
 import MapperFactory from '@/config/datamapper';
 import { ROW_UPDATED_MESSAGE } from '@/components/datagrids/rowmutationmessages';
 import { GRID_REFRESH_FAILED_MESSAGE } from '@/components/datagrids/isolateddatagridcommons';
+import ailogger from '@/ailogger';
 import IsolatedFailedMeasurementsDataGrid from './isolatedfailedmeasurementsdatagrid';
 
 // Issue #514: after a save that promotes one failed row, the Fix Failed Rows grid must
@@ -38,6 +39,8 @@ const SAVE_SETTLE_WAIT_MS = 5000;
 const STATUS_OK = 200;
 const STATUS_INTERNAL_SERVER_ERROR = 500;
 const STATUS_NOT_FOUND = 404;
+// What IsolatedDataGridCommons logs when MUI runs processRowUpdate during a save already in flight.
+const SECOND_ROW_UPDATE_LOG_MESSAGES = ['Row update error:', 'Error processing row update:'];
 
 const ENDPOINTS = {
   editPreview: '/api/edits/preview',
@@ -192,6 +195,13 @@ function renderFixFailedRowsGrid() {
   );
 }
 
+function secondRowUpdateAttempts(): string[] {
+  return vi
+    .mocked(ailogger.error)
+    .mock.calls.filter(([message]) => SECOND_ROW_UPDATE_LOG_MESSAGES.includes(String(message)))
+    .map(([message, error]) => `${String(message)} ${error instanceof Error ? error.message : String(error)}`);
+}
+
 function rowForTag(tag: string): HTMLElement {
   return screen.getByRole('row', { name: new RegExp(tag) });
 }
@@ -288,6 +298,11 @@ describe('Fix Failed Rows after a save promotes a row (#514)', () => {
       '[#514 fix failed rows] after save',
       JSON.stringify({ promotedIDs: Array.from(server.promotedIDs), pageReads: server.pageReads, rendered: renderedAfterSave })
     );
+    console.log('[#264 fix failed rows] second row-update attempts during the save', JSON.stringify(secondRowUpdateAttempts()));
+    expect(
+      secondRowUpdateAttempts(),
+      'the refetch that drops the promoted row mid-save must not make MUI run a second save (shown as an "Error: Another row save is already in progress." toast)'
+    ).toEqual([]);
     expect(server.pageReads.at(-1), 'the server no longer lists the promoted row').toEqual(stillFailedTags);
     expect(
       renderedAfterSave.map(row => row.tag),

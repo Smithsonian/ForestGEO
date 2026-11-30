@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import ailogger from '@/ailogger';
 import { HTTPResponses } from '@/config/macros';
 import { buildChangeExportFilename, serializeChangeExportCsv } from '@/config/changelogexport';
+import { UTF8_BYTE_ORDER_MARK } from '@/config/csvexport';
 import { CHANGE_EXPORT_ERROR_CODES } from '@/config/recentchangesexplorer';
 import { parseExplorerRequest, readExplorerRequestJson } from '@/lib/errorsexplorer/explorerrequest';
 import { changeExportRequestSchema, INVALID_CHANGE_EXPORT_REQUEST_RESPONSE } from '@/lib/changes/explorerrequest';
@@ -41,7 +42,7 @@ export function createChangeExportHandler(limits: ChangeExportLimits) {
 
     try {
       const snapshot = await readChangeExportSnapshot({ schema, plotID, filters }, limits);
-      const csv = serializeChangeExportCsv(snapshot.rows);
+      const csv = UTF8_BYTE_ORDER_MARK + serializeChangeExportCsv(snapshot.rows);
       const filename = buildChangeExportFilename(schema, plotID, new Date());
 
       ailogger.event(EXPORT_SUCCEEDED_EVENT, {

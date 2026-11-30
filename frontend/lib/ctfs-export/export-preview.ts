@@ -12,7 +12,7 @@ import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { EXPORT_SKIP_REASON_KINDS, type ExportSkipReasonCount, type ExportSkipReasonKind } from '@/config/censusoverview';
 import {
   ALL_MEASUREMENT_LINK_ALIASES,
-  EXPORTABLE_ROW_CONDITION,
+  EXPORTABLE_IN_MEASUREMENT_GRAPH,
   exportableMeasurementIdSelect,
   joinMeasurementLinks,
   measurementLinksMatched
@@ -74,9 +74,6 @@ function countWhenColumn(condition: string, column: string): string {
 }
 
 const MEASUREMENT_GRAPH_ROW_CHECKS = PRECONDITION_ROW_CHECKS.filter((check): check is MeasurementGraphRowCheck => check.joinShape === 'measurement-graph');
-
-// NULL, not FALSE, when cm.IsValidated is NULL: negate it with IS NOT TRUE, never NOT.
-const EXPORTABLE_IN_MEASUREMENT_GRAPH = `(${measurementLinksMatched(ALL_MEASUREMENT_LINK_ALIASES)}) AND (${EXPORTABLE_ROW_CONDITION})`;
 
 /**
  * One scan of the census's active measurements, LEFT JOINed to every link: one

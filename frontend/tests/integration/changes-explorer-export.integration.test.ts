@@ -18,6 +18,7 @@ import type { ExportColumn } from './helpers/changeexportprobe';
 import { createChangeExportSeeder, SEED_CHANGED_BY, type ChangeExportSeeder } from './helpers/changeexportseed';
 import { HTTPResponses } from '@/config/macros';
 import { EXPORT_COLUMNS, SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
+import { UTF8_BYTE_ORDER_MARK } from '@/config/csvexport';
 import { CHANGE_EXPORT_ERROR_CODES, DEFAULT_RECENT_CHANGES_FILTERS, type RecentChangesFilters } from '@/config/recentchangesexplorer';
 import { ChangelogOperation } from '@/lib/changelog/record-mutation';
 import { NON_ERROR_FAILURE_MESSAGE, type ChangeExportLimits } from '@/lib/changes/exportsnapshot';
@@ -35,6 +36,8 @@ const CSV_CONTENT_TYPE = 'text/csv; charset=utf-8';
 const NO_STORE_CACHE_CONTROL = 'no-store';
 const EXPORT_SUCCEEDED_EVENT = 'RecentChangesCsvExported';
 const GENEROUS_LIMITS: ChangeExportLimits = { maxRows: 10_000, pageSize: 2 };
+/** U+FEFF encoded as UTF-8, written out so a wrong mark in the handler cannot also pass here. */
+const UTF8_BYTE_ORDER_MARK_BYTES = [0xef, 0xbb, 0xbf];
 
 const UPLOAD_FILE = 'export-route-census.csv';
 const UPLOAD_BATCH = 'routebatch__sub001';
@@ -165,8 +168,11 @@ describe('POST /api/changes/explorer/export', () => {
       const uploadMembers = await seed.auditCommittedUpload(UPLOAD_FILE, UPLOAD_BATCH, plotID, TIME_THIRD);
 
       const response = await postExport(exportBody());
-      const text = await response.text();
-      console.log(`[change-export route] status=${response.status}\n${text}`);
+      // Response.text() drops a leading byte-order mark, so the body is read as bytes to see what was sent.
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const text = new TextDecoder().decode(bytes);
+      const leadingBytes = [...bytes.subarray(0, UTF8_BYTE_ORDER_MARK_BYTES.length)];
+      console.log(`[change-export route] status=${response.status} first bytes=${leadingBytes.map(byte => byte.toString(16)).join(' ')}\n${text}`);
 
       expect(response.status, `export must succeed; body: ${text.slice(0, 500)}`).toBe(HTTPResponses.OK);
       expect(response.headers.get('Content-Type')).toBe(CSV_CONTENT_TYPE);
@@ -175,9 +181,12 @@ describe('POST /api/changes/explorer/export', () => {
         new RegExp(`^attachment; filename="changelog-${schema}-plot${plotID}-\\d{4}-\\d{2}-\\d{2}\\.csv"$`)
       );
 
+      expect(leadingBytes, 'a UTF-8 byte-order mark, so Excel opened by double-click reads the accented quadrat name as UTF-8').toEqual(
+        UTF8_BYTE_ORDER_MARK_BYTES
+      );
       const parsed = Papa.parse<CsvRow>(text, { header: true });
       expect(parsed.errors, `CSV parse errors: ${JSON.stringify(parsed.errors)}`).toEqual([]);
-      expect(parsed.meta.fields, 'header row').toEqual([...EXPORT_COLUMNS]);
+      expect(parsed.meta.fields, 'header row, with no mark left on the first column name').toEqual([...EXPORT_COLUMNS]);
       const changeDate = TIME_FIRST.slice(0, 'YYYY-MM-DD'.length);
       expect(parsed.data, 'every cell of every row').toEqual([
         {
@@ -238,7 +247,7 @@ describe('POST /api/changes/explorer/export', () => {
         suppressedChangeCount: 1,
         rowCount: parsed.data.length
       });
-      expect(eventProperties.outputBytes, 'bytes of the CSV actually sent').toBe(Buffer.byteLength(text, 'utf8'));
+      expect(eventProperties.outputBytes, 'bytes of the CSV actually sent, byte-order mark included').toBe(bytes.byteLength);
       expect(eventProperties.outputBytes, 'a multi-byte value makes bytes exceed characters, so a character count would fail here').toBeGreaterThan(
         text.length
       );
@@ -249,7 +258,8 @@ describe('POST /api/changes/explorer/export', () => {
       const response = await postExport({ schema, plotID });
 
       expect(response.status, 'a body with no filters is a supported request').toBe(HTTPResponses.OK);
-      expect(await response.text()).toBe(EXPORT_COLUMNS.join(','));
+      const bodyKeepingMark = new TextDecoder('utf-8', { ignoreBOM: true }).decode(await response.arrayBuffer());
+      expect(bodyKeepingMark, 'one byte-order mark, then the header alone').toBe(`${UTF8_BYTE_ORDER_MARK}${EXPORT_COLUMNS.join(',')}`);
     });
   });
 

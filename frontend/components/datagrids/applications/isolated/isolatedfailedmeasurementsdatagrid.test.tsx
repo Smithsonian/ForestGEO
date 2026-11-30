@@ -2,16 +2,21 @@ import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import IsolatedFailedMeasurementsDataGrid, {
+  COMPUTED_FAILURE_REASON_SEPARATOR,
   dayToPickerMoment,
+  failureReasonForField,
   formatDetailedFailureDescription,
   hasStoredCurrentIngestionFailures,
-  isReadyForReingestion
+  isReadyForReingestion,
+  listFailureReasons,
+  STORED_FAILURE_REASON_SEPARATOR
 } from './isolatedfailedmeasurementsdatagrid';
 import { RowSaveFinalizationError } from '@/components/datagrids/rowsaveerror';
 import type { ApplyResult } from '@/config/editplan/types';
 import type { UndoRevertOutcome } from '@/components/editplan/undotoast';
 import { UNCONFIRMED_OUTCOME_MESSAGE } from '@/lib/editplan/requestrevert';
 import { toCalendarDayString } from '@/config/dateformats';
+import type { FailedMeasurementsRDS } from '@/lib/db/definitions/core';
 
 // Typed capture shared between the mocked UndoToast and the mocked
 // isolateddatagridcommons below via vi.hoisted, so neither needs an untyped
@@ -330,23 +335,115 @@ describe('IsolatedFailedMeasurementsDataGrid - Critical Bug Fixes', () => {
     });
   });
 
-  describe('Bug Fix: Validation error message deduplication', () => {
-    it('should deduplicate failure reasons for the same column', () => {
-      // This is tested via the displayFailureReason function
-      // The function filters reasons to only show unique messages per column
-      // Rendering logic ensures only the first relevant reason is displayed
+  describe('issue #307: per-cell failure chips come from the stored ingestion errors', () => {
+    const VALID_QUADRAT = '0101';
+    const VALID_SPECIES = 'CRATSN';
+    const VALID_CODE = 'M';
 
-      const _mockRow = {
-        failureReasons: 'Missing Codes and DBH|Missing Codes and HOM|SpCode invalid'
-      };
+    const baseRow: FailedMeasurementsRDS = {
+      id: 1,
+      failedMeasurementID: 1,
+      plotID: 1,
+      censusID: 1,
+      tag: '000101',
+      stemTag: '1',
+      spCode: VALID_SPECIES,
+      quadrat: VALID_QUADRAT,
+      x: 1,
+      y: 1,
+      dbh: 12,
+      hom: 1.3,
+      date: new Date('2026-01-15T00:00:00'),
+      codes: VALID_CODE,
+      description: '',
+      originalFailureReasons: '',
+      lastValidatedAt: null
+    };
 
-      // For the 'codes' column, both "Missing Codes and DBH" and "Missing Codes and HOM"
-      // map to the codes field, but only the first should be displayed
+    function rowWithStoredReasons(currentFailureReasons: string | undefined): FailedMeasurementsRDS {
+      return { ...baseRow, currentFailureReasons, failureReasons: currentFailureReasons ?? 'Ready for reingestion' };
+    }
 
-      // This is verified in the component's displayFailureReason function
-      // which uses .indexOf to deduplicate and shows only visibleReasons[0]
+    async function mountAndReadColumns() {
+      const { loadSelectableOptions } = await import('@/components/client/clientmacros');
+      (loadSelectableOptions as any).mockImplementation(async (_site: any, _plot: any, _census: any, setSelectableOpts: any) => {
+        setSelectableOpts({ treeTag: [], stemTag: [], quadratName: [VALID_QUADRAT], speciesCode: [VALID_SPECIES], codes: [VALID_CODE] });
+      });
+      render(<IsolatedFailedMeasurementsDataGrid />);
+      await waitFor(() => {
+        expect((window as any).testGridColumns, 'grid columns were never handed to the data grid').toBeDefined();
+      });
+      return (window as any).testGridColumns as Array<{ field: string; renderCell: (params: any) => React.ReactNode }>;
+    }
 
-      expect(true).toBe(true); // Placeholder - actual test is in component logic
+    function chipTextsForCell(
+      columns: Array<{ field: string; renderCell: (params: any) => React.ReactNode }>,
+      field: keyof FailedMeasurementsRDS,
+      row: FailedMeasurementsRDS
+    ): string[] {
+      const column = columns.find(candidate => candidate.field === field);
+      if (!column) throw new Error(`no grid column for field "${field}"; columns: ${columns.map(candidate => candidate.field).join(', ')}`);
+      const { container, unmount } = render(<>{column.renderCell({ row, value: row[field], field })}</>);
+      const texts = Array.from(container.querySelectorAll('.MuiChip-label')).map(chip => chip.textContent ?? '');
+      unmount();
+      return texts;
+    }
+
+    it('shows a chip on each affected cell when a row has two stored errors joined by the server separator', async () => {
+      const columns = await mountAndReadColumns();
+      const storedReasons = ['Duplicate measurement row detected', 'Invalid species reference'].join(STORED_FAILURE_REASON_SEPARATOR);
+      const row = rowWithStoredReasons(storedReasons);
+
+      const tagChips = chipTextsForCell(columns, 'tag', row);
+      const speciesChips = chipTextsForCell(columns, 'spCode', row);
+      const dbhChips = chipTextsForCell(columns, 'dbh', row);
+
+      expect(tagChips, `tag cell chips for stored reasons "${storedReasons}"`).toEqual(['Duplicate measurement row detected']);
+      expect(speciesChips, `spCode cell chips for stored reasons "${storedReasons}"`).toEqual(['Invalid species reference']);
+      expect(dbhChips, 'dbh is not named by either stored error').toEqual([]);
+    });
+
+    it('maps the per-field FIELD_TOO_LONG text the revalidation writes to the field it names', () => {
+      const reasons = listFailureReasons(rowWithStoredReasons('StemTag exceeds maximum length of 10 characters'), () => '');
+      expect(failureReasonForField(reasons, 'stemTag')).toBe('StemTag exceeds maximum length of 10 characters');
+      expect(failureReasonForField(reasons, 'tag')).toBeNull();
+    });
+
+    it.each([
+      ['Missing required field: LocalX', 'x'],
+      ['Missing required field: LocalY', 'y'],
+      ['Quadrat name resolves to multiple active quadrats in the same plot', 'quadrat'],
+      ['Species code resolves to multiple active species records', 'spCode'],
+      ['DBH value is not numeric', 'dbh'],
+      ['HOM value is not numeric', 'hom'],
+      ['Coordinate value is not numeric', 'x'],
+      ['Measurement date could not be parsed', 'date'],
+      ['Row appears mis-parsed: tag fields contain the delimiter or are unusually long', 'tag'],
+      ['Duplicate TreeTag/StemTag within upload batch', 'stemTag'],
+      ['Conflicting TreeTag/StemTag matches existing census measurement', 'tag']
+    ])('maps stored catalog message "%s" to the %s cell', (storedMessage, expectedField) => {
+      const reasons = listFailureReasons(rowWithStoredReasons(storedMessage), () => '');
+      expect(failureReasonForField(reasons, expectedField), `no chip for "${storedMessage}" on ${expectedField}`).toBe(storedMessage);
+    });
+
+    it('does not substitute client-computed reasons for a stored error that names no field', () => {
+      const computeFailureReasons = vi.fn(() => 'Missing X');
+      const row = rowWithStoredReasons('Ambiguous previous census match');
+
+      const reasons = listFailureReasons(row, computeFailureReasons);
+
+      expect(reasons).toEqual(['Ambiguous previous census match']);
+      expect(computeFailureReasons, 'client rules must not replace a stored server error').not.toHaveBeenCalled();
+      expect(failureReasonForField(reasons, 'x')).toBeNull();
+    });
+
+    it('falls back to client-computed reasons only once every stored error is resolved', () => {
+      const computeFailureReasons = vi.fn(() => ['Missing Codes and DBH', 'Missing Codes and HOM'].join(COMPUTED_FAILURE_REASON_SEPARATOR));
+      const reasons = listFailureReasons(rowWithStoredReasons(undefined), computeFailureReasons);
+
+      expect(reasons).toEqual(['Missing Codes and DBH', 'Missing Codes and HOM']);
+      expect(failureReasonForField(reasons, 'codes'), 'the first reason naming codes wins').toBe('Missing Codes and DBH');
+      expect(failureReasonForField(reasons, 'hom')).toBe('Missing Codes and HOM');
     });
   });
 
