@@ -78,6 +78,7 @@ const CTFS_WIDTH = { treeTag: 20, stemTag: 32, quadratName: 8, tsmCode: 10, dbhC
 const MODELLED_ROW_KINDS = [
   'not-validated',
   'unresolved-error',
+  'exported-with-unresolved-error',
   'no-stem-guid',
   'inactive-join',
   'unknown-attribute-code',
@@ -729,17 +730,19 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
       longerThan(genus?.genus, CTFS_WIDTH.taxonomyName) ||
       longerThan(family?.family, CTFS_WIDTH.taxonomyName) ||
       row.attributeCodes.some(code => longerThan(code, CTFS_WIDTH.tsmCode)));
+  // The export ignores DeletedAt; only IsActive excludes a stem or tree.
+  const exportable = fullChain && row.isValidated === true && row.stemGUID !== null && stem?.isActive === true && tree?.isActive === true;
+  const hasUnresolvedError = row.errorLogs.some(log => !log.isResolved);
   const flags: Record<ModelledRowKind, boolean> = {
     'not-validated': row.isValidated !== true,
-    'unresolved-error': row.errorLogs.some(log => !log.isResolved),
+    'unresolved-error': hasUnresolvedError && !exportable,
+    'exported-with-unresolved-error': hasUnresolvedError && exportable,
     'no-stem-guid': row.stemGUID === null,
-    'inactive-join': stem !== undefined && tree !== undefined && (!stem.isActive || stem.isDeleted || !tree.isActive || tree.isDeleted),
+    'inactive-join': stem !== undefined && tree !== undefined && (!stem.isActive || !tree.isActive),
     'unknown-attribute-code': row.attributeCodes.some(code => code === null || !world.activeAttributeCodes.has(code)),
     'missing-taxonomy-fields': taxonomyChain && (species?.speciesCode === null || species?.speciesCode === ''),
     'string-too-long': stringTooLong
   };
-  // The export ignores DeletedAt; only IsActive excludes a stem or tree.
-  const exportable = fullChain && row.isValidated === true && row.stemGUID !== null && stem?.isActive === true && tree?.isActive === true;
   const namedSkipReasons = {
     'not-validated': row.isValidated !== true,
     'no-stem-guid': row.stemGUID === null,
@@ -750,7 +753,7 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
     ...namedSkipReasons,
     other: !Object.values(namedSkipReasons).some(Boolean)
   };
-  return { flags, exportable, skipReasons, exportedWithUnresolvedError: exportable && flags['unresolved-error'] };
+  return { flags, exportable, skipReasons, exportedWithUnresolvedError: flags['exported-with-unresolved-error'] };
 }
 
 function modelShortfall(exportableCount: number, activeCount: number): ModelledShortfallKind | null {
@@ -850,6 +853,7 @@ function uncoveredFeatures(world: World): string[] {
       if (row.stemGUID === null) covered.add('a failed (StemGUID NULL) row');
       if (row.attributeCodes.filter(code => code !== null && !world.activeAttributeCodes.has(code)).length >= 2) covered.add('a row with two unknown codes');
       if (row.errorLogs.filter(log => !log.isResolved).length >= 2) covered.add('a row with two unresolved logs');
+      if (verdict.exportable && (links.stem?.isDeleted || links.tree?.isDeleted)) covered.add('an exported row on a stem or tree with DeletedAt set');
       if (hasEveryLink(links)) {
         covered.add(`description length ${row.description?.length ?? 'NULL'}`);
         covered.add(`species code length ${links.species?.speciesCode?.length ?? 'NULL'}`);
@@ -886,6 +890,7 @@ function uncoveredFeatures(world: World): string[] {
     'a failed (StemGUID NULL) row',
     'a row with two unknown codes',
     'a row with two unresolved logs',
+    'an exported row on a stem or tree with DeletedAt set',
     ...BOUNDARY_DESCRIPTION_LENGTHS.map(length => `description length ${length}`),
     `species code length ${CTFS_WIDTH.speciesMnemonic}`,
     `species code length ${CTFS_WIDTH.speciesMnemonic + 1}`,
@@ -1103,13 +1108,13 @@ function differingRows(world: World, census: CensusRow, modelSays: (row: Measure
 // Deliberately lying type guard, test-only: every kind name is non-empty, so it reports every kind as blocking and
 // every kind's count becomes visible.
 const reportsEveryKind: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind => kind.length > 0;
-// #545's proposed policy: the 50% rule only warns.
-const treatsInsufficientRowsAsWarning: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind =>
-  kind !== 'insufficient-exportable-rows' && isBlockingPreconditionKind(kind);
+// The pre-#545 policy, where the 50% rule blocked.
+const treatsInsufficientRowsAsBlocking: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind =>
+  kind === 'insufficient-exportable-rows' || isBlockingPreconditionKind(kind);
 const CLASSIFIERS: readonly { label: string; isBlocking: BlockingKindClassifier }[] = [
   { label: 'every kind blocks', isBlocking: reportsEveryKind },
   { label: 'isBlockingPreconditionKind', isBlocking: isBlockingPreconditionKind },
-  { label: "#545's 50% rule as a warning", isBlocking: treatsInsufficientRowsAsWarning }
+  { label: 'the 50% rule blocking (pre-#545)', isBlocking: treatsInsufficientRowsAsBlocking }
 ];
 
 // ---------------------------------------------------------------------------
