@@ -3,6 +3,7 @@
 import { buildMeasurementsSummaryRow } from '../support/grid-api-helpers';
 import { buildErrorsExplorerRow } from '../support/errors-explorer-helpers';
 import { mockMeasurementHubWorkflowApi } from '../support/measurement-hub-workflow-helpers';
+import { VALIDATION_RESET_SUCCESS_MESSAGE } from '../../config/validationscopeactions';
 import {
   CLEAR_ERRORS_ENDPOINT_PATTERN,
   CLEAR_FAILURE_NOTICE,
@@ -17,6 +18,9 @@ import {
 } from '../support/view-data-ui-helpers';
 
 const SPECIES_ERROR_MESSAGE = 'Invalid species reference';
+const SITE_SCHEMA = 'luquillo';
+/** A write statement, with or without a leading marker comment such as skip_changelog. */
+const WRITE_STATEMENT_PATTERN = /^\s*(\/\*.*?\*\/\s*)*(UPDATE|DELETE|INSERT)\b/i;
 const CLEAR_FAILED_STATUS_CODE = 500;
 const CLEAR_FAILED_CODE = 'CLEAR_VALIDATION_ERRORS_FAILED';
 
@@ -42,11 +46,11 @@ function getSqlFromRequestBody(requestBody: any) {
   return typeof requestBody?.query === 'string' ? requestBody.query : '';
 }
 
-function getResetValidationQueries(interceptions: Cypress.Interception[]) {
+function getValidationWriteQueries(interceptions: Cypress.Interception[]) {
   return interceptions.filter(interception => {
     const query = getSqlFromRequestBody(interception.request.body);
 
-    return typeof query === 'string' && (query.includes('measurement_error_log') || query.includes('SET cm.IsValidated = NULL'));
+    return typeof query === 'string' && WRITE_STATEMENT_PATTERN.test(query);
   });
 }
 
@@ -89,10 +93,10 @@ describe('Measurement Hub Regression Contracts', () => {
     cy.contains('[role="alertdialog"]', 'Reset Validation States?').should('not.exist');
 
     cy.get('@refreshMeasurementHubSummary.all').should('have.length', 0);
-    cy.contains('Validation states reset. Rows are pending validation.').should('not.exist');
+    cy.contains(VALIDATION_RESET_SUCCESS_MESSAGE).should('not.exist');
   });
 
-  it('issues both reset queries and refreshes the summary view when reset is confirmed', () => {
+  it('resets through the reset endpoint, sends no write SQL from the browser, and re-reads the grid when reset is confirmed', () => {
     mockMeasurementHubWorkflowApi({
       summaryRows: [buildMeasurementsSummaryRow({ coreMeasurementID: 102, treeTag: 'TREE102', isValidated: false })],
       validationFailures: [
@@ -105,20 +109,32 @@ describe('Measurement Hub Regression Contracts', () => {
     });
 
     openMeasurementsSummary();
+    // A static alias keeps the count taken here; a query alias would be re-read after the reset.
+    cy.get('@fetchMeasurementHubSummaryRows.all').its('length').as('summaryReadsBeforeReset', { type: 'static' });
 
     chooseMoreActionsItem(RESET_VALIDATION_MENU_ITEM);
     cy.contains('button', 'Yes').click();
 
+    cy.wait('@resetMeasurementHubValidations')
+      .its('request.body')
+      .should(requestBody => {
+        console.log(JSON.stringify({ resetRequestBody: requestBody }));
+        expect(requestBody.schema).to.equal(SITE_SCHEMA);
+        expect(requestBody.plotID).to.be.a('number');
+        expect(requestBody.censusID).to.be.a('number');
+      });
+    cy.contains(VALIDATION_RESET_SUCCESS_MESSAGE).should('be.visible');
     cy.wait('@refreshMeasurementHubSummary');
-    cy.wait('@fetchMeasurementHubSummaryRows');
+    cy.contains('[role="alertdialog"]', 'Reset Validation States?').should('not.exist');
+    cy.get<number>('@summaryReadsBeforeReset').then(summaryReadsBeforeReset => {
+      cy.get('@fetchMeasurementHubSummaryRows.all').should('have.length.greaterThan', summaryReadsBeforeReset);
+    });
 
     cy.get('@runMeasurementHubQuery.all').then(interceptions => {
-      const resetQueries = getResetValidationQueries(interceptions as Cypress.Interception[]);
-      expect(resetQueries.length).to.be.at.least(2);
-      expect(resetQueries.some(interception => getSqlFromRequestBody(interception.request.body).includes('measurement_error_log'))).to.equal(true);
-      expect(resetQueries.some(interception => getSqlFromRequestBody(interception.request.body).includes('SET cm.IsValidated = NULL'))).to.equal(true);
+      const writeQueries = getValidationWriteQueries(interceptions as Cypress.Interception[]);
+      console.log(JSON.stringify({ writeQueries: writeQueries.map(interception => getSqlFromRequestBody(interception.request.body)) }));
+      expect(writeQueries, 'the server route owns both reset writes').to.have.length(0);
     });
-    cy.contains('[role="alertdialog"]', 'Reset Validation States?').should('not.exist');
   });
 
   it('keeps the details sheet open and changes nothing when clearing errors fails', () => {
@@ -140,7 +156,7 @@ describe('Measurement Hub Regression Contracts', () => {
     openMeasurementsSummary();
     openRowDetails('TREE103');
     cy.contains('[role="dialog"]', SPECIES_ERROR_MESSAGE).should('be.visible');
-    cy.get('@fetchMeasurementHubSummaryRows.all').its('length').as('summaryReadsBeforeClear');
+    cy.get('@fetchMeasurementHubSummaryRows.all').its('length').as('summaryReadsBeforeClear', { type: 'static' });
 
     cy.contains('button', CLEAR_VALIDATION_ERRORS_BUTTON).click();
 
