@@ -105,8 +105,9 @@ This section contains interfaces for working with measurement data and census an
 The header shows the site and plot, the census number and its date range. On the right are
 **Publish census** and a **⋯** menu with **Rebuild ViewFullTable** and **Delete census**. Only the
 latest census can be deleted; when deletion isn't allowed, the menu says why. A deletion is recorded
-in **Recent Changes**: the census itself and each measurement it removed, and, when it removes the
-site's last census with its fixed data, each stem code, species, quadrat and other fixed-data row.
+in **Recent Changes** as one entry: the census as it was, with how many measurements it removed and,
+when it removes the site's last census with its fixed data, how many stem codes, species, quadrats
+and other fixed-data rows went with it.
 
 If anything would stop a publish, a red callout under the header names each problem, how many rows
 it affects and how to fix it.
@@ -243,7 +244,7 @@ The file follows the layout of the CTFSWeb `Log` table. It lists one row for eac
 
 **Choosing the dates.** **From (UTC)** and **To (UTC)** accept dates from 1000-01-01 to 9998-12-31, and the **To (UTC)** day is included in full. **Export CSV** stays disabled while the range is not valid, that is, when **From (UTC)** is after **To (UTC)** or a date is outside those limits. The page shows a message under the dates.
 
-**Measurement uploads are summarized.** A measurement upload can write many thousands of rows, so the export does not list them one by one. Each upload appears as summary rows: one for the file itself, which holds the file name or a reference to it in `PrimaryKey`, and one row each for the measurements the upload added and updated, with the count in the `Description`. Measurements an upload removed get one removal row for each original file and batch they came from, not one row under the upload that removed them. Measurements whose original file was not recorded are grouped under `(no file recorded)` in `PrimaryKey`. Measurements you enter or delete by hand in the data grid are listed field by field.
+**Measurement uploads are summarized.** A measurement upload can write many thousands of rows, so the export does not list them one by one. Each upload appears as summary rows: one for the file itself, which holds the file name or a reference to it in `PrimaryKey`, and one row each for the measurements the upload added and updated, with the count in the `Description`. A Clean Re-Upload's replacement of a census appears as one row in the `census_replacement` table, naming the file and how many measurements it removed, and deleting a census appears as one row for the census, with how many rows it removed from each table. Measurements the upload pipeline removes one at a time, such as failed-row cleanups and duplicates a revision removes, get one removal row for each original file and batch they came from. Those whose original file was not recorded are grouped under `(no file recorded)` in `PrimaryKey`. Measurements you enter or delete by hand in the data grid are listed field by field.
 
 **Other uploads.** Species, stem code and personnel uploads are listed field by field, exactly like edits made by hand, because the application cannot tell the two apart afterwards. The taxonomy (family and genus), role and census roster changes they cause are listed the same way. A large upload of this kind makes a large export. A quadrat upload appears only as its file summary row, plus one acknowledgment row when overlapping quadrats were acknowledged.
 

@@ -48,6 +48,7 @@ import {
   type ChangelogRowImage
 } from '@/config/changelogdecode';
 import { BULK_REVISION_SUMMARY_KIND } from '@/lib/changelog/edit-operation-projection';
+import { CENSUS_REPLACEMENT_TABLE_NAME, DELETION_SUMMARY_KIND, type DeletedRowCounts } from '@/lib/changelog/deletion-summary';
 import { CHANGE_QUICK_SEARCH_MAX_LENGTH, EARLIEST_FILTER_DATE_YEAR, LATEST_FILTER_DATE_YEAR, isFilterableDate } from '@/lib/changes/explorerrequest';
 import { changeExportFailureMessage, CHANGE_EXPORT_FAILURE_MESSAGES, ChangeExportRequestError, postRecentChangesExport } from '@/lib/changes/explorertransport';
 import moment from 'moment';
@@ -117,6 +118,11 @@ export function summarizeChange(entry: Pick<ChangelogEntry, 'operation' | 'table
   // bulk-revision-apply rows are summaries (see projectBulkRevisionRow), not a real table.
   if (entry.tableName === BULK_REVISION_CHANGELOG_TABLE) return 'Applied a bulk revision';
   if (entry.operation === 'INSERT' && entry.tableName === FILE_UPLOAD_CHANGELOG_TABLE) return filename ? `Uploaded ${filename}` : 'Uploaded a file';
+  if (entry.tableName === CENSUS_REPLACEMENT_TABLE_NAME) {
+    const replacementFileName = entry.oldRowState?.fileName;
+    // The row is written by the first committed window, before the replacement finishes; its count says how far it got.
+    return replacementFileName ? `Clean Re-Upload of ${replacementFileName}` : 'Clean Re-Upload';
+  }
   if (entry.operation === 'UPDATE' && /measurement/i.test(entry.tableName)) return 'Updated a measurement record';
   if (entry.operation === 'DELETE') return `Deleted a ${objectLabel}`;
   if (entry.operation === 'INSERT') return `Added a ${objectLabel}`;
@@ -403,12 +409,33 @@ function BatchInsertCard({ batch }: { batch: BatchInsertGroup }) {
   );
 }
 
+const DELETION_SUMMARY_KINDS: ReadonlySet<unknown> = new Set(Object.values(DELETION_SUMMARY_KIND));
+
+/** "Removed 1,204 coremeasurements, 3 species"; tables with nothing removed are left out. */
+export function describeDeletedRowCounts(counts: DeletedRowCounts | undefined): string {
+  const removed = Object.entries(counts ?? {}).filter(([, count]) => typeof count === 'number' && count > 0);
+  if (removed.length === 0) return 'No measurements removed';
+  return `Removed ${removed.map(([tableName, count]) => `${count.toLocaleString()} ${tableName}`).join(', ')}`;
+}
+
+/** OldRowState holds delete counts, not every removed row (lib/changelog/deletion-summary.ts). */
+function DeletionSummary({ entry }: { entry: ChangelogEntry }) {
+  return (
+    <Box sx={{ backgroundColor: 'neutral.900', borderRadius: '6px', p: 1.5, fontFamily: 'monospace', fontSize: '12px' }}>
+      <Typography sx={{ color: '#f87171', fontFamily: 'inherit', fontSize: 'inherit' }}>
+        {describeDeletedRowCounts(entry.oldRowState?.deletedRowCounts as DeletedRowCounts | undefined)}
+      </Typography>
+    </Box>
+  );
+}
+
 function DeleteCard({ entry }: { entry: ChangelogEntry }) {
+  const isDeletionSummary = DELETION_SUMMARY_KINDS.has(entry.oldRowState?.summaryKind);
   return (
     <Sheet variant="outlined" sx={{ p: 1.75, borderRadius: 'md', borderLeft: '3px solid', borderLeftColor: 'danger.500' }}>
       <Stack spacing={1.25}>
         <CardHeader entry={entry} />
-        <DeleteSummary entry={entry} />
+        {isDeletionSummary ? <DeletionSummary entry={entry} /> : <DeleteSummary entry={entry} />}
       </Stack>
     </Sheet>
   );

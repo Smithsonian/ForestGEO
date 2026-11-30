@@ -21,6 +21,7 @@ import {
   type UploadRollupGroup
 } from '@/config/changelogexport';
 import { BULK_REVISION_SUMMARY_KIND, EDIT_OPERATION_RECORD_ID_MARKER } from '@/lib/changelog/edit-operation-projection';
+import { CENSUS_REPLACEMENT_TABLE_NAME, DELETION_SUMMARY_KIND } from '@/lib/changelog/deletion-summary';
 
 const EXPORT_COLUMN_COUNT = 13;
 const CHANGE_TIME = '2026-11-20 14:05:09';
@@ -180,6 +181,71 @@ describe('expandChange: rule precedence (spec §6.2)', () => {
       })
     );
     expect(descriptions(drafts)).toEqual(['Uploaded species.csv (species): 30 rows; 8 updated']);
+  });
+
+  it('rule 2: a census delete summary is one * row with its delete counts, not a row per census column', () => {
+    const drafts = expandChange(
+      change({
+        tableName: 'census',
+        recordID: '12',
+        operation: 'DELETE',
+        oldRowState: {
+          CensusID: 12,
+          PlotID: PLOT_ID,
+          PlotCensusNumber: 3,
+          Description: 'third census',
+          summaryKind: DELETION_SUMMARY_KIND.censusDelete,
+          clearType: 'full',
+          deletedRowCounts: { coremeasurements: 1204, species: 3, family: 0 }
+        }
+      })
+    );
+    console.log(`[census delete export] ${JSON.stringify(cellsOf(drafts))}`);
+    expect(fieldRows(drafts), 'one summary row, no summaryKind/clearType/deletedRowCounts pseudo-columns').toEqual([[SUMMARY_COLUMN_MARKER, 'D', '', '']]);
+    expect(drafts[0].primaryKey).toBe('12');
+    expect(descriptions(drafts), 'tables with nothing removed are left out').toEqual([
+      'Deleted plot census 3 (CensusID 12): removed 1204 coremeasurements, 3 species'
+    ]);
+  });
+
+  it('rule 2: a census delete summary with no census number or removed rows still says what happened', () => {
+    const drafts = expandChange(
+      change({
+        tableName: 'census',
+        recordID: '12',
+        operation: 'DELETE',
+        oldRowState: { summaryKind: DELETION_SUMMARY_KIND.censusDelete, clearType: 'msmts', deletedRowCounts: { coremeasurements: 0 } }
+      })
+    );
+    expect(descriptions(drafts)).toEqual(['Deleted census 12: no rows removed']);
+  });
+
+  it('rule 2: a Clean Re-Upload replacement summary is one * row naming the file and the measurements it removed', () => {
+    const drafts = expandChange(
+      change({
+        tableName: CENSUS_REPLACEMENT_TABLE_NAME,
+        recordID: 'upload-session:session-1',
+        operation: 'DELETE',
+        oldRowState: {
+          summaryKind: DELETION_SUMMARY_KIND.censusReplacement,
+          fileName: 'census3.csv',
+          batchID: 'batch-1',
+          deletedRowCounts: { coremeasurements: 52000 }
+        }
+      })
+    );
+    console.log(`[census replacement export] ${JSON.stringify(cellsOf(drafts))}`);
+    expect(fieldRows(drafts)).toEqual([[SUMMARY_COLUMN_MARKER, 'D', '', '']]);
+    expect(drafts[0].primaryKey, 'the stored RecordID keeps uploads apart, as for file_upload').toBe('upload-session:session-1');
+    expect(descriptions(drafts)).toEqual(['Clean Re-Upload of census3.csv (batch batch-1): removed 52000 coremeasurements']);
+  });
+
+  it('rule 2: an ordinary census DELETE without a summary kind keeps its field rows', () => {
+    const drafts = expandChange(change({ tableName: 'census', recordID: '9', operation: 'DELETE', oldRowState: { CensusID: 9, Description: 'grid delete' } }));
+    expect(fieldRows(drafts)).toEqual([
+      ['CensusID', 'D', 9, ''],
+      ['Description', 'D', 'grid delete', '']
+    ]);
   });
 
   it('rule 2: a quadrat overlap acknowledgment is one * row counting its layouts', () => {
