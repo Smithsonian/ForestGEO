@@ -14,12 +14,13 @@ export interface LogContext {
   [key: string]: any;
 }
 
+// Application Insights SeverityLevel: Verbose 0, Information 1, Warning 2, Error 3, Critical 4.
 const levelToSeverityCode: Record<LogLevel, number> = {
-  [LogLevel.DEBUG]: 1,
-  [LogLevel.INFO]: 2,
-  [LogLevel.WARN]: 3,
-  [LogLevel.ERROR]: 4,
-  [LogLevel.CRITICAL]: 5
+  [LogLevel.DEBUG]: 0,
+  [LogLevel.INFO]: 1,
+  [LogLevel.WARN]: 2,
+  [LogLevel.ERROR]: 3,
+  [LogLevel.CRITICAL]: 4
 };
 
 /**
