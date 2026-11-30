@@ -35,10 +35,15 @@ vi.mock('@/app/contexts/compat-hooks', () => ({
 }));
 
 const NEW_ATTRIBUTE_CODE = 'ATTR100';
+const EDITED_ATTRIBUTE_CODE = 'ATTR200';
 const FIRST_EDITABLE_FIELD = 'code';
 
 function getDataRows(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>('.MuiDataGrid-row'));
+}
+
+function codeCellText(rowIndex: number): string | null | undefined {
+  return getDataRows()[rowIndex]?.querySelector(`[data-field="${FIRST_EDITABLE_FIELD}"]`)?.textContent;
 }
 
 function getCodeEditorInput(): HTMLInputElement | null {
@@ -96,6 +101,35 @@ describe('IsolatedMultilineDataGridCommons new-row editing (#529)', () => {
     await waitFor(() => expect(getCodeEditorInput()).toBeNull());
     expect(getDataRows(), describeGridState()).toHaveLength(1);
     expect(getDataRows()[0].querySelector(`[data-field="${FIRST_EDITABLE_FIELD}"]`)?.textContent).toBe(NEW_ATTRIBUTE_CODE);
+    expect(consoleErrorSpy.mock.calls.map(call => String(call[0]))).toEqual([]);
+  });
+
+  it('keeps an unsaved edit on screen when New Row is clicked, for a new row and for an edited saved row (#510)', async () => {
+    const user = userEvent.setup();
+    const codeInput = await addNewRowAndWaitForEditor(user);
+    await user.type(codeInput, `${NEW_ATTRIBUTE_CODE}{enter}`);
+    await waitFor(() => expect(getCodeEditorInput()).toBeNull());
+
+    await addNewRowAndWaitForEditor(user);
+    console.log('[#510] after New Row over an unsaved new row:', describeGridState());
+    expect(getDataRows(), describeGridState()).toHaveLength(2);
+    expect(codeCellText(0), `the first row lost its unsaved code: ${describeGridState()}`).toBe(NEW_ATTRIBUTE_CODE);
+
+    await user.click(screen.getByRole('button', { name: /Discard all changes/ }));
+    await waitFor(() => expect(getDataRows(), describeGridState()).toHaveLength(0));
+    const savedCodeInput = await addNewRowAndWaitForEditor(user);
+    await user.type(savedCodeInput, `${NEW_ATTRIBUTE_CODE}{enter}`);
+    await waitFor(() => expect(getCodeEditorInput()).toBeNull());
+    await user.click(screen.getByRole('button', { name: /^Save$/ }));
+    await user.dblClick(getDataRows()[0].querySelector<HTMLElement>(`[data-field="${FIRST_EDITABLE_FIELD}"]`)!);
+    await waitFor(() => expect(getCodeEditorInput()).not.toBeNull());
+    await user.clear(getCodeEditorInput()!);
+    await user.type(getCodeEditorInput()!, `${EDITED_ATTRIBUTE_CODE}{enter}`);
+    await waitFor(() => expect(getCodeEditorInput()).toBeNull());
+
+    await addNewRowAndWaitForEditor(user);
+    console.log('[#510] after New Row over an edited saved row:', describeGridState());
+    expect(codeCellText(0), `the saved row reverted to its last-saved code: ${describeGridState()}`).toBe(EDITED_ATTRIBUTE_CODE);
     expect(consoleErrorSpy.mock.calls.map(call => String(call[0]))).toEqual([]);
   });
 
