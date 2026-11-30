@@ -104,7 +104,7 @@ describe('ViewDataHeader', () => {
     expect(items).toEqual([
       'Run validationsValidate 30 pending rows',
       'Override validationsForce 9 eligible failed or not-yet-validated rows to pass',
-      'Reset all validation statesClear all errors and set rows to pending',
+      'Reset all validation statesClear validation errors and set rows to pending',
       `${VIEW_DATA_TEXT.refreshView}${VIEW_DATA_TEXT.refreshViewDescription}`,
       `${VIEW_DATA_TEXT.headerReference}${VIEW_DATA_TEXT.headerReferenceDescription}`
     ]);

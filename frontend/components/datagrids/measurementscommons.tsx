@@ -1817,7 +1817,10 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
           >
             <ModalDialog role={'alertdialog'}>
               <DialogTitle>Reset Validation States?</DialogTitle>
-              <DialogContent>Are you sure you want to clear current validation failures and set all rows in this census back to pending?</DialogContent>
+              <DialogContent>
+                Are you sure you want to clear current validation failures and set all rows in this census back to pending? Rows that failed ingestion are not
+                changed.
+              </DialogContent>
               <DialogActions>
                 <Button
                   onClick={async () => {

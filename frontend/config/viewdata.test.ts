@@ -305,7 +305,7 @@ describe('validation actions (ported from components/client/validationactionsmen
     expect(action('reset-validations', { pending: 0, overridable: 0, revalidatable: 0 })).toEqual({
       id: 'reset-validations',
       label: 'Reset all validation states',
-      description: 'Clear all errors and set rows to pending',
+      description: 'Clear validation errors and set rows to pending',
       disabled: false
     });
   });

@@ -567,7 +567,7 @@ export function describeViewDataValidationActions({
     {
       id: 'reset-validations',
       label: 'Reset all validation states',
-      description: 'Clear all errors and set rows to pending',
+      description: 'Clear validation errors and set rows to pending',
       disabled: false
     }
   ];

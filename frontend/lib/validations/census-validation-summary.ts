@@ -41,7 +41,7 @@ export function readAffectedRows(result: unknown, statementDescription: string):
 export async function readIsValidatedCounts(
   cm: ConnectionManager,
   scope: MeasurementScopeInput,
-  extraPredicateSql: string | null,
+  extraPredicateSql: string,
   transactionID: string
 ): Promise<IsValidatedCounts> {
   const rows = await cm.executeQuery(
@@ -52,7 +52,8 @@ export async function readIsValidatedCounts(
               COALESCE(SUM(cm.IsValidated IS NULL), 0) AS PendingCount
          FROM ??.coremeasurements cm
          JOIN ??.census c ON c.CensusID = cm.CensusID
-        WHERE ${CENSUS_OF_PLOT_PREDICATE_SQL}${extraPredicateSql ? `\n          AND ${extraPredicateSql}` : ''}`
+        WHERE ${CENSUS_OF_PLOT_PREDICATE_SQL}
+          AND ${extraPredicateSql}`
     ),
     censusScopeParams(scope),
     transactionID
