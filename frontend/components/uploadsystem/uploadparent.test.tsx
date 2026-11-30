@@ -166,7 +166,7 @@ vi.mock('@/app/hooks/useasyncuploadfeature', () => ({
 
 // Mock upload segment components
 vi.mock('@/components/uploadsystem/segments/uploadstart', () => ({
-  default: ({ uploadForm, setUploadForm, setUploadMode, setReviewState, personnelRecording, setPersonnelRecording }: any) => (
+  default: ({ uploadForm, setUploadForm, setReviewState, personnelRecording, setPersonnelRecording }: any) => (
     <div data-testid="upload-start">
       <button
         onClick={() => {
@@ -176,10 +176,6 @@ vi.mock('@/components/uploadsystem/segments/uploadstart', () => ({
       >
         Select Measurements
       </button>
-      {/* Only exercised by the cross-upload identity-reset test below, which needs
-          uploadMode restored to REVISIONS after a real resetToStart() (the reducer
-          clears it) to re-enter revision mode without remounting the component. */}
-      <button onClick={() => setUploadMode(UploadMode.REVISIONS)}>Select Revision Mode</button>
       {/* Mirrors the real UploadStart: selecting a form and finalizing are separate
           steps (see FinalizeSelectionsButton in uploadstart.tsx), and only finalizing
           advances reviewState to UPLOAD_FILES. */}
@@ -338,7 +334,12 @@ vi.mock('@/components/uploadsystem/segments/uploadfireazure', () => {
 });
 
 vi.mock('@/components/uploadsystem/segments/uploadreingestion', () => ({
-  default: () => <div data-testid="upload-reingestion">Reingestion</div>
+  default: ({ setReviewState }: any) => (
+    <div data-testid="upload-reingestion">
+      Reingestion
+      <button onClick={() => setReviewState(ReviewStates.ERRORS)}>Fail Reingestion</button>
+    </div>
+  )
 }));
 
 describe('UploadParent - Hook Integration Tests', () => {
@@ -539,18 +540,14 @@ describe('UploadParent - Hook Integration Tests', () => {
 
       await user.click(screen.getByText('Return to Start'));
 
+      // The modal chose the form, so the start of this upload is the file step, not the form-less START card (#515).
       await waitFor(() => {
-        expect(screen.getByTestId('upload-start')).toBeInTheDocument();
+        expect(screen.getByTestId('upload-parse-files')).toBeInTheDocument();
       });
-
-      // Re-select the form and confirm the file list came back empty, proving
-      // clearFiles ran rather than merely resetting reviewState.
-      await user.click(screen.getByText('Select Measurements'));
-      await user.click(screen.getByText('Finalize Selection'));
-
-      await waitFor(() => {
-        expect(screen.getByTestId('file-count')).toHaveTextContent('0');
-      });
+      expect(screen.queryByTestId('upload-start'), 'START has nothing to choose when the form is preset').not.toBeInTheDocument();
+      expect(screen.queryByTestId('upload-error')).not.toBeInTheDocument();
+      // The file list came back empty, proving clearFiles ran rather than merely resetting reviewState.
+      expect(screen.getByTestId('file-count')).toHaveTextContent('0');
     });
   });
 
@@ -649,6 +646,20 @@ describe('UploadParent - Hook Integration Tests', () => {
       await waitFor(() => {
         expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument();
       });
+    });
+
+    it('closes the modal on Return to Start after a failed reingestion, instead of offering a file step nobody opened (#515)', async () => {
+      const user = userEvent.setup();
+      render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} skipToProcessing={true} />);
+      await waitFor(() => expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument());
+
+      await user.click(screen.getByText('Fail Reingestion'));
+      await waitFor(() => expect(screen.getByTestId('upload-error')).toBeInTheDocument());
+      expect(mockOnReset).not.toHaveBeenCalled();
+      await user.click(screen.getByText('Return to Start'));
+
+      await waitFor(() => expect(mockOnReset).toHaveBeenCalledTimes(1));
+      expect(screen.queryByTestId('upload-parse-files'), 'a reingestion must not turn into a file upload').not.toBeInTheDocument();
     });
   });
 });
@@ -901,9 +912,10 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
 
     await user.click(cancelButton);
 
-    // Returns to the start screen (UploadStart, mocked above) rather than staying on
-    // the loading state or falling through to the error screen.
-    await waitFor(() => expect(screen.getByTestId('upload-start')).toBeInTheDocument());
+    // Returns to the first step of this upload (file selection; the form is preset) rather than staying on
+    // the loading state, landing on the form-less START card (#515) or falling through to the error screen.
+    await waitFor(() => expect(screen.getByTestId('upload-parse-files')).toBeInTheDocument());
+    expect(screen.queryByTestId('upload-start')).not.toBeInTheDocument();
     expect(screen.queryByTestId('upload-error')).not.toBeInTheDocument();
 
     expect(signals).toHaveLength(1);
@@ -1139,16 +1151,10 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
     expect(matchRequestBodies).toHaveLength(1);
     expect(matchRequestBodies[0].previousUploadAttemptID).toBeUndefined();
 
-    // The REAL reset path: resetToStart() clears uploadMode too, so revision
-    // mode must be explicitly re-selected before re-entering handleInitialSubmit's
-    // revision branch -- exercising the actual production code (handleReturnToStart,
-    // handleInitialSubmit's currentUploadAttemptIDRef reset), not a remount.
+    // The REAL reset path: resetToStart() keeps the modal's form and revision mode and returns to the file step,
+    // exercising the actual production code (handleReturnToStart, handleInitialSubmit's
+    // currentUploadAttemptIDRef reset), not a remount.
     await user.click(screen.getByText('Cancel'));
-    await waitFor(() => expect(screen.getByTestId('upload-start')).toBeInTheDocument());
-
-    await user.click(screen.getByText('Select Measurements'));
-    await user.click(screen.getByText('Select Revision Mode'));
-    await user.click(screen.getByText('Finalize Selection'));
     await waitFor(() => expect(screen.getByTestId('upload-parse-files')).toBeInTheDocument());
 
     // Upload #2: a genuinely new upload, same mount.
