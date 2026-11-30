@@ -680,6 +680,16 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         return acc;
       }, {} as GridRowModesModel);
 
+      // A row whose own save is in flight can leave the grid before that save finishes: the
+      // failed-rows grid refetches after a reingest promotes the row. MUI reads a dropped entry
+      // as a plain stop-editing and runs processRowUpdate again, which the in-flight guard
+      // rejects with an error toast on a successful save (#264). End its edit mode without one.
+      for (const [id, rowMode] of Object.entries(prevRowModesModel)) {
+        if (!(id in updatedRowModesModel) && rowMode.mode === GridRowModes.Edit && saveInFlightRef.current.has(rowKey(id))) {
+          updatedRowModesModel[id] = { mode: GridRowModes.View, ignoreModifications: true };
+        }
+      }
+
       // Remove any entries with key '0' (invalid row IDs)
       const cleanedRowModesModel = Object.fromEntries(Object.entries(updatedRowModesModel).filter(([key]) => key !== '0'));
 
