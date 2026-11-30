@@ -852,19 +852,24 @@ export default function RecentChangesExplorer() {
               {dateRangeInverted && <FormHelperText>{DATE_RANGE_INVERTED_MESSAGE}</FormHelperText>}
             </FormControl>
 
-            <Button
-              variant="outlined"
-              color="neutral"
-              startDecorator={<FileDownloadOutlinedIcon />}
-              onClick={handleExport}
-              loading={exporting}
-              loadingIndicator={<CircularProgress color="neutral" thickness={3} aria-label={EXPORTING_INDICATOR_LABEL} />}
-              aria-busy={exporting}
-              disabled={dateFiltersUnsendable}
-              sx={{ alignSelf: { xs: 'flex-start', md: 'flex-end' } }}
-            >
-              {EXPORT_BUTTON_LABEL}
-            </Button>
+            {/* The hidden label keeps the button level with the date inputs, whatever helper text appears below them. */}
+            <FormControl sx={{ alignSelf: 'flex-start' }}>
+              <FormLabel aria-hidden sx={{ visibility: 'hidden', display: { xs: 'none', md: 'flex' } }}>
+                {EXPORT_BUTTON_LABEL}
+              </FormLabel>
+              <Button
+                variant="outlined"
+                color="neutral"
+                startDecorator={<FileDownloadOutlinedIcon />}
+                onClick={handleExport}
+                loading={exporting}
+                loadingIndicator={<CircularProgress color="neutral" thickness={3} aria-label={EXPORTING_INDICATOR_LABEL} />}
+                aria-busy={exporting}
+                disabled={dateFiltersUnsendable}
+              >
+                {EXPORT_BUTTON_LABEL}
+              </Button>
+            </FormControl>
           </Stack>
         </Stack>
       </Sheet>
