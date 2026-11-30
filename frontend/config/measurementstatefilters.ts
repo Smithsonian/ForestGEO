@@ -44,17 +44,46 @@ export function buildMeasurementHasUnresolvedIngestionErrorsSql(schema: string, 
           )`;
 }
 
+const OVERRIDE_ACTIVE_ROW_SOURCE = { ownColumn: 'ownColumn', coreMeasurementsLookup: 'coreMeasurementsLookup' } as const;
+type OverrideActiveRowSource = (typeof OVERRIDE_ACTIVE_ROW_SOURCE)[keyof typeof OVERRIDE_ACTIVE_ROW_SOURCE];
+
 /**
- * THE override-eligibility predicate, shared by CountOverridable and every statement of the override route
- * (lib/validations/override.ts) so they can never disagree. A row is eligible when
- * it is a resolved, linked measurement (real StemGUID), has not already passed (IsValidated FALSE or
- * NULL) and carries no unresolved ingestion-source error. Ingestion failures (StemGUID NULL, or an
- * unresolved ingestion log even when a StemGUID is present) are never overridable.
+ * coremeasurements knows whether a row is active; the View Data tables (viewfulltable, measurementssummary) carry
+ * inactive rows but no IsActive column, so they look the row up by primary key. The lookup cannot be used inside the
+ * override UPDATE, which targets coremeasurements (MySQL error 1093).
  */
-export function buildMeasurementOverrideEligibleSql(schema: string, alias: string): string {
+function buildMeasurementIsActiveSql(schema: string, alias: string, source: OverrideActiveRowSource): string {
+  if (source === OVERRIDE_ACTIVE_ROW_SOURCE.ownColumn) return `${alias}.IsActive = 1`;
+  return `EXISTS (
+            SELECT 1
+            FROM ${schema}.coremeasurements active_cm
+            WHERE active_cm.CoreMeasurementID = ${alias}.CoreMeasurementID
+              AND active_cm.IsActive = 1
+          )`;
+}
+
+function buildOverrideEligibleSql(schema: string, alias: string, activeRowSource: OverrideActiveRowSource): string {
   return `(${alias}.IsValidated = FALSE OR ${alias}.IsValidated IS NULL)
         AND ${alias}.StemGUID IS NOT NULL
-        AND NOT (${buildMeasurementHasUnresolvedIngestionErrorsSql(schema, alias)})`;
+        AND NOT (${buildMeasurementHasUnresolvedIngestionErrorsSql(schema, alias)})
+        AND ${buildMeasurementIsActiveSql(schema, alias, activeRowSource)}`;
+}
+
+/**
+ * THE override-eligibility rule, shared by CountOverridable and every statement of the override route
+ * (lib/validations/override.ts) so they can never disagree. A row is eligible when
+ * it is a resolved, linked measurement (real StemGUID), has not already passed (IsValidated FALSE or
+ * NULL), carries no unresolved ingestion-source error and is active. Ingestion failures (StemGUID NULL, or an
+ * unresolved ingestion log even when a StemGUID is present) and inactive rows are never overridable, as the
+ * single-row clear refuses them (issue #606). This form is for an alias over a View Data table.
+ */
+export function buildMeasurementOverrideEligibleSql(schema: string, alias: string): string {
+  return buildOverrideEligibleSql(schema, alias, OVERRIDE_ACTIVE_ROW_SOURCE.coreMeasurementsLookup);
+}
+
+/** The same rule for an alias over coremeasurements itself, as the override route's statements use. */
+export function buildCoreMeasurementOverrideEligibleSql(schema: string, alias: string): string {
+  return buildOverrideEligibleSql(schema, alias, OVERRIDE_ACTIVE_ROW_SOURCE.ownColumn);
 }
 
 export type MeasurementRowStatus = 'ingestion-unresolved' | 'pending' | 'valid' | 'failed' | 'unknown';
@@ -85,7 +114,7 @@ export function getMeasurementRowStatus(row: { stemGUID?: number | null; isValid
  * CountOverridable is intentionally NOT disjoint from the buckets above: it uses the shared
  * buildMeasurementOverrideEligibleSql predicate (also used by the override route's DELETE/UPDATE),
  * so it overlaps CountFailedNoLog, CountPending, and the FALSE/NULL portion of CountUnresolvedLogged,
- * but excludes ingestion failures (StemGUID NULL or an unresolved ingestion-source log).
+ * but excludes ingestion failures (StemGUID NULL or an unresolved ingestion-source log) and inactive rows.
  *
  * CountRevalidatable mirrors prepareValidationRun's reset predicate exactly (IsValidated = FALSE,
  * a real stem, and an unresolved validation-source error): the rows a validation rerun will reset

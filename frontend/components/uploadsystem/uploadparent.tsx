@@ -406,6 +406,11 @@ function UploadParentInner(props: UploadParentProps) {
   }
 
   async function handleReturnToStart() {
+    // A reingestion never chose files or a mode, so its start is the screen that launched it, not a file step (#515).
+    if (skipToProcessing) {
+      onReset();
+      return;
+    }
     uploadState.resetToStart();
     fileManagement.clearFiles();
     setColumnMappings({});

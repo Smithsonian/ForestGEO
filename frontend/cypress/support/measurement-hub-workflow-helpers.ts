@@ -1,5 +1,6 @@
 import type { ErrorExplorerQueryRequest, ErrorExplorerRow } from '../../config/errorsexplorer';
 import { DEFAULT_ERROR_EXPLORER_FILTERS } from '../../config/errorsexplorer';
+import { VALIDATION_RESET_ENDPOINT } from '../../config/validationscopeactions';
 import {
   buildErrorsExplorerDetails,
   buildErrorsExplorerQueryResponse,
@@ -317,6 +318,15 @@ export function mockMeasurementHubWorkflowApi({
 
     req.reply({ statusCode: 200, body: { clearedErrorCount } });
   }).as('clearMeasurementErrors');
+
+  cy.intercept('POST', `**${VALIDATION_RESET_ENDPOINT}`, req => {
+    const resolvedValidationErrorCount = state.validationFailures.length;
+    state.validationFailures = [];
+    state.errorRows = [];
+    state.summaryRows = state.summaryRows.map(row => ({ ...row, isValidated: null, measurementStatus: 'pending' }));
+
+    req.reply({ statusCode: 200, body: { resetMeasurementCount: state.summaryRows.length, resolvedValidationErrorCount } });
+  }).as('resetMeasurementHubValidations');
 
   cy.intercept('POST', `**/api/refreshviews/measurementssummary/${schema}**`, {
     statusCode: refreshSummaryResponse.statusCode,

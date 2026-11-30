@@ -37,7 +37,7 @@ type UploadStateAction =
   | { type: 'SET_DATA_UNSAVED'; payload: boolean }
   | { type: 'SET_UPLOAD_OUTCOME'; payload: UploadOutcome | undefined }
   | { type: 'SET_DATA_VIEW_ACTIVE'; payload: number }
-  | { type: 'RESET_TO_START' }
+  | { type: 'RESET_TO_START'; payload: Pick<UploadStateType, 'uploadForm' | 'uploadMode' | 'sourceFormat'> }
   | { type: 'INITIALIZE'; payload: { uploadForm?: FormType; uploadMode?: UploadMode; reviewState?: ReviewStates } };
 
 // Initial state
@@ -51,6 +51,11 @@ const initialState: UploadStateType = {
   uploadOutcome: undefined,
   dataViewActive: 1
 };
+
+/** A caller that already chose the form has nothing to pick on the START step, so its upload begins at file selection. */
+function firstReviewStateFor(uploadForm: FormType | undefined): ReviewStates {
+  return uploadForm ? ReviewStates.UPLOAD_FILES : ReviewStates.START;
+}
 
 // Reducer for complex state management
 function uploadStateReducer(state: UploadStateType, action: UploadStateAction): UploadStateType {
@@ -82,9 +87,8 @@ function uploadStateReducer(state: UploadStateType, action: UploadStateAction): 
     case 'RESET_TO_START':
       return {
         ...initialState,
-        uploadForm: undefined,
-        sourceFormat: SourceFormat.csv,
-        reviewState: ReviewStates.START
+        ...action.payload,
+        reviewState: firstReviewStateFor(action.payload.uploadForm)
       };
 
     case 'INITIALIZE':
@@ -165,8 +169,7 @@ export function useUploadState(
   // 3. Otherwise, start at START state
   const getInitialReviewState = (): ReviewStates => {
     if (skipToProcessing) return ReviewStates.UPLOAD_SQL;
-    if (overrideUploadForm) return ReviewStates.UPLOAD_FILES;
-    return ReviewStates.START;
+    return firstReviewStateFor(overrideUploadForm);
   };
 
   // Use reducer for complex state management
@@ -225,9 +228,14 @@ export function useUploadState(
   }, []);
 
   // Complex actions
+  // Returns to the beginning of the upload the caller opened: its form, mode and source format are kept, because the
+  // START step cannot choose them (#515).
   const resetToStart = useCallback(() => {
-    dispatch({ type: 'RESET_TO_START' });
-  }, []);
+    dispatch({
+      type: 'RESET_TO_START',
+      payload: { uploadForm: overrideUploadForm, uploadMode: overrideUploadMode, sourceFormat: overrideSourceFormat ?? SourceFormat.csv }
+    });
+  }, [overrideUploadForm, overrideUploadMode, overrideSourceFormat]);
 
   const initialize = useCallback((uploadForm?: FormType, reviewState?: ReviewStates, uploadMode?: UploadMode) => {
     dispatch({ type: 'INITIALIZE', payload: { uploadForm, uploadMode, reviewState } });
