@@ -643,10 +643,12 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
           <Box
             sx={{
               flex: { xs: '1', md: '0 0 40%' },
-              minWidth: { xs: 'auto', md: '300px' }
+              minWidth: { xs: 'auto', md: '300px' },
+              minHeight: 0,
+              overflowY: 'auto'
             }}
           >
-            <Stack spacing={3} sx={{ height: '100%' }}>
+            <Stack spacing={3} sx={{ minHeight: '100%' }}>
               {uploadForm && uploadsWholeFileInOneRequest(uploadForm) && (
                 <Typography level="body-sm">
                   Each file is saved together. Maximum {MAX_SINGLE_REQUEST_FILE_SIZE_MB} MB and {MAX_REFERENCE_UPLOAD_ROWS.toLocaleString('en-US')} rows per
