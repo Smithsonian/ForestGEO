@@ -68,6 +68,7 @@ import CustomGridPagination, { DEFAULT_PAGE_SIZE_OPTIONS, getPersistedGridPageSi
 import InfiniteGridScrollBridge from '@/components/datagrids/infinitegridscrollbridge';
 import { RowSaveFinalizationError } from '@/components/datagrids/rowsaveerror';
 import { NEW_ROW_ADDED_MESSAGE, ROW_DELETED_MESSAGE, ROW_UPDATED_MESSAGE } from '@/components/datagrids/rowmutationmessages';
+import { FOREIGN_KEY_CONFLICT_MESSAGE } from '@/lib/errorhelpers';
 
 const sanitizeCsvValue = (value: unknown, options?: { isDate?: boolean }) => {
   if (value === undefined || value === null || value === '') {
@@ -632,6 +633,15 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
   const gridRows = isInfiniteOn ? infinite.rows : rows;
   const gridRowCount = isInfiniteOn ? infinite.rows.length : rowCount;
 
+  // A refetch that returns the page SWR already holds leaves gridData unchanged, so the load
+  // effect never runs again and a row committed locally after the server dropped it would stay.
+  const refetchAndReplaceRows = useCallback(async () => {
+    const refreshedPage = await refetch({ strict: true });
+    if (!refreshedPage) return;
+    setRows(refreshedPage.output);
+    setRowCount(refreshedPage.totalCount);
+  }, [refetch]);
+
   const handleRefresh = useCallback(async () => {
     if (isInfiniteOn) {
       await infinite.refresh();
@@ -1028,13 +1038,13 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         if (isInfiniteOn) await infinite.refresh();
         if (onDataUpdate) await onDataUpdate(updatedRow, oldRow);
         triggerRefresh([gridType as keyof UnifiedValidityFlags]);
-        await refetch();
+        await refetchAndReplaceRows();
       } catch (error: unknown) {
         return asError(error);
       }
       return undefined;
     },
-    [isInfiniteOn, infinite, setRows, onDataUpdate, triggerRefresh, gridType, refetch]
+    [isInfiniteOn, infinite, setRows, onDataUpdate, triggerRefresh, gridType, refetchAndReplaceRows]
   );
 
   const performSaveAction = useCallback(
@@ -1128,7 +1138,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
           const error = await response.json();
           if (response.status === HTTPResponses.FOREIGN_KEY_CONFLICT) {
             setSnackbar({
-              children: `Error: Cannot delete row due to foreign key constraint in table ${error.referencingTable}`,
+              children: `Error: ${FOREIGN_KEY_CONFLICT_MESSAGE}`,
               severity: 'error'
             });
           } else {

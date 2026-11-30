@@ -32,6 +32,7 @@ import { HTTPResponses } from '@/config/macros';
 import { classifyChangesAfter, describeExportedRows, exportedRowsForPlot } from './helpers/changeexportprobe';
 import { SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
 import { recordedFieldNames } from '@/config/changelogdiff';
+import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
 
 const AUTH_USER_EMAIL = 'recent-changes-audit-runner@forestgeo.test';
 const BULK_CRUD_FILE_ID = 'sample_bulk_insert.csv';
@@ -313,7 +314,7 @@ describe('Recent Changes audit atomicity (#507): POST /api/bulkcrud measurements
     const body = await res.json();
 
     expect(res.status, `response body: ${JSON.stringify(body)}`).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
-    expect(body.error).toContain(AUDIT_FAILURE_MESSAGE);
+    expect(body.error).toBe(INTERNAL_SERVER_ERROR_MESSAGE);
     expect(sharedState.lastBatchID, 'the route must still have generated a batchID before failing').not.toBeNull();
 
     // The connection must be usable afterward: ROLLBACK, not an abandoned transaction.
@@ -508,7 +509,7 @@ describe('Recent Changes audit atomicity (#507): POST /api/sqlpacketload fixed-d
     const body = await res.json();
 
     expect(res.status, `response body: ${JSON.stringify(body)}`).toBe(HTTPResponses.SERVICE_UNAVAILABLE);
-    expect(body.error).toContain(PER_ROW_AUDIT_FAILURE_MESSAGE);
+    expect(body.error).toBe(INTERNAL_SERVER_ERROR_MESSAGE);
 
     // The connection must be usable afterward: ROLLBACK, not an abandoned transaction.
     expect(sharedState.activeTransactionID, 'rollbackTransaction must have cleared the active transaction').toBeNull();
@@ -534,7 +535,7 @@ describe('Recent Changes audit atomicity (#507): POST /api/sqlpacketload fixed-d
     const body = await res.json();
 
     expect(res.status, `response body: ${JSON.stringify(body)}`).toBe(HTTPResponses.SERVICE_UNAVAILABLE);
-    expect(body.error).toContain(FILE_SUMMARY_AUDIT_FAILURE_MESSAGE);
+    expect(body.error).toBe(INTERNAL_SERVER_ERROR_MESSAGE);
     expect(sharedState.activeTransactionID, 'rollbackTransaction must have cleared the active transaction').toBeNull();
 
     // Both rows wrote successfully (and were individually auditable) before the summary write
