@@ -35,6 +35,8 @@ import {
 import { HTTPResponses } from '@/config/macros';
 import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
 import { LOCK_WAIT_POLL_INTERVAL_MS } from '../setup/core-measurement-window-harness';
+import { describeExportedRows, exportedRowsForPlot } from './helpers/changeexportprobe';
+import { SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
 
 const AUTH_USER_EMAIL = 'admin-audit-runner@forestgeo.test';
 const SIMULATED_AUDIT_FAILURE = 'SIMULATED_AUDIT_WRITE_FAILURE_507';
@@ -277,6 +279,31 @@ describe('Recent Changes audit for admin mutation routes (#507)', () => {
 
       const [[flagRow]] = await connection.query<RowDataPacket[]>('SELECT @clearcensus_caller_owns_transaction AS flag, @@foreign_key_checks AS fkChecks');
       expect(flagRow, 'the caller flag and foreign_key_checks must not leak onto the pooled connection').toEqual({ flag: null, fkChecks: 1 });
+    });
+
+    it('exports the census delete as one summary row with the census number and the measurement count (#592)', async () => {
+      const censusID = await createLatestCensus();
+      await seedMeasurementsInCensus(censusID, 3, 'CLX');
+      const [[census]] = await connection.query<RowDataPacket[]>('SELECT PlotCensusNumber FROM census WHERE CensusID = ?', [censusID]);
+
+      const response = await clearCensusPost(clearCensusRequest(censusID, 'msmts'));
+      expect(response.status, await response.clone().text()).toBe(HTTPResponses.OK);
+
+      const exportedRows = await exportedRowsForPlot(connection, config.database, testData.plots[0].plotID);
+      console.log(`[clearcensus msmts export]\n${describeExportedRows(exportedRows)}`);
+      expect(exportedRows, 'one row for the clear: no census columns, no summaryKind/clearType/deletedRowCounts pseudo-columns').toHaveLength(1);
+      expect(exportedRows[0]).toMatchObject({
+        ChangedBy: AUTH_USER_EMAIL,
+        ChangedTable: 'census',
+        PrimaryKey: String(censusID),
+        ChangedColumn: SUMMARY_COLUMN_MARKER,
+        Action: 'D',
+        Old: '',
+        New: '',
+        Description: `Deleted plot census ${census.PlotCensusNumber} (CensusID ${censusID}): removed 3 coremeasurements`,
+        PlotID: testData.plots[0].plotID,
+        CensusID: censusID
+      });
     });
 
     it('rolls back the summary row and every delete when the procedure fails mid-way in caller-owned mode', async () => {

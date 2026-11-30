@@ -9,6 +9,7 @@ import {
   type ChangelogRowImage
 } from '@/config/changelogdecode';
 import { BULK_REVISION_SUMMARY_KIND } from '@/lib/changelog/edit-operation-projection';
+import { DELETION_SUMMARY_KIND, type DeletionSummaryKind } from '@/lib/changelog/deletion-summary';
 
 export const EXPORT_COLUMNS = [
   'LogID',
@@ -57,8 +58,12 @@ const STATE_KEYS = {
   deletedDuplicateCount: 'deletedDuplicateCount',
   failedRowCount: 'failedRowCount',
   summaries: 'summaries',
-  summaryKind: 'summaryKind'
+  summaryKind: 'summaryKind',
+  batchID: 'batchID',
+  plotCensusNumber: 'PlotCensusNumber',
+  deletedRowCounts: 'deletedRowCounts'
 } as const;
+const DELETION_SUMMARY_KINDS: ReadonlySet<unknown> = new Set(Object.values(DELETION_SUMMARY_KIND));
 const MEASUREMENT_SHAPE_KEYS = [STATE_KEYS.sourceFormat, STATE_KEYS.chunksByIdentity, STATE_KEYS.droppedCount, STATE_KEYS.batchCount];
 
 const POSITIVE_INTEGER_PATTERN = /^[1-9]\d*$/;
@@ -129,6 +134,7 @@ export type ChangeDescriptor =
   | { kind: 'bulk-revision'; summary: ChangelogRowImage; editOperationID: string | null }
   | { kind: 'file-upload'; recordID: string; state: ChangelogRowImage | null }
   | { kind: 'quadrat-overlap-acknowledgment'; recordID: string; state: ChangelogRowImage | null }
+  | { kind: 'deletion-summary'; summaryKind: DeletionSummaryKind; recordID: string; state: ChangelogRowImage }
   | { kind: 'upload-rollup'; operation: ChangeOperationName; fileID: string | null; baseBatchID: string | null; memberCount: number };
 
 export interface DescribeChangeContext {
@@ -230,6 +236,28 @@ function describeBulkRevision(summary: ChangelogRowImage, editOperationID: strin
   return `Applied a bulk revision${counts.length > 0 ? `: ${counts.join(', ')}` : ''}${editOperationSuffix(editOperationID)}`;
 }
 
+function deletedRowCountsPhrase(state: ChangelogRowImage): string {
+  const counts = state[STATE_KEYS.deletedRowCounts];
+  const removed =
+    counts !== null && typeof counts === 'object' && !Array.isArray(counts)
+      ? Object.entries(counts).filter((entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] > 0)
+      : [];
+  return removed.length === 0 ? 'no rows removed' : `removed ${removed.map(([tableName, count]) => `${count} ${tableName}`).join(', ')}`;
+}
+
+function describeDeletionSummary(change: Extract<ChangeDescriptor, { kind: 'deletion-summary' }>): string {
+  const counts = deletedRowCountsPhrase(change.state);
+  if (change.summaryKind === DELETION_SUMMARY_KIND.censusReplacement) {
+    const fileName = presentText(change.state, STATE_KEYS.fileName);
+    const batchID = presentText(change.state, STATE_KEYS.batchID);
+    const subject = ['Clean Re-Upload', ...(fileName === null ? [] : [`of ${fileName}`]), ...(batchID === null ? [] : [`(batch ${batchID})`])].join(' ');
+    return `${subject}: ${counts}`;
+  }
+  const plotCensusNumber = presentCount(change.state, STATE_KEYS.plotCensusNumber);
+  const census = plotCensusNumber === null ? `census ${change.recordID}` : `plot census ${plotCensusNumber} (CensusID ${change.recordID})`;
+  return `Deleted ${census}: ${counts}`;
+}
+
 function describeUploadRollup(change: Extract<ChangeDescriptor, { kind: 'upload-rollup' }>, countsAreFiltered: boolean): string {
   const file = change.fileID ?? NO_FILE_RECORDED_PHRASE;
   const batch = change.baseBatchID ?? NO_BATCH_RECORDED_PHRASE;
@@ -279,6 +307,8 @@ export function describeChange(change: ChangeDescriptor, context: DescribeChange
     }
     case 'upload-rollup':
       return describeUploadRollup(change, context.countsAreFiltered);
+    case 'deletion-summary':
+      return describeDeletionSummary(change);
   }
 }
 
@@ -332,6 +362,7 @@ export function expandChange(change: ExportSourceChange): ChangeExportDraft[] {
   const { records, undecodable } = decodeChangelogRow(change);
   const { editOperationID } = splitEditOperationRecordID(change.recordID);
   const soleNewState = records.length === 1 ? records[0].newState : null;
+  const soleOldState = records.length === 1 ? records[0].oldState : null;
   const scope: DraftScope = {
     logID: change.changeID,
     changedBy: change.changedBy,
@@ -350,6 +381,10 @@ export function expandChange(change: ExportSourceChange): ChangeExportDraft[] {
   }
   if (change.tableName === QUADRAT_OVERLAP_ACKNOWLEDGMENT_CHANGELOG_TABLE) {
     return [summaryDraft(scope, change.recordID, { kind: 'quadrat-overlap-acknowledgment', recordID: change.recordID, state: soleNewState })];
+  }
+  if (change.operation === 'DELETE' && soleOldState !== null && DELETION_SUMMARY_KINDS.has(soleOldState[STATE_KEYS.summaryKind])) {
+    const summaryKind = soleOldState[STATE_KEYS.summaryKind] as DeletionSummaryKind;
+    return [summaryDraft(scope, change.recordID, { kind: 'deletion-summary', summaryKind, recordID: change.recordID, state: soleOldState })];
   }
   if (undecodable || records.length === 0) {
     return [

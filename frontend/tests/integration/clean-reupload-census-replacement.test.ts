@@ -101,6 +101,9 @@ import {
 } from '@/lib/changelog/deletion-summary';
 import { ChangelogWriteError } from '@/lib/changelog/record-mutation';
 import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { classifyChangesAfter, describeExportedRows, exportedRowsForPlot } from './helpers/changeexportprobe';
+import { SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
+import { BULK_CRUD_FILE_ID } from '@/lib/uploads/file-names';
 
 // ---------------------------------------------------------------------------
 // Fixture vocabulary
@@ -132,6 +135,7 @@ const CONTROL_FILE = 'control.csv';
 
 /** Attributes the census-replacement summary row this suite's cleanup runs write. */
 const TEST_CHANGED_BY = 'clean-reupload-integration-test';
+const NO_EARLIER_CHANGE = 0;
 
 /** NULL-UploadBatchID legacy rows seeded into each CONTROL census. */
 const CONTROL_NULL_BATCH_ROW_COUNT = 2;
@@ -968,6 +972,44 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
         deletedRowCounts: { coremeasurements: before }
       });
       expect(await perRowDeleteAuditCount(targetCensusID)).toBe(0);
+    }, 120000);
+
+    it('exports the replacement as one summary row whose count includes a manually entered measurement (#592)', async () => {
+      const MANUAL_ENTRY_SOURCE_ROW = 901;
+      await seedFixture();
+      await connection.query(
+        `INSERT INTO coremeasurements (CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM,
+           UploadFileID, UploadBatchID, RawTreeTag, SourceRowIndex, IsActive)
+         VALUES (?, NULL, FALSE, '2024-03-15', 3.0, 1.3, ?, 'manual-entry-batch', 'EXPORT-MANUAL', ?, 1)`,
+        [targetCensusID, BULK_CRUD_FILE_ID, MANUAL_ENTRY_SOURCE_ROW]
+      );
+      const before = await countRows(targetCensusID, 'all');
+
+      await run();
+
+      const classified = (await classifyChangesAfter(connection, schema, NO_EARLIER_CHANGE)).filter(
+        change => change.tableName === CENSUS_REPLACEMENT_TABLE_NAME
+      );
+      expect(classified, 'the summary goes to the detail query, never into a measurement rollup').toEqual([
+        expect.objectContaining({ operation: 'DELETE', isUploadPipelineRow: false, isDetailRow: true })
+      ]);
+
+      const exportedRows = await exportedRowsForPlot(connection, schema, plotID);
+      const replacementRows = exportedRows.filter(row => row.ChangedTable === CENSUS_REPLACEMENT_TABLE_NAME);
+      const measurementDeletes = exportedRows.filter(row => row.ChangedTable === 'coremeasurements' && row.Action === 'D');
+      console.log(`[replacement export] ${before} measurement(s) removed\n${describeExportedRows([...replacementRows, ...measurementDeletes])}`);
+      expect(replacementRows, 'one row for the whole replacement').toHaveLength(1);
+      expect(replacementRows[0]).toMatchObject({
+        PrimaryKey: EXPECTED_SUMMARY_RECORD_ID[runnerKey],
+        ChangedColumn: SUMMARY_COLUMN_MARKER,
+        Action: 'D',
+        Old: '',
+        New: '',
+        Description: `Clean Re-Upload of ${INCOMING_FILE} (batch ${INCOMING_BATCH}): removed ${before} coremeasurements`,
+        PlotID: plotID,
+        CensusID: targetCensusID
+      });
+      expect(measurementDeletes, 'the replaced measurements, the manual entry included, have no rows of their own').toEqual([]);
     }, 120000);
 
     it('records NO summary for censuses this replacement did not touch', async () => {
