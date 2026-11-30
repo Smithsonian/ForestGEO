@@ -60,6 +60,12 @@ export function measurementLinksMatched(aliases: readonly MeasurementLinkAlias[]
 export const EXPORTABLE_ROW_CONDITION = 'cm.IsValidated = TRUE AND cm.StemGUID IS NOT NULL AND s.IsActive = 1 AND t.IsActive = 1';
 
 /**
+ * TRUE exactly when a measurement in scope is exportable, over a graph that LEFT JOINs every link.
+ * NULL, not FALSE, when cm.IsValidated is NULL: negate it with IS NOT TRUE, never NOT.
+ */
+export const EXPORTABLE_IN_MEASUREMENT_GRAPH = `(${measurementLinksMatched(ALL_MEASUREMENT_LINK_ALIASES)}) AND (${EXPORTABLE_ROW_CONDITION})`;
+
+/**
  * The WHERE clause body that selects exportable measurements: the census and
  * plot (`[censusId, plotId]`), active measurements, then EXPORTABLE_ROW_CONDITION.
  * Designed to be dropped into a query that has already joined `cm`, `c`, `s`,

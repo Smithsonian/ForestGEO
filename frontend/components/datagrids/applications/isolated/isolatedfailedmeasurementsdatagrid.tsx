@@ -44,6 +44,35 @@ export function hasStoredCurrentIngestionFailures(row: Pick<FailedMeasurementsRD
   return storedReasons !== '' && storedReasons !== 'Ready for reingestion';
 }
 
+// Must match the GROUP_CONCAT separator in buildFailedMeasurementsSelectQuery (config/measurementerrors.ts).
+export const STORED_FAILURE_REASON_SEPARATOR = '; ';
+export const COMPUTED_FAILURE_REASON_SEPARATOR = '|';
+
+function splitFailureReasons(reasons: string, separator: string): string[] {
+  return reasons
+    .split(separator)
+    .map(reason => reason.trim())
+    .filter(reason => reason !== '');
+}
+
+export function listFailureReasons(row: FailedMeasurementsRDS, computeFailureReasons: (row: FailedMeasurementsRDS) => string): string[] {
+  if (hasStoredCurrentIngestionFailures(row)) {
+    const storedReasons = normalizeFailureText(row.currentFailureReasons) || normalizeFailureText(row.failureReasons);
+    return splitFailureReasons(storedReasons, STORED_FAILURE_REASON_SEPARATOR);
+  }
+  return splitFailureReasons(computeFailureReasons(row), COMPUTED_FAILURE_REASON_SEPARATOR);
+}
+
+// Prefix match because the catalog text for FIELD_TOO_LONG is rewritten per field ("TreeTag exceeds maximum length of 20 characters").
+function fieldsForFailureReason(reason: string): string[] {
+  const matchingEntry = Object.entries(failureErrorMapping).find(([mappedReason]) => reason.startsWith(mappedReason));
+  return matchingEntry ? matchingEntry[1] : [];
+}
+
+export function failureReasonForField(reasons: string[], field: string): string | null {
+  return reasons.find(reason => fieldsForFailureReason(reason).includes(field)) ?? null;
+}
+
 export function isReadyForReingestion(row: FailedMeasurementsRDS, computeFailureReasons: (row: FailedMeasurementsRDS) => string): boolean {
   if (hasStoredCurrentIngestionFailures(row)) {
     return false;
@@ -139,17 +168,6 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
     currentFailureReasons: '',
     lastValidatedAt: null
   };
-
-  const fieldToReasons = useMemo(() => {
-    const m: Record<string, string[]> = {};
-    Object.entries(failureErrorMapping).forEach(([reason, cols]) => {
-      cols.forEach(col => {
-        if (!m[col]) m[col] = [];
-        m[col].push(reason);
-      });
-    });
-    return m;
-  }, []);
 
   const countInvalidCodes = useCallback(
     (codes?: string): number => {
@@ -329,24 +347,7 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
 
   const displayFailureReason = useCallback(
     (params: any, column: GridColDef) => {
-      const storedReasons = params.row.currentFailureReasons ?? params.row.failureReasons ?? '';
-
-      // Check if stored reasons contain actual failure messages (not just status like "Ready for reingestion")
-      const actualFailureKeys = Object.keys(failureErrorMapping);
-      const hasActualFailures = actualFailureKeys.some(key => storedReasons.includes(key));
-
-      // Use stored reasons only if they contain actual failure messages, otherwise compute them client-side
-      const failureReasonsString = hasActualFailures ? storedReasons : computeFailureReasons(params.row);
-
-      const failureReasonsFromRow = failureReasonsString
-        .split('|')
-        .map((reason: string) => reason.trim())
-        .filter((reason: string) => reason !== '');
-      const visibleReasons = failureReasonsFromRow
-        .filter((reason: string) => fieldToReasons[column.field]?.includes(reason))
-        .filter((reason: string, index: number, array: string[]) => array.indexOf(reason) === index);
-
-      const displayReason = visibleReasons.length > 0 ? visibleReasons[0] : null;
+      const displayReason = failureReasonForField(listFailureReasons(params.row, computeFailureReasons), column.field);
 
       if (displayReason) {
         return (
@@ -373,7 +374,7 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
         );
       } else return null;
     },
-    [fieldToReasons, computeFailureReasons]
+    [computeFailureReasons]
   );
 
   const handleCheckIfReady = useCallback(async () => {

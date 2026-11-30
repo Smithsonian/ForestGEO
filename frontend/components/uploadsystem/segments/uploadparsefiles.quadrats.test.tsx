@@ -7,12 +7,13 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
 import { FileWithStream, type UploadParseFilesProps } from '@/config/macros/uploadsystemmacros';
 import { MAX_GENERATED_QUADRATS } from '@/lib/provisioning/grid-generator';
 import type { QuadratOverlapAcknowledgment } from '@/lib/provisioning/types';
+import type { QuadratOverlapSummary } from '@/lib/provisioning/quadrat-collection-validation';
 import UploadParseFiles, { parseQuadratFileRows } from './uploadparsefiles';
 
 // tests/mocks/platform-mocks.ts stubs '@/lib/db/definitions/zones' with an empty module for
@@ -39,21 +40,40 @@ afterEach(() => {
 
 // FileListEnhanced does real header/delimiter validation independent of the quadrat geometry
 // preflight under test; report every file as header-valid so allFilesValid never masks the
-// preflight's own Continue-button gating.
+// preflight's own Continue-button gating. Like the real file preview, it reports each file's
+// delimiter once on mount (the already-selected one when there is one), and offers a control
+// that switches a file to a different delimiter.
+const SWITCHED_DELIMITER = ';';
 vi.mock('@/components/uploadsystemhelpers/filelistenhanced', async () => {
   const { useEffect } = await import('react');
   return {
     FileListEnhanced: ({
       acceptedFiles,
+      selectedDelimiters,
+      onDelimiterChange,
       onValidationStatusChange
     }: {
       acceptedFiles: { name: string }[];
+      selectedDelimiters: Record<string, string>;
+      onDelimiterChange: (fileName: string, delimiter: string) => void;
       onValidationStatusChange: (name: string, isValid: boolean, issues: unknown[], headers: string[]) => void;
     }) => {
       useEffect(() => {
         acceptedFiles.forEach(file => onValidationStatusChange(file.name, true, [], ['quadrat', 'startx', 'starty', 'dimx', 'dimy', 'area', 'quadratshape']));
       }, [acceptedFiles, onValidationStatusChange]);
-      return null;
+      useEffect(() => {
+        acceptedFiles.forEach(file => onDelimiterChange(file.name, selectedDelimiters[file.name] ?? ','));
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [acceptedFiles]);
+      return (
+        <>
+          {acceptedFiles.map(file => (
+            <button key={file.name} type="button" onClick={() => onDelimiterChange(file.name, SWITCHED_DELIMITER)}>
+              switch delimiter for {file.name}
+            </button>
+          ))}
+        </>
+      );
     }
   };
 });
@@ -96,6 +116,31 @@ function Harness(props: Partial<UploadParseFilesProps>) {
     handleReplaceFile: () => {}
   };
   return <UploadParseFiles {...defaults} {...props} />;
+}
+
+// Owns the delimiter and server-overlap state the way UploadParent does, so a fresh mount
+// reproduces the file step the wizard returns to after the server's overlap 400.
+function ReturnedFromServerOverlapHarness({
+  acceptedFiles,
+  initialSelectedDelimiters,
+  initialServerSummaries
+}: {
+  acceptedFiles: FileWithStream[];
+  initialSelectedDelimiters: Record<string, string>;
+  initialServerSummaries: QuadratOverlapSummary[];
+}) {
+  const [selectedDelimiters, setSelectedDelimiters] = useState(initialSelectedDelimiters);
+  const [serverSummaries, setServerSummaries] = useState(initialServerSummaries);
+  const clearServerSummaries = useCallback(() => setServerSummaries([]), []);
+  return (
+    <Harness
+      acceptedFiles={acceptedFiles}
+      selectedDelimiters={selectedDelimiters}
+      setSelectedDelimiters={setSelectedDelimiters}
+      serverQuadratOverlapSummaries={serverSummaries}
+      clearServerQuadratOverlapSummaries={clearServerSummaries}
+    />
+  );
 }
 
 function continueButton() {
@@ -263,6 +308,74 @@ describe('quadrat geometry preflight — overlap acknowledgment', () => {
   });
 });
 
+describe('quadrat geometry preflight — returning to the file step after the server refused overlaps (#512)', () => {
+  const fileName = 'quadrats-overlapping-existing.csv';
+  // R2601 and R2602 overlap each other inside the file; the server also found R2601 overlapping
+  // two quadrats already recorded for the plot, which the client preflight cannot see.
+  const fileRows = 'R2601,10,10,10,10,100,square\nR2602,15,15,10,10,100,square';
+  const existingLayoutSummary: QuadratOverlapSummary = {
+    layoutSignature: 'quadrat-layout-v1-fedcba9876543210',
+    reportedPairCount: 2,
+    minimumPairCount: 2,
+    truncated: false,
+    pairs: [
+      { key: 'R2601|AGT1013Q1', message: 'Quadrat "R2601" overlaps quadrat "AGT1013Q1".' },
+      { key: 'R2601|AGT1013Q2', message: 'Quadrat "R2601" overlaps quadrat "AGT1013Q2".' }
+    ]
+  };
+
+  function renderReturnedFileStep() {
+    return render(
+      <ReturnedFromServerOverlapHarness
+        acceptedFiles={[buildQuadratFile(fileName, fileRows)]}
+        initialSelectedDelimiters={{ [fileName]: ',' }}
+        initialServerSummaries={[existingLayoutSummary]}
+      />
+    );
+  }
+
+  it('keeps listing the overlaps with existing quadrats after the file preview reports the unchanged delimiter', async () => {
+    renderReturnedFileStep();
+
+    await waitFor(() => expect(screen.getByText(/overlapping quadrat footprints detected/i)).toBeInTheDocument());
+    expect(screen.getByText(/R2601.*overlaps quadrat.*AGT1013Q1/)).toBeInTheDocument();
+    expect(screen.getByText(/R2601.*overlaps quadrat.*AGT1013Q2/)).toBeInTheDocument();
+    expect(screen.getByText(/quadrats already recorded for this plot/i)).toBeInTheDocument();
+  });
+
+  it('lets one acknowledgment cover both the in-file overlaps and the overlaps with existing quadrats', async () => {
+    renderReturnedFileStep();
+
+    await waitFor(() => expect(screen.getByText(/R2601.*overlaps quadrat.*R2602/)).toBeInTheDocument());
+    const acknowledgmentCheckbox = screen.getByRole('checkbox', { name: /acknowledge quadrat overlaps/i });
+    expect(acknowledgmentCheckbox).not.toBeChecked();
+    expect(continueButton()).toBeDisabled();
+
+    await act(async () => {
+      fireEvent.click(acknowledgmentCheckbox);
+    });
+
+    // Continue enables only when the acknowledgment covers every listed layout signature, the
+    // server's combined layout included; acknowledging the in-file pair alone re-triggers the 400.
+    await waitFor(() => expect(continueButton()).not.toBeDisabled());
+    expect(screen.getByRole('checkbox', { name: /acknowledge quadrat overlaps/i })).toBeChecked();
+    expect(screen.getByText(/R2601.*overlaps quadrat.*AGT1013Q1/)).toBeInTheDocument();
+  });
+
+  it('drops the server-reported overlaps once the uploader switches the file to a different delimiter', async () => {
+    // A different delimiter re-reads the file, so the layout the server checked no longer applies.
+    renderReturnedFileStep();
+    await waitFor(() => expect(screen.getByText(/R2601.*overlaps quadrat.*AGT1013Q1/)).toBeInTheDocument());
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: `switch delimiter for ${fileName}` }));
+    });
+
+    await waitFor(() => expect(screen.queryByText(/R2601.*overlaps quadrat.*AGT1013Q1/)).toBeNull());
+    expect(screen.queryByText(/quadrats already recorded for this plot/i)).toBeNull();
+  });
+});
+
 describe('quadrat geometry preflight — scalar issues (blank/missing coordinates)', () => {
   it('blocks Continue when StartX is blank rather than treating it as zero', async () => {
     const fileName = 'quadrats-blank-startx.csv';
@@ -343,6 +456,50 @@ describe('quadrat geometry preflight — plot dimensions unavailable', () => {
     });
     expect(screen.queryByText(/extends past plot/i)).toBeNull();
     expect(screen.queryByText(/quadrat geometry problem/i)).toBeNull();
+    expect(continueButton()).not.toBeDisabled();
+  });
+
+  it('checks bounds against plot dimensions that arrive as DECIMAL strings instead of reporting them missing', async () => {
+    // plots.DimensionX/DimensionY are decimal(12,6); mysql2 returns them as strings, so a
+    // 40x20 plot reaches the client as '40.000000' x '20.000000'.
+    mockPlotContext.current = {
+      plotID: 1,
+      plotName: 'Rehersal',
+      dimensionX: '40.000000' as unknown as number | undefined,
+      dimensionY: '20.000000' as unknown as number | undefined
+    };
+
+    const fileName = 'quadrats-decimal-string-plot-dims.csv';
+    // Q0002 ends at x=45, past the 40 m plot edge; Q0001 fits.
+    const file = buildQuadratFile(fileName, 'Q0001,0,0,20,20,400,square\nQ0002,25,0,20,20,400,square');
+
+    await act(async () => {
+      render(<Harness uploadForm={FormType.quadrats} acceptedFiles={[file]} selectedDelimiters={{ [fileName]: ',' }} />);
+    });
+
+    await waitFor(() => expect(screen.getByText(/Q0002.*extends past plot dimensionX/i)).toBeInTheDocument());
+    expect(screen.queryByText(/no dimensionx\/dimensiony on record/i)).toBeNull();
+    expect(screen.queryByText(/Q0001.*extends past plot/i)).toBeNull();
+    expect(continueButton()).toBeDisabled();
+  });
+
+  it('still treats blank-string plot dimensions as missing', async () => {
+    mockPlotContext.current = {
+      plotID: 1,
+      plotName: 'Test Plot',
+      dimensionX: '' as unknown as number | undefined,
+      dimensionY: '' as unknown as number | undefined
+    };
+
+    const fileName = 'quadrats-blank-string-plot-dims.csv';
+    const file = buildQuadratFile(fileName, 'Q0001,10,10,10,10,100,square');
+
+    await act(async () => {
+      render(<Harness uploadForm={FormType.quadrats} acceptedFiles={[file]} selectedDelimiters={{ [fileName]: ',' }} />);
+    });
+
+    await waitFor(() => expect(screen.getByText(/no dimensionx\/dimensiony on record/i)).toBeInTheDocument());
+    expect(screen.queryByText(/extends past plot/i)).toBeNull();
     expect(continueButton()).not.toBeDisabled();
   });
 

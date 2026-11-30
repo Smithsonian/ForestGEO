@@ -2,12 +2,15 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST } from './route';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { HTTPResponses } from '@/config/macros';
+import { UTF8_BYTE_ORDER_MARK } from '@/config/csvexport';
 import ailogger from '@/ailogger';
 import { ERROR_EXPLORER_STATEMENT_LABELS, readStatementLabel, SQL_FALSE, SQL_TRUE } from '@/app/api/errors/explorer/errorsetsql';
 
 const ROUTE_CONTEXT = { params: Promise.resolve({}) };
 const EXPORT_CSV_HEADER =
   'CoreMeasurementID,TreeTag,StemTag,SpeciesCode,QuadratName,MeasurementDate,MeasuredDBH,MeasuredHOM,ErrorSource,ErrorCode,ErrorMessage,PriorCensusID,PriorDBH,PriorHOM,HOMChanged';
+/** U+FEFF encoded as UTF-8, written out so a wrong mark in the route cannot also pass here. */
+const UTF8_BYTE_ORDER_MARK_BYTES = [0xef, 0xbb, 0xbf];
 
 // Route is wrapped by withRouteAuthz, so auth() runs before the handler.
 // A 'global' admin passes the per-site access gate.
@@ -289,6 +292,24 @@ describe('POST /api/errors/explorer/export', () => {
     expect(disposition).toContain('.csv"');
   });
 
+  it('starts the file with exactly one UTF-8 byte-order mark, so Excel opened by double-click reads it as UTF-8', async () => {
+    const cm = (ConnectionManager as any).getInstance();
+    answerScopeRawRows(cm, [baseRawRow({ ErrorSource: 'ingestion', ErrorCode: 'NEGATIVE_DBH', DisplayMessage: 'Measured DBH is negative' })]);
+
+    const response = await POST(buildRequest({ schema: 'forestgeo_testing', plotID: 5, censusID: 7, filters: baseFilters() }), ROUTE_CONTEXT);
+
+    expect(response.status).toBe(HTTPResponses.OK);
+    // Response.text() drops a leading byte-order mark, so only the raw bytes show whether one was sent.
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const bodyKeepingMark = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+    const leadingBytes = [...bytes.subarray(0, UTF8_BYTE_ORDER_MARK_BYTES.length)];
+    expect(leadingBytes, `first bytes: ${leadingBytes.map(byte => byte.toString(16)).join(' ')}`).toEqual(UTF8_BYTE_ORDER_MARK_BYTES);
+    expect(
+      bodyKeepingMark.startsWith(`${UTF8_BYTE_ORDER_MARK}${EXPORT_CSV_HEADER}`),
+      `the header follows one mark directly; body starts ${JSON.stringify(bodyKeepingMark.slice(0, 40))}`
+    ).toBe(true);
+  });
+
   it('exports one error type and names the file after its source and code, reduced to filename-safe characters', async () => {
     const REQUESTED_CODE = 'BAD"CODE/1';
     const FILENAME_SAFE_CODE = 'BAD_CODE_1';
@@ -401,9 +422,10 @@ describe('POST /api/errors/explorer/export', () => {
       ROUTE_CONTEXT
     );
     expect(response.status).toBe(HTTPResponses.OK);
+    const sentByteCount = (await response.arrayBuffer()).byteLength;
     expect(vi.mocked(ailogger.event)).toHaveBeenCalledWith(
       'ErrorExplorerCsvExported',
-      expect.objectContaining({ censusCount: 2, rowCount: 0, durationMs: expect.any(Number), outputBytes: expect.any(Number) })
+      expect.objectContaining({ censusCount: 2, rowCount: 0, durationMs: expect.any(Number), outputBytes: sentByteCount })
     );
   });
 });

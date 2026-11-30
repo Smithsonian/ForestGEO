@@ -35,6 +35,7 @@ import {
   deleteStagedRowsForFileWindow,
   ensureTemporaryMeasurementsSourceFormatColumn
 } from '@/lib/ingestion/temporary-measurements';
+import { buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
 import {
   BatchIDContainsSubBatchSeparatorError,
   MAX_ORIGINAL_BATCH_ID_LENGTH,
@@ -230,7 +231,12 @@ function arcgisCensusReplacementOwner(
   };
 }
 
-async function replaceCensus(connectionManager: ConnectionManager, attempt: ArcgisCommitAttempt, progress: ArcgisCommitProgress): Promise<void> {
+async function replaceCensus(
+  connectionManager: ConnectionManager,
+  attempt: ArcgisCommitAttempt,
+  fileName: string,
+  progress: ArcgisCommitProgress
+): Promise<void> {
   progress.unit = ARCGIS_COMMIT_UNIT.REPLACEMENT;
   progress.phase = null;
   const logKeys = {
@@ -245,7 +251,19 @@ async function replaceCensus(connectionManager: ConnectionManager, attempt: Arcg
   const startedAt = Date.now();
   const run = await runCensusReplacementUnits(
     connectionManager,
-    { schema: attempt.schema, plotID: attempt.plotID, censusID: attempt.censusID, incomingBatchID: attempt.batchID, changedBy: attempt.changedBy },
+    {
+      schema: attempt.schema,
+      plotID: attempt.plotID,
+      censusID: attempt.censusID,
+      incomingBatchID: attempt.batchID,
+      // Keyed by the import session, which every retry and takeover of this import shares, so their windows add to one row.
+      summary: {
+        recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, attempt.importSessionId),
+        fileName,
+        batchID: attempt.batchID,
+        changedBy: attempt.changedBy
+      }
+    },
     arcgisCensusReplacementOwner(connectionManager, attempt, progress)
   );
   progress.slowestTransactionMs = Math.max(progress.slowestTransactionMs, run.slowestWindowMs);
@@ -355,7 +373,7 @@ export async function commitArcgisImport(connectionManager: ConnectionManager, p
       (await stageImportRows(connectionManager, attempt, claim.rowCount, progress));
     if (finishedByPeer) return complete(finishedByPeer.committedRowCount, true);
 
-    if (params.uploadMode === UploadMode.CLEAN_REUPLOAD) await replaceCensus(connectionManager, attempt, progress);
+    if (params.uploadMode === UploadMode.CLEAN_REUPLOAD) await replaceCensus(connectionManager, attempt, claim.fileName, progress);
 
     progress.unit = ARCGIS_COMMIT_UNIT.FINALIZE;
     progress.phase = null;

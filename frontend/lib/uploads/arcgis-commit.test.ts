@@ -60,10 +60,14 @@ import {
   commitArcgisImport,
   type CommitArcgisImportParams
 } from '@/lib/uploads/arcgis-commit';
+import { buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
 
 const IMPORT_SESSION_ID = '6f1c2d3e-4a5b-4c6d-8e7f-901234567890';
 const DERIVED_BATCH = deriveArcgisCommitBatchID(IMPORT_SESSION_ID);
 const CALLER_BATCH = 'm9x7k2a-8fh3k9d2x5p';
+const IMPORT_FILE_NAME = 'arcgis.xlsx';
+const IMPORT_OWNER = 'arcgis-owner@example.com';
+const MEASUREMENT_WINDOW_SUMMARY_ARGUMENT_INDEX = 6;
 const REFERENCE_ROW_COUNT = 2 * ARCGIS_STAGING_WINDOW_ROWS + 7;
 const REFERENCE_MEASUREMENT_PAGES = [
   { cursor: 0, deletedRows: 1_000, lastCoreMeasurementID: 1_000 },
@@ -129,7 +133,7 @@ function createUnitHarness(rowCount: number) {
   let measurementPage = 0;
   mocks.claim.mockImplementation(async (_cm, input, transactionID: string) => {
     record(transactionID, UNIT.CLAIM);
-    return { kind: ARCGIS_COMMIT_CLAIM_KIND.CLAIMED, batchID: DERIVED_BATCH, previousUploadSessionID: null, fileName: 'arcgis.xlsx', rowCount };
+    return { kind: ARCGIS_COMMIT_CLAIM_KIND.CLAIMED, batchID: DERIVED_BATCH, previousUploadSessionID: null, fileName: IMPORT_FILE_NAME, rowCount };
   });
   mocks.guard.mockImplementation(async (_cm, _attempt, transactionID: string) => (record(transactionID, UNIT.GUARD), snapshot()));
   mocks.clearStaged.mockImplementation(async (...args: unknown[]) => (record(args.at(-1) as string, UNIT.CLEAR_STAGED), 0));
@@ -141,7 +145,7 @@ function createUnitHarness(rowCount: number) {
     state.committedRowCount += sourceRows;
     return { sourceRows, insertedRows: sourceRows, failureRows: 0, nextRowIndex: state.cursor };
   });
-  mocks.measurementWindow.mockImplementation(async (_cm, _schema, _batch, _plot, _census, cursor: number, _changedBy, transactionID: string) => {
+  mocks.measurementWindow.mockImplementation(async (_cm, _schema, _batch, _plot, _census, cursor: number, _summary, transactionID: string) => {
     record(transactionID, UNIT.MEASUREMENT);
     const page = REFERENCE_MEASUREMENT_PAGES[measurementPage++];
     expect(cursor, `measurement window ${measurementPage} cursor`).toBe(page.cursor);
@@ -171,10 +175,10 @@ function params(overrides: Partial<CommitArcgisImportParams> = {}): CommitArcgis
     plotID: 22,
     censusID: 6,
     importSessionId: IMPORT_SESSION_ID,
-    fileName: 'arcgis.xlsx',
+    fileName: IMPORT_FILE_NAME,
     batchID: CALLER_BATCH,
     uploadMode: UploadMode.CLEAN_REUPLOAD,
-    userId: 'arcgis-owner@example.com',
+    userId: IMPORT_OWNER,
     uploadSessionID: 'upload-session-B',
     ...overrides
   };
@@ -225,6 +229,22 @@ describe('commitArcgisImport — the reference sequence (AU1, AC 2, AC 3, AC 18)
     });
     for (const event of [CENSUS_REPLACEMENT_STARTED_EVENT, CENSUS_REPLACEMENT_COMPLETED_EVENT]) {
       expect(mocks.logger.info.mock.calls.find(([name]) => name === event)?.[1]).toMatchObject({ importSessionId: IMPORT_SESSION_ID, batchID: DERIVED_BATCH });
+    }
+  });
+
+  it('gives every replacement window the same summary identity, keyed by the import session and not by the upload session or the caller batch (catches: one Recent Changes row per window, per retry or per takeover)', async () => {
+    const harness = createUnitHarness(REFERENCE_ROW_COUNT);
+    await commitArcgisImport(harness.manager as never, params());
+    const summaries = mocks.measurementWindow.mock.calls.map(call => call[MEASUREMENT_WINDOW_SUMMARY_ARGUMENT_INDEX]);
+    console.log(`[AU1 summary] ${summaries.length} measurement windows received ${JSON.stringify(summaries[0])}`);
+    expect(summaries).toHaveLength(REFERENCE_MEASUREMENT_PAGES.length);
+    for (const summary of summaries) {
+      expect(summary).toEqual({
+        recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, IMPORT_SESSION_ID),
+        fileName: IMPORT_FILE_NAME,
+        batchID: DERIVED_BATCH,
+        changedBy: IMPORT_OWNER
+      });
     }
   });
 

@@ -6,7 +6,8 @@
  * mock hands out, and the exact end state they leave behind.
  *
  * AI2-AI4 inject one failure each (after, inside and before the census replacement) and prove that a retry restarts
- * from the durable import rows and finishes with no double staging and no double audit.
+ * from the durable import rows and finishes with no double staging and one census-replacement summary row that counts
+ * every prior row exactly once.
  *
  * Prerequisites: docker compose up -d mysql
  */
@@ -19,13 +20,16 @@ import { ARCGIS_COMMIT_STATEMENT } from '../setup/arcgis-commit-statement-patter
 import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
 import {
   ARCGIS_TEST_USER,
+  censusReplacementSummaries,
   countCensusRowsOutsideFamily,
   countFamilyFailureRows,
   countScopeMetrics,
   countStagedFamilyRows,
   deleteAuditRows,
+  expectedArcgisReplacementSummary,
   fileUploadChangelogRows,
   groupStatementsByTransaction,
+  NO_PER_ROW_DELETE_AUDITS,
   readImportRow,
   seedArcgisImport,
   seedPriorCensusRows,
@@ -259,17 +263,24 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
       const priorRowsLeft = await countCensusRowsOutsideFamily(connection, scope.censusID, seeded.batchID);
       const controlRowsLeft = await countCensusRowsOutsideFamily(connection, controlScope.censusID, seeded.batchID);
       const deleteAudit = await deleteAuditRows(connection, scope.censusID);
+      const replacementSummaries = await censusReplacementSummaries(connection, scope.censusID);
+      const controlReplacementSummaries = await censusReplacementSummaries(connection, controlScope.censusID);
       const metricsLeft = await countScopeMetrics(connection, scope);
       const controlMetricsLeft = await countScopeMetrics(connection, controlScope);
       const stagedRows = await countStagedFamilyRows(connection, IMPORT_FILE, seeded.batchID);
       const familyFailureRows = await countFamilyFailureRows(connection, IMPORT_FILE, seeded.batchID, scope.censusID);
       console.log(
         `[AI1 end state] priorRowsLeft=${priorRowsLeft} controlRowsLeft=${controlRowsLeft} deleteAudit=${JSON.stringify(deleteAudit)} ` +
+          `replacementSummaries=${JSON.stringify(replacementSummaries)} controlReplacementSummaries=${JSON.stringify(controlReplacementSummaries)} ` +
           `metricsLeft=${metricsLeft} controlMetricsLeft=${controlMetricsLeft} stagedRows=${stagedRows} familyFailureRows=${familyFailureRows}`
       );
       expect(priorRowsLeft).toBe(0);
       expect(controlRowsLeft).toBe(CONTROL_ROW_COUNT);
-      expect(deleteAudit).toEqual({ total: PRIOR_ROW_COUNT, distinctRecordIDs: PRIOR_ROW_COUNT });
+      expect(replacementSummaries, 'the four replacement windows add up in one summary row keyed by the import session').toEqual([
+        expectedArcgisReplacementSummary(seeded, PRIOR_ROW_COUNT)
+      ]);
+      expect(deleteAudit, 'a census replacement writes no per-row DELETE audit').toEqual(NO_PER_ROW_DELETE_AUDITS);
+      expect(controlReplacementSummaries, 'the control census was not replaced').toEqual([]);
       expect(metricsLeft).toBe(0);
       expect(controlMetricsLeft).toBe(CONTROL_METRIC_COUNT);
       expect(stagedRows).toBe(IMPORT_ROW_COUNT);
@@ -361,16 +372,17 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
   async function readCensusState(label: string, seeded: SeededArcgisImport) {
     const priorRows = await countCensusRowsOutsideFamily(connection, scope.censusID, seeded.batchID);
     const audits = await deleteAuditRows(connection, scope.censusID);
+    const replacementSummaries = await censusReplacementSummaries(connection, scope.censusID);
     const stagedRows = await countStagedFamilyRows(connection, seeded.fileName, seeded.batchID);
     const distinctStagedTags = await countDistinctStagedTreeTags(seeded);
     const importRow = await readImportRow(connection, seeded.importSessionId);
     const fileUploadRows = await fileUploadChangelogRows(connection, scope.censusID, seeded.fileName);
     console.log(
-      `[${label}] priorRows=${priorRows} audits=${JSON.stringify(audits)} staged=${stagedRows} distinctStagedTags=${distinctStagedTags} ` +
+      `[${label}] priorRows=${priorRows} audits=${JSON.stringify(audits)} replacementSummaries=${JSON.stringify(replacementSummaries)} staged=${stagedRows} distinctStagedTags=${distinctStagedTags} ` +
         `state=${importRow.state} cursor=${importRow.staging_next_row_index} committed_row_count=${importRow.committed_row_count} ` +
         `marker=${importRow.census_replacement_completed_at} fileUploadRows=${fileUploadRows.length}`
     );
-    return { priorRows, audits, stagedRows, distinctStagedTags, importRow, fileUploadRows };
+    return { priorRows, audits, replacementSummaries, stagedRows, distinctStagedTags, importRow, fileUploadRows };
   }
 
   function completedEventPayload(): Record<string, unknown> {
@@ -389,7 +401,7 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
   }
 
   it(
-    'AI2: a failure after the census replacement is finished by a retry that clears the leftover staged rows, stages exactly once and audits nothing twice (catches: skipped S0 double-staging, a replacement redone with fresh audits)',
+    'AI2: a failure after the census replacement is finished by a retry that clears the leftover staged rows, stages exactly once and counts nothing twice in the replacement summary (catches: skipped S0 double-staging, a replayed replacement that adds to or duplicates the summary row)',
     async () => {
       const seeded = await seedAiScenario(AI2_FILE, AI2_TAG_PREFIX, FAILED_FIRST_ATTEMPT_SESSION);
       const injection = injectFailureOnNthMatchingStatement(sql => ARCGIS_COMMIT_STATEMENT.FILE_UPLOAD_CHANGELOG_INSERT.test(sql), FIRST_STATEMENT_ORDINAL);
@@ -400,7 +412,10 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
       expect(injection.matchesSeen(), 'the injected failure must have fired on the file_upload changelog insert').toBe(1);
       expect(firstAttempt.outcomes.at(-1), 'the finalize transaction that failed must have rolled back').toBe('rolled_back');
       expect(afterFailure.priorRows).toBe(0);
-      expect(afterFailure.audits).toEqual({ total: PRIOR_ROW_COUNT, distinctRecordIDs: PRIOR_ROW_COUNT });
+      expect(afterFailure.replacementSummaries, 'the summary committed with the replacement windows, before finalize failed').toEqual([
+        expectedArcgisReplacementSummary(seeded, PRIOR_ROW_COUNT)
+      ]);
+      expect(afterFailure.audits).toEqual(NO_PER_ROW_DELETE_AUDITS);
       expect(afterFailure.importRow.census_replacement_completed_at).not.toBeNull();
       expect(afterFailure.stagedRows).toBe(IMPORT_ROW_COUNT);
       expect(afterFailure.importRow.state).toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTING);
@@ -429,7 +444,11 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
       expect(completed.leftoverStagedRowsCleared, 'S0 must delete the whole previous staging').toBe(IMPORT_ROW_COUNT);
       expect(afterRetry.stagedRows, 'staged rows after the retry').toBe(IMPORT_ROW_COUNT);
       expect(afterRetry.distinctStagedTags).toBe(IMPORT_ROW_COUNT);
-      expect(afterRetry.audits, 'the replacement must not be audited a second time').toEqual({ total: PRIOR_ROW_COUNT, distinctRecordIDs: PRIOR_ROW_COUNT });
+      expect(
+        afterRetry.replacementSummaries,
+        "the retry runs under a new upload session and deletes nothing: still one row for the import, with the first attempt's count"
+      ).toEqual([expectedArcgisReplacementSummary(seeded, PRIOR_ROW_COUNT)]);
+      expect(afterRetry.audits).toEqual(NO_PER_ROW_DELETE_AUDITS);
       expect(afterRetry.priorRows).toBe(0);
       expect(afterRetry.importRow.state).toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTED);
       expect(Number(afterRetry.importRow.committed_row_count)).toBe(IMPORT_ROW_COUNT);
@@ -441,7 +460,7 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
   );
 
   it(
-    'AI3: a failure inside the census replacement is resumed by a retry on the same session that deletes only what is left and audits every prior row exactly once (catches: a replacement that restarts from scratch or re-audits deleted rows)',
+    'AI3: a failure inside the census replacement is resumed by a retry on the same session that deletes only what is left and counts every prior row exactly once in one summary row (catches: a replacement that restarts from scratch, a retry that opens a second summary row or loses the count of the first attempt)',
     async () => {
       const seeded = await seedAiScenario(AI3_FILE, AI3_TAG_PREFIX, AI3_SESSION);
       const injection = injectFailureOnNthMatchingStatement(sql => CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE.test(sql), SECOND_STATEMENT_ORDINAL);
@@ -452,7 +471,10 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
       expect(injection.matchesSeen(), 'the injected failure must have fired on the second measurement delete').toBe(SECOND_STATEMENT_ORDINAL);
       expect(firstAttempt.outcomes.at(-1)).toBe('rolled_back');
       expect(afterFailure.priorRows, 'only the first window may have been deleted').toBe(PRIOR_ROW_COUNT - AI3_ROWS_DELETED_BEFORE_FAILURE);
-      expect(afterFailure.audits).toEqual({ total: AI3_ROWS_DELETED_BEFORE_FAILURE, distinctRecordIDs: AI3_ROWS_DELETED_BEFORE_FAILURE });
+      expect(afterFailure.replacementSummaries, 'the committed first window is counted; the rolled-back second window is not').toEqual([
+        expectedArcgisReplacementSummary(seeded, AI3_ROWS_DELETED_BEFORE_FAILURE)
+      ]);
+      expect(afterFailure.audits).toEqual(NO_PER_ROW_DELETE_AUDITS);
       expect(afterFailure.importRow.census_replacement_completed_at, 'the marker is set only when the replacement finishes').toBeNull();
       expect(afterFailure.stagedRows).toBe(IMPORT_ROW_COUNT);
 
@@ -470,10 +492,10 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
       expect(afterRetry.stagedRows, 'staged rows after the retry').toBe(IMPORT_ROW_COUNT);
       expect(afterRetry.distinctStagedTags, 'distinct staged tags after the retry').toBe(IMPORT_ROW_COUNT);
       expect(afterRetry.priorRows).toBe(0);
-      expect(afterRetry.audits, 'every prior row audited exactly once across both attempts').toEqual({
-        total: PRIOR_ROW_COUNT,
-        distinctRecordIDs: PRIOR_ROW_COUNT
-      });
+      expect(afterRetry.replacementSummaries, 'every prior row counted exactly once across both attempts, in the same row').toEqual([
+        expectedArcgisReplacementSummary(seeded, PRIOR_ROW_COUNT)
+      ]);
+      expect(afterRetry.audits).toEqual(NO_PER_ROW_DELETE_AUDITS);
       expect(afterRetry.importRow.state).toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTED);
       expect(afterRetry.fileUploadRows).toHaveLength(1);
     },
@@ -496,7 +518,8 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
       expect(firstAttempt.outcomes.at(-1)).toBe('rolled_back');
       expect(firstAttempt.kinds.includes(TRANSACTION_KIND.MEASUREMENT), 'the census replacement must not have started').toBe(false);
       expect(afterFailure.priorRows, 'the old census must still be whole').toBe(PRIOR_ROW_COUNT);
-      expect(afterFailure.audits).toEqual({ total: 0, distinctRecordIDs: 0 });
+      expect(afterFailure.replacementSummaries, 'nothing was replaced, so there is no summary row yet').toEqual([]);
+      expect(afterFailure.audits).toEqual(NO_PER_ROW_DELETE_AUDITS);
       expect(afterFailure.stagedRows, 'only the first window is durable').toBe(WINDOWS_COMPLETED_BEFORE_AI4_FAILURE_ROWS);
       expect(Number(afterFailure.importRow.staging_next_row_index)).toBe(WINDOWS_COMPLETED_BEFORE_AI4_FAILURE_ROWS);
       expect(afterFailure.importRow.state).toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTING);
@@ -516,7 +539,8 @@ describe('the resumable ArcGIS commit on MySQL (#561)', () => {
       expect(afterRetry.stagedRows, 'staged rows after the retry').toBe(IMPORT_ROW_COUNT);
       expect(afterRetry.distinctStagedTags).toBe(IMPORT_ROW_COUNT);
       expect(afterRetry.priorRows).toBe(0);
-      expect(afterRetry.audits).toEqual({ total: PRIOR_ROW_COUNT, distinctRecordIDs: PRIOR_ROW_COUNT });
+      expect(afterRetry.replacementSummaries).toEqual([expectedArcgisReplacementSummary(seeded, PRIOR_ROW_COUNT)]);
+      expect(afterRetry.audits).toEqual(NO_PER_ROW_DELETE_AUDITS);
       expect(afterRetry.importRow.state).toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTED);
       expect(Number(afterRetry.importRow.staging_next_row_index)).toBe(IMPORT_ROW_COUNT);
       expect(afterRetry.fileUploadRows).toHaveLength(1);

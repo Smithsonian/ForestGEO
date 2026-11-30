@@ -1,6 +1,7 @@
 // ailogger.ts
 import { ApplicationInsights } from '@microsoft/applicationinsights-web';
 import { getAppInsights } from './applicationinsights';
+import { getServerTelemetrySink, type ServerTelemetrySink, type TelemetrySeverityLevel } from './lib/telemetry/server-telemetry-registry';
 
 export enum LogLevel {
   DEBUG = 'debug',
@@ -14,16 +15,19 @@ export interface LogContext {
   [key: string]: any;
 }
 
-const levelToSeverityCode: Record<LogLevel, number> = {
-  [LogLevel.DEBUG]: 1,
-  [LogLevel.INFO]: 2,
-  [LogLevel.WARN]: 3,
-  [LogLevel.ERROR]: 4,
-  [LogLevel.CRITICAL]: 5
+// Application Insights SeverityLevel: Verbose 0, Information 1, Warning 2, Error 3, Critical 4.
+const levelToSeverityCode: Record<LogLevel, TelemetrySeverityLevel> = {
+  [LogLevel.DEBUG]: 0,
+  [LogLevel.INFO]: 1,
+  [LogLevel.WARN]: 2,
+  [LogLevel.ERROR]: 3,
+  [LogLevel.CRITICAL]: 4
 };
 
 /**
- * Core logger that emits to Application Insights and also falls back to console
+ * Core logger that emits to Application Insights and also falls back to console.
+ * In the browser it uses the web SDK; in the Node server process it uses the sink
+ * instrumentation-node registers (#433), because the web SDK never runs there.
  */
 class Logger {
   // Resolved lazily on every access: this module is imported at page-chunk
@@ -39,6 +43,10 @@ class Logger {
     }
   }
 
+  private get serverSink(): ServerTelemetrySink | null {
+    return typeof window === 'undefined' ? getServerTelemetrySink() : null;
+  }
+
   debug(message: string, context?: LogContext) {
     this.trackTrace(LogLevel.DEBUG, message, context);
   }
@@ -52,86 +60,77 @@ class Logger {
   }
 
   error(message: string, error?: Error, context?: LogContext) {
-    const mergedContext = { ...context, stack: error?.stack, name: error?.name };
-    if (this.ai) {
-      try {
-        this.ai.trackException(
-          {
-            exception: error ?? new Error(message),
-            severityLevel: levelToSeverityCode[LogLevel.ERROR]
-          },
-          this.normalizeProps(mergedContext)
-        );
-      } catch (aiError) {
-        console.warn('[ailogger] Failed to track exception to Application Insights:', aiError);
-      }
-    }
-    this.trackTrace(LogLevel.ERROR, message, mergedContext);
+    this.trackException(LogLevel.ERROR, message, error, context);
   }
 
   critical(message: string, error?: Error, context?: LogContext) {
-    const mergedContext = { ...context, stack: error?.stack, name: error?.name };
-    if (this.ai) {
-      try {
-        this.ai.trackException(
-          {
-            exception: error ?? new Error(message),
-            severityLevel: levelToSeverityCode[LogLevel.CRITICAL]
-          },
-          this.normalizeProps(mergedContext)
-        );
-      } catch (aiError) {
-        console.warn('[ailogger] Failed to track critical exception to Application Insights:', aiError);
-      }
-    }
-    this.trackTrace(LogLevel.CRITICAL, message, mergedContext);
+    this.trackException(LogLevel.CRITICAL, message, error, context);
   }
 
   event(name: string, properties?: LogContext) {
-    if (this.ai) {
-      try {
-        this.ai.trackEvent({ name }, this.normalizeProps(properties));
-      } catch (aiError) {
-        console.warn('[ailogger] Failed to track event to Application Insights:', aiError);
-      }
-    }
-    console.log(`[EVENT] ${name}`, this.normalizeProps(properties));
+    const normalized = this.normalizeProps(properties);
+    this.sendToAppInsights(
+      'event',
+      ai => ai.trackEvent({ name }, normalized),
+      sink => sink.trackEvent(name, normalized)
+    );
+    console.log(`[EVENT] ${name}`, normalized);
   }
 
   metric(name: string, value: number, properties?: LogContext) {
-    if (this.ai) {
-      try {
-        this.ai.trackMetric({ name, average: value }, this.normalizeProps(properties));
-      } catch (aiError) {
-        console.warn('[ailogger] Failed to track metric to Application Insights:', aiError);
+    const normalized = this.normalizeProps(properties);
+    this.sendToAppInsights(
+      'metric',
+      ai => ai.trackMetric({ name, average: value }, normalized),
+      sink => sink.trackMetric(name, value, normalized)
+    );
+    console.log(`[METRIC] ${name}=${value}`, normalized);
+  }
+
+  private trackException(level: LogLevel.ERROR | LogLevel.CRITICAL, message: string, error: Error | undefined, context: LogContext | undefined) {
+    const mergedContext = { ...context, stack: error?.stack, name: error?.name };
+    const exception = error ?? new Error(message);
+    const severityLevel = levelToSeverityCode[level];
+    const normalized = this.normalizeProps(mergedContext);
+    this.sendToAppInsights(
+      `${level} exception`,
+      ai => ai.trackException({ exception, severityLevel }, normalized),
+      sink => sink.trackException(exception, severityLevel, normalized)
+    );
+    this.trackTrace(level, message, mergedContext);
+  }
+
+  /** The browser SDK when it is up, otherwise the server sink; a telemetry failure never escapes the logger. */
+  private sendToAppInsights(what: string, sendInBrowser: (ai: ApplicationInsights) => void, sendFromServer: (sink: ServerTelemetrySink) => void) {
+    try {
+      const ai = this.ai;
+      if (ai) {
+        sendInBrowser(ai);
+        return;
       }
+      const sink = this.serverSink;
+      if (sink) sendFromServer(sink);
+    } catch (aiError) {
+      console.warn(`[ailogger] Failed to track ${what} to Application Insights:`, aiError);
     }
-    console.log(`[METRIC] ${name}=${value}`, this.normalizeProps(properties));
   }
 
   private normalizeProps(props?: LogContext) {
     return {
       ...props,
       timestamp: new Date().toISOString(),
-      logger: 'client' // you can customize per environment
+      logger: typeof window === 'undefined' ? 'server' : 'client'
     };
   }
 
   private trackTrace(level: LogLevel, message: string, context?: LogContext) {
     const normalized = this.normalizeProps(context);
-    if (this.ai) {
-      try {
-        this.ai.trackTrace(
-          {
-            message,
-            severityLevel: levelToSeverityCode[level]
-          },
-          normalized
-        );
-      } catch (aiError) {
-        console.warn('[ailogger] Failed to track trace to Application Insights:', aiError);
-      }
-    }
+    const severityLevel = levelToSeverityCode[level];
+    this.sendToAppInsights(
+      'trace',
+      ai => ai.trackTrace({ message, severityLevel }, normalized),
+      sink => sink.trackTrace(message, severityLevel, normalized)
+    );
 
     // Fallback to console (respecting level)
     // Ensure console logging never throws errors

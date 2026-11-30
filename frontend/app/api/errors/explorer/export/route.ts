@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import Papa from 'papaparse';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { HTTPResponses } from '@/config/macros';
+import { UTF8_BYTE_ORDER_MARK } from '@/config/csvexport';
 import { DEFAULT_ERROR_EXPLORER_FILTERS, ErrorExplorerQueryRequest } from '@/config/errorsexplorer';
 import { buildErrorExportRows, fetchGroupedErrorRows } from '../_shared';
 import { fromBody, withRouteAuthz, type RouteContext } from '@/lib/route-authz';
@@ -58,7 +59,7 @@ async function handler(request: NextRequest, _context: RouteContext) {
     // Excel and other spreadsheet applications execute cells beginning with
     // formula sigils. Every exported text field can ultimately be upload/user
     // controlled, so force Papa Parse's formula escaping for all rows.
-    const csv = Papa.unparse(exportRows, { escapeFormulae: true });
+    const csv = UTF8_BYTE_ORDER_MARK + Papa.unparse(exportRows, { escapeFormulae: true });
     const date = new Date().toISOString().slice(0, 10);
     // The code is request text going into a response header, so only filename-safe characters are kept.
     const typeSuffix = body.errorType ? `-${body.errorType.source}-${body.errorType.code.replace(FILENAME_UNSAFE_CHARACTERS, FILENAME_REPLACEMENT)}` : '';

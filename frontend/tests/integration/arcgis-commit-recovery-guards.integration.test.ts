@@ -21,12 +21,15 @@ import { ARCGIS_COMMIT_STATEMENT, WRITE_STATEMENT } from '../setup/arcgis-commit
 import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
 import {
   ARCGIS_TEST_USER,
+  censusReplacementSummaries,
   countCensusRowsOutsideFamily,
   countFamilyFailureRows,
   countStagedFamilyRows,
   deleteAuditRows,
   dropStagingTupleWithTreeTag,
+  expectedArcgisReplacementSummary,
   fileUploadChangelogRows,
+  NO_PER_ROW_DELETE_AUDITS,
   readImportRow,
   seedArcgisImport,
   seedPriorCensusRows,
@@ -72,6 +75,7 @@ import { UploadMode } from '@/config/uploadmodes';
 import { UploadSessionState } from '@/config/uploadsessiontracker';
 import { SourceFormat } from '@/config/macros/formdetails';
 import { HTTPResponses } from '@/config/macros';
+import { buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
 import { generateShortBatchID } from '@/config/utils';
 
 const PRIOR_ROW_COUNT = 2_500;
@@ -322,7 +326,7 @@ describe('AI5: a retry survives an intervening upload (#561)', () => {
     return seeded;
   }
 
-  async function retryAfterInterveningUpload(seeded: SeededArcgisImport, interveningCensusRowIDs: number[]) {
+  async function retryAfterInterveningUpload(seeded: SeededArcgisImport, interveningFileName: string, interveningCensusRowIDs: number[]) {
     await startActiveUploadSession(connection, scope, SESSION_RETRY);
     await beginAttempt({ rewrite: dropStagedTag(`${IMPORT_TAG_PREFIX}${DROPPED_TAG_ORDINAL}`) });
     const result = await commit({ seeded, uploadMode: UploadMode.CLEAN_REUPLOAD, uploadSessionID: SESSION_RETRY });
@@ -333,27 +337,34 @@ describe('AI5: a retry survives an intervening upload (#561)', () => {
     const interveningRowsLeft = await countCoreMeasurementsByID(interveningCensusRowIDs);
     const interveningRowAudits = await countDeleteAuditsForRecords(interveningCensusRowIDs);
     const deleteAudit = await deleteAuditRows(connection, scope.censusID);
+    const replacementSummaries = await censusReplacementSummaries(connection, scope.censusID);
     const importRow = await readImportRow(connection, seeded.importSessionId);
     console.log(
       `[AI5 end state] staged=${staged} familyFailureRows=${failureRows} interveningRowsLeft=${interveningRowsLeft} interveningRowAudits=${interveningRowAudits} ` +
-        `deleteAudit=${JSON.stringify(deleteAudit)} state=${importRow.state} committed_row_count=${importRow.committed_row_count}`
+        `deleteAudit=${JSON.stringify(deleteAudit)} replacementSummaries=${JSON.stringify(replacementSummaries)} state=${importRow.state} committed_row_count=${importRow.committed_row_count}`
     );
     expect(result.alreadyCommitted).toBe(false);
     expect(staged).toBe(IMPORT_ROW_COUNT - FIRST_WINDOW_DROPPED_ROWS);
     expect(failureRows).toBe(FIRST_WINDOW_DROPPED_ROWS);
     expect(interveningRowsLeft).toBe(0);
-    expect(interveningRowAudits).toBe(INTERVENING_CENSUS_ROWS);
-    const rowsDeletedByInterveningUpload = PRIOR_ROW_COUNT + FIRST_WINDOW_DROPPED_ROWS;
-    expect(deleteAudit).toEqual({
-      total: rowsDeletedByInterveningUpload + INTERVENING_CENSUS_ROWS,
-      distinctRecordIDs: rowsDeletedByInterveningUpload + INTERVENING_CENSUS_ROWS
-    });
+    expect(interveningRowAudits, 'the replaced intervening rows are counted in the summary, not audited one by one').toBe(0);
+    expect(deleteAudit).toEqual(NO_PER_ROW_DELETE_AUDITS);
+    expect(replacementSummaries, 'one summary row per upload: the intervening CSV upload removed the prior census and the leftover failure row').toEqual([
+      {
+        recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, SESSION_INTERVENING),
+        changedBy: ARCGIS_TEST_USER,
+        fileName: interveningFileName,
+        batchID: INTERVENING_BATCH,
+        deletedMeasurements: PRIOR_ROW_COUNT + FIRST_WINDOW_DROPPED_ROWS
+      },
+      expectedArcgisReplacementSummary(seeded, INTERVENING_CENSUS_ROWS)
+    ]);
     expect(importRow.state).toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTED);
     expect(Number(importRow.committed_row_count)).toBe(IMPORT_ROW_COUNT - FIRST_WINDOW_DROPPED_ROWS);
   }
 
   it(
-    'after an intervening different-file CLEAN upload deleted the census, the retry restages, replaces the intervening rows with audits and commits (catches a retry that trusts its own leftovers)',
+    'after an intervening different-file CLEAN upload deleted the census, the retry restages, replaces the intervening rows under its own summary row and commits (catches a retry that trusts its own leftovers)',
     async () => {
       const importFile = 'ai5-different-file.xlsx';
       const seeded = await failFirstAttemptInStagingWindowTwo(importFile);
@@ -368,7 +379,7 @@ describe('AI5: a retry survives an intervening upload (#561)', () => {
       expect(failureRowsAfterIntervening).toBe(0);
       expect(await countCoreMeasurementsInCensus()).toBe(INTERVENING_CENSUS_ROWS);
 
-      await retryAfterInterveningUpload(seeded, interveningCensusRowIDs);
+      await retryAfterInterveningUpload(seeded, INTERVENING_FILE, interveningCensusRowIDs);
     },
     TEST_TIMEOUT_MS
   );
@@ -387,7 +398,7 @@ describe('AI5: a retry survives an intervening upload (#561)', () => {
       expect(Number(importRow.staging_next_row_index)).toBe(ARCGIS_STAGING_WINDOW_ROWS);
       expect(importRow.state).toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTING);
 
-      await retryAfterInterveningUpload(seeded, interveningCensusRowIDs);
+      await retryAfterInterveningUpload(seeded, importFile, interveningCensusRowIDs);
     },
     TEST_TIMEOUT_MS
   );
@@ -479,8 +490,14 @@ describe('AI7: the upload mode is bound to the first claim (#561)', () => {
       const priorRowsLeft = await countCensusRowsOutsideFamily(connection, scope.censusID, seeded.batchID);
       const stagedBefore = await countStagedFamilyRows(connection, importFile, seeded.batchID);
       const importRowBefore = await snapshotImportRow(seeded.importSessionId);
-      console.log(`[AI7a attempt 1] priorRowsLeft=${priorRowsLeft} staged=${stagedBefore} importRow=${importRowBefore}`);
+      const summariesBefore = await censusReplacementSummaries(connection, scope.censusID);
+      console.log(
+        `[AI7a attempt 1] priorRowsLeft=${priorRowsLeft} staged=${stagedBefore} importRow=${importRowBefore} replacementSummaries=${JSON.stringify(summariesBefore)}`
+      );
       expect(priorRowsLeft).toBe(REMAINING_PRIOR_ROWS_AFTER_FIRST_WINDOW);
+      expect(summariesBefore, 'the first window committed with its count').toEqual([
+        expectedArcgisReplacementSummary(seeded, CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE)
+      ]);
       expect(stagedBefore).toBe(IMPORT_ROW_COUNT);
 
       await beginAttempt();
@@ -497,14 +514,19 @@ describe('AI7: the upload mode is bound to the first claim (#561)', () => {
       expect(await countCensusRowsOutsideFamily(connection, scope.censusID, seeded.batchID)).toBe(priorRowsLeft);
       expect(await countStagedFamilyRows(connection, importFile, seeded.batchID)).toBe(stagedBefore);
       expect(await snapshotImportRow(seeded.importSessionId)).toBe(importRowBefore);
+      expect(await censusReplacementSummaries(connection, scope.censusID), 'the refused REVISIONS attempt left the summary as it was').toEqual(summariesBefore);
 
       await beginAttempt();
       const retry = await commit({ seeded, uploadMode: UploadMode.CLEAN_REUPLOAD, uploadSessionID: UPLOAD_SESSION });
       const deleteAudit = await deleteAuditRows(connection, scope.censusID);
-      console.log(`[AI7a retry] result=${JSON.stringify(retry)} deleteAudit=${JSON.stringify(deleteAudit)}`);
+      const summariesAfterRetry = await censusReplacementSummaries(connection, scope.censusID);
+      console.log(
+        `[AI7a retry] result=${JSON.stringify(retry)} deleteAudit=${JSON.stringify(deleteAudit)} replacementSummaries=${JSON.stringify(summariesAfterRetry)}`
+      );
       expect(retry.alreadyCommitted).toBe(false);
       expect(await countCensusRowsOutsideFamily(connection, scope.censusID, seeded.batchID)).toBe(0);
-      expect(deleteAudit).toEqual({ total: PRIOR_ROW_COUNT, distinctRecordIDs: PRIOR_ROW_COUNT });
+      expect(summariesAfterRetry, 'the retry adds what was left to the same row').toEqual([expectedArcgisReplacementSummary(seeded, PRIOR_ROW_COUNT)]);
+      expect(deleteAudit).toEqual(NO_PER_ROW_DELETE_AUDITS);
       expect(await countStagedFamilyRows(connection, importFile, seeded.batchID)).toBe(IMPORT_ROW_COUNT);
     },
     TEST_TIMEOUT_MS

@@ -45,6 +45,11 @@ import {
 } from '@/lib/ingestion/temporary-measurements';
 import { buildFileUploadChangelogRecordID, measurementFileIDValidationError, mergeFileUploadChunkIntoMetadata } from '@/lib/uploads/file-names';
 import { recordAuditedIngestionFailureRows } from '@/lib/changelog/ingestion-failure-audit';
+import {
+  buildCensusReplacementSummaryRecordID,
+  CENSUS_REPLACEMENT_UPLOAD_SCOPE,
+  type CensusReplacementSummaryIdentity
+} from '@/lib/changelog/deletion-summary';
 import { ChangelogWriteError } from '@/lib/changelog/record-mutation';
 import { isEffectivelyEmptyMeasurementInput } from '@/lib/uploads/blank-measurement-input';
 import {
@@ -279,7 +284,10 @@ function buildIngestionFailurePayload(droppedRows: DroppedMeasurementRow[], plot
   }));
 }
 
-export type CensusReplacementParams = Omit<StageMeasurementChunkParams, 'transactionID'>;
+export type CensusReplacementParams = Omit<StageMeasurementChunkParams, 'transactionID'> & {
+  /** Names the upload's Recent Changes summary row; defaults to the upload session (buildCensusReplacementSummaryRecordID). */
+  censusReplacementSummaryRecordID?: string;
+};
 export type { CensusReplacementSessionScope };
 
 export interface PreparedMeasurementChunk {
@@ -701,7 +709,8 @@ export interface CensusReplacementTarget {
   plotID: number;
   censusID: number;
   incomingBatchID: string;
-  changedBy: string | null;
+  /** The upload's one Recent Changes summary row; every measurement window adds its deletes to it. */
+  summary: CensusReplacementSummaryIdentity;
 }
 
 export interface CensusReplacementRunResult extends CensusReplacementProgress {
@@ -756,7 +765,7 @@ async function deleteMeasurementWindows(
         target.plotID,
         target.censusID,
         windowCursor,
-        target.changedBy,
+        target.summary,
         transactionID
       )
     );
@@ -867,7 +876,13 @@ export async function replaceCensusForCleanReupload(connectionManager: Connectio
     plotID: scope.plotID,
     censusID: scope.censusID,
     incomingBatchID: params.batchID,
-    changedBy: params.changedBy ?? null
+    summary: {
+      recordID:
+        params.censusReplacementSummaryRecordID ?? buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, scope.uploadSessionID),
+      fileName: params.fileName,
+      batchID: params.batchID,
+      changedBy: params.changedBy ?? null
+    }
   };
   const run = await runCensusReplacementUnits(connectionManager, target, uploadSessionReplacementOwner(connectionManager, scope));
   const { outcome, ...progress } = run;

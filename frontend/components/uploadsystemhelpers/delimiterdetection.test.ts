@@ -36,6 +36,22 @@ describe('validateDelimiter (quoted headers from R write.table)', () => {
     expect(result.issues.some(i => i.code === DelimiterIssueCode.MISSING_REQUIRED_COLUMNS)).toBe(false);
   });
 
+  it.each([
+    { label: 'tab', delimiter: '\t', name: 'quoted-tab.tsv' },
+    { label: 'comma', delimiter: ',', name: 'quoted-comma.csv' }
+  ])('previews double-quoted header and data cells without their quotes, $label-delimited', async ({ delimiter, name }) => {
+    const quotedHeaderCells = ['"Spcode"', '"Latin"', '"Species"', '"syn"'];
+    const quotedDataCells = ['"acerru"', '"Acer rubrum"', '"rubrum"', 'NA'];
+    const file = fileOf([quotedHeaderCells.join(delimiter), quotedDataCells.join(delimiter)].join('\n') + '\n', name);
+
+    const result = await validateDelimiter(file, delimiter, SPECIES_REQUIRED_HEADERS);
+
+    expect(result.preview, `preview rows as parsed: ${JSON.stringify(result.preview)}`).toEqual([
+      ['Spcode', 'Latin', 'Species', 'syn'],
+      ['acerru', 'Acer rubrum', 'rubrum', 'NA']
+    ]);
+  });
+
   it('still accepts unquoted headers, including case/separator normalization (no regression)', async () => {
     const content = 'SpCode,sp_code,Family,Genus,Species,Subspecies\n' + 'ACAL,ACAL,Euphorbiaceae,Acalypha,diversifolia,\n';
     const file = fileOf(content, 'unquoted.csv');

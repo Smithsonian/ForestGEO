@@ -62,11 +62,7 @@ export const BLOCKER_FIX_HINTS: Record<BlockingPreconditionKind, BlockerFixHint>
     label: 'Value too long for the Smithsonian database',
     hint: 'Shorten the tree tag, stem tag, quadrat name, comment or taxonomy text'
   },
-  'zero-exportable-rows': { label: 'Nothing to export', hint: 'Resolve errors or validate measurements first' },
-  'insufficient-exportable-rows': {
-    label: 'Less than half the census is exportable',
-    hint: 'Resolve errors or validate measurements until at least half can be exported'
-  }
+  'zero-exportable-rows': { label: 'Nothing to export', hint: 'Resolve errors or validate measurements first' }
 };
 
 export const EXPORT_SKIP_REASON_ROW_LABELS: Record<ExportSkipReasonKind, string> = {

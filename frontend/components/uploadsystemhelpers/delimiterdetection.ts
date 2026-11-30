@@ -261,8 +261,8 @@ function fileHasDataRowBeyondHeader(file: File, delimiter: string): Promise<bool
 
 /**
  * Strips a single matching pair of surrounding quotes from a trimmed cell.
- * `parseLineWithDelimiter` retains quote characters for other callers, so header
- * comparisons here must strip them directly (e.g. R's `write.table` emits `"Spcode"`).
+ * `parseLineWithDelimiter` unquotes double-quoted cells but keeps single quotes, so header
+ * comparisons here strip them directly (e.g. `'Spcode'`).
  * Only removes a matching first/last quote char; mismatched or mid-cell quotes are untouched.
  */
 function stripSurroundingQuotes(h: string): string {
@@ -345,8 +345,8 @@ function validateDelimiterContent(
   // Check if headers match expected ones (if provided)
   if (expectedHeaders && expectedHeaders.length > 0) {
     // Normalize a header string for comparison:
-    // - strip a single matching pair of surrounding quotes (parseLineWithDelimiter
-    //   intentionally retains them, e.g. R's write.table emits `"Spcode"`)
+    // - strip a single matching pair of surrounding single quotes
+    //   (parseLineWithDelimiter already unquotes double-quoted cells)
     // - lowercase
     // - remove common separators (underscores, hyphens, spaces)
     // This allows "first_name", "FirstName", "first-name" to all match "firstname"

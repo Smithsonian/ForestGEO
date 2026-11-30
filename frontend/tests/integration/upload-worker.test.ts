@@ -250,8 +250,11 @@ import { CENSUS_REPLACEMENT_STATEMENT, CENSUS_REPLACEMENT_WRITE_PATTERNS } from 
 import { parkNextTransactionStart, type ParkedTransactionStart, type SingleConnectionState } from '../setup/single-connection-manager-mock';
 import { ARCGIS_COMMIT_STATEMENT } from '../setup/arcgis-commit-statement-patterns';
 import {
+  censusReplacementSummaries,
   countCensusRowsOutsideFamily,
   deleteAuditRows,
+  expectedArcgisReplacementSummary,
+  NO_PER_ROW_DELETE_AUDITS,
   readImportRow,
   seedArcgisImport,
   type ArcgisImportScope,
@@ -2138,15 +2141,27 @@ describe('runJobIfClaimable — integration', () => {
       return Number(rows[0].total);
     }
 
-    /** Only the replacement's DELETE audits: ingesting the job's own files can write unrelated ones. */
-    async function readPriorBatchDeleteAudits(): Promise<{ audits: number; distinctRecords: number }> {
-      const [rows] = await connection.query<RowDataPacket[]>(
-        `SELECT COUNT(*) AS audits, COUNT(DISTINCT RecordID) AS distinctRecords FROM unifiedchangelog
+    /**
+     * The replacement's Recent Changes record: one census_replacement summary row per upload, retries included,
+     * the measurements they count, and any per-row DELETE audit of a prior-batch row (there must be none).
+     */
+    async function readReplacementRecord(): Promise<{ summaryRows: number; summarizedDeletes: number; perRowAudits: number }> {
+      const [summaries] = await connection.query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS summaryRows, COALESCE(SUM(JSON_EXTRACT(OldRowState, '$.deletedRowCounts.coremeasurements')), 0) AS summarizedDeletes
+         FROM unifiedchangelog WHERE TableName = 'census_replacement' AND Operation = 'DELETE' AND CensusID = ?`,
+        [censusID]
+      );
+      const [perRow] = await connection.query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS total FROM unifiedchangelog
          WHERE TableName = 'coremeasurements' AND Operation = 'DELETE' AND CensusID = ?
            AND JSON_UNQUOTE(JSON_EXTRACT(OldRowState, ?)) = ?`,
         [censusID, PRIOR_BATCH_AUDIT_JSON_PATH, PRIOR_CENSUS_BATCH_ID]
       );
-      return { audits: Number(rows[0].audits), distinctRecords: Number(rows[0].distinctRecords) };
+      return {
+        summaryRows: Number(summaries[0].summaryRows),
+        summarizedDeletes: Number(summaries[0].summarizedDeletes),
+        perRowAudits: Number(perRow[0].total)
+      };
     }
 
     async function readWorkerSessionMarkers(jobID: number): Promise<Array<{ state: string; markerSet: boolean }>> {
@@ -2173,7 +2188,7 @@ describe('runJobIfClaimable — integration', () => {
       const replacementWritesInStagingTransaction = stagingStatements.filter(entry =>
         CENSUS_REPLACEMENT_WRITE_PATTERNS.some(pattern => pattern.test(entry.sql))
       );
-      const priorAudits = await readPriorBatchDeleteAudits();
+      const priorAudits = await readReplacementRecord();
       const controlAfter = await fingerprintCensus(controlCensusID);
       console.log(
         `[#555 W1] job=${job?.status} stagingTransaction=${stagingTransactionID} statementsInIt=${stagingStatements.length} ` +
@@ -2186,12 +2201,12 @@ describe('runJobIfClaimable — integration', () => {
 
       expect(job!.status).toBe(JOB_STATUS_COMPLETED);
       expect(await countPriorRows()).toBe(0);
-      expect(priorAudits).toEqual({ audits: PRIOR_ROW_COUNT, distinctRecords: PRIOR_ROW_COUNT });
+      expect(priorAudits).toEqual({ summaryRows: 1, summarizedDeletes: PRIOR_ROW_COUNT, perRowAudits: 0 });
       expect(replacementWritesInStagingTransaction.map(entry => entry.sql)).toEqual([]);
       expect(controlAfter).toEqual(controlBefore);
     }, 180000);
 
-    it('an attempt that fails mid-replacement keeps its finished windows and the retry finishes the rest (catches: non-resumable retry; double audit; marker on the failed session)', async () => {
+    it('an attempt that fails mid-replacement keeps its finished windows and the retry finishes the rest (catches: non-resumable retry; double count; marker on the failed session)', async () => {
       await seedPriorCensusRows(PRIOR_ROW_COUNT);
       await seedControlCensusRows();
       const controlBefore = await fingerprintCensus(controlCensusID);
@@ -2207,7 +2222,7 @@ describe('runJobIfClaimable — integration', () => {
       sharedState.onSchemaQuery = null;
 
       const parked = await getBackgroundJob(catalogPool, jobID);
-      const auditsAfterFailure = await readPriorBatchDeleteAudits();
+      const auditsAfterFailure = await readReplacementRecord();
       const sessionsAfterFailure = await readWorkerSessionMarkers(jobID);
       console.log(
         `[#555 W2] after attempt 1: job=${parked?.status} lastError=${parked?.lastError} priorRowsLeft=${await countPriorRows()} ` +
@@ -2216,7 +2231,11 @@ describe('runJobIfClaimable — integration', () => {
       expect(parked!.status).toBe(JOB_STATUS_WAITING_RETRY);
       expect(parked!.lastError).toContain(INJECTED_FAULT_MESSAGE);
       expect(await countPriorRows()).toBe(PRIOR_ROWS_BEYOND_ONE_WINDOW);
-      expect(auditsAfterFailure).toEqual({ audits: CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE, distinctRecords: CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE });
+      expect(auditsAfterFailure, 'the committed window is counted, the failed one is not').toEqual({
+        summaryRows: 1,
+        summarizedDeletes: CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE,
+        perRowAudits: 0
+      });
       expect(sessionsAfterFailure).toEqual([{ state: SESSION_STATE_FAILED, markerSet: false }]);
       expect(await countTempRows(FILE1_NAME)).toBe(0);
 
@@ -2224,7 +2243,7 @@ describe('runJobIfClaimable — integration', () => {
       await runJobIfClaimable(jobID, healthyDeps());
 
       const completed = await getBackgroundJob(catalogPool, jobID);
-      const auditsAfterRetry = await readPriorBatchDeleteAudits();
+      const auditsAfterRetry = await readReplacementRecord();
       const controlAfter = await fingerprintCensus(controlCensusID);
       console.log(
         `[#555 W2] after attempt 2: job=${completed?.status} priorRowsLeft=${await countPriorRows()} audits=${JSON.stringify(auditsAfterRetry)} ` +
@@ -2232,7 +2251,11 @@ describe('runJobIfClaimable — integration', () => {
       );
       expect(completed!.status).toBe(JOB_STATUS_COMPLETED);
       expect(await countPriorRows()).toBe(0);
-      expect(auditsAfterRetry).toEqual({ audits: PRIOR_ROW_COUNT, distinctRecords: PRIOR_ROW_COUNT });
+      expect(auditsAfterRetry, 'the retry keeps its batch, so it adds to the same summary row; every row counted once').toEqual({
+        summaryRows: 1,
+        summarizedDeletes: PRIOR_ROW_COUNT,
+        perRowAudits: 0
+      });
       expect(controlAfter).toEqual(controlBefore);
     }, 180000);
   });
@@ -2432,7 +2455,7 @@ describe('runJobIfClaimable — integration', () => {
     }
 
     it(
-      'WA1: an ArcGIS job that fails at the finalization retries, and the retry finishes without a second replacement (catches: restart redoing the replacement; batch not the derived one; double audit)',
+      'WA1: an ArcGIS job that fails at the finalization retries, and the retry finishes without a second replacement (catches: restart redoing the replacement; batch not the derived one; a second or double-counted replacement summary row)',
       async () => {
         const prior = await insertDirectMeasurements(
           connection,
@@ -2467,11 +2490,12 @@ describe('runJobIfClaimable — integration', () => {
         const parked = await getBackgroundJobWithDetails(catalogPool, jobID);
         const batchAfterFailure = await batchIDForFile(jobID, sanitizeUploadFileName(ARCGIS_FILE_NAME));
         const auditAfterFailure = await deleteAuditRows(connection, censusID);
+        const summariesAfterFailure = await censusReplacementSummaries(connection, censusID);
         const importAfterFailure = await readImportRow(connection, seeded.importSessionId);
         console.log(
           `[#561 WA1] after attempt 1: job=${parked?.status} lastError=${parked?.lastError} faultsInjected=${finalizeFaultsInjected} fileBatch=${batchAfterFailure} ` +
             `derivedBatch=${seeded.batchID} priorRowsLeft=${await countCensusRowsOutsideFamily(connection, censusID, seeded.batchID)} ` +
-            `audit=${JSON.stringify(auditAfterFailure)} importState=${importAfterFailure.state} cursor=${importAfterFailure.staging_next_row_index} ` +
+            `audit=${JSON.stringify(auditAfterFailure)} replacementSummaries=${JSON.stringify(summariesAfterFailure)} importState=${importAfterFailure.state} cursor=${importAfterFailure.staging_next_row_index} ` +
             `marker=${importAfterFailure.census_replacement_completed_at}`
         );
         expect(finalizeFaultsInjected).toBe(1);
@@ -2479,7 +2503,10 @@ describe('runJobIfClaimable — integration', () => {
         expect(parked!.lastError).toContain(INJECTED_FINALIZE_FAULT_MESSAGE);
         expect(batchAfterFailure).toBe(seeded.batchID);
         expect(await countCensusRowsOutsideFamily(connection, censusID, seeded.batchID), 'the census was replaced before the finalization failed').toBe(0);
-        expect(auditAfterFailure).toEqual({ total: priorRowCount, distinctRecordIDs: priorRowCount });
+        expect(summariesAfterFailure, 'the replacement committed its one summary row before the finalization failed').toEqual([
+          expectedArcgisReplacementSummary(seeded, priorRowCount, TEST_USER)
+        ]);
+        expect(auditAfterFailure, 'a census replacement writes no per-row DELETE audit').toEqual(NO_PER_ROW_DELETE_AUDITS);
         expect(importAfterFailure.state, 'the import is not committed until the finalization succeeds').toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTING);
 
         await setNextAttemptPast(jobID);
@@ -2487,16 +2514,20 @@ describe('runJobIfClaimable — integration', () => {
 
         const completed = await getBackgroundJob(catalogPool, jobID);
         const auditAfterRetry = await deleteAuditRows(connection, censusID);
+        const summariesAfterRetry = await censusReplacementSummaries(connection, censusID);
         const importAfterRetry = await readImportRow(connection, seeded.importSessionId);
         const realRows = await countRealImportRows();
         console.log(
-          `[#561 WA1] after attempt 2: job=${completed?.status} audit=${JSON.stringify(auditAfterRetry)} importState=${importAfterRetry.state} ` +
+          `[#561 WA1] after attempt 2: job=${completed?.status} audit=${JSON.stringify(auditAfterRetry)} replacementSummaries=${JSON.stringify(summariesAfterRetry)} importState=${importAfterRetry.state} ` +
             `committedBatch=${importAfterRetry.committed_batch_id} realImportRows=${realRows} stagedLeft=${await countTempRows(sanitizeUploadFileName(ARCGIS_FILE_NAME))}`
         );
         expect(completed!.status).toBe(JOB_STATUS_COMPLETED);
         expect(importAfterRetry.state).toBe(ARCGIS_IMPORT_SESSION_STATE.COMMITTED);
         expect(importAfterRetry.committed_batch_id).toBe(seeded.batchID);
-        expect(auditAfterRetry, 'the retry must not audit the replaced rows a second time').toEqual({ total: priorRowCount, distinctRecordIDs: priorRowCount });
+        expect(summariesAfterRetry, 'the retry runs under a new upload session and must neither add to the row nor open a second one').toEqual([
+          expectedArcgisReplacementSummary(seeded, priorRowCount, TEST_USER)
+        ]);
+        expect(auditAfterRetry).toEqual(NO_PER_ROW_DELETE_AUDITS);
         expect(realRows).toBe(ARCGIS_IMPORT_ROW_COUNT);
         expect(await countTempRows(sanitizeUploadFileName(ARCGIS_FILE_NAME))).toBe(0);
         expect(await batchIDForFile(jobID, sanitizeUploadFileName(ARCGIS_FILE_NAME))).toBe(seeded.batchID);

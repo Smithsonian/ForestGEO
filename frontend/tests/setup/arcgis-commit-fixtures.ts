@@ -3,6 +3,12 @@ import type { FileRow } from '@/config/macros/formdetails';
 import { createArcgisImportSession } from '@/lib/arcgis/import-session';
 import { buildSubBatchPattern, deriveArcgisCommitBatchID, LIKE_ESCAPE_CLAUSE } from '@/lib/uploads/batch-family';
 import { TEMPORARY_MEASUREMENT_INSERT_COLUMNS } from '@/lib/ingestion/temporary-measurements';
+import {
+  buildCensusReplacementSummaryRecordID,
+  CENSUS_REPLACEMENT_TABLE_NAME,
+  CENSUS_REPLACEMENT_UPLOAD_SCOPE,
+  type CensusReplacementSummaryState
+} from '@/lib/changelog/deletion-summary';
 import { startFreshUploadSession } from './upload-session-fixtures';
 
 export const ARCGIS_TEST_USER = 'arcgis-commit@example.com';
@@ -177,6 +183,49 @@ export async function deleteAuditRows(connection: Connection, censusID: number):
     [COREMEASUREMENTS_TABLE_NAME, DELETE_OPERATION, censusID]
   );
   return { total: Number(rows[0].total), distinctRecordIDs: Number(rows[0].distinctRecordIDs) };
+}
+
+export const NO_PER_ROW_DELETE_AUDITS = { total: 0, distinctRecordIDs: 0 } as const;
+
+/** One census-replacement summary row of Recent Changes, reduced to what identifies the upload and what it says was removed. */
+export interface CensusReplacementSummarySnapshot {
+  recordID: string;
+  changedBy: string | null;
+  fileName: string;
+  batchID: string;
+  deletedMeasurements: number;
+}
+
+export async function censusReplacementSummaries(connection: Connection, censusID: number): Promise<CensusReplacementSummarySnapshot[]> {
+  const [rows] = await connection.query<RowDataPacket[]>(
+    `SELECT RecordID, ChangedBy, OldRowState FROM unifiedchangelog WHERE TableName = ? AND Operation = ? AND CensusID = ? ORDER BY ChangeID`,
+    [CENSUS_REPLACEMENT_TABLE_NAME, DELETE_OPERATION, censusID]
+  );
+  return rows.map(row => {
+    const state = (typeof row.OldRowState === 'string' ? JSON.parse(row.OldRowState) : row.OldRowState) as CensusReplacementSummaryState;
+    return {
+      recordID: String(row.RecordID),
+      changedBy: row.ChangedBy,
+      fileName: state.fileName,
+      batchID: state.batchID,
+      deletedMeasurements: Number(state.deletedRowCounts[COREMEASUREMENTS_TABLE_NAME])
+    };
+  });
+}
+
+/** The one summary row an ArcGIS CLEAN_REUPLOAD commit of `seeded` must hold once its replacement has removed `deletedMeasurements` rows. */
+export function expectedArcgisReplacementSummary(
+  seeded: SeededArcgisImport,
+  deletedMeasurements: number,
+  changedBy: string = ARCGIS_TEST_USER
+): CensusReplacementSummarySnapshot {
+  return {
+    recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, seeded.importSessionId),
+    changedBy,
+    fileName: seeded.fileName,
+    batchID: seeded.batchID,
+    deletedMeasurements
+  };
 }
 
 export async function fileUploadChangelogRows(connection: Connection, censusID: number, fileName: string): Promise<RowDataPacket[]> {
