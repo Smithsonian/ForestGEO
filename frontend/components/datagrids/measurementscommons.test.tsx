@@ -686,8 +686,10 @@ describe('revertMeasurementEdit: undo refresh orchestration (U3)', () => {
 
 describe('describeMeasurementRow: delete-confirmation wording (#524 item 6)', () => {
   it.each([
-    ['a mysql2 DECIMAL string with trailing zeros', '120.000000', 'tree T1, stem S1 (DBH 120)'],
+    ['a mysql2 DECIMAL string with trailing zeros', '120.000000', 'tree T1, stem S1 (DBH 120.00)'],
+    ['a value with one significant decimal', '12.300000', 'tree T1, stem S1 (DBH 12.30)'],
     ['a value that rounds at two decimals', '12.345000', 'tree T1, stem S1 (DBH 12.35)'],
+    ['a six-decimal stored value', '12.345679', 'tree T1, stem S1 (DBH 12.35)'],
     ['a missing DBH', undefined, 'tree T1, stem S1'],
     ['a non-numeric DBH (returned unchanged)', 'n/a', 'tree T1, stem S1 (DBH n/a)']
   ])('formats %s like the grid column', (_label, measuredDBH, expected) => {
