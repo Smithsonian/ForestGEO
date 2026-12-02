@@ -122,6 +122,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
   uploadMode,
   sourceFormat,
   setUploadOutcome,
+  setValidationRequested,
   setIsDataUnsaved,
   schema,
   setUploadError,
@@ -2342,6 +2343,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
           hasUploaded.current = true;
           // Trigger background validation instead of blocking on VALIDATE state
           if (schema && currentPlotID && currentCensusID) {
+            setValidationRequested(true);
             startValidation({ schema, plotID: currentPlotID, censusID: currentCensusID });
           }
           setReviewState(ReviewStates.UPLOAD_AZURE);

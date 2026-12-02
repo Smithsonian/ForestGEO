@@ -727,6 +727,7 @@ function UploadParentInner(props: UploadParentProps) {
               schema={currentSite?.schemaName || ''}
               setReviewState={uploadState.setReviewState}
               setIsDataUnsaved={uploadState.setIsDataUnsaved}
+              setValidationRequested={uploadState.setValidationRequested}
             />
           );
         }
@@ -762,6 +763,7 @@ function UploadParentInner(props: UploadParentProps) {
             setIsDataUnsaved={uploadState.setIsDataUnsaved}
             schema={currentSite?.schemaName || ''}
             setUploadOutcome={uploadState.setUploadOutcome}
+            setValidationRequested={uploadState.setValidationRequested}
             setUploadError={(error: any) => errorHandling.setError(error)}
             setErrorComponent={errorHandling.setErrorComponent}
             setAllRowToCMID={setAllRowToCMID}
@@ -834,6 +836,7 @@ function UploadParentInner(props: UploadParentProps) {
             setReviewState={uploadState.setReviewState}
             setIsDataUnsaved={uploadState.setIsDataUnsaved}
             setUploadOutcome={uploadState.setUploadOutcome}
+            setValidationRequested={uploadState.setValidationRequested}
             onPlanConflict={(freshPlan, freshInvalidRows, freshInvalidRowsIntegrityHash) => {
               setRevisionMatchResult(current =>
                 current ? mergeFreshRevisionPlan(current, freshPlan, freshInvalidRows, freshInvalidRowsIntegrityHash) : current
@@ -862,7 +865,14 @@ function UploadParentInner(props: UploadParentProps) {
           />
         );
       case ReviewStates.COMPLETE:
-        return <UploadComplete handleCloseUploadModal={onReset} uploadForm={uploadState.state.uploadForm} uploadOutcome={uploadState.state.uploadOutcome} />;
+        return (
+          <UploadComplete
+            handleCloseUploadModal={onReset}
+            uploadForm={uploadState.state.uploadForm}
+            uploadOutcome={uploadState.state.uploadOutcome}
+            validationRequested={uploadState.state.validationRequested}
+          />
+        );
       default:
         return (
           <UploadError

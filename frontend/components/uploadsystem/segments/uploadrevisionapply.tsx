@@ -33,6 +33,7 @@ interface UploadRevisionApplyProps {
   setReviewState: (state: ReviewStates) => void;
   setIsDataUnsaved: (unsaved: boolean) => void;
   setUploadOutcome: Dispatch<SetStateAction<UploadOutcome | undefined>>;
+  setValidationRequested: Dispatch<SetStateAction<boolean>>;
   /**
    * Fired on a 409 plan-hash mismatch. freshInvalidRows/freshInvalidRowsIntegrityHash
    * are the apply route's AUTHORITATIVE replacement for the whole invalidRows
@@ -103,6 +104,7 @@ export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyP
     setReviewState,
     setIsDataUnsaved,
     setUploadOutcome,
+    setValidationRequested,
     onPlanConflict
   } = props;
 
@@ -200,6 +202,7 @@ export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyP
         await invalidateAfter('save-edit-plan', { siteSchema: schema, plotID, censusID });
 
         if (result.validationPending && schema && plotID && censusID) {
+          setValidationRequested(true);
           startValidation({ schema, plotID, censusID });
         }
 
@@ -230,6 +233,7 @@ export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyP
     setIsDataUnsaved,
     setReviewState,
     setUploadOutcome,
+    setValidationRequested,
     startValidation,
     uploadAttemptID
   ]);

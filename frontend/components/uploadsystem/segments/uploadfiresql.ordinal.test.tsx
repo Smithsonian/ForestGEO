@@ -121,7 +121,8 @@ describe('UploadFireSQL — firstRowOrdinal on /api/sqlpacketload', () => {
       setUploadError,
       setErrorComponent: vi.fn(),
       setReviewState,
-      setAllRowToCMID: vi.fn()
+      setAllRowToCMID: vi.fn(),
+      setValidationRequested: vi.fn()
     };
     return render(<UploadFireSQL {...props} />);
   }
