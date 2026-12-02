@@ -955,6 +955,60 @@ describe('runJobIfClaimable — integration', () => {
     expect(await countTempRows()).toBe(0);
   }, 120000);
 
+  it('parks without retry budget when its validation run is cancelled inside the first procedure (#611)', async () => {
+    const jobID = await createTwoFileJob();
+    const CURRENT_STEP_WRITE = /UPDATE .*validation_runs SET CurrentStep = \?/s;
+    const PROCEDURE_STATEMENT = /insert\s+into\s+\S*measurement_error_log/i;
+    let cancelledRunID: number | null = null;
+    let currentStepWritesAtCancel = 0;
+
+    sharedState.onSchemaQuery = async (query: string) => {
+      if (cancelledRunID !== null || !PROCEDURE_STATEMENT.test(query)) return;
+      if (!sharedState.statementLog.some(entry => CURRENT_STEP_WRITE.test(entry.sql))) return;
+      const [running] = await catalogPool.query<RowDataPacket[]>(
+        `SELECT RunID FROM \`${schema}\`.validation_runs WHERE Status = 'running' ORDER BY RunID DESC LIMIT 1`
+      );
+      cancelledRunID = Number(running[0].RunID);
+      await catalogPool.query(`UPDATE \`${schema}\`.validation_runs SET Status = 'cancelled', CompletedAt = NOW() WHERE RunID = ?`, [cancelledRunID]);
+      currentStepWritesAtCancel = sharedState.statementLog.filter(entry => CURRENT_STEP_WRITE.test(entry.sql)).length;
+      console.log(`[run-cancelled] run ${cancelledRunID} cancelled from a second connection inside its first procedure`);
+    };
+    try {
+      await runJobIfClaimable(jobID, healthyDeps([]));
+    } finally {
+      sharedState.onSchemaQuery = null;
+    }
+
+    const job = await getBackgroundJob(catalogPool, jobID);
+    const [runs] = await connection.query<RowDataPacket[]>('SELECT RunID, Status, CompletedSteps, TotalSteps FROM validation_runs ORDER BY RunID');
+    const [pending] = await connection.query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS pending FROM coremeasurements WHERE CensusID = ? AND StemGUID IS NOT NULL AND IsValidated IS NULL',
+      [censusID]
+    );
+    const [validated] = await connection.query<RowDataPacket[]>(
+      'SELECT COUNT(*) AS validated FROM coremeasurements WHERE CensusID = ? AND StemGUID IS NOT NULL AND IsValidated IS NOT NULL',
+      [censusID]
+    );
+    console.log(
+      `[run-cancelled] job status=${job?.status} retryCount=${job?.retryCount} runs=${JSON.stringify(runs)} pending=${pending[0].pending} validated=${validated[0].validated}`
+    );
+
+    expect(cancelledRunID).not.toBeNull();
+    expect(currentStepWritesAtCancel, 'the cancel came after the first step gate, inside its procedure').toBe(1);
+    expect(
+      Number(runs.find(run => Number(run.RunID) === cancelledRunID)?.TotalSteps),
+      'a later procedure existed that could have been dispatched'
+    ).toBeGreaterThan(1);
+    expect(job!.status).toBe('waiting_retry');
+    expect(job!.retryCount).toBe(0);
+    expect(job!.lastError, 'the stored error says the run was lost, not that another run is in progress').toContain('no longer active');
+    expect(job!.lastError).not.toContain('already in progress');
+    expect(sharedState.statementLog.filter(entry => CURRENT_STEP_WRITE.test(entry.sql)).length).toBe(currentStepWritesAtCancel);
+    expect(Number(validated[0].validated)).toBe(0);
+    expect(Number(pending[0].pending)).toBeGreaterThan(0);
+    expect(runs.find(run => Number(run.RunID) === cancelledRunID)?.Status).toBe('cancelled');
+  }, 180000);
+
   // -------------------------------------------------------------------------
   // 6. Lease loss — sweeper reclaim during the run
   // -------------------------------------------------------------------------

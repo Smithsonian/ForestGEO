@@ -2,6 +2,11 @@ const SHARED_CROSS_CENSUS_TASK_NAME = 'ValidateQuadratMismatchAcrossCensuses+Val
 
 export const DEFAULT_VALIDATION_TASK_TIMEOUT_MS = 11 * 60 * 1000;
 export const SHARED_CROSS_CENSUS_TASK_TIMEOUT_MS = 26 * 60 * 1000;
+export const VALIDATION_RUN_HEARTBEAT_INTERVAL_MS = 30_000;
+export const VALIDATION_RUN_HEARTBEAT_TIMEOUT_SECONDS = 150;
+/** validation_runs.CurrentStep is varchar(100). */
+export const VALIDATION_RUN_CURRENT_STEP_MAX_LENGTH = 100;
+export const VALIDATION_RUN_NOT_ACTIVE_CODE = 'VALIDATION_RUN_NOT_ACTIVE';
 
 export interface ValidationRunPersistenceState {
   conflict: boolean;

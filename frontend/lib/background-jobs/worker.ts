@@ -235,6 +235,10 @@ class UploadScopeConflictError extends Error {
   }
 }
 
+const validationRunInProgressMessage = (plotID: number, censusID: number) => `A validation run is already in progress for plot ${plotID}, census ${censusID}`;
+const validationRunLostMessage = (plotID: number, censusID: number) =>
+  `The validation run for plot ${plotID}, census ${censusID} is no longer active (cancelled, taken over or expired); validation will run again`;
+
 // ---------------------------------------------------------------------------
 // Run context and lifecycle helpers
 // ---------------------------------------------------------------------------
@@ -1241,9 +1245,11 @@ async function runPostIngestionPhases(ctx: WorkerRunContext): Promise<void> {
   });
 
   if (summary.conflict) {
-    // Another validation run owns the scope right now — park without burning
-    // retry budget, exactly like an upload-session conflict.
-    throw new UploadScopeConflictError(`A validation run is already in progress for plot ${job.plotID}, census ${job.censusID}`);
+    // Another validation run owns the scope, or this worker's own run was lost —
+    // park without burning retry budget, exactly like an upload-session conflict.
+    throw new UploadScopeConflictError(
+      summary.runLost ? validationRunLostMessage(job.plotID, job.censusID) : validationRunInProgressMessage(job.plotID, job.censusID)
+    );
   }
   if (summary.failedSteps > 0) {
     throw new NonRetryableJobError(`Validation completed with ${summary.failedSteps} failed step(s): ${summary.errors.join('; ')}`);

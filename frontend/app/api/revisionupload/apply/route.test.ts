@@ -582,7 +582,7 @@ describe('POST /api/revisionupload/apply', () => {
         return [];
       }
       if (query.includes('FROM ??.validation_runs')) {
-        return [{ RunID: 99, StartedAt: new Date().toISOString() }];
+        return [{ RunID: 99, IsAlive: 1 }];
       }
       return [];
     });

@@ -73,9 +73,14 @@ export const CRITICAL_TABLES = [
  * `reference_replacement_completed_at` is its reference-table twin: without it a
  * clean re-upload of species/attributes/personnel deletes the whole table once
  * per file, so the second file erases what the first one wrote (#472).
+ *
+ * `validation_runs.LastHeartbeatAt` (#611): every measurement-scope probe names it,
+ * so on a schema without it each edit, undo, clear, reset, override and Revisions
+ * apply answers MySQL error 1054 instead of running.
  */
 export const REQUIRED_COLUMNS_BY_TABLE: Record<string, readonly string[]> = {
-  upload_sessions: ['census_replacement_completed_at', 'reference_replacement_completed_at']
+  upload_sessions: ['census_replacement_completed_at', 'reference_replacement_completed_at'],
+  validation_runs: ['LastHeartbeatAt']
 };
 
 /**

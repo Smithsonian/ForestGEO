@@ -1316,6 +1316,7 @@ create table if not exists validation_runs
     CurrentStep    varchar(100)                                             null,
     ErrorMessages  json                                                     null,
     StartedAt      datetime                                                 default CURRENT_TIMESTAMP not null,
+    LastHeartbeatAt datetime                                                null,
     CompletedAt    datetime                                                 null
 );
 
