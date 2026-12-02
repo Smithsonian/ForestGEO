@@ -19,6 +19,7 @@ import { formatMeasurementForDisplay } from '@/config/measurementdisplay';
 
 import { ROW_UPDATED_MESSAGE } from '@/components/datagrids/rowmutationmessages';
 import type { OrgCensus } from '@/lib/db/definitions/timekeeping';
+import type { BackgroundValidationStatus } from '@/config/store/appstore';
 
 export { NEW_ROW_ADDED_MESSAGE, ROW_DELETED_MESSAGE, ROW_UPDATED_MESSAGE } from '@/components/datagrids/rowmutationmessages';
 
@@ -305,11 +306,13 @@ export function shouldUseAutoMeasurementRowHeight(userAgent?: string | null): bo
   return !/firefox/i.test(userAgent);
 }
 
+/** A tab that was running, or waiting for or owed a run, and now shows a result has new verdicts to load. */
 export function shouldRefreshMeasurementsAfterValidationTransition(
-  previousStatus: 'idle' | 'running' | 'completed' | 'failed',
-  nextStatus: 'idle' | 'running' | 'completed' | 'failed'
+  previousStatus: BackgroundValidationStatus,
+  nextStatus: BackgroundValidationStatus
 ): boolean {
-  return previousStatus === 'running' && (nextStatus === 'completed' || nextStatus === 'failed');
+  const wasAwaitingAResult = previousStatus === 'running' || previousStatus === 'waiting' || previousStatus === 'not_started';
+  return wasAwaitingAResult && (nextStatus === 'completed' || nextStatus === 'failed');
 }
 
 export const UNRESOLVED_ERRORS_SNACKBAR_MESSAGE = (count: number) => `${count} row(s) with unresolved errors — open View Errors to resolve them.`;
