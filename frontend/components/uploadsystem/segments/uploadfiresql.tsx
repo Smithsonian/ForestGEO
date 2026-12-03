@@ -494,14 +494,14 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         }
       };
       stopIfAnotherAttemptOwnsTheWizard();
+      if (heldRejectedRows.current.length === 0) {
+        return;
+      }
       if (filesWithUnconfirmedIngestion.current.size > 0) {
         ailogger.error(
           `Not recording ${heldRejectedRows.current.length} held rejected-row request(s): ingestion was not confirmed for ` +
             Array.from(filesWithUnconfirmedIngestion.current).join(', ')
         );
-        return;
-      }
-      if (heldRejectedRows.current.length === 0) {
         return;
       }
       // Another tab can have completed this shared session and replaced the census since the last heartbeat.
