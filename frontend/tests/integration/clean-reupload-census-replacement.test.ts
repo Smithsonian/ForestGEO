@@ -88,6 +88,7 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
 import { CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE, cleanupPreviousFileUploads } from '@/lib/ingestion/temporary-measurements';
 import { completeCensusReplacement, replaceCensusForCleanReupload, type CensusReplacementParams } from '@/lib/uploads/stage-measurements';
+import { commitArcgisImport } from '@/lib/uploads/arcgis-commit';
 import { CENSUS_REPLACEMENT_MARKER_COLUMN, resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { SourceFormat } from '@/config/macros/formdetails';
@@ -101,6 +102,7 @@ import {
 } from '@/lib/changelog/deletion-summary';
 import { ChangelogWriteError } from '@/lib/changelog/record-mutation';
 import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { seedArcgisImport, type ArcgisImportScope } from '../setup/arcgis-commit-fixtures';
 import { classifyChangesAfter, describeExportedRows, exportedRowsForPlot } from './helpers/changeexportprobe';
 import { SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
 import { BULK_CRUD_FILE_ID } from '@/lib/uploads/file-names';
@@ -162,8 +164,14 @@ const SESSION_ID = {
   I4: 'clean-reupload-i4-session',
   I5: 'clean-reupload-i5-session',
   I5B: 'clean-reupload-i5b-session',
-  I8: 'clean-reupload-i8-session'
+  I8: 'clean-reupload-i8-session',
+  ARCGIS: 'clean-reupload-arcgis-session'
 } as const;
+
+const ARCGIS_IMPORT_FILE = 'replacement.xlsx';
+const ARCGIS_IMPORT_ROW_COUNT = 3;
+const ARCGIS_IMPORT_TAG_PREFIX = 'arcgis-incoming-';
+const CSV_FAMILY_ONLY_SKIP_REASON = '[CSV family only: the ArcGIS family is derived from its import session; see AI5/AI17(b)]';
 
 const REPLACEMENT_CSV_HEADERS = ['treetag', 'stemtag', 'speciescode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes'];
 const REPLACEMENT_RAW_ROW = {
@@ -352,16 +360,27 @@ async function runBarrierScenario(harness: SessionLockHarness, scenario: () => P
   }
 }
 
-/** The ArcGIS arm keys its summary by import session; the bounded arm by upload session (SESSION_ID.I2, see runBoundedReplacement). */
+/**
+ * `sparesIncomingCsvFamily` is true for the runners whose incoming batch is the caller-chosen INCOMING_BATCH. The ArcGIS commit
+ * derives its batch from its import session, so it can never equal INCOMING_BATCH and the tests that seed rows under that
+ * batch cannot describe it.
+ */
 const ONE_TRANSACTION_SUMMARY_RECORD_ID = buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, 'clean-reupload-arcgis-import');
-const EXPECTED_SUMMARY_RECORD_ID = {
-  one_transaction: ONE_TRANSACTION_SUMMARY_RECORD_ID,
-  bounded: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, SESSION_ID.I2)
-} as const;
+
+/**
+ * The summary row a runner's replacement must leave: the one-transaction arm passes its identity in, the bounded arm keys
+ * by its upload session (SESSION_ID.I2), and the ArcGIS commit by the import session it seeded, under the batch it derived.
+ */
+interface ExpectedReplacementSummary {
+  recordID: string;
+  fileName: string;
+  batchID: string;
+}
 
 const REPLACEMENT_IMPLEMENTATIONS = [
-  { label: 'cleanupPreviousFileUploads (ArcGIS, one caller transaction)', run: 'one_transaction' },
-  { label: 'replaceCensusForCleanReupload (bounded, one transaction per window)', run: 'bounded' }
+  { label: 'cleanupPreviousFileUploads (ArcGIS, one caller transaction)', run: 'one_transaction', sparesIncomingCsvFamily: true },
+  { label: 'replaceCensusForCleanReupload (bounded, one transaction per window)', run: 'bounded', sparesIncomingCsvFamily: true },
+  { label: 'commitArcgisImport (resumable, CLEAN_REUPLOAD)', run: 'arcgis_commit', sparesIncomingCsvFamily: false }
 ] as const;
 
 describe('CLEAN_REUPLOAD census replacement — integration', () => {
@@ -579,7 +598,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
     return { control1: await scopeDigest(samePlotOtherCensusID), control2: await scopeDigest(otherPlotCensusID) };
   }
 
-  async function runCleanupInOneTransaction(): Promise<void> {
+  async function runCleanupInOneTransaction(): Promise<ExpectedReplacementSummary> {
     const transactionID = await connectionManager.beginTransaction();
     await cleanupPreviousFileUploads(
       connectionManager,
@@ -597,6 +616,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       transactionID
     );
     await connectionManager.commitTransaction(transactionID);
+    return { recordID: ONE_TRANSACTION_SUMMARY_RECORD_ID, fileName: INCOMING_FILE, batchID: INCOMING_BATCH };
   }
 
   function buildReplacementParams(uploadSessionID: string): CensusReplacementParams {
@@ -621,16 +641,53 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
     return startFreshUploadSession(connection, { schema, sessionID, plotID, censusID: targetCensusID });
   }
 
-  async function runBoundedReplacement(): Promise<void> {
+  async function runBoundedReplacement(): Promise<ExpectedReplacementSummary> {
     await startSession(SESSION_ID.I2);
     const result = await replaceCensusForCleanReupload(connectionManager, buildReplacementParams(SESSION_ID.I2));
     console.log(`[bounded replacement] outcome=${result.outcome} deletedRows=${result.deletedRows} windows=${result.windowCount}`);
     expect(result.outcome).toBe(REPLACEMENT_OUTCOME.REPLACED);
+    return {
+      recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, SESSION_ID.I2),
+      fileName: INCOMING_FILE,
+      batchID: INCOMING_BATCH
+    };
+  }
+
+  async function runArcgisCommit(): Promise<ExpectedReplacementSummary> {
+    await startSession(SESSION_ID.ARCGIS);
+    const scope: ArcgisImportScope = {
+      schema,
+      plotID,
+      censusID: targetCensusID,
+      speciesCode: testData.species[0].SpeciesCode,
+      quadratName: testData.quadrats[0].QuadratName
+    };
+    const seeded = await seedArcgisImport(scope, ARCGIS_IMPORT_FILE, ARCGIS_IMPORT_ROW_COUNT, ARCGIS_IMPORT_TAG_PREFIX, TEST_CHANGED_BY);
+    const result = await commitArcgisImport(connectionManager, {
+      schema,
+      plotID,
+      censusID: targetCensusID,
+      importSessionId: seeded.importSessionId,
+      fileName: ARCGIS_IMPORT_FILE,
+      uploadMode: UploadMode.CLEAN_REUPLOAD,
+      userId: TEST_CHANGED_BY,
+      uploadSessionID: SESSION_ID.ARCGIS
+    });
+    console.log(`[arcgis commit] batch=${result.batchID} rowCount=${result.rowCount} alreadyCommitted=${result.alreadyCommitted}`);
+    expect(result.alreadyCommitted).toBe(false);
+    expect(result.rowCount).toBe(ARCGIS_IMPORT_ROW_COUNT);
+    expect(result.batchID, 'the commit stages under the batch derived from its import session').toBe(seeded.batchID);
+    return {
+      recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, seeded.importSessionId),
+      fileName: ARCGIS_IMPORT_FILE,
+      batchID: seeded.batchID
+    };
   }
 
   const REPLACEMENT_RUNNERS = {
     one_transaction: runCleanupInOneTransaction,
-    bounded: runBoundedReplacement
+    bounded: runBoundedReplacement,
+    arcgis_commit: runArcgisCommit
   } as const;
 
   /** The Recent Changes summary rows a census replacement records for `censusID`: one per upload. */
@@ -687,8 +744,10 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
     sharedState.statements.length = 0;
   });
 
-  describe.each(REPLACEMENT_IMPLEMENTATIONS)('$label', ({ run: runnerKey }) => {
+  describe.each(REPLACEMENT_IMPLEMENTATIONS)('$label', ({ run: runnerKey, sparesIncomingCsvFamily }) => {
     const run = REPLACEMENT_RUNNERS[runnerKey];
+    const itCsvFamilyOnly = (name: string, body: () => Promise<void>, timeoutMs: number) =>
+      it.skipIf(!sparesIncomingCsvFamily)(`${name} ${CSV_FAMILY_ONLY_SKIP_REASON}`, body, timeoutMs);
     // -------------------------------------------------------------------------
     // 1. The core contract
     // -------------------------------------------------------------------------
@@ -789,33 +848,37 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
      * this test, the arm was pinned only by textual SQL assertions — no DB row
      * ever exercised it.
      */
-    it('spares coremeasurements already written under the INCOMING batch family', async () => {
-      await seedFixture();
+    itCsvFamilyOnly(
+      'spares coremeasurements already written under the INCOMING batch family',
+      async () => {
+        await seedFixture();
 
-      await seedParkedRows(INCOMING_FILE, INCOMING_BATCH, targetCensusID, INCOMING_OWN_PARKED_ROWS);
-      await seedParkedRows(INCOMING_FILE, INCOMING_OWN_SUB_BATCH, targetCensusID, INCOMING_OWN_SUB_BATCH_PARKED_ROWS);
-      const incomingIngestedID = await seedIngestedRow(INCOMING_FILE, INCOMING_OWN_INGESTED_SUB_BATCH, targetCensusID, plotID, 'INCOMING-INGESTED');
-      await seedErrorLink(incomingIngestedID);
+        await seedParkedRows(INCOMING_FILE, INCOMING_BATCH, targetCensusID, INCOMING_OWN_PARKED_ROWS);
+        await seedParkedRows(INCOMING_FILE, INCOMING_OWN_SUB_BATCH, targetCensusID, INCOMING_OWN_SUB_BATCH_PARKED_ROWS);
+        const incomingIngestedID = await seedIngestedRow(INCOMING_FILE, INCOMING_OWN_INGESTED_SUB_BATCH, targetCensusID, plotID, 'INCOMING-INGESTED');
+        await seedErrorLink(incomingIngestedID);
 
-      const expectedSurvivors = INCOMING_OWN_PARKED_ROWS + INCOMING_OWN_SUB_BATCH_PARKED_ROWS + 1;
+        const expectedSurvivors = INCOMING_OWN_PARKED_ROWS + INCOMING_OWN_SUB_BATCH_PARKED_ROWS + 1;
 
-      await run();
+        await run();
 
-      const [survivors] = await connection.query<RowDataPacket[]>(
-        `SELECT UploadBatchID, COUNT(*) AS count FROM coremeasurements WHERE CensusID = ? GROUP BY UploadBatchID ORDER BY UploadBatchID`,
-        [targetCensusID]
-      );
-      console.log(`[incoming-family] survivors: ${JSON.stringify(survivors)}`);
+        const [survivors] = await connection.query<RowDataPacket[]>(
+          `SELECT UploadBatchID, COUNT(*) AS count FROM coremeasurements WHERE CensusID = ? GROUP BY UploadBatchID ORDER BY UploadBatchID`,
+          [targetCensusID]
+        );
+        console.log(`[incoming-family] survivors: ${JSON.stringify(survivors)}`);
 
-      expect(survivors.map(row => [String(row.UploadBatchID), Number(row.count)])).toEqual([
-        [INCOMING_BATCH, INCOMING_OWN_PARKED_ROWS],
-        [INCOMING_OWN_SUB_BATCH, INCOMING_OWN_SUB_BATCH_PARKED_ROWS],
-        [INCOMING_OWN_INGESTED_SUB_BATCH, 1]
-      ]);
-      expect(await countRows(targetCensusID, 'all')).toBe(expectedSurvivors);
-      // The incoming row's error link rides along with the row it belongs to.
-      expect(await errorLinkCount(targetCensusID)).toBe(1);
-    }, 120000);
+        expect(survivors.map(row => [String(row.UploadBatchID), Number(row.count)])).toEqual([
+          [INCOMING_BATCH, INCOMING_OWN_PARKED_ROWS],
+          [INCOMING_OWN_SUB_BATCH, INCOMING_OWN_SUB_BATCH_PARKED_ROWS],
+          [INCOMING_OWN_INGESTED_SUB_BATCH, 1]
+        ]);
+        expect(await countRows(targetCensusID, 'all')).toBe(expectedSurvivors);
+        // The incoming row's error link rides along with the row it belongs to.
+        expect(await errorLinkCount(targetCensusID)).toBe(1);
+      },
+      120000
+    );
 
     /**
      * The deletes are issued as `DELETE ... LIMIT n` in a loop so no single
@@ -870,22 +933,26 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
     // 2. uploadmetrics: prior scope cleared, incoming upload's own metric kept
     // -------------------------------------------------------------------------
 
-    it('clears every PRIOR target-scope metric row while leaving the incoming upload its own', async () => {
-      await seedFixture();
-      const before = await metricBatches(targetCensusID);
-      console.log(`[metrics] before: ${JSON.stringify(before)}`);
-      expect(before).toContain(PRIOR_BATCH_WITH_METRICS);
-      expect(before).toContain(INCOMING_BATCH);
+    itCsvFamilyOnly(
+      'clears every PRIOR target-scope metric row while leaving the incoming upload its own',
+      async () => {
+        await seedFixture();
+        const before = await metricBatches(targetCensusID);
+        console.log(`[metrics] before: ${JSON.stringify(before)}`);
+        expect(before).toContain(PRIOR_BATCH_WITH_METRICS);
+        expect(before).toContain(INCOMING_BATCH);
 
-      await run();
+        await run();
 
-      const after = await metricBatches(targetCensusID);
-      console.log(`[metrics] after: ${JSON.stringify(after)}`);
-      // Not "empty": the replacement upload legitimately owns metric rows. Only
-      // the PRIOR ones must be gone.
-      expect(after).toEqual([INCOMING_BATCH]);
-      expect(after).not.toContain(PRIOR_BATCH_WITH_METRICS);
-    }, 120000);
+        const after = await metricBatches(targetCensusID);
+        console.log(`[metrics] after: ${JSON.stringify(after)}`);
+        // Not "empty": the replacement upload legitimately owns metric rows. Only
+        // the PRIOR ones must be gone.
+        expect(after).toEqual([INCOMING_BATCH]);
+        expect(after).not.toContain(PRIOR_BATCH_WITH_METRICS);
+      },
+      120000
+    );
 
     // -------------------------------------------------------------------------
     // 3. Isolation controls
@@ -951,10 +1018,12 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       const before = await countRows(targetCensusID, 'all'); // 17 — see test #1 above
       expect(before).toBeGreaterThan(0);
 
-      await run();
+      const expectedSummary = await run();
 
       const summaries = await replacementSummaryRows(targetCensusID);
-      console.log(`[replacement summary] target census: ${JSON.stringify(summaries)} for ${before} deleted coremeasurements row(s)`);
+      console.log(
+        `[replacement summary] target census: ${JSON.stringify(summaries)} for ${before} deleted coremeasurements row(s); expected ${JSON.stringify(expectedSummary)}`
+      );
       expect(summaries, 'one summary row for the whole replacement').toHaveLength(1);
       const [summary] = summaries;
       expect([summary.Operation, summary.NewRowState, summary.ChangedBy, summary.PlotID, summary.CensusID]).toEqual([
@@ -964,11 +1033,11 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
         plotID,
         targetCensusID
       ]);
-      expect(summary.RecordID, 'keyed by the upload, not by a batch id a caller may reuse').toBe(EXPECTED_SUMMARY_RECORD_ID[runnerKey]);
+      expect(summary.RecordID, 'keyed by the upload, not by a batch id a caller may reuse').toBe(expectedSummary.recordID);
       expect(rowState(summary.OldRowState)).toMatchObject({
         summaryKind: DELETION_SUMMARY_KIND.censusReplacement,
-        fileName: INCOMING_FILE,
-        batchID: INCOMING_BATCH,
+        fileName: expectedSummary.fileName,
+        batchID: expectedSummary.batchID,
         deletedRowCounts: { coremeasurements: before }
       });
       expect(await perRowDeleteAuditCount(targetCensusID)).toBe(0);
@@ -985,7 +1054,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       );
       const before = await countRows(targetCensusID, 'all');
 
-      await run();
+      const expectedSummary = await run();
 
       const classified = (await classifyChangesAfter(connection, schema, NO_EARLIER_CHANGE)).filter(
         change => change.tableName === CENSUS_REPLACEMENT_TABLE_NAME
@@ -1000,12 +1069,12 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       console.log(`[replacement export] ${before} measurement(s) removed\n${describeExportedRows([...replacementRows, ...measurementDeletes])}`);
       expect(replacementRows, 'one row for the whole replacement').toHaveLength(1);
       expect(replacementRows[0]).toMatchObject({
-        PrimaryKey: EXPECTED_SUMMARY_RECORD_ID[runnerKey],
+        PrimaryKey: expectedSummary.recordID,
         ChangedColumn: SUMMARY_COLUMN_MARKER,
         Action: 'D',
         Old: '',
         New: '',
-        Description: `Clean Re-Upload of ${INCOMING_FILE} (batch ${INCOMING_BATCH}): removed ${before} coremeasurements`,
+        Description: `Clean Re-Upload of ${expectedSummary.fileName} (batch ${expectedSummary.batchID}): removed ${before} coremeasurements`,
         PlotID: plotID,
         CensusID: targetCensusID
       });
