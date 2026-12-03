@@ -189,6 +189,12 @@ describe('MeasurementsCommons - Bug Fix Tests', () => {
       expect(shouldRefreshMeasurementsAfterValidationTransition('running', 'failed')).toBe(true);
       expect(shouldRefreshMeasurementsAfterValidationTransition('completed', 'completed')).toBe(false);
       expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'running')).toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('waiting', 'completed')).toBe(true);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('not_started', 'failed')).toBe(true);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('waiting', 'running')).toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'completed'), 'idle to completed: nothing was awaited, so no new verdicts').toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'failed'), 'idle to failed: nothing was awaited, so no new verdicts').toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('completed', 'failed'), 'completed to failed: the result was already showing').toBe(false);
     });
   });
 

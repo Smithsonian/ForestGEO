@@ -24,6 +24,7 @@ export interface UploadStateType {
   personnelRecording: string;
   isDataUnsaved: boolean;
   uploadOutcome?: UploadOutcome;
+  validationRequested: boolean;
   dataViewActive: number;
 }
 
@@ -36,6 +37,7 @@ type UploadStateAction =
   | { type: 'SET_PERSONNEL'; payload: string }
   | { type: 'SET_DATA_UNSAVED'; payload: boolean }
   | { type: 'SET_UPLOAD_OUTCOME'; payload: UploadOutcome | undefined }
+  | { type: 'SET_VALIDATION_REQUESTED'; payload: boolean }
   | { type: 'SET_DATA_VIEW_ACTIVE'; payload: number }
   | { type: 'RESET_TO_START'; payload: Pick<UploadStateType, 'uploadForm' | 'uploadMode' | 'sourceFormat'> }
   | { type: 'INITIALIZE'; payload: { uploadForm?: FormType; uploadMode?: UploadMode; reviewState?: ReviewStates } };
@@ -49,6 +51,7 @@ const initialState: UploadStateType = {
   personnelRecording: '',
   isDataUnsaved: false,
   uploadOutcome: undefined,
+  validationRequested: false,
   dataViewActive: 1
 };
 
@@ -80,6 +83,9 @@ function uploadStateReducer(state: UploadStateType, action: UploadStateAction): 
 
     case 'SET_UPLOAD_OUTCOME':
       return { ...state, uploadOutcome: action.payload };
+
+    case 'SET_VALIDATION_REQUESTED':
+      return { ...state, validationRequested: action.payload };
 
     case 'SET_DATA_VIEW_ACTIVE':
       return { ...state, dataViewActive: action.payload };
@@ -117,6 +123,7 @@ export interface UseUploadStateReturn {
   setPersonnelRecording: Dispatch<React.SetStateAction<string>>;
   setIsDataUnsaved: Dispatch<React.SetStateAction<boolean>>;
   setUploadOutcome: Dispatch<React.SetStateAction<UploadOutcome | undefined>>;
+  setValidationRequested: Dispatch<React.SetStateAction<boolean>>;
   setDataViewActive: Dispatch<React.SetStateAction<number>>;
 
   // Complex actions
@@ -222,6 +229,11 @@ export function useUploadState(
     dispatch({ type: 'SET_UPLOAD_OUTCOME', payload: outcome });
   }, []);
 
+  const setValidationRequested = useCallback((value: React.SetStateAction<boolean>) => {
+    const requested = typeof value === 'function' ? value(stateRef.current.validationRequested) : value;
+    dispatch({ type: 'SET_VALIDATION_REQUESTED', payload: requested });
+  }, []);
+
   const setDataViewActive = useCallback((value: React.SetStateAction<number>) => {
     const page = typeof value === 'function' ? value(stateRef.current.dataViewActive) : value;
     dispatch({ type: 'SET_DATA_VIEW_ACTIVE', payload: page });
@@ -261,6 +273,7 @@ export function useUploadState(
     setPersonnelRecording,
     setIsDataUnsaved,
     setUploadOutcome,
+    setValidationRequested,
     setDataViewActive,
 
     // Complex actions

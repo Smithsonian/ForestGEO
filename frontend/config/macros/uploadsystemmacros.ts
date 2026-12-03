@@ -83,6 +83,7 @@ export interface UploadFireProps {
   onQuadratOverlapAcknowledgmentRequired: (summaries: QuadratOverlapSummary[]) => void;
   // state setters
   setUploadOutcome: Dispatch<SetStateAction<UploadOutcome | undefined>>;
+  setValidationRequested: Dispatch<SetStateAction<boolean>>;
   setIsDataUnsaved: React.Dispatch<React.SetStateAction<boolean>>;
   setUploadError: React.Dispatch<React.SetStateAction<any>>;
   setErrorComponent: React.Dispatch<React.SetStateAction<string>>;
@@ -135,6 +136,7 @@ export interface UploadCompleteProps {
   // state vars
   uploadForm: FormType | undefined;
   uploadOutcome?: UploadOutcome;
+  validationRequested?: boolean;
   // state setters
   handleCloseUploadModal: () => void;
 }
