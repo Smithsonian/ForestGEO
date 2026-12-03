@@ -313,11 +313,14 @@ const ARCGIS_COMMIT_REQUIRED_PHASES: readonly StatementPhase[] = [
   STATEMENT_PHASE.FILE_UPLOAD_CHANGELOG_INSERT
 ];
 
-/** A retry after the census was already emptied: the windows run but find nothing to delete, so no delete, audit or error-link statement. */
-const ARCGIS_RESUME_REQUIRED_PHASES: readonly StatementPhase[] = ARCGIS_COMMIT_REQUIRED_PHASES.filter(
-  phase =>
-    phase !== STATEMENT_PHASE.ERROR_LINK_DELETE && phase !== STATEMENT_PHASE.COREMEASUREMENT_DELETE_AUDIT && phase !== STATEMENT_PHASE.COREMEASUREMENT_DELETE
-);
+/** A retry after the census was already emptied: the windows run but find nothing to delete, so no delete, audit, error-link or summary statement. */
+const PHASES_AN_EMPTY_WINDOW_SKIPS: ReadonlySet<StatementPhase> = new Set([
+  STATEMENT_PHASE.ERROR_LINK_DELETE,
+  STATEMENT_PHASE.COREMEASUREMENT_DELETE_AUDIT,
+  STATEMENT_PHASE.COREMEASUREMENT_DELETE,
+  STATEMENT_PHASE.REPLACEMENT_SUMMARY_WRITE
+]);
+const ARCGIS_RESUME_REQUIRED_PHASES: readonly StatementPhase[] = ARCGIS_COMMIT_REQUIRED_PHASES.filter(phase => !PHASES_AN_EMPTY_WINDOW_SKIPS.has(phase));
 
 /** The window's cursor SELECT, with or without the optimizer hint production puts in front of the select list. */
 const COREMEASUREMENT_SELECT_FOR_UPDATE_PATTERN =
