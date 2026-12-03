@@ -3,7 +3,8 @@ import { NextRequest } from 'next/server';
 import { HTTPResponses } from '@/config/macros';
 import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
 import { buildMeasurementScopeLockName, MEASUREMENT_SCOPE_LOCK_TIMEOUT_MS } from '@/config/measurementscopelock';
-import { buildMeasurementOverrideEligibleSql } from '@/config/measurementstatefilters';
+import { INGESTION_STAGE_ERROR_CODES } from '@/config/measurementerrors';
+import { buildCoreMeasurementOverrideEligibleSql } from '@/config/measurementstatefilters';
 import { TRANSACTION_COMMIT_OUTCOME_UNKNOWN_CODE, TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
 import {
   VALIDATION_OVERRIDE_ENDPOINT,
@@ -26,6 +27,7 @@ const ROUTE_CONTEXT = { params: Promise.resolve({}) };
 const SCOPE_LOCK_STATEMENT_PREFIX = 'GET_LOCK ';
 const SKIP_CHANGELOG_MARKER = '/* skip_changelog */';
 const VALIDATION_SOURCE = 'validation';
+const ACTIVE_LINKED_ROW_SQL = 'cm.IsActive = 1 AND cm.StemGUID IS NOT NULL';
 /** lib/route-authz.ts: fromBody turns an unparseable body into a missing schema before the handler runs. */
 const ROUTE_AUTHZ_INVALID_SCHEMA_CODE = 'INVALID_SCHEMA';
 const DB_FAILURE_DETAIL = 'ER_LOCK_DEADLOCK secret detail';
@@ -336,15 +338,20 @@ describe('POST /api/validations/override', () => {
   it('deletes and updates only rows matching the shared override predicate, scoped by census then plot, and reports both counts', async () => {
     const response = await send(overridePOST, VALIDATION_OVERRIDE_ENDPOINT, BODY);
     const body = await response.json();
-    const eligible = buildMeasurementOverrideEligibleSql(ESCAPED_SCHEMA, 'cm');
+    const eligible = buildCoreMeasurementOverrideEligibleSql(ESCAPED_SCHEMA, 'cm');
     const deleteStatement = state.statements.find(statement => /DELETE mel/.test(statement.sql));
     const updateStatement = state.statements.find(statement => /UPDATE `forestgeo_testing`\.coremeasurements/.test(statement.sql));
     console.log('[override success]', response.status, JSON.stringify(body), deleteStatement?.params, updateStatement?.params);
     expect(response.status).toBe(HTTPResponses.OK);
     expect(body).toEqual({ overriddenMeasurementCount: UPDATED_MEASUREMENTS, removedValidationErrorCount: DELETED_VALIDATION_ERRORS });
     expect(deleteStatement?.sql).toContain(eligible);
-    expect(deleteStatement?.sql).toContain('me.ErrorSource = ?');
-    expect(deleteStatement?.params).toEqual([CENSUS_ID, PLOT_ID, VALIDATION_SOURCE]);
+    expect(deleteStatement?.sql).toContain('me.ErrorSource = ? AND me.ErrorCode NOT IN (?, ?)');
+    expect(deleteStatement?.params, 'the ingestion-stage codes are never deleted').toEqual([
+      CENSUS_ID,
+      PLOT_ID,
+      VALIDATION_SOURCE,
+      ...INGESTION_STAGE_ERROR_CODES
+    ]);
     expect(updateStatement?.sql).toContain(eligible);
     expect(updateStatement?.sql).toContain('SET cm.IsValidated = TRUE');
     expect(updateStatement?.params).toEqual([CENSUS_ID, PLOT_ID]);
@@ -372,7 +379,7 @@ describe('POST /api/validations/override', () => {
 });
 
 describe('POST /api/validations/reset', () => {
-  it('resolves (not deletes) unresolved validation-source entries, then sends every census row to pending, and reports both counts', async () => {
+  it('resolves (not deletes) unresolved validation-source entries, then sends every active linked census row to pending, and reports both counts', async () => {
     const response = await send(resetPOST, VALIDATION_RESET_ENDPOINT, BODY);
     const body = await response.json();
     const resolveStatement = state.statements.find(statement => /UPDATE `forestgeo_testing`\.measurement_error_log/.test(statement.sql));
@@ -384,8 +391,16 @@ describe('POST /api/validations/reset', () => {
     expect(resolveStatement?.sql).toContain('SET mel.IsResolved = TRUE');
     expect(resolveStatement?.sql).toContain('mel.ResolvedAt = NOW()');
     expect(resolveStatement?.sql).toContain('mel.IsResolved = FALSE');
-    expect(resolveStatement?.params).toEqual([CENSUS_ID, PLOT_ID, VALIDATION_SOURCE]);
+    expect(resolveStatement?.sql).toContain('me.ErrorCode NOT IN (?, ?)');
+    expect(resolveStatement?.sql).toContain(ACTIVE_LINKED_ROW_SQL);
+    expect(resolveStatement?.params, 'the ingestion-stage codes are never resolved').toEqual([
+      CENSUS_ID,
+      PLOT_ID,
+      VALIDATION_SOURCE,
+      ...INGESTION_STAGE_ERROR_CODES
+    ]);
     expect(pendingStatement?.sql).toContain('SET cm.IsValidated = NULL');
+    expect(pendingStatement?.sql, 'inactive rows and ingestion failures are not made pending').toContain(ACTIVE_LINKED_ROW_SQL);
     expect(pendingStatement?.params).toEqual([CENSUS_ID, PLOT_ID]);
   });
 

@@ -80,7 +80,7 @@ vi.mock('@/ailogger', () => ({ default: { info: () => undefined, warn: () => und
 
 // Imports must follow vi.mock so the mocked ConnectionManager is wired in.
 import { buildMeasurementScopeLockName } from '@/config/measurementscopelock';
-import { buildMeasurementOverrideEligibleSql } from '@/config/measurementstatefilters';
+import { buildMeasurementStateCountsSql } from '@/config/measurementstatefilters';
 import { VALIDATION_SCOPE_ACTION_CODES, VALIDATION_SCOPE_SUMMARY_KIND } from '@/config/validationscopeactions';
 
 const HTTP_OK = 200;
@@ -102,6 +102,7 @@ const SIBLING_CENSUS_NUMBER = 2;
 const STEM_BASE_GUID = 465_000;
 const STEM_TAG = '1';
 const CHANGELOG_TABLE = 'coremeasurements';
+const COUNTS_ALIAS = 'vft';
 const UPLOAD_SESSION_ID = 'scope-actions-upload';
 const OUT_OF_SCOPE_SCHEMA = 'forestgeo_panama';
 const ACTIVE_UPLOAD_STATE = 'uploading';
@@ -147,7 +148,6 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
   let schema: string;
   let plotID: number;
   let censusID: number;
-  let plotCensusNumber: number;
   let siblingCensusID: number;
   let quadratID: number;
   let speciesID: number;
@@ -268,59 +268,15 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
   }
 
   /**
-   * The SQL the browser sent to /api/query before #465, copied from 1df7035c
-   * (config/measurementstatefilters.ts buildValidationOverrideStatements and
-   * components/datagrids/measurementscommonsutils.ts createResetValidation*Query). The eligibility predicate is the
-   * shared one the new route also uses; what is pinned here is each statement's scope and shape.
+   * The CountOverridable projection View Data runs for the Override button (its View Data alias form), here read over
+   * coremeasurements for the census under test rather than over the stored view table.
    */
-  function legacyStatements(action: RouteName): Array<{ query: string; params: unknown[] }> {
-    if (action === 'override') {
-      const eligible = buildMeasurementOverrideEligibleSql(schema, 'cm');
-      const scope = `c.CensusID IN (SELECT CensusID FROM ${schema}.census WHERE PlotID = ? AND PlotCensusNumber = ?)
-        AND c.PlotID = ?`;
-      const params = [plotID, plotCensusNumber, plotID];
-      return [
-        {
-          query: `DELETE mel FROM ${schema}.measurement_error_log AS mel
-            JOIN ${schema}.measurement_errors AS me ON me.ErrorID = mel.ErrorID
-            JOIN ${schema}.coremeasurements AS cm ON mel.MeasurementID = cm.CoreMeasurementID
-            JOIN ${schema}.census AS c ON c.CensusID = cm.CensusID
-            WHERE ${scope} AND me.ErrorSource = 'validation' AND ${eligible}`,
-          params
-        },
-        {
-          query: `UPDATE ${schema}.coremeasurements AS cm JOIN ${schema}.census AS c ON c.CensusID = cm.CensusID
-            SET cm.IsValidated = TRUE WHERE ${scope} AND ${eligible}`,
-          params
-        }
-      ];
-    }
-    return [
-      {
-        query: `UPDATE ${schema}.measurement_error_log mel
-            JOIN ${schema}.measurement_errors me ON me.ErrorID = mel.ErrorID
-            JOIN ${schema}.coremeasurements cm ON cm.CoreMeasurementID = mel.MeasurementID
-            JOIN ${schema}.census c ON c.CensusID = cm.CensusID
-            SET mel.IsResolved = TRUE, mel.ResolvedAt = NOW()
-            WHERE c.CensusID = ? AND c.PlotID = ? AND me.ErrorSource = 'validation' AND mel.IsResolved = FALSE`,
-        params: [censusID, plotID]
-      },
-      {
-        query: `UPDATE ${schema}.coremeasurements cm JOIN ${schema}.census c ON c.CensusID = cm.CensusID
-            SET cm.IsValidated = NULL WHERE c.CensusID = ? AND c.PlotID = ?`,
-        params: [censusID, plotID]
-      }
-    ];
-  }
-
-  async function stateAfterLegacySql(action: RouteName): Promise<DatabaseSnapshot> {
-    await connection.beginTransaction();
-    try {
-      for (const statement of legacyStatements(action)) await connection.query(statement.query, statement.params);
-      return await snapshot();
-    } finally {
-      await connection.rollback();
-    }
+  async function overridableCountShownOnTheButton(): Promise<number> {
+    const [counts] = await connection.query<RowDataPacket[]>(
+      `SELECT ${buildMeasurementStateCountsSql(schema, COUNTS_ALIAS)} FROM ${schema}.coremeasurements ${COUNTS_ALIAS} WHERE ${COUNTS_ALIAS}.CensusID = ?`,
+      [censusID]
+    );
+    return Number(counts[0].CountOverridable);
   }
 
   async function post(action: RouteName, body: Record<string, unknown> = { schema, plotID, censusID }) {
@@ -343,7 +299,6 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
     schema = setup.config.database;
     plotID = setup.testData.plots[0].plotID;
     censusID = setup.testData.census[0].censusID;
-    plotCensusNumber = setup.testData.census[0].plotCensusNumber;
     sharedState.connection = connection;
     vi.stubEnv('AUTH_FUNCTIONS_POLL_URL', AUTH_POLL_URL);
     vi.stubGlobal(
@@ -377,15 +332,16 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
   });
 
   describe('override', () => {
-    it('changes exactly the rows the pre-#465 browser SQL changed, and reports the counts', async () => {
-      const expected = await stateAfterLegacySql('override');
+    it('overrides exactly as many rows as the Override button counted, and reports the counts', async () => {
+      const countOnButton = await overridableCountShownOnTheButton();
       const response = await post('override');
       const body = await response.json();
-      const actual = await snapshot();
-      console.log('[scope override equivalence]', response.status, JSON.stringify(body), JSON.stringify({ rows, expected, actual }));
+      const countOnButtonAfterwards = await overridableCountShownOnTheButton();
+      console.log('[scope override count agreement]', response.status, JSON.stringify({ body, countOnButton, countOnButtonAfterwards, rows }));
       expect(response.status).toBe(HTTP_OK);
-      expect(actual, 'same IsValidated and same surviving log entries as the old SQL').toEqual(expected);
-      expect(body).toEqual({ overriddenMeasurementCount: 4, removedValidationErrorCount: 3 });
+      expect(body).toEqual({ overriddenMeasurementCount: 3, removedValidationErrorCount: 1 });
+      expect(countOnButton, 'the button count is the number of rows the write changes').toBe(body.overriddenMeasurementCount);
+      expect(countOnButtonAfterwards, 'nothing is left to override').toBe(0);
     });
 
     it('overrides linked failed and pending rows, never ingestion failures, rows with ingestion errors, passed rows or the sibling census', async () => {
@@ -408,14 +364,27 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
       expect(logsOf(after, rows.siblingCensusFailed)).toEqual(logsOf(before, rows.siblingCensusFailed));
     });
 
-    it('keeps the old scope for an ingestion-stage code 20 row and an inactive row: both are overridden, as before', async () => {
+    it('passes an ingestion-stage code 20 row but keeps its code 20 entry, which no validation run could recreate (issue #606)', async () => {
+      const before = await snapshot();
       await post('override');
       const after = await snapshot();
-      console.log('[scope override stage/inactive]', JSON.stringify({ stage: logsOf(after, rows.ingestionStageCode), inactive: logsOf(after, rows.inactive) }));
+      console.log(
+        '[scope override stage code]',
+        JSON.stringify({ before: logsOf(before, rows.ingestionStageCode), after: logsOf(after, rows.ingestionStageCode) })
+      );
       expect(isValidatedOf(after, rows.ingestionStageCode)).toBe(PASSED);
-      expect(logsOf(after, rows.ingestionStageCode)).toEqual([]);
-      expect(isValidatedOf(after, rows.inactive)).toBe(PASSED);
-      expect(logsOf(after, rows.inactive)).toEqual([]);
+      expect(logsOf(after, rows.ingestionStageCode), 'still unresolved').toEqual([
+        { errorID: await errorID(ERROR_SOURCE_VALIDATION, VALIDATION_CODE_INGESTION_STAGE), isResolved: 0, resolvedAt: null }
+      ]);
+    });
+
+    it('never touches an inactive row (issue #606)', async () => {
+      const before = await snapshot();
+      await post('override');
+      const after = await snapshot();
+      console.log('[scope override inactive]', JSON.stringify({ before: logsOf(before, rows.inactive), after: logsOf(after, rows.inactive) }));
+      expect(isValidatedOf(after, rows.inactive)).toBe(FAILED);
+      expect(logsOf(after, rows.inactive)).toEqual(logsOf(before, rows.inactive));
     });
 
     it('records one summary row naming the user, the previous split and the removed error codes', async () => {
@@ -441,17 +410,14 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
       });
       expect(row.OldRowState).toEqual({
         summaryKind: VALIDATION_SCOPE_SUMMARY_KIND.override,
-        MeasurementCount: 4,
-        IsValidated: { failed: 3, pending: 1 },
-        ValidationErrors: [
-          { ErrorCode: VALIDATION_CODE_INVALID_ATTRIBUTE, Count: 2 },
-          { ErrorCode: VALIDATION_CODE_INGESTION_STAGE, Count: 1 }
-        ]
+        MeasurementCount: 3,
+        IsValidated: { failed: 2, pending: 1 },
+        ValidationErrors: [{ ErrorCode: VALIDATION_CODE_INVALID_ATTRIBUTE, Count: 1 }]
       });
       expect(row.NewRowState).toEqual({
         summaryKind: VALIDATION_SCOPE_SUMMARY_KIND.override,
-        MeasurementCount: 4,
-        IsValidated: { passed: 4 },
+        MeasurementCount: 3,
+        IsValidated: { passed: 3 },
         ValidationErrors: []
       });
     });
@@ -469,33 +435,22 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
   });
 
   describe('reset', () => {
-    it('changes exactly the rows the pre-#465 browser SQL changed, and reports the counts', async () => {
-      const expected = await stateAfterLegacySql('reset');
+    it('reports how many rows went to pending and how many validation errors were resolved', async () => {
       const response = await post('reset');
       const body = await response.json();
-      const actual = await snapshot();
-      console.log('[scope reset equivalence]', response.status, JSON.stringify(body), JSON.stringify({ rows, expected, actual }));
+      console.log('[scope reset counts]', response.status, JSON.stringify({ body, rows }));
       expect(response.status).toBe(HTTP_OK);
-      expect(actual, 'same IsValidated and same log states as the old SQL').toEqual(expected);
-      expect(body).toEqual({ resetMeasurementCount: 7, resolvedValidationErrorCount: 5 });
+      expect(body).toEqual({ resetMeasurementCount: 5, resolvedValidationErrorCount: 2 });
     });
 
-    it('sends every row of the census to pending, resolves (keeps) its validation errors, leaves ingestion errors and the sibling census alone', async () => {
+    it('sends every active linked row to pending, resolves (keeps) its validation errors, leaves ingestion errors and the sibling census alone', async () => {
       const before = await snapshot();
       await post('reset');
       const after = await snapshot();
       const validationErrorID = await errorID(ERROR_SOURCE_VALIDATION, VALIDATION_CODE_INVALID_ATTRIBUTE);
       const ingestionErrorID = await errorID(ERROR_SOURCE_INGESTION, INGESTION_CODE_INVALID_SPECIES);
       console.log('[scope reset rows]', JSON.stringify({ rows, before, after }));
-      for (const id of [
-        rows.validationFailed,
-        rows.pending,
-        rows.passedWithHistory,
-        rows.ingestionFailure,
-        rows.ingestionLogged,
-        rows.ingestionStageCode,
-        rows.inactive
-      ]) {
+      for (const id of [rows.validationFailed, rows.pending, rows.passedWithHistory, rows.ingestionLogged, rows.ingestionStageCode]) {
         expect(isValidatedOf(after, id), `row ${id} is pending`).toBeNull();
       }
       expect(logsOf(after, rows.validationFailed), 'resolved, not deleted').toEqual([
@@ -512,6 +467,27 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
       expect(logsOf(after, rows.siblingCensusFailed)).toEqual(logsOf(before, rows.siblingCensusFailed));
     });
 
+    it('leaves an ingestion-stage code 20 entry unresolved, an inactive row and an ingestion failure exactly as they were (issue #606)', async () => {
+      const before = await snapshot();
+      await post('reset');
+      const after = await snapshot();
+      console.log(
+        '[scope reset untouched]',
+        JSON.stringify({
+          stage: logsOf(after, rows.ingestionStageCode),
+          inactive: { isValidated: isValidatedOf(after, rows.inactive), logs: logsOf(after, rows.inactive) },
+          ingestionFailure: { isValidated: isValidatedOf(after, rows.ingestionFailure), logs: logsOf(after, rows.ingestionFailure) }
+        })
+      );
+      expect(logsOf(after, rows.ingestionStageCode), 'no validation run could recreate code 20').toEqual([
+        { errorID: await errorID(ERROR_SOURCE_VALIDATION, VALIDATION_CODE_INGESTION_STAGE), isResolved: 0, resolvedAt: null }
+      ]);
+      expect(isValidatedOf(after, rows.inactive), 'an inactive row keeps its state').toBe(FAILED);
+      expect(logsOf(after, rows.inactive)).toEqual(logsOf(before, rows.inactive));
+      expect(isValidatedOf(after, rows.ingestionFailure), 'validation never runs on a StemGUID NULL row, so it is not made pending').toBe(FAILED);
+      expect(logsOf(after, rows.ingestionFailure), 'both of its errors stay unresolved').toEqual(logsOf(before, rows.ingestionFailure));
+    });
+
     it('records one summary row with the previous split and the resolved error count', async () => {
       await post('reset');
       const changelog = await changelogRows();
@@ -525,14 +501,14 @@ describe('POST /api/validations/override and /reset against real MySQL (issue #4
       });
       expect(row.OldRowState).toEqual({
         summaryKind: VALIDATION_SCOPE_SUMMARY_KIND.reset,
-        MeasurementCount: 7,
-        IsValidated: { passed: 1, failed: 5, pending: 1 },
-        UnresolvedValidationErrorCount: 5
+        MeasurementCount: 5,
+        IsValidated: { passed: 1, failed: 3, pending: 1 },
+        UnresolvedValidationErrorCount: 2
       });
       expect(row.NewRowState).toEqual({
         summaryKind: VALIDATION_SCOPE_SUMMARY_KIND.reset,
-        MeasurementCount: 7,
-        IsValidated: { pending: 7 },
+        MeasurementCount: 5,
+        IsValidated: { pending: 5 },
         UnresolvedValidationErrorCount: 0
       });
     });

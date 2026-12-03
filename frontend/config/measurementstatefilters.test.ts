@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildCoreMeasurementOverrideEligibleSql,
   buildMeasurementOverrideEligibleSql,
   getMeasurementRowStatus,
   buildMeasurementHasUnresolvedErrorsSql,
@@ -53,7 +54,7 @@ describe('measurementstatefilters', () => {
   });
 
   describe('override eligibility', () => {
-    it('requires a real StemGUID, FALSE/NULL IsValidated, and no unresolved ingestion-source log', () => {
+    it('requires a real StemGUID, FALSE/NULL IsValidated, no unresolved ingestion-source log and an active row', () => {
       const sql = buildMeasurementOverrideEligibleSql('myschema', 'cm');
       expect(sql).toContain('(cm.IsValidated = FALSE OR cm.IsValidated IS NULL)');
       expect(sql).toContain('cm.StemGUID IS NOT NULL');
@@ -63,6 +64,18 @@ describe('measurementstatefilters', () => {
       expect(sql).toContain('ing.MeasurementID = cm.CoreMeasurementID');
       // DISTINCT derived table keeps the fragment legal inside a DELETE on measurement_error_log (MySQL 1093).
       expect(sql).toContain('SELECT DISTINCT ilog.MeasurementID');
+      expect(sql, 'a View Data alias looks the row up by primary key').toContain('FROM myschema.coremeasurements active_cm');
+      expect(sql).toContain('active_cm.CoreMeasurementID = cm.CoreMeasurementID');
+      expect(sql).toContain('active_cm.IsActive = 1');
+    });
+
+    it('states the same rule for a coremeasurements alias with its own IsActive column, so the override UPDATE never reads its own target', () => {
+      const viewTableSql = buildMeasurementOverrideEligibleSql('myschema', 'cm');
+      const coreMeasurementSql = buildCoreMeasurementOverrideEligibleSql('myschema', 'cm');
+      const activeLookup = viewTableSql.slice(viewTableSql.lastIndexOf('AND EXISTS'));
+      console.log('[override eligibility] core form:', coreMeasurementSql);
+      expect(coreMeasurementSql).not.toContain('active_cm');
+      expect(coreMeasurementSql, 'the two forms differ only in how they read IsActive').toBe(viewTableSql.replace(activeLookup, 'AND cm.IsActive = 1'));
     });
   });
 
