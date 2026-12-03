@@ -202,7 +202,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
   const persistedRejectedRowCounts = useRef<Map<string, number>>(new Map());
   // Rows rejected before staging are recorded only after every file is ingested: ingestBatch deletes
   // unresolved rows of the incoming file (and, on a first load, of the whole census) that it finds.
-  const heldRejectedRows = useRef<{ fileName: string; rejectedRows: FileRow[] }[]>([]);
+  const heldRejectedRows = useRef<{ fileName: string; rejectedRows: FileRow[]; stagedInCensusID: number | null }[]>([]);
   // A file whose processing request ended with neither a confirmed ingestion nor a confirmed transfer
   // may still be ingesting on the server, so its cleanups can still run.
   const filesWithUnconfirmedIngestion = useRef<Set<string>>(new Set());
@@ -504,6 +504,15 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         );
         return;
       }
+      const filesStagedInAnotherCensus = heldRejectedRows.current.filter(held => held.stagedInCensusID !== currentCensusID).map(held => held.fileName);
+      if (filesStagedInAnotherCensus.length > 0) {
+        throw markFatalUploadError(
+          new Error(
+            `The selected census changed while ${filesStagedInAnotherCensus.join(', ')} was being staged; its rejected rows belong to the census it was staged in, ` +
+              'so none were recorded. Restart the upload.'
+          )
+        );
+      }
       // Another tab can have completed this shared session and replaced the census since the last heartbeat.
       const sessionIsStillLive = await sendManualHeartbeat();
       if (!sessionIsStillLive) {
@@ -521,7 +530,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       }
       stopIfAnotherAttemptOwnsTheWizard();
     },
-    [pushErrorRowsToFailedMeasurements, getRequiredUploadSessionId, sendManualHeartbeat, markFatalUploadError, isMountedRef]
+    [pushErrorRowsToFailedMeasurements, getRequiredUploadSessionId, sendManualHeartbeat, markFatalUploadError, isMountedRef, currentCensusID]
   );
 
   const estimateChunkCount = useCallback(
@@ -1208,7 +1217,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                       );
                       if (data?.failingRows?.length) {
                         serverFailingRowsCount += data.failingRows.length;
-                        heldRejectedRows.current.push({ fileName: file.name, rejectedRows: data.failingRows });
+                        heldRejectedRows.current.push({ fileName: file.name, rejectedRows: data.failingRows, stagedInCensusID: currentCensusID });
                       }
                       const ignoredColumnCount = Number(data?.mappingDiagnostics?.ignoredColumnCount ?? 0);
                       if (ignoredColumnCount > 0 && isMountedRef.current) {
@@ -1296,7 +1305,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
 
             ailogger.info(`All database operations completed for ${file.name}`);
             if (parsingInvalidRows.length > 0 && uploadForm === FormType.measurements) {
-              heldRejectedRows.current.push({ fileName: file.name, rejectedRows: parsingInvalidRows });
+              heldRejectedRows.current.push({ fileName: file.name, rejectedRows: parsingInvalidRows, stagedInCensusID: currentCensusID });
             } else if (parsingInvalidRows.length > 0) {
               ailogger.warn(`Found ${parsingInvalidRows.length} invalid rows from ${file.name}, pushing directly to failedmeasurements table`);
               // Push error rows directly to failedmeasurements table instead of storing in component state.
@@ -1379,7 +1388,8 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       markFatalUploadError,
       submitArcgisImportSession,
       columnMappings,
-      uploadMode
+      uploadMode,
+      currentCensusID
     ]
   );
 
