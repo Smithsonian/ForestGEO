@@ -504,11 +504,10 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         );
         return;
       }
-      const filesStagedInAnotherCensus = heldRejectedRows.current.filter(held => held.stagedInCensusID !== currentCensusID).map(held => held.fileName);
-      if (filesStagedInAnotherCensus.length > 0) {
+      if (heldRejectedRows.current.some(held => held.stagedInCensusID !== currentCensusID)) {
         throw markFatalUploadError(
           new Error(
-            `The selected census changed while ${filesStagedInAnotherCensus.join(', ')} was being staged; its rejected rows belong to the census it was staged in, ` +
+            'The selected census changed while the files were being staged; rejected rows belong to the census their file was staged in, ' +
               'so none were recorded. Restart the upload.'
           )
         );
