@@ -1467,8 +1467,8 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
 
     const secondAttemptRowsRecordedInFirstAttemptsCensus = rejectedRowCalls().filter(
       ({ url, rows }) =>
-        (url.pathname.split('/').pop() === String(WIZARD_CENSUS_ID) || url.searchParams.get('censusID') === String(WIZARD_CENSUS_ID)) &&
-        rows.some(row => row.tag === 'N0002')
+        rows.some(row => row.tag === 'N0002') &&
+        (url.pathname.split('/').pop() !== String(OTHER_CENSUS_ID) || url.searchParams.get('censusID') !== String(OTHER_CENSUS_ID))
     );
     expect(
       secondAttemptRowsRecordedInFirstAttemptsCensus.map(({ url, rows }) => ({
@@ -1476,48 +1476,59 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
         fileName: url.searchParams.get('fileID'),
         tags: rows.map(row => row.tag)
       })),
-      `the first attempt's processing run (census ${WIZARD_CENSUS_ID}) must not record rows tagged N0002, which only the second attempt (census ${OTHER_CENSUS_ID}) rejected\n${describeRequestLog()}`
+      `the first attempt's processing run (census ${WIZARD_CENSUS_ID}) must record rows tagged N0002, which only the second attempt rejected, nowhere but census ${OTHER_CENSUS_ID}\n${describeRequestLog()}`
     ).toEqual([]);
   });
 
-  it("never records a held file's rejected rows in another census when the census selection changes while the wizard is entering uploading", async () => {
-    uploadSession.stateToHold = 'uploading';
-    fetchMock.mockImplementation(standInServer());
-    const filesOfTheFirstCensus = [buildMeasurementFile('A.csv', [acceptedRow('A0001'), rowTheServerRejects('A0002')])];
-    const { rerender } = renderMeasurementUpload(filesOfTheFirstCensus);
-    await waitFor(() => expect(uploadSession.releaseHeldStateUpdate, `the upload must be waiting to enter uploading\n${describeRequestLog()}`).not.toBeNull(), {
-      timeout: UPLOAD_COMPLETION_TIMEOUT_MS
-    });
+  it.each([
+    ['an ordinary name', 'A.csv'],
+    ['a name that contains a telemetry-classifier substring', 'maxAjaxCallsPerView.csv']
+  ])(
+    "never records a held file's rejected rows in another census and ends on the errors state when the census selection changes while the wizard is entering uploading, for %s",
+    async (_described, heldFileName) => {
+      uploadSession.stateToHold = 'uploading';
+      fetchMock.mockImplementation(standInServer());
+      const filesOfTheFirstCensus = [buildMeasurementFile(heldFileName, [acceptedRow('A0001'), rowTheServerRejects('A0002')])];
+      const { rerender } = renderMeasurementUpload(filesOfTheFirstCensus);
+      await waitFor(
+        () => expect(uploadSession.releaseHeldStateUpdate, `the upload must be waiting to enter uploading\n${describeRequestLog()}`).not.toBeNull(),
+        {
+          timeout: UPLOAD_COMPLETION_TIMEOUT_MS
+        }
+      );
 
-    // The hub layout reconciles a stale census selection under the mounted wizard while the upload is still entering uploading.
-    selectedCensus.censusID = OTHER_CENSUS_ID;
-    await act(async () => {
-      rerender(<UploadFireSQL {...wizardProps(FormType.measurements, filesOfTheFirstCensus)} />);
-    });
-    // In the browser the move to uploaded is a network call, so the wizard has rendered the new census before it marks the file
-    // uploaded; an instant mock lets the wizard start a second upload of the new census instead, so that call is held too.
-    const releaseEnteringUploading = uploadSession.releaseHeldStateUpdate!;
-    uploadSession.releaseHeldStateUpdate = null;
-    uploadSession.stateToHold = 'uploaded';
-    await act(async () => {
-      releaseEnteringUploading();
-    });
-    await waitFor(
-      () => expect(uploadSession.releaseHeldStateUpdate, `the upload must be waiting to be marked uploaded\n${describeRequestLog()}`).not.toBeNull(),
-      { timeout: UPLOAD_COMPLETION_TIMEOUT_MS }
-    );
-    await act(async () => {
-      uploadSession.releaseHeldStateUpdate!();
-    });
-    await waitForUploadToEnd('census changed while entering uploading');
+      // The hub layout reconciles a stale census selection under the mounted wizard while the upload is still entering uploading.
+      selectedCensus.censusID = OTHER_CENSUS_ID;
+      await act(async () => {
+        rerender(<UploadFireSQL {...wizardProps(FormType.measurements, filesOfTheFirstCensus)} />);
+      });
+      // In the browser the move to uploaded is a network call, so the wizard has rendered the new census before it marks the file
+      // uploaded; an instant mock lets the wizard start a second upload of the new census instead, so that call is held too.
+      const releaseEnteringUploading = uploadSession.releaseHeldStateUpdate!;
+      uploadSession.releaseHeldStateUpdate = null;
+      uploadSession.stateToHold = 'uploaded';
+      await act(async () => {
+        releaseEnteringUploading();
+      });
+      await waitFor(
+        () => expect(uploadSession.releaseHeldStateUpdate, `the upload must be waiting to be marked uploaded\n${describeRequestLog()}`).not.toBeNull(),
+        { timeout: UPLOAD_COMPLETION_TIMEOUT_MS }
+      );
+      await act(async () => {
+        uploadSession.releaseHeldStateUpdate!();
+      });
+      await waitForUploadToEnd('census changed while entering uploading');
 
-    expect(stagedCensusByFile.get('A.csv'), 'A.csv must have been staged in the census the upload started in').toBe(WIZARD_CENSUS_ID);
-    expect(
-      rejectedRowRequestsOutsideTheirOwnCensus(),
-      `A.csv was staged in census ${WIZARD_CENSUS_ID}; its rejected rows must not be recorded in census ${OTHER_CENSUS_ID}\n${describeRequestLog()}`
-    ).toEqual([]);
-    expectUploadReportedFailed();
-  });
+      expect(stagedCensusByFile.get(heldFileName), `${heldFileName} must have been staged in the census the upload started in`).toBe(WIZARD_CENSUS_ID);
+      expect(
+        rejectedRowRequestsOutsideTheirOwnCensus(),
+        `${heldFileName} was staged in census ${WIZARD_CENSUS_ID}; its rejected rows must not be recorded in census ${OTHER_CENSUS_ID}\n${describeRequestLog()}`
+      ).toEqual([]);
+      expectUploadReportedFailed();
+      expect(setUploadError, `the user must be told the upload failed\n${describeRequestLog()}`).toHaveBeenCalledTimes(1);
+      expect(setUploadError.mock.calls[0]?.[0]).toBeInstanceOf(Error);
+    }
+  );
 
   it.each<[string, 'session-ended' | 'unanswered']>([
     ['the server no longer holds the session as live (another tab completed it)', 'session-ended'],
