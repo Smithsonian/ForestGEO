@@ -4,6 +4,8 @@ import UploadFireSQL from './uploadfiresql';
 import { FileWithStream, ReviewStates, type UploadFireProps } from '@/config/macros/uploadsystemmacros';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
+import { ConcurrentUploadError } from '@/app/hooks/useuploadsession';
+import { CONCURRENT_UPLOAD_MESSAGE } from '@/lib/errorhelpers';
 
 const startValidation = vi.fn();
 
@@ -16,11 +18,14 @@ vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
   useBackgroundValidation: () => ({ startValidation })
 }));
 
-vi.mock('@/app/hooks/useuploadsession', () => ({
+const createSession = vi.hoisted(() => vi.fn(async () => 'test-session-id'));
+
+vi.mock('@/app/hooks/useuploadsession', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/app/hooks/useuploadsession')>()),
   useUploadSession: () => ({
     sessionId: 'test-session-id',
     getCurrentSessionId: () => 'test-session-id',
-    createSession: vi.fn().mockResolvedValue('test-session-id'),
+    createSession,
     updateState: vi.fn().mockResolvedValue(undefined),
     completeSession: vi.fn().mockResolvedValue(undefined),
     cancelSession: vi.fn().mockResolvedValue(undefined),
@@ -291,6 +296,18 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
       />
     );
     await waitFor(() => expect(setUploadError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('10,000 rows per file') })));
+    expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('/api/sqlpacketload'))).toHaveLength(0);
+  });
+
+  it('shows the one-upload-at-a-time message when the census already has an upload in progress (#615)', async () => {
+    createSession.mockRejectedValueOnce(new ConcurrentUploadError('Another upload is in progress for Plot 7, Census 3. Session: existing-session'));
+
+    renderQuadratUpload();
+
+    await waitFor(() => expect(setUploadError).toHaveBeenCalled());
+    const shownError = setUploadError.mock.calls[0]?.[0] as Error;
+    expect(shownError.message, `wizard showed: ${shownError.message}`).toBe(CONCURRENT_UPLOAD_MESSAGE);
+    expect(setReviewState).toHaveBeenCalledWith(ReviewStates.ERRORS);
     expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('/api/sqlpacketload'))).toHaveLength(0);
   });
 });

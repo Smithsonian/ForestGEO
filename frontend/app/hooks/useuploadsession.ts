@@ -10,6 +10,15 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import ailogger from '@/ailogger';
+import { HTTPResponses } from '@/config/macros';
+import { CONCURRENT_UPLOAD_MESSAGE } from '@/lib/errorhelpers';
+
+export class ConcurrentUploadError extends Error {
+  constructor(readonly serverMessage: string) {
+    super(CONCURRENT_UPLOAD_MESSAGE);
+    this.name = 'ConcurrentUploadError';
+  }
+}
 
 export interface UploadSessionState {
   sessionId: string | null;
@@ -36,6 +45,7 @@ export interface UseUploadSessionReturn {
   session: UploadSessionState;
   isSessionActive: boolean;
   getCurrentSessionId: () => string | null;
+  /** Resolves null on a general failure; rejects with ConcurrentUploadError when the census already has an upload or measurement change in progress. */
   createSession: (fileId: string, totalChunks?: number, fileHash?: string, mode?: string) => Promise<string | null>;
   updateProgress: (updates: { uploadedChunks?: number; processedBatches?: number; totalBatches?: number; state?: string }) => Promise<void>;
   updateState: (state: string, errorMessage?: string) => Promise<void>;
@@ -172,6 +182,9 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
 
         if (!response.ok) {
           const errorData = await response.json();
+          if (response.status === HTTPResponses.CONFLICT) {
+            throw new ConcurrentUploadError(errorData.error ?? '');
+          }
           throw new Error(errorData.error || 'Failed to create session');
         }
 
@@ -199,9 +212,16 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
         ailogger.info(`[useUploadSession] Created session: ${newSession.sessionId}`);
         return newSession.sessionId;
       } catch (error: any) {
-        ailogger.error('[useUploadSession] Failed to create session:', error);
+        if (error instanceof ConcurrentUploadError) {
+          ailogger.warn(`[useUploadSession] Upload session refused because the census is busy: ${error.serverMessage}`);
+        } else {
+          ailogger.error('[useUploadSession] Failed to create session:', error);
+        }
         if (isMountedRef.current) {
           setSession(prev => ({ ...prev, error: error.message }));
+        }
+        if (error instanceof ConcurrentUploadError) {
+          throw error;
         }
         return null;
       }
