@@ -22,13 +22,15 @@
  * by logical row content, never by auto-increment IDs. Any divergence prints
  * full row diffs via toEqual.
  *
- * The interactive pipeline records parse rejects AFTER every file of the upload has been
- * ingested (#610), as the worker does (lib/background-jobs/worker.ts, "ORDER IS LOAD-BEARING"):
+ * Both pipelines record a file's parse rejects only AFTER that file has been ingested (#610);
  * rejects recorded before ingestion are deleted by ingestBatch's failed-initial-census recovery
- * on a first upload and by its same-file cleanup otherwise. This helper chooses that order
- * itself, so the test proves the two pipelines persist the same rejects when the sync calls
- * run in it; components/uploadsystem/segments/uploadfiresql.test.tsx pins that the wizard
- * uses it.
+ * on a first upload and by its same-file cleanup otherwise. The worker records a file that has
+ * valid rows right after that file's ingestion and defers only a file with no valid rows
+ * (lib/background-jobs/worker.ts, "ORDER IS LOAD-BEARING" and "DEFERRED RECORDING"); the wizard
+ * additionally holds every file's rejects until all files are ingested. This test uses one
+ * file, so it proves the two pipelines persist the same rejects when the sync calls run in
+ * that order; components/uploadsystem/segments/uploadfiresql.test.tsx pins that the wizard
+ * holds its rejects until every file is ingested.
  *
  * Prerequisites: docker compose up -d mysql
  *
