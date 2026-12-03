@@ -22,15 +22,13 @@
  * by logical row content, never by auto-increment IDs. Any divergence prints
  * full row diffs via toEqual.
  *
- * KNOWN DIVERGENCE (pinned, not hidden): on the FIRST-ever upload of a census,
- * the interactive ordering records parse rejects BEFORE ingestion, and
- * ingestBatch's failed-initial-census recovery preflight
- * (lib/failedinitialcensusrecovery.ts) treats those pre-ingest
- * StemGUID-IS-NULL rows as residue from a crashed load and wipes them. The
- * worker was explicitly built to record rejects AFTER ingest to survive this
- * (lib/background-jobs/worker.ts, "ORDER IS LOAD-BEARING"). This test pins the
- * actual behavior of both pipelines so any change — fixing the sync loss or
- * regressing the worker's ordering — fails loudly here.
+ * The interactive pipeline records parse rejects AFTER every file of the upload has been
+ * ingested (#610), as the worker does (lib/background-jobs/worker.ts, "ORDER IS LOAD-BEARING"):
+ * rejects recorded before ingestion are deleted by ingestBatch's failed-initial-census recovery
+ * on a first upload and by its same-file cleanup otherwise. This helper chooses that order
+ * itself, so the test proves the two pipelines persist the same rejects when the sync calls
+ * run in it; components/uploadsystem/segments/uploadfiresql.test.tsx pins that the wizard
+ * uses it.
  *
  * Prerequisites: docker compose up -d mysql
  *
@@ -411,7 +409,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
   // SYNC pipeline (scope A) — the interactive pipeline's exact calls.
   // -------------------------------------------------------------------------
 
-  async function runSyncPipeline(): Promise<{ stagedCount: number; invalidRows: FileRow[]; rejectsBeforeIngest: RejectRowSnapshot[] }> {
+  async function runSyncPipeline(): Promise<{ stagedCount: number; invalidRows: FileRow[] }> {
     const connectionManager = ConnectionManager.getInstance();
     const batchID = generateShortBatchID();
 
@@ -463,11 +461,16 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       `[sync] staged=${stageResult.insertedCount} expected=${stageResult.expectedCount} dropped=${stageResult.droppedCount} invalid=${invalidRows.length}`
     );
 
-    // The interactive client pushes the server's failingRows to the
-    // batchedupload route IMMEDIATELY after the chunk POST — i.e. BEFORE
-    // ingestion. Mirror uploadfiresql.pushErrorRowsToFailedMeasurements's
-    // mapping and the route's recordFailedMeasurementRows call (fresh batch ID,
-    // fileID from the query param).
+    // The interactive pipeline's processing phase comes first: ingest.
+    const ingestResult = await ingestBatch(connectionManager, { schema, fileID: FILE_NAME, batchID, expectedScope: { plotID: plotA, censusID: censusA } });
+    console.log(
+      `[sync] ingest: subBatches=${ingestResult.processedSubBatches} totalRows=${ingestResult.totalRows} recovered=${ingestResult.recovered} ` +
+        `failedSubBatches=${ingestResult.subBatchResults.filter(r => r.batchFailedButHandled).length}`
+    );
+
+    // Only then does the client push the server's failingRows to the batchedupload route.
+    // Mirror uploadfiresql.pushErrorRowsToFailedMeasurements's mapping and the route's
+    // recordFailedMeasurementRows call (fresh batch ID, fileID from the query param).
     if (invalidRows.length > 0) {
       const clientMappedRows = invalidRows.map(row => ({
         plotID: plotA,
@@ -498,18 +501,10 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
         throw error;
       }
     }
-    const rejectsBeforeIngest = await fetchRejectRows(censusA);
-    console.log(`[sync] rejects recorded before ingest: ${JSON.stringify(rejectsBeforeIngest)}`);
 
-    // Then the interactive pipeline's processing phase: ingest + collapse.
-    const ingestResult = await ingestBatch(connectionManager, { schema, fileID: FILE_NAME, batchID, expectedScope: { plotID: plotA, censusID: censusA } });
-    console.log(
-      `[sync] ingest: subBatches=${ingestResult.processedSubBatches} totalRows=${ingestResult.totalRows} recovered=${ingestResult.recovered} ` +
-        `failedSubBatches=${ingestResult.subBatchResults.filter(r => r.batchFailedButHandled).length}`
-    );
     await collapseCensus(connectionManager, { schema, censusID: censusA });
 
-    return { stagedCount: stageResult.insertedCount, invalidRows, rejectsBeforeIngest };
+    return { stagedCount: stageResult.insertedCount, invalidRows };
   }
 
   // -------------------------------------------------------------------------
@@ -588,9 +583,8 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
     expect(syncRun.invalidRows[0].tag).toBe('E1006');
 
     const workerRejects = await fetchRejectRows(censusB);
-    const syncRejectsAfterIngest = await fetchRejectRows(censusA);
-    console.log(`[compare] sync rejects BEFORE ingest:\n${JSON.stringify(syncRun.rejectsBeforeIngest, null, 2)}`);
-    console.log(`[compare] sync rejects AFTER ingest:\n${JSON.stringify(syncRejectsAfterIngest, null, 2)}`);
+    const syncRejects = await fetchRejectRows(censusA);
+    console.log(`[compare] sync rejects:\n${JSON.stringify(syncRejects, null, 2)}`);
     console.log(`[compare] worker rejects:\n${JSON.stringify(workerRejects, null, 2)}`);
 
     // Worker rejects persist with full Raw* content.
@@ -605,18 +599,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       sourceRowIndexMagnitude: 1
     });
 
-    // The reject CONTENT both pipelines produced is identical at recording
-    // time (same Raw* fields from the same shared resolution)...
-    expect(syncRun.rejectsBeforeIngest).toEqual(workerRejects);
-
-    // ...but reject PERSISTENCE diverges. KNOWN DIVERGENCE — pinned, not
-    // normalized away: the interactive ordering records rejects BEFORE the
-    // file's ingest, and on a first-ever census upload ingestBatch's
-    // failed-initial-census recovery preflight wipes every StemGUID-IS-NULL
-    // row for the census (lib/failedinitialcensusrecovery.ts). The worker
-    // records rejects AFTER ingest specifically to survive this. If the sync
-    // ordering is ever fixed, this assertion fails — flip it to strict
-    // equality with workerRejects at that point.
-    expect(syncRejectsAfterIngest).toEqual([]);
+    // Both pipelines persist the same rejects with the same Raw* content.
+    expect(syncRejects).toEqual(workerRejects);
   }, 240000);
 });
