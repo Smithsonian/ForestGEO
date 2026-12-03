@@ -15,7 +15,6 @@ import {
 import { Alert, Box, LinearProgress, Stack, Typography, useTheme } from '@mui/joy';
 import { useOrgCensusContext, usePlotContext } from '@/app/contexts/compat-hooks';
 import Papa, { ParseResult } from 'papaparse';
-import moment from 'moment';
 import 'moment-duration-format';
 import { DotLottieReact } from '@lottiefiles/dotlottie-react';
 import { useSession } from 'next-auth/react';
@@ -24,6 +23,7 @@ import { v4 } from 'uuid';
 import ailogger from '@/ailogger';
 import { detectDelimiter, validateDelimiter } from '@/components/uploadsystemhelpers/delimiterdetection';
 import { useUploadSession } from '@/app/hooks/useuploadsession';
+import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
 import { ETACalculator, formatTimeRemaining, createTransactionAwareQueue } from '@/components/uploadsystemhelpers/uploadprocessingutils';
 import {
   buildUploadSessionRestartRequiredError,
@@ -437,27 +437,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
     async (errorRows: FileRow[], fileName: string): Promise<number> => {
       if (errorRows.length === 0) return 0;
 
-      const failedMeasurementsData = errorRows.map(row => ({
-        plotID: currentPlot?.plotID ?? -1,
-        censusID: currentCensus?.dateRanges?.[0]?.censusID ?? -1,
-        tag: row.tag || null,
-        stemTag: row.stemtag || null,
-        spCode: row.spcode || null,
-        quadrat: row.quadrat || null,
-        x: row.lx || null,
-        y: row.ly || null,
-        // Preserve numeric zero. The server boundary performs the authoritative
-        // finite-number normalization so malformed rejected values become NULL
-        // consistently with the background-worker path.
-        plotX: row.px ?? null,
-        plotY: row.py ?? null,
-        dbh: row.dbh || null,
-        hom: row.hom || null,
-        date: row.date ? moment(row.date).format('YYYY-MM-DD') : null,
-        codes: row.codes || null,
-        comments: row.comments || null,
-        failureReasons: row.failureReason || undefined
-      }));
+      const failedMeasurementsData = toFailedMeasurementRequestRows(errorRows, currentPlot?.plotID ?? -1, currentCensus?.dateRanges?.[0]?.censusID ?? -1);
 
       const response = await fetchWithTimeout(
         `/api/batchedupload/${schema}/${currentPlot?.plotID}/${currentCensus?.dateRanges?.[0]?.censusID}?fileID=${encodeURIComponent(fileName)}&schema=${schema}&plotID=${currentPlot?.plotID}&censusID=${currentCensus?.dateRanges?.[0]?.censusID}`,

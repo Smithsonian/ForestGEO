@@ -39,7 +39,6 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import mysql, { type Connection, type Pool, type RowDataPacket } from 'mysql2/promise';
-import moment from 'moment';
 import Papa from 'papaparse';
 import { setupTestDatabase, teardownTestDatabase, type TestData } from '../setup/local-db-setup';
 
@@ -168,6 +167,7 @@ import { ingestBatch } from '@/lib/uploads/ingest-batch';
 import { collapseCensus } from '@/lib/uploads/collapse-census';
 import { recordFailedMeasurementRows } from '@/lib/uploads/record-invalid-rows';
 import type { FailedMeasurementsRDS } from '@/lib/db/definitions/core';
+import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
 import { testDbServerOptions } from '../setup/test-db-connection';
 import { startFreshUploadSession } from '../setup/upload-session-fixtures';
 
@@ -470,28 +470,11 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
         `failedSubBatches=${ingestResult.subBatchResults.filter(r => r.batchFailedButHandled).length}`
     );
 
-    // Only then does the client push the server's failingRows to the batchedupload route.
-    // Mirror uploadfiresql.pushErrorRowsToFailedMeasurements's mapping and the route's
-    // recordFailedMeasurementRows call (fresh batch ID, fileID from the query param).
+    // Only then does the client push the server's failingRows to the batchedupload route, with the
+    // client's own row mapping, recorded by the route's recordFailedMeasurementRows call (fresh batch ID,
+    // fileID from the query param).
     if (invalidRows.length > 0) {
-      const clientMappedRows = invalidRows.map(row => ({
-        plotID: plotA,
-        censusID: censusA,
-        tag: row.tag || null,
-        stemTag: row.stemtag || null,
-        spCode: row.spcode || null,
-        quadrat: row.quadrat || null,
-        x: row.lx || null,
-        y: row.ly || null,
-        plotX: row.px ?? null,
-        plotY: row.py ?? null,
-        dbh: row.dbh || null,
-        hom: row.hom || null,
-        date: row.date ? moment(row.date).format('YYYY-MM-DD') : null,
-        codes: row.codes || null,
-        comments: row.comments || null,
-        failureReasons: row.failureReason || 'Unknown error'
-      })) as unknown as FailedMeasurementsRDS[];
+      const clientMappedRows = toFailedMeasurementRequestRows(invalidRows, plotA, censusA) as unknown as FailedMeasurementsRDS[];
 
       const rejectBatchID = generateShortBatchID();
       const rejectTxn = await connectionManager.beginTransaction();

@@ -24,7 +24,6 @@
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import moment from 'moment';
 import type { Connection, RowDataPacket } from 'mysql2/promise';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import {
@@ -43,6 +42,7 @@ import { UploadMode } from '@/config/uploadmodes';
 import { FormType, SourceFormat, type FileRow } from '@/config/macros/formdetails';
 import { HTTPResponses } from '@/config/macros';
 import { SUB_BATCH_SEPARATOR } from '@/lib/uploads/batch-family';
+import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
 
 const TEST_USER_EMAIL = 'deferred-rejects-tester@forestgeo.test';
 const requestScope = vi.hoisted(() => ({ schema: '', plotID: 0, censusID: 0 }));
@@ -220,24 +220,7 @@ describe('rows rejected before staging survive when they are recorded after ever
    */
   async function postRejectedRowChunk(fileName: string, rejectedRows: FileRow[]): Promise<number> {
     const { POST } = await import('@/app/api/batchedupload/[schema]/[[...slugs]]/route');
-    const body = rejectedRows.map(row => ({
-      plotID,
-      censusID,
-      tag: row.tag || null,
-      stemTag: row.stemtag || null,
-      spCode: row.spcode || null,
-      quadrat: row.quadrat || null,
-      x: row.lx || null,
-      y: row.ly || null,
-      plotX: row.px ?? null,
-      plotY: row.py ?? null,
-      dbh: row.dbh || null,
-      hom: row.hom || null,
-      date: row.date ? moment(row.date).format('YYYY-MM-DD') : null,
-      codes: row.codes || null,
-      comments: row.comments || null,
-      failureReasons: row.failureReason || undefined
-    }));
+    const body = toFailedMeasurementRequestRows(rejectedRows, plotID, censusID);
     const response = await POST(
       new NextRequest(
         `${ORIGIN}/api/batchedupload/${schema}/${plotID}/${censusID}?fileID=${encodeURIComponent(fileName)}&schema=${schema}&plotID=${plotID}&censusID=${censusID}`,
