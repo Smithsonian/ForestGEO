@@ -5,6 +5,7 @@ import { FileWithStream, ReviewStates, type UploadFireProps } from '@/config/mac
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
 import { isUploadSessionRestartRequiredError } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
+import { HTTPResponses } from '@/config/macros';
 
 const startValidation = vi.fn();
 const selectedCensus = vi.hoisted(() => ({ censusID: 3 }));
@@ -97,6 +98,51 @@ function buildMultiChunkQuadratFile(): FileWithStream {
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+// The scope the mocked plot and census contexts above give the wizard.
+const WIZARD_SCHEMA = 'forestgeo_testing';
+const WIZARD_PLOT_ID = 7;
+const WIZARD_CENSUS_ID = 3;
+const UPLOAD_COMPLETION_TIMEOUT_MS = 10_000;
+const SQL_PACKET_LOAD_PATH = '/api/sqlpacketload';
+
+/** The fetch and callbacks of the wizard that wizardProps renders, shared by the describe blocks below that use it. */
+const wizardFetch = vi.fn();
+const wizardCallbacks = {
+  setUploadOutcome: vi.fn(),
+  setIsDataUnsaved: vi.fn(),
+  setUploadError: vi.fn(),
+  setErrorComponent: vi.fn(),
+  setReviewState: vi.fn(),
+  setAllRowToCMID: vi.fn()
+};
+
+function resetWizardMocks(): void {
+  for (const mock of [wizardFetch, startValidation, ...Object.values(wizardCallbacks)]) mock.mockReset();
+  vi.stubGlobal('fetch', wizardFetch);
+}
+
+/** Props of a measurements Clean Re-Upload of the given CSV files into the mocked scope. */
+function wizardProps(acceptedFiles: FileWithStream[], overrides: Partial<UploadFireProps> = {}): UploadFireProps {
+  return {
+    schema: WIZARD_SCHEMA,
+    uploadForm: FormType.measurements,
+    uploadMode: UploadMode.CLEAN_REUPLOAD,
+    sourceFormat: SourceFormat.csv,
+    personnelRecording: '',
+    acceptedFiles,
+    parsedData: {},
+    selectedDelimiters: Object.fromEntries(acceptedFiles.map(file => [file.name, ','])),
+    quadratOverlapAcknowledgment: null,
+    onQuadratOverlapAcknowledgmentRequired: vi.fn(),
+    ...wizardCallbacks,
+    ...overrides
+  };
+}
+
+function recordedOutcomes() {
+  return wizardCallbacks.setUploadOutcome.mock.calls.map(([outcome]) => outcome).filter(outcome => outcome !== undefined);
 }
 
 describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
@@ -536,15 +582,8 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
 // Drives the measurements path end to end through the mocked endpoints the real
 // component calls, so the outcome is checked against what /api/verifysession returns.
 describe('UploadFireSQL — the reconciled upload outcome (#525 item 4)', () => {
-  const fetchMock = vi.fn();
-  const setReviewState = vi.fn();
-  const setIsDataUnsaved = vi.fn();
-  const setUploadError = vi.fn();
-  const setErrorComponent = vi.fn();
-  const setUploadOutcome = vi.fn();
-  const setAllRowToCMID = vi.fn();
-  const UPLOAD_COMPLETION_TIMEOUT_MS = 10_000;
-  const SQL_PACKET_LOAD_PATH = '/api/sqlpacketload';
+  const fetchMock = wizardFetch;
+  const { setReviewState, setUploadError, setUploadOutcome } = wizardCallbacks;
   const ARCGIS_FILE_NAME = 'arcgis-import.xlsx';
   const ARCGIS_STAGED_ROWS = 4;
   const ARCGIS_COMMITTED_ROWS = 3;
@@ -579,30 +618,7 @@ describe('UploadFireSQL — the reconciled upload outcome (#525 item 4)', () => 
   }
 
   function renderMeasurementUpload(acceptedFiles: FileWithStream[], overrides: Partial<UploadFireProps> = {}) {
-    const props: UploadFireProps = {
-      schema: 'forestgeo_testing',
-      uploadForm: FormType.measurements,
-      uploadMode: UploadMode.CLEAN_REUPLOAD,
-      sourceFormat: SourceFormat.csv,
-      personnelRecording: '',
-      acceptedFiles,
-      parsedData: {},
-      selectedDelimiters: Object.fromEntries(acceptedFiles.map(file => [file.name, ','])),
-      quadratOverlapAcknowledgment: null,
-      onQuadratOverlapAcknowledgmentRequired: vi.fn(),
-      setUploadOutcome,
-      setIsDataUnsaved,
-      setUploadError,
-      setErrorComponent,
-      setReviewState,
-      setAllRowToCMID,
-      ...overrides
-    };
-    return render(<UploadFireSQL {...props} />);
-  }
-
-  function recordedOutcomes() {
-    return setUploadOutcome.mock.calls.map(([outcome]) => outcome).filter(outcome => outcome !== undefined);
+    return render(<UploadFireSQL {...wizardProps(acceptedFiles, overrides)} />);
   }
 
   function logCalls(label: string) {
@@ -618,9 +634,7 @@ describe('UploadFireSQL — the reconciled upload outcome (#525 item 4)', () => 
   }
 
   beforeEach(() => {
-    for (const mock of [fetchMock, setReviewState, setIsDataUnsaved, setUploadError, setErrorComponent, setUploadOutcome, setAllRowToCMID, startValidation])
-      mock.mockReset();
-    vi.stubGlobal('fetch', fetchMock);
+    resetWizardMocks();
   });
 
   afterEach(() => {
@@ -715,21 +729,9 @@ describe('UploadFireSQL — the reconciled upload outcome (#525 item 4)', () => 
 });
 
 describe('UploadFireSQL — rows rejected before staging are recorded only after every file is ingested (#610)', () => {
-  const fetchMock = vi.fn();
-  const setReviewState = vi.fn();
-  const setIsDataUnsaved = vi.fn();
-  const setUploadError = vi.fn();
-  const setErrorComponent = vi.fn();
-  const setUploadOutcome = vi.fn();
-  const setAllRowToCMID = vi.fn();
+  const fetchMock = wizardFetch;
+  const { setReviewState, setUploadError } = wizardCallbacks;
 
-  // The scope the mocked plot and census contexts above give the wizard.
-  const WIZARD_SCHEMA = 'forestgeo_testing';
-  const WIZARD_PLOT_ID = 7;
-  const WIZARD_CENSUS_ID = 3;
-
-  const UPLOAD_COMPLETION_TIMEOUT_MS = 10_000;
-  const SQL_PACKET_LOAD_PATH = '/api/sqlpacketload';
   const REJECTED_ROWS_PATH_PREFIX = '/api/batchedupload/';
   const INGEST_FILE_PATH_PREFIX = '/api/setupbulkprocedure/';
   const MOVE_BATCH_TO_FAILED_PATH_PREFIX = '/api/setupbulkfailure/';
@@ -738,9 +740,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
   const VERIFY_PROCESSING_PATH = '/api/verifyprocessing';
   const VERIFY_SESSION_PATH = '/api/verifysession';
   const DISCOVER_STAGED_BATCHES_PATH_PREFIX = '/api/setupbulkprocessor/';
-  const HTTP_BAD_REQUEST = 400;
-  const HTTP_INTERNAL_SERVER_ERROR = 500;
-  const HTTP_SERVICE_UNAVAILABLE = 503;
+  // HTTPResponses has no gateway timeout: it is the answer of the proxy in front of the app, not of a route.
   const HTTP_GATEWAY_TIMEOUT = 504;
   // Long enough that a request sent while ingestion is still in flight is recorded before its response.
   const INGEST_RESPONSE_DELAY_MS = 25;
@@ -759,6 +759,9 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
   // The wizard skips its move to failed rows when the error text contains this phrase, and a 5xx answer of
   // /api/setupbulkprocedure repeats the file name, so a file of this name takes that branch.
   const FILE_NAME_THE_WIZARD_TAKES_FOR_HANDLED = 'handled internally.csv';
+  // The wizard treats an error whose text contains this as monitoring noise, so a census-change error that repeated
+  // the file name would be swallowed; a file of an ordinary name ends the same way.
+  const FILE_NAME_WITH_A_TELEMETRY_CLASSIFIER_SUBSTRING = 'maxAjaxCallsPerView.csv';
   const OTHER_CENSUS_ID = 4;
   const DEFAULT_SESSION_ID = 'test-session-id';
   const FIRST_ATTEMPT_SESSION_ID = 'session-of-the-first-attempt';
@@ -849,7 +852,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       if (url.pathname === SQL_PACKET_LOAD_PATH) {
         const body = JSON.parse(String(init?.body));
         if (body.fileName === options.failStagingOf) {
-          return respond({ fileName: body.fileName }, { error: `chunk of ${body.fileName} refused` }, { status: HTTP_BAD_REQUEST });
+          return respond({ fileName: body.fileName }, { error: `chunk of ${body.fileName} refused` }, { status: HTTPResponses.BAD_REQUEST });
         }
         if (!body.rawRows) {
           // A reference-form upload: the client validated the rows itself and sends only the valid ones.
@@ -870,7 +873,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
         const event = { fileName: url.searchParams.get('fileID') };
         const heldUntilReleased = options.holdRejectedRowAcknowledgements ? (release: () => void) => heldRejectedRowAcknowledgements.push(release) : undefined;
         if (options.rejectedRowAcknowledgement === 'http-error') {
-          return respond(event, { message: 'Database error' }, { status: HTTP_INTERNAL_SERVER_ERROR, heldUntilReleased });
+          return respond(event, { message: 'Database error' }, { status: HTTPResponses.INTERNAL_SERVER_ERROR, heldUntilReleased });
         }
         const confirmedRows = options.rejectedRowAcknowledgement === 'one-row-short' ? rows.length - 1 : rows.length;
         return respond(event, { message: 'Inserted ingestion error rows', rowCount: confirmedRows }, { heldUntilReleased });
@@ -896,7 +899,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
           return respond(
             event,
             { error: 'Batch setup failed', fileID: fileName, batchID },
-            { status: HTTP_SERVICE_UNAVAILABLE, delayMs: INGEST_RESPONSE_DELAY_MS }
+            { status: HTTPResponses.SERVICE_UNAVAILABLE, delayMs: INGEST_RESPONSE_DELAY_MS }
           );
         }
         const message = (stagedRowsByBatch.get(batch) ?? 0) > 0 ? 'processed' : 'No data found';
@@ -915,7 +918,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
         const [fileName, batchID] = url.pathname.slice(MOVE_BATCH_TO_FAILED_PATH_PREFIX.length).split('/').map(decodeURIComponent);
         const event = { fileName, batch: batchKey(fileName, batchID) };
         return options.refuseMoveToFailedRows
-          ? respond(event, { error: 'batch is locked by a running ingestion' }, { status: HTTP_INTERNAL_SERVER_ERROR })
+          ? respond(event, { error: 'batch is locked by a running ingestion' }, { status: HTTPResponses.INTERNAL_SERVER_ERROR })
           : respond(event, { message: 'moved' });
       }
 
@@ -955,29 +958,8 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     };
   }
 
-  function wizardProps(uploadForm: FormType, acceptedFiles: FileWithStream[]): UploadFireProps {
-    return {
-      schema: WIZARD_SCHEMA,
-      uploadForm,
-      uploadMode: UploadMode.CLEAN_REUPLOAD,
-      sourceFormat: SourceFormat.csv,
-      personnelRecording: '',
-      acceptedFiles,
-      parsedData: {},
-      selectedDelimiters: Object.fromEntries(acceptedFiles.map(file => [file.name, ','])),
-      quadratOverlapAcknowledgment: null,
-      onQuadratOverlapAcknowledgmentRequired: vi.fn(),
-      setUploadOutcome,
-      setIsDataUnsaved,
-      setUploadError,
-      setErrorComponent,
-      setReviewState,
-      setAllRowToCMID
-    };
-  }
-
   function renderMeasurementUpload(acceptedFiles: FileWithStream[]) {
-    return render(<UploadFireSQL {...wizardProps(FormType.measurements, acceptedFiles)} />);
+    return render(<UploadFireSQL {...wizardProps(acceptedFiles)} />);
   }
 
   function describeRequestLog(): string {
@@ -1023,10 +1005,6 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
   };
 
   const rejectedRow = (tag: string) => ({ tag, failureReasons: SERVER_REJECTION_REASON });
-
-  function recordedOutcomes() {
-    return setUploadOutcome.mock.calls.map(([outcome]) => outcome).filter(outcome => outcome !== undefined);
-  }
 
   function reviewStatesReached(): ReviewStates[] {
     return setReviewState.mock.calls.map(([state]) => state as ReviewStates);
@@ -1161,8 +1139,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
   ];
 
   beforeEach(() => {
-    for (const mock of [fetchMock, setReviewState, setIsDataUnsaved, setUploadError, setErrorComponent, setUploadOutcome, setAllRowToCMID, startValidation])
-      mock.mockReset();
+    resetWizardMocks();
     requestLog = [];
     stagedRowsByBatch = new Map();
     ingestedBatches = new Set();
@@ -1171,7 +1148,6 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     heldIngestionResponses = new Map();
     stagedCensusByFile = new Map();
     resetWizardHarness();
-    vi.stubGlobal('fetch', fetchMock);
   });
 
   afterEach(() => {
@@ -1194,7 +1170,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: 4, insertedRows: 3, failedRows: 1 }]);
   });
 
-  it("several files: records every file's rejected rows only after the LAST file with staged rows has been ingested", async () => {
+  it("several files: records every file's rejected rows only after the LAST file with staged rows has been ingested, each in the wizard's own scope", async () => {
     fetchMock.mockImplementation(standInServer());
     renderMeasurementUpload([
       buildMeasurementFile('first.csv', [acceptedRow('A0001'), rowTheServerRejects('A0002')]),
@@ -1212,6 +1188,10 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       { fileName: 'third-all-rejected.csv', rows: [rejectedRow('C0001'), rejectedRow('C0002')] }
     ]);
     expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: 6, insertedRows: 2, failedRows: 4 }]);
+    expect(
+      rejectedRowRequestScopes(),
+      'each request names its own schema, plot and census in the query string; without all three, the route takes the missing ones from cookies another tab may have changed'
+    ).toEqual([WIZARD_SCOPE_ON_THE_REQUEST, WIZARD_SCOPE_ON_THE_REQUEST, WIZARD_SCOPE_ON_THE_REQUEST]);
   });
 
   it('one file sent in several chunks: records one request per chunk that had a rejected row, all after ingestion', async () => {
@@ -1235,18 +1215,6 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       { fileName: 'large.csv', rows: [rejectedRow(tagOf(MULTI_CHUNK_ROW_COUNT))] }
     ]);
     expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: MULTI_CHUNK_ROW_COUNT, insertedRows: MULTI_CHUNK_ROW_COUNT - 2, failedRows: 2 }]);
-  });
-
-  it('names its own schema, plot and census in the query string of every rejected-row request', async () => {
-    fetchMock.mockImplementation(standInServer());
-    renderMeasurementUpload(twoFilesWithOneRejectedRowEach());
-
-    await waitForUploadToEnd('request scope');
-
-    expect(rejectedRowRequestScopes(), 'without all three, the route takes the missing ones from cookies another tab may have changed').toEqual([
-      WIZARD_SCOPE_ON_THE_REQUEST,
-      WIZARD_SCOPE_ON_THE_REQUEST
-    ]);
   });
 
   it('an upload that fails while a later file is being staged records no rejected rows', async () => {
@@ -1349,7 +1317,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     await letTheWizardSendWhatItWouldSendNext();
 
     // A re-render with a changed prop identity re-runs the wizard's upload effect, whose cleanup stops the check.
-    rerender(<UploadFireSQL {...wizardProps(FormType.measurements, files)} />);
+    rerender(<UploadFireSQL {...wizardProps(files)} />);
     await waitForUploadToEnd('lost processing response, check cut short');
 
     expect(positionsOf('request', MOVE_BATCH_TO_FAILED_PATH_PREFIX), 'a check that was cut short moves nothing').toEqual([]);
@@ -1404,7 +1372,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     selectedCensus.censusID = OTHER_CENSUS_ID;
     const secondAttemptFiles = [buildMeasurementFile('B.csv', [acceptedRow('B0001'), rowTheServerRejects('B0002')])];
     await act(async () => {
-      rerender(<UploadFireSQL {...wizardProps(FormType.measurements, secondAttemptFiles)} />);
+      rerender(<UploadFireSQL {...wizardProps(secondAttemptFiles)} />);
     });
     await waitFor(() => expect(uploadSession.currentSessionId).toBe(SECOND_ATTEMPT_SESSION_ID), { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
     // The second attempt parses B.csv and queues its staging behind the first attempt's pending processing request.
@@ -1445,7 +1413,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     selectedCensus.censusID = OTHER_CENSUS_ID;
     const secondAttemptFiles = [buildMeasurementFile('A.csv', [acceptedRow('N0001'), rowTheServerRejects('N0002')])];
     await act(async () => {
-      rerender(<UploadFireSQL {...wizardProps(FormType.measurements, secondAttemptFiles)} />);
+      rerender(<UploadFireSQL {...wizardProps(secondAttemptFiles)} />);
     });
     await waitFor(() => expect(uploadSession.currentSessionId).toBe(SECOND_ATTEMPT_SESSION_ID), { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
     await waitFor(
@@ -1480,55 +1448,47 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     ).toEqual([]);
   });
 
-  it.each([
-    ['an ordinary name', 'A.csv'],
-    ['a name that contains a telemetry-classifier substring', 'maxAjaxCallsPerView.csv']
-  ])(
-    "never records a held file's rejected rows in another census and ends on the errors state when the census selection changes while the wizard is entering uploading, for %s",
-    async (_described, heldFileName) => {
-      uploadSession.stateToHold = 'uploading';
-      fetchMock.mockImplementation(standInServer());
-      const filesOfTheFirstCensus = [buildMeasurementFile(heldFileName, [acceptedRow('A0001'), rowTheServerRejects('A0002')])];
-      const { rerender } = renderMeasurementUpload(filesOfTheFirstCensus);
-      await waitFor(
-        () => expect(uploadSession.releaseHeldStateUpdate, `the upload must be waiting to enter uploading\n${describeRequestLog()}`).not.toBeNull(),
-        {
-          timeout: UPLOAD_COMPLETION_TIMEOUT_MS
-        }
-      );
+  it("never records a held file's rejected rows in another census and ends on the errors state when the census selection changes while the wizard is entering uploading, even for a file whose name contains a telemetry-classifier substring", async () => {
+    const heldFileName = FILE_NAME_WITH_A_TELEMETRY_CLASSIFIER_SUBSTRING;
+    uploadSession.stateToHold = 'uploading';
+    fetchMock.mockImplementation(standInServer());
+    const filesOfTheFirstCensus = [buildMeasurementFile(heldFileName, [acceptedRow('A0001'), rowTheServerRejects('A0002')])];
+    const { rerender } = renderMeasurementUpload(filesOfTheFirstCensus);
+    await waitFor(() => expect(uploadSession.releaseHeldStateUpdate, `the upload must be waiting to enter uploading\n${describeRequestLog()}`).not.toBeNull(), {
+      timeout: UPLOAD_COMPLETION_TIMEOUT_MS
+    });
 
-      // The hub layout reconciles a stale census selection under the mounted wizard while the upload is still entering uploading.
-      selectedCensus.censusID = OTHER_CENSUS_ID;
-      await act(async () => {
-        rerender(<UploadFireSQL {...wizardProps(FormType.measurements, filesOfTheFirstCensus)} />);
-      });
-      // In the browser the move to uploaded is a network call, so the wizard has rendered the new census before it marks the file
-      // uploaded; an instant mock lets the wizard start a second upload of the new census instead, so that call is held too.
-      const releaseEnteringUploading = uploadSession.releaseHeldStateUpdate!;
-      uploadSession.releaseHeldStateUpdate = null;
-      uploadSession.stateToHold = 'uploaded';
-      await act(async () => {
-        releaseEnteringUploading();
-      });
-      await waitFor(
-        () => expect(uploadSession.releaseHeldStateUpdate, `the upload must be waiting to be marked uploaded\n${describeRequestLog()}`).not.toBeNull(),
-        { timeout: UPLOAD_COMPLETION_TIMEOUT_MS }
-      );
-      await act(async () => {
-        uploadSession.releaseHeldStateUpdate!();
-      });
-      await waitForUploadToEnd('census changed while entering uploading');
+    // The hub layout reconciles a stale census selection under the mounted wizard while the upload is still entering uploading.
+    selectedCensus.censusID = OTHER_CENSUS_ID;
+    await act(async () => {
+      rerender(<UploadFireSQL {...wizardProps(filesOfTheFirstCensus)} />);
+    });
+    // In the browser the move to uploaded is a network call, so the wizard has rendered the new census before it marks the file
+    // uploaded; an instant mock lets the wizard start a second upload of the new census instead, so that call is held too.
+    const releaseEnteringUploading = uploadSession.releaseHeldStateUpdate!;
+    uploadSession.releaseHeldStateUpdate = null;
+    uploadSession.stateToHold = 'uploaded';
+    await act(async () => {
+      releaseEnteringUploading();
+    });
+    await waitFor(
+      () => expect(uploadSession.releaseHeldStateUpdate, `the upload must be waiting to be marked uploaded\n${describeRequestLog()}`).not.toBeNull(),
+      { timeout: UPLOAD_COMPLETION_TIMEOUT_MS }
+    );
+    await act(async () => {
+      uploadSession.releaseHeldStateUpdate!();
+    });
+    await waitForUploadToEnd('census changed while entering uploading');
 
-      expect(stagedCensusByFile.get(heldFileName), `${heldFileName} must have been staged in the census the upload started in`).toBe(WIZARD_CENSUS_ID);
-      expect(
-        rejectedRowRequestsOutsideTheirOwnCensus(),
-        `${heldFileName} was staged in census ${WIZARD_CENSUS_ID}; its rejected rows must not be recorded in census ${OTHER_CENSUS_ID}\n${describeRequestLog()}`
-      ).toEqual([]);
-      expectUploadReportedFailed();
-      expect(setUploadError, `the user must be told the upload failed\n${describeRequestLog()}`).toHaveBeenCalledTimes(1);
-      expect(setUploadError.mock.calls[0]?.[0]).toBeInstanceOf(Error);
-    }
-  );
+    expect(stagedCensusByFile.get(heldFileName), `${heldFileName} must have been staged in the census the upload started in`).toBe(WIZARD_CENSUS_ID);
+    expect(
+      rejectedRowRequestsOutsideTheirOwnCensus(),
+      `${heldFileName} was staged in census ${WIZARD_CENSUS_ID}; its rejected rows must not be recorded in census ${OTHER_CENSUS_ID}\n${describeRequestLog()}`
+    ).toEqual([]);
+    expectUploadReportedFailed();
+    expect(setUploadError, `the user must be told the upload failed\n${describeRequestLog()}`).toHaveBeenCalledTimes(1);
+    expect(setUploadError.mock.calls[0]?.[0]).toBeInstanceOf(Error);
+  });
 
   it.each<[string, 'session-ended' | 'unanswered']>([
     ['the server no longer holds the session as live (another tab completed it)', 'session-ended'],
@@ -1581,7 +1541,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
   it('a reference-form upload still records its rejected rows during the upload, before it completes', async () => {
     fetchMock.mockImplementation(standInServer());
     const file = new FileWithStream(new File([REFERENCE_FILE_CONTENT], REFERENCE_FILE_NAME, { type: 'text/csv' }), false);
-    render(<UploadFireSQL {...wizardProps(FormType.attributes, [file])} />);
+    render(<UploadFireSQL {...wizardProps([file], { uploadForm: FormType.attributes })} />);
 
     await waitForUploadToEnd('reference form');
 
