@@ -513,12 +513,15 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       const rejectedRowRequests = heldRejectedRows.current;
       heldRejectedRows.current = [];
       for (const { fileName, rejectedRows } of rejectedRowRequests) {
+        if (!isMountedRef.current) {
+          throw createAbortError(`Stopped recording rejected rows for ${fileName}: the upload was left`);
+        }
         stopIfAnotherAttemptOwnsTheWizard();
         await pushErrorRowsToFailedMeasurements(rejectedRows, fileName);
       }
       stopIfAnotherAttemptOwnsTheWizard();
     },
-    [pushErrorRowsToFailedMeasurements, getRequiredUploadSessionId, sendManualHeartbeat, markFatalUploadError]
+    [pushErrorRowsToFailedMeasurements, getRequiredUploadSessionId, sendManualHeartbeat, markFatalUploadError, isMountedRef]
   );
 
   const estimateChunkCount = useCallback(

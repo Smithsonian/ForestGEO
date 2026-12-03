@@ -1260,6 +1260,25 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     expect(startValidation, 'validation starts only for a completed upload').not.toHaveBeenCalled();
   });
 
+  it('stops recording when the wizard is left while a rejected-row request is pending', async () => {
+    fetchMock.mockImplementation(standInServer({ holdRejectedRowAcknowledgements: true }));
+    const { unmount } = renderMeasurementUpload(twoFilesWithOneRejectedRowEach());
+    await waitForRejectedRowRequests(1);
+    expectRejectedRowsRecordedOnlyAfterIngestion();
+
+    unmount();
+    releaseNextRejectedRowAcknowledgement();
+    await letTheWizardSendWhatItWouldSendNext();
+    logRun('left during recording');
+
+    expect(rejectedRowRequests(), "the second file's rows must not be sent by a wizard that is no longer on screen").toEqual([
+      { fileName: 'first.csv', rows: [rejectedRow('A0002')] }
+    ]);
+    expect(reviewStatesReached(), 'a wizard that was left reports nothing').toEqual([]);
+    expect(setUploadError).not.toHaveBeenCalled();
+    expect(recordedOutcomes()).toEqual([]);
+  });
+
   it('stops recording when the upload session expires while a rejected-row request is pending, and ends as failed', async () => {
     fetchMock.mockImplementation(standInServer({ holdRejectedRowAcknowledgements: true }));
     renderMeasurementUpload(twoFilesWithOneRejectedRowEach());
