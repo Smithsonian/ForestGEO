@@ -1393,6 +1393,10 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       rejectedRowRequestsOutsideTheirOwnCensus(),
       `the first attempt's processing run (census ${WIZARD_CENSUS_ID}) must not record rows the second attempt holds for census ${OTHER_CENSUS_ID}`
     ).toEqual([]);
+    expect(reviewStatesReached(), `the first attempt no longer owns the wizard and must not end it on the errors state\n${describeRequestLog()}`).not.toContain(
+      ReviewStates.ERRORS
+    );
+    expect(setUploadError, 'the first attempt must not report an error for the attempt that replaced it').not.toHaveBeenCalled();
   });
 
   it("never records the second attempt's rejected rows from the first attempt's processing run, which was still waiting to enter processing", async () => {
@@ -1446,6 +1450,10 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       })),
       `the first attempt's processing run (census ${WIZARD_CENSUS_ID}) must record rows tagged N0002, which only the second attempt rejected, nowhere but census ${OTHER_CENSUS_ID}\n${describeRequestLog()}`
     ).toEqual([]);
+    expect(reviewStatesReached(), `the first attempt no longer owns the wizard and must not end it on the errors state\n${describeRequestLog()}`).not.toContain(
+      ReviewStates.ERRORS
+    );
+    expect(setUploadError, 'the first attempt must not report an error for the attempt that replaced it').not.toHaveBeenCalled();
   });
 
   it("never records a held file's rejected rows in another census and ends on the errors state when the census selection changes while the wizard is entering uploading, even for a file whose name contains a telemetry-classifier substring", async () => {
