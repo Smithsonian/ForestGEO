@@ -53,6 +53,7 @@ import {
 import { ChangelogWriteError } from '@/lib/changelog/record-mutation';
 import { isEffectivelyEmptyMeasurementInput } from '@/lib/uploads/blank-measurement-input';
 import {
+  assertCallerBatchIDAllowed,
   buildSubBatchPattern,
   getIngestionBatchSize,
   LIKE_ESCAPE_CLAUSE,
@@ -67,6 +68,7 @@ import {
   lockUploadSessionForCensusReplacement,
   markUploadSessionReplacementCompleted,
   uploadSessionHasCompletedReplacement,
+  type CensusReplacementSessionLock,
   type CensusReplacementSessionScope
 } from '@/lib/uploads/upload-session-replacement-marker';
 
@@ -299,6 +301,11 @@ export interface PreparedMeasurementChunk {
 
 /** Every input check staging makes, with no database access, so a bad file is rejected before anything is deleted (#504). */
 export function prepareMeasurementChunkForStaging(params: CensusReplacementParams): PreparedMeasurementChunk {
+  // ArcGIS commit batches are derived on the server from the import session (#561); a CSV upload must never write
+  // into one, or into anything the case- and accent-insensitive batch columns would treat as one, or an ArcGIS
+  // commit's F0 would take its rows for the import's own leftovers.
+  assertCallerBatchIDAllowed(params.batchID);
+
   const fileIDError = measurementFileIDValidationError(params.fileName);
   if (fileIDError) {
     throw new Error(fileIDError);
@@ -689,11 +696,40 @@ interface CensusReplacementProgress {
 type CensusReplacementUnitResult<T> = { completedByPeer: true } | { completedByPeer: false; value: T };
 type CensusReplacementLoopEnd = 'done' | 'completed_by_peer';
 
+/** Who a census replacement belongs to: an upload session (#555) or an ArcGIS import session (#561). */
+export interface CensusReplacementOwner {
+  /** Runs first in every replacement transaction; 'marker_already_set' ends the replacement without writing. */
+  lockForUnit: (transactionID: string) => Promise<CensusReplacementSessionLock>;
+  /** Unit D's write, in its own last transaction. */
+  recordCompletion: (transactionID: string) => Promise<void>;
+}
+
+export interface CensusReplacementTarget {
+  schema: string;
+  plotID: number;
+  censusID: number;
+  incomingBatchID: string;
+  /** The upload's one Recent Changes summary row; every measurement window adds its deletes to it. */
+  summary: CensusReplacementSummaryIdentity;
+}
+
+export interface CensusReplacementRunResult extends CensusReplacementProgress {
+  outcome: 'replaced' | 'completed_by_peer';
+}
+
 const NO_REPLACEMENT_WORK = { deletedRows: 0, windowCount: 0 } as const;
+
+function uploadSessionReplacementOwner(connectionManager: ConnectionManager, scope: CensusReplacementSessionScope): CensusReplacementOwner {
+  return {
+    lockForUnit: transactionID => lockUploadSessionForCensusReplacement(connectionManager, scope, transactionID),
+    recordCompletion: transactionID =>
+      markUploadSessionReplacementCompleted(connectionManager, scope.schema, scope.uploadSessionID, CENSUS_REPLACEMENT_MARKER_COLUMN, transactionID)
+  };
+}
 
 async function runCensusReplacementUnit<T>(
   connectionManager: ConnectionManager,
-  scope: CensusReplacementSessionScope,
+  owner: CensusReplacementOwner,
   progress: CensusReplacementProgress | null,
   work: (transactionID: string) => Promise<T>
 ): Promise<CensusReplacementUnitResult<T>> {
@@ -701,7 +737,7 @@ async function runCensusReplacementUnit<T>(
   try {
     return await connectionManager.withTransaction<CensusReplacementUnitResult<T>>(
       async tx => {
-        const sessionLock = await lockUploadSessionForCensusReplacement(connectionManager, scope, tx.id);
+        const sessionLock = await owner.lockForUnit(tx.id);
         if (sessionLock === 'marker_already_set') return { completedByPeer: true };
         return { completedByPeer: false, value: await work(tx.id) };
       },
@@ -714,22 +750,24 @@ async function runCensusReplacementUnit<T>(
 
 async function deleteMeasurementWindows(
   connectionManager: ConnectionManager,
-  params: CensusReplacementParams,
-  scope: CensusReplacementSessionScope,
+  target: CensusReplacementTarget,
+  owner: CensusReplacementOwner,
   progress: CensusReplacementProgress
 ): Promise<CensusReplacementLoopEnd> {
-  const summary: CensusReplacementSummaryIdentity = {
-    recordID:
-      params.censusReplacementSummaryRecordID ?? buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, scope.uploadSessionID),
-    fileName: params.fileName,
-    batchID: params.batchID,
-    changedBy: params.changedBy ?? null
-  };
   let cursor: number | null = 0;
   while (cursor !== null) {
     const windowCursor: number = cursor;
-    const unit = await runCensusReplacementUnit(connectionManager, scope, progress, transactionID =>
-      deleteCensusReplacementChunk(connectionManager, scope.schema, params.batchID, scope.plotID, scope.censusID, windowCursor, summary, transactionID)
+    const unit = await runCensusReplacementUnit(connectionManager, owner, progress, transactionID =>
+      deleteCensusReplacementChunk(
+        connectionManager,
+        target.schema,
+        target.incomingBatchID,
+        target.plotID,
+        target.censusID,
+        windowCursor,
+        target.summary,
+        transactionID
+      )
     );
     if (unit.completedByPeer) return 'completed_by_peer';
     progress.windowCount += 1;
@@ -741,13 +779,13 @@ async function deleteMeasurementWindows(
 
 async function deleteLegacyFailureWindows(
   connectionManager: ConnectionManager,
-  params: CensusReplacementParams,
-  scope: CensusReplacementSessionScope,
+  target: CensusReplacementTarget,
+  owner: CensusReplacementOwner,
   progress: CensusReplacementProgress
 ): Promise<CensusReplacementLoopEnd> {
   for (;;) {
-    const unit = await runCensusReplacementUnit(connectionManager, scope, progress, transactionID =>
-      deleteCensusReplacementLegacyFailuresWindow(connectionManager, scope.schema, params.batchID, scope.censusID, transactionID)
+    const unit = await runCensusReplacementUnit(connectionManager, owner, progress, transactionID =>
+      deleteCensusReplacementLegacyFailuresWindow(connectionManager, target.schema, target.incomingBatchID, target.censusID, transactionID)
     );
     if (unit.completedByPeer) return 'completed_by_peer';
     if (unit.value.legacyTableMissing || unit.value.deletedRows < CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE) return 'done';
@@ -756,17 +794,26 @@ async function deleteLegacyFailureWindows(
 
 async function deleteMetricsWindows(
   connectionManager: ConnectionManager,
-  params: CensusReplacementParams,
-  scope: CensusReplacementSessionScope,
+  target: CensusReplacementTarget,
+  owner: CensusReplacementOwner,
   progress: CensusReplacementProgress
 ): Promise<CensusReplacementLoopEnd> {
   for (;;) {
-    const unit = await runCensusReplacementUnit(connectionManager, scope, progress, transactionID =>
-      deleteCensusReplacementMetricsWindow(connectionManager, scope.schema, params.batchID, scope.plotID, scope.censusID, transactionID)
+    const unit = await runCensusReplacementUnit(connectionManager, owner, progress, transactionID =>
+      deleteCensusReplacementMetricsWindow(connectionManager, target.schema, target.incomingBatchID, target.plotID, target.censusID, transactionID)
     );
     if (unit.completedByPeer) return 'completed_by_peer';
     if (unit.value < CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE) return 'done';
   }
+}
+
+/** Unit D: the owner's completion write, in a transaction of its own, so it happens only after every deleting unit committed. */
+async function completeCensusReplacementForOwner(
+  connectionManager: ConnectionManager,
+  owner: CensusReplacementOwner
+): Promise<'replaced' | 'completed_by_peer'> {
+  const unit = await runCensusReplacementUnit(connectionManager, owner, null, transactionID => owner.recordCompletion(transactionID));
+  return unit.completedByPeer ? 'completed_by_peer' : 'replaced';
 }
 
 /** Unit D: the marker, in a transaction of its own, so it is set only after every deleting unit committed. */
@@ -774,26 +821,25 @@ export async function completeCensusReplacement(
   connectionManager: ConnectionManager,
   scope: CensusReplacementSessionScope
 ): Promise<'replaced' | 'completed_by_peer'> {
-  const unit = await runCensusReplacementUnit(connectionManager, scope, null, transactionID =>
-    markUploadSessionReplacementCompleted(connectionManager, scope.schema, scope.uploadSessionID, CENSUS_REPLACEMENT_MARKER_COLUMN, transactionID)
-  );
-  return unit.completedByPeer ? 'completed_by_peer' : 'replaced';
+  return completeCensusReplacementForOwner(connectionManager, uploadSessionReplacementOwner(connectionManager, scope));
 }
 
-async function runCensusReplacementUnits(
+/** Units A-D (#555) for any owner. Every transaction starts with `owner.lockForUnit`; D is `owner.recordCompletion`. */
+export async function runCensusReplacementUnits(
   connectionManager: ConnectionManager,
-  params: CensusReplacementParams,
-  scope: CensusReplacementSessionScope,
-  progress: CensusReplacementProgress
-): Promise<'replaced' | 'completed_by_peer'> {
-  if ((await deleteMeasurementWindows(connectionManager, params, scope, progress)) === 'completed_by_peer') return 'completed_by_peer';
-  if ((await deleteLegacyFailureWindows(connectionManager, params, scope, progress)) === 'completed_by_peer') return 'completed_by_peer';
-  if ((await deleteMetricsWindows(connectionManager, params, scope, progress)) === 'completed_by_peer') return 'completed_by_peer';
+  target: CensusReplacementTarget,
+  owner: CensusReplacementOwner
+): Promise<CensusReplacementRunResult> {
+  const progress: CensusReplacementProgress = { deletedRows: 0, windowCount: 0, slowestWindowMs: 0 };
+  const finish = (outcome: CensusReplacementRunResult['outcome']): CensusReplacementRunResult => ({ outcome, ...progress });
+  if ((await deleteMeasurementWindows(connectionManager, target, owner, progress)) === 'completed_by_peer') return finish('completed_by_peer');
+  if ((await deleteLegacyFailureWindows(connectionManager, target, owner, progress)) === 'completed_by_peer') return finish('completed_by_peer');
+  if ((await deleteMetricsWindows(connectionManager, target, owner, progress)) === 'completed_by_peer') return finish('completed_by_peer');
 
   const completionStartedAt = Date.now();
-  const completion = await completeCensusReplacement(connectionManager, scope);
+  const completion = await completeCensusReplacementForOwner(connectionManager, owner);
   progress.slowestWindowMs = Math.max(progress.slowestWindowMs, Date.now() - completionStartedAt);
-  return completion;
+  return finish(completion);
 }
 
 /**
@@ -825,10 +871,23 @@ export async function replaceCensusForCleanReupload(connectionManager: Connectio
   const logKeys = { schema: scope.schema, plotID: scope.plotID, censusID: scope.censusID, uploadSessionID: scope.uploadSessionID, batchID: params.batchID };
   ailogger.info(CENSUS_REPLACEMENT_STARTED_EVENT, logKeys);
   const startedAt = Date.now();
-  const progress: CensusReplacementProgress = { deletedRows: 0, windowCount: 0, slowestWindowMs: 0 };
-  const outcome = await runCensusReplacementUnits(connectionManager, params, scope, progress);
+  const target: CensusReplacementTarget = {
+    schema: scope.schema,
+    plotID: scope.plotID,
+    censusID: scope.censusID,
+    incomingBatchID: params.batchID,
+    summary: {
+      recordID:
+        params.censusReplacementSummaryRecordID ?? buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, scope.uploadSessionID),
+      fileName: params.fileName,
+      batchID: params.batchID,
+      changedBy: params.changedBy ?? null
+    }
+  };
+  const run = await runCensusReplacementUnits(connectionManager, target, uploadSessionReplacementOwner(connectionManager, scope));
+  const { outcome, ...progress } = run;
   ailogger.info(CENSUS_REPLACEMENT_COMPLETED_EVENT, { ...logKeys, outcome, ...progress, elapsedMs: Date.now() - startedAt });
-  return { outcome, deletedRows: progress.deletedRows, windowCount: progress.windowCount };
+  return { outcome, deletedRows: run.deletedRows, windowCount: run.windowCount };
 }
 
 /** Rows staged for the file under `batchID` or any of its `__subNNN` members, in the given plot/census. */
@@ -838,13 +897,14 @@ export async function countStagedRows(
   fileName: string,
   batchID: string,
   plotID: number,
-  censusID: number
+  censusID: number,
+  transactionID?: string
 ): Promise<number> {
   const countSQL = safeFormatQuery(
     schema,
     `SELECT COUNT(*) as count FROM ??.temporarymeasurements
      WHERE FileID = ? AND (BatchID = ? OR BatchID LIKE ? ${LIKE_ESCAPE_CLAUSE}) AND PlotID = ? AND CensusID = ?`
   );
-  const rows = await connectionManager.executeQuery(countSQL, [fileName, batchID, buildSubBatchPattern(batchID), plotID, censusID]);
+  const rows = await connectionManager.executeQuery(countSQL, [fileName, batchID, buildSubBatchPattern(batchID), plotID, censusID], transactionID);
   return Number(rows?.[0]?.count ?? 0);
 }
