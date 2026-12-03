@@ -78,10 +78,15 @@ export const CRITICAL_TABLES = [
  * `arcgis_import_sessions` carries an ArcGIS commit's progress (#561): its upload mode, the fencing token of the one
  * attempt allowed to run, the census-replacement marker and the staging cursor. Without them a retried commit cannot
  * tell a fresh claim from a half-done one. The table itself is optional (created by pre-flight on first use).
+ *
+ * `validation_runs.LastHeartbeatAt` (#611): every measurement-scope probe names it,
+ * so on a schema without it each edit, undo, clear, reset, override and Revisions
+ * apply answers MySQL error 1054 instead of running.
  */
 export const REQUIRED_COLUMNS_BY_TABLE: Record<string, readonly string[]> = {
   upload_sessions: ['census_replacement_completed_at', 'reference_replacement_completed_at'],
-  arcgis_import_sessions: ARCGIS_IMPORT_COMMIT_PROGRESS_COLUMNS
+  arcgis_import_sessions: ARCGIS_IMPORT_COMMIT_PROGRESS_COLUMNS,
+  validation_runs: ['LastHeartbeatAt']
 };
 
 /**

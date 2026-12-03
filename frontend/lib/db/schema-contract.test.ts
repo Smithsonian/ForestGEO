@@ -449,6 +449,26 @@ describe('presence-only required columns', () => {
     );
   });
 
+  it('fails when validation_runs exists without LastHeartbeatAt', () => {
+    const live = liveContractWith('validation_runs', {
+      runid: {
+        name: 'RunID',
+        typeSignature: 'int',
+        dataType: 'int',
+        nullable: false,
+        defaultValue: null,
+        extra: 'auto_increment',
+        collation: null,
+        isText: false
+      }
+    });
+
+    const { failures } = compareSchemaContracts(canonical, live, { tables: [], requiredIndexesByTable: {} });
+
+    console.log('[contract] validation_runs without LastHeartbeatAt ->', JSON.stringify(failures));
+    expect(failures).toContainEqual(expect.objectContaining({ table: 'validation_runs', object: 'LastHeartbeatAt', category: 'column', kind: 'missing' }));
+  });
+
   it('passes when the table exists and carries every required column', () => {
     const markerColumn = (name: string) => ({
       name,

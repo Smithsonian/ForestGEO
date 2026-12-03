@@ -120,5 +120,9 @@ export const SCHEMA_MIGRATION_MANIFEST: readonly MigrationManifestEntry[] = [
   {
     id: '2026-10-28-02-add-arcgis-import-commit-progress',
     file: 'schema-contract-repair/2026-10-28-02-add-arcgis-import-commit-progress.sql'
+  },
+  {
+    id: '2026-12-01-01-add-validation-run-heartbeat',
+    file: 'schema-contract-repair/2026-12-01-01-add-validation-run-heartbeat.sql'
   }
 ] as const;
