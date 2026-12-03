@@ -309,8 +309,9 @@ describe('details sheet fact formatters', () => {
   });
 
   it.each([
-    [1.3, false, 'Prior HOM 1.3'],
-    [1.3, true, 'Prior HOM 1.3 (HOM changed)'],
+    [1.3, false, 'Prior HOM 1.30'],
+    [1.3, true, 'Prior HOM 1.30 (HOM changed)'],
+    [1.345679, false, 'Prior HOM 1.35'],
     [null, true, null]
   ])('formats prior HOM %s changed=%s', (priorHOM, homChanged, expected) => {
     expect(formatPriorHomFact(priorHOM, homChanged)).toBe(expected);

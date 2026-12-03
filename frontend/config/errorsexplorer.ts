@@ -228,7 +228,7 @@ export const ERROR_DETAILS_SHEET_WIDTH = 440;
 export const DBH_CHANGE_VALIDATION_CODES: ReadonlySet<string> = new Set(['1', '2']);
 export const DBH_CHANGE_PERCENT_FRACTION_DIGITS = 1;
 const PERCENT_SCALE = 100;
-const DBH_DISPLAY_FRACTION_DIGITS = 2;
+const DBH_HOM_DISPLAY_FRACTION_DIGITS = 2;
 const POSITIVE_SIGN = '+';
 const NEGATIVE_SIGN = '−';
 const PERCENT_SUFFIX = '%';
@@ -258,9 +258,9 @@ export function formatDbhChange(percent: number | null | undefined): string {
 export function formatDbhChangeFact(priorDBH: number, priorCensusNumber: number | null, currentDBH: unknown, percent: number | null): string {
   const current = toFiniteNumberOrNull(currentDBH);
   const priorPlace = priorCensusNumber === null ? 'the previous census' : `Census ${priorCensusNumber}`;
-  const now = current === null ? '—' : current.toFixed(DBH_DISPLAY_FRACTION_DIGITS);
+  const now = current === null ? '—' : current.toFixed(DBH_HOM_DISPLAY_FRACTION_DIGITS);
   const change = percent === null ? '' : `, a change of ${formatDbhChange(percent)}`;
-  return `DBH went from ${priorDBH.toFixed(DBH_DISPLAY_FRACTION_DIGITS)} in ${priorPlace} to ${now}${change}`;
+  return `DBH went from ${priorDBH.toFixed(DBH_HOM_DISPLAY_FRACTION_DIGITS)} in ${priorPlace} to ${now}${change}`;
 }
 
 function errorTypeCodeKey({ source, code }: Pick<ErrorTypeIdentity, 'source' | 'code'>): string {
@@ -311,7 +311,7 @@ export function formatErrorCodeLine(code: string, procedureName: string | null |
 
 export function formatPriorHomFact(priorHOM: number | null, homChanged: boolean): string | null {
   if (priorHOM === null) return null;
-  return `Prior HOM ${priorHOM}${homChanged ? HOM_CHANGED_SUFFIX : ''}`;
+  return `Prior HOM ${priorHOM.toFixed(DBH_HOM_DISPLAY_FRACTION_DIGITS)}${homChanged ? HOM_CHANGED_SUFFIX : ''}`;
 }
 
 export function formatMeasurementHeading(measurementID: number): string {

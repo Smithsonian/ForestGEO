@@ -175,7 +175,8 @@ import { startFreshUploadSession } from '../setup/upload-session-fixtures';
 // Fixture — ONE CSV through both pipelines.
 //   - alias headers: treetag (alias of tag), SpeciesCode (alias of spcode)
 //   - row E1006 is invalid (missing required quadrat) → parse reject
-//   - rows E1001/E1003 exercise decimal precision (3+ decimal DBH/coords)
+//   - rows E1001/E1003 exercise decimal precision (3+ decimal DBH/coords);
+//     E1001 and the E1006 reject carry 7-decimal DBH and HOM (contract 7, #612)
 // ---------------------------------------------------------------------------
 
 const FILE_NAME = 'equivalence-fixture.csv';
@@ -187,14 +188,19 @@ const MEASUREMENT_DATE = '2024-03-15';
 const VALID_ROW_COUNT = 5;
 const REJECT_ROW_COUNT = 1;
 
+// What MySQL gives for CAST('<fixture text>' AS DECIMAL(12,6)): E1001 uploads DBH 10.4567891 and
+// HOM 1.3456789, the E1006 reject uploads DBH 11.1234567 and HOM 1.3456789.
+const INGESTED_ROW_STORED_PRECISION = { dbh: 10.456789, hom: 1.345679 };
+const REJECT_ROW_STORED_PRECISION = { dbh: 11.123457, hom: 1.345679 };
+
 const FIXTURE_CSV = [
   'treetag,stemtag,SpeciesCode,quadrat,lx,ly,px,py,dbh,hom,date,codes',
-  `E1001,1,ACERRU,Q01,1.4567,2.5,0,-0.271,10.4567,1.3,${MEASUREMENT_DATE},A`,
+  `E1001,1,ACERRU,Q01,1.4567,2.5,0,-0.271,10.4567891,1.3456789,${MEASUREMENT_DATE},A`,
   `E1002,1,QUERCO,Q01,3.25,4.75,3.25,,20.4,1.3,${MEASUREMENT_DATE},A`,
   `E1003,1,PINUST,Q02,5.5,6.5,,267.5,30.125,1.35,${MEASUREMENT_DATE},A`,
   `E1004,1,FAGUGR,Q02,7.5,8.5,-10,0,15.2,1.3,${MEASUREMENT_DATE},A`,
   `E1005,1,BETUAL,Q03,9.5,0.5,123.123456,456.654321,25.8,1.3,${MEASUREMENT_DATE},A`,
-  `E1006,1,ACERRU,,2.5,3.5,abc,0,11.1,1.3,${MEASUREMENT_DATE},A`
+  `E1006,1,ACERRU,,2.5,3.5,abc,0,11.1234567,1.3456789,${MEASUREMENT_DATE},A`
 ].join('\n');
 
 // ---------------------------------------------------------------------------
@@ -551,13 +557,13 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
     // full row diff.
     expect(syncResolved).toEqual(workerResolved);
 
-    // Pin the shared rounding behavior so a divergence can't hide behind both
-    // sides changing together unnoticed: the ingestion mechanism rounds DBH to
-    // 2 decimal places (10.4567 → 10.46) while stem coordinates keep their
-    // full precision (1.4567 survives into stems.LocalX).
+    // Pin the stored precision so a divergence can't hide behind both sides
+    // changing together unnoticed: a 7-decimal DBH and HOM are stored at the
+    // six decimals the DECIMAL(12,6) columns hold (contract 7, #612), and stem
+    // coordinates keep their full precision (1.4567 survives into stems.LocalX).
     const precisionRow = workerResolved.find(row => row.treeTag === 'E1001');
     expect(precisionRow).toBeDefined();
-    expect(precisionRow!.dbh).toBe(10.46);
+    expect(precisionRow, 'E1001 MeasuredDBH/MeasuredHOM in coremeasurements').toMatchObject(INGESTED_ROW_STORED_PRECISION);
     expect(precisionRow!.localX).toBeCloseTo(1.4567, 4);
     expect(precisionRow).toMatchObject({ stemPlotX: 0, rawPlotX: 0, stemPlotY: -0.271, rawPlotY: -0.271 });
     expect(workerResolved.find(row => row.treeTag === 'E1002')).toMatchObject({ stemPlotX: 3.25, rawPlotX: 3.25, stemPlotY: null, rawPlotY: null });
@@ -580,6 +586,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       rawQuadrat: null,
       rawPlotX: null,
       rawPlotY: 0,
+      ...REJECT_ROW_STORED_PRECISION,
       rawCodes: 'A',
       sourceRowIndexMagnitude: 1
     });

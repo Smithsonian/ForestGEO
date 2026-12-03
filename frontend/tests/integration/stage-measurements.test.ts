@@ -401,7 +401,7 @@ describe('stageMeasurementChunk — integration', () => {
     }
 
     // Row 1 — proves alias headers resolved (treetag→TreeTag, speciescode→SpeciesCode)
-    // and that lx/ly keep 6-decimal precision while dbh/hom round to 2.
+    // and that lx/ly keep 6-decimal precision.
     const row1 = staged[0];
     expect(row1.TreeTag).toBe('T0001');
     expect(row1.StemTag).toBe('1');
@@ -426,7 +426,7 @@ describe('stageMeasurementChunk — integration', () => {
     const row3 = staged[2];
     expect(row3.TreeTag).toBe('T0003');
     expect(row3.SpeciesCode).toBe('PINUST');
-    expect(Number(row3.DBHText)).toBeCloseTo(30.13, 2); // 30.125 rounds to 2 decimals
+    expect(row3.DBHText, 'a three-decimal DBH is staged unrounded (contract 7, #612)').toBe('30.125000');
     expect(row3.Codes).toBeNull();
 
     // Row 4
