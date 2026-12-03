@@ -1,15 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, waitFor } from '@testing-library/react';
+import { act, render, waitFor } from '@testing-library/react';
 import UploadFireSQL from './uploadfiresql';
 import { FileWithStream, ReviewStates, type UploadFireProps } from '@/config/macros/uploadsystemmacros';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
+import { isUploadSessionRestartRequiredError } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
 
 const startValidation = vi.fn();
+const selectedCensus = vi.hoisted(() => ({ censusID: 3 }));
+const uploadSession = vi.hoisted(() => ({
+  onSessionExpired: null as null | (() => void),
+  currentSessionId: 'test-session-id' as string | null,
+  /** Session IDs the next createSession calls hand out, one per upload attempt; empty keeps the current ID. */
+  sessionIdsForNextAttempts: [] as string[],
+  /** How many times the wizard called sendManualHeartbeat in the current test. */
+  heartbeatCalls: 0,
+  /** What the server answers a heartbeat: the session is live, it has ended there (HTTP 404), or no answer. */
+  heartbeatAnswer: 'live' as 'live' | 'session-ended' | 'unanswered'
+}));
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => ({ plotID: 7, plotName: 'Test Plot', dimensionX: 100, dimensionY: 100 }),
-  useOrgCensusContext: () => ({ dateRanges: [{ censusID: 3 }] })
+  useOrgCensusContext: () => ({ dateRanges: [{ censusID: selectedCensus.censusID }] })
 }));
 
 vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
@@ -17,15 +29,31 @@ vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
 }));
 
 vi.mock('@/app/hooks/useuploadsession', () => ({
-  useUploadSession: () => ({
-    sessionId: 'test-session-id',
-    getCurrentSessionId: () => 'test-session-id',
-    createSession: vi.fn().mockResolvedValue('test-session-id'),
-    updateState: vi.fn().mockResolvedValue(undefined),
-    completeSession: vi.fn().mockResolvedValue(undefined),
-    cancelSession: vi.fn().mockResolvedValue(undefined),
-    isSessionActive: true
-  })
+  useUploadSession: (options: { onSessionExpired?: () => void }) => {
+    uploadSession.onSessionExpired = options.onSessionExpired ?? null;
+    return {
+      sessionId: uploadSession.currentSessionId,
+      getCurrentSessionId: () => uploadSession.currentSessionId,
+      createSession: vi.fn(async () => {
+        uploadSession.currentSessionId = uploadSession.sessionIdsForNextAttempts.shift() ?? uploadSession.currentSessionId;
+        return uploadSession.currentSessionId;
+      }),
+      updateState: vi.fn().mockResolvedValue(undefined),
+      completeSession: vi.fn().mockResolvedValue(undefined),
+      cancelSession: vi.fn().mockResolvedValue(undefined),
+      // As the real hook (app/hooks/useuploadsession.ts): true for a live session; on HTTP 404 it drops the
+      // session ID, reports the expiry and returns false; with no answer it only returns false.
+      sendManualHeartbeat: vi.fn(async () => {
+        uploadSession.heartbeatCalls += 1;
+        if (uploadSession.heartbeatAnswer === 'session-ended') {
+          uploadSession.currentSessionId = null;
+          uploadSession.onSessionExpired?.();
+        }
+        return uploadSession.heartbeatAnswer === 'live';
+      }),
+      isSessionActive: true
+    };
+  }
 }));
 
 vi.mock('next-auth/react', () => ({
@@ -674,5 +702,762 @@ describe('UploadFireSQL — the reconciled upload outcome (#525 item 4)', () => 
     await waitFor(() => expect(setReviewState).toHaveBeenCalledWith(ReviewStates.UPLOAD_AZURE), { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
     logCalls('ArcGIS');
     expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: ARCGIS_STAGED_ROWS, insertedRows: 3, failedRows: 1 }]);
+  });
+});
+
+describe('UploadFireSQL — rows rejected before staging are recorded only after every file is ingested (#610)', () => {
+  const fetchMock = vi.fn();
+  const setReviewState = vi.fn();
+  const setIsDataUnsaved = vi.fn();
+  const setUploadError = vi.fn();
+  const setErrorComponent = vi.fn();
+  const setUploadOutcome = vi.fn();
+  const setAllRowToCMID = vi.fn();
+
+  // The scope the mocked plot and census contexts above give the wizard.
+  const WIZARD_SCHEMA = 'forestgeo_testing';
+  const WIZARD_PLOT_ID = 7;
+  const WIZARD_CENSUS_ID = 3;
+
+  const UPLOAD_COMPLETION_TIMEOUT_MS = 10_000;
+  const SQL_PACKET_LOAD_PATH = '/api/sqlpacketload';
+  const REJECTED_ROWS_PATH_PREFIX = '/api/batchedupload/';
+  const INGEST_FILE_PATH_PREFIX = '/api/setupbulkprocedure/';
+  const MOVE_BATCH_TO_FAILED_PATH_PREFIX = '/api/setupbulkfailure/';
+  const COLLAPSER_PATH_PREFIX = '/api/setupbulkcollapser/';
+  const VERIFY_UPLOAD_PATH = '/api/verifyupload';
+  const VERIFY_PROCESSING_PATH = '/api/verifyprocessing';
+  const VERIFY_SESSION_PATH = '/api/verifysession';
+  const DISCOVER_STAGED_BATCHES_PATH_PREFIX = '/api/setupbulkprocessor/';
+  const HTTP_BAD_REQUEST = 400;
+  const HTTP_INTERNAL_SERVER_ERROR = 500;
+  const HTTP_SERVICE_UNAVAILABLE = 503;
+  const HTTP_GATEWAY_TIMEOUT = 504;
+  // Long enough that a request sent while ingestion is still in flight is recorded before its response.
+  const INGEST_RESPONSE_DELAY_MS = 25;
+  // Long enough for a request the wizard is about to send to have been sent.
+  const WIZARD_SETTLE_MS = 50;
+  const CSV_HEADER = 'tag,spcode,quadrat,lx,ly,date';
+  const UPLOAD_CHUNK_SIZE_BYTES = 256 * 1024;
+  // Enough rows that the wizard's 256 KB parser chunks split the file, with the first and the last row rejected.
+  const MULTI_CHUNK_ROW_COUNT = 10_001;
+  const SERVER_REJECTION_REASON = 'Missing required fields: lx, ly';
+  // What App Insights' fetch instrumentation throws; the wizard treats it as "not a data error".
+  const MONITORING_ERROR_MESSAGE = 'AI (Internal): Maximum ajax per page view limit reached';
+  // The lost-response check polls for about two minutes; the test's clock is advanced in these steps.
+  const WIZARD_CLOCK_STEP_MS = 1_000;
+  const WIZARD_CLOCK_LIMIT_MS = 300_000;
+  // The wizard skips its move to failed rows when the error text contains this phrase, and a 5xx answer of
+  // /api/setupbulkprocedure repeats the file name, so a file of this name takes that branch.
+  const FILE_NAME_THE_WIZARD_TAKES_FOR_HANDLED = 'handled internally.csv';
+  const OTHER_CENSUS_ID = 4;
+  const DEFAULT_SESSION_ID = 'test-session-id';
+  const FIRST_ATTEMPT_SESSION_ID = 'session-of-the-first-attempt';
+  const SECOND_ATTEMPT_SESSION_ID = 'session-of-the-second-attempt';
+  const REFERENCE_FILE_NAME = 'attributes-blank-code.csv';
+  const REFERENCE_FILE_CONTENT = ['code,description,status', ',row with no code,alive', 'WALK9,valid row,alive'].join('\n');
+  const REFERENCE_REJECTION_REASON = 'Missing required fields: code';
+
+  /** The mocked server rejects every row whose coordinates are blank, as the real one does. */
+  const acceptedRow = (tag: string) => `${tag},ABAL,Q0001,1.5,2.5,2020-01-01`;
+  const rowTheServerRejects = (tag: string) => `${tag},ABAL,Q0001,,,2020-01-01`;
+
+  type IngestionResponse = 'answered' | 'held' | 'monitoring-error' | 'gateway-timeout' | 'setup-unavailable';
+  type RejectedRowAcknowledgement = 'confirmed' | 'http-error' | 'one-row-short';
+
+  interface StandInServerOptions {
+    failStagingOf?: string;
+    rejectedRowAcknowledgement?: RejectedRowAcknowledgement;
+    /** Each /api/batchedupload response waits until the test calls releaseNextRejectedRowAcknowledgement(). */
+    holdRejectedRowAcknowledgements?: boolean;
+    /** How /api/setupbulkprocedure ends for a file, as the browser sees it. Default: 'answered'. 'held' waits for releaseHeldIngestionResponse(). */
+    ingestionResponseByFile?: Record<string, IngestionResponse>;
+    refuseMoveToFailedRows?: boolean;
+  }
+
+  interface WizardRequestEvent {
+    phase: 'request' | 'response' | 'no-response';
+    path: string;
+    fileName: string | null;
+    batch: string | null;
+  }
+
+  let requestLog: WizardRequestEvent[] = [];
+  /** Rows staged per "<file>/<batch>", from the /api/sqlpacketload bodies. */
+  let stagedRowsByBatch = new Map<string, number>();
+  let ingestedBatches = new Set<string>();
+  /** Batches whose processing request the browser lost while the server handler carried on. */
+  let batchesStillIngesting = new Set<string>();
+  let heldRejectedRowAcknowledgements: (() => void)[] = [];
+  let heldIngestionResponses = new Map<string, () => void>();
+  /** The census each file's rows were staged in, from the /api/sqlpacketload bodies. */
+  let stagedCensusByFile = new Map<string, number>();
+
+  const batchKey = (fileName: string, batchID: string) => `${fileName}/${batchID}`;
+
+  function buildMeasurementFile(fileName: string, rows: string[]): FileWithStream {
+    return new FileWithStream(new File([[CSV_HEADER, ...rows].join('\n')], fileName, { type: 'text/csv' }), false);
+  }
+
+  function isBlank(value: unknown): boolean {
+    return value === null || value === undefined || value === '';
+  }
+
+  /**
+   * Stands in for the server and records every request and response in the order it happens.
+   *  - /api/sqlpacketload stages the rows that have coordinates under the request's file and batch, and returns
+   *    the others as failingRows.
+   *  - /api/setupbulkprocedure ingests exactly the file and batch in its URL; /api/verifysession reports a staged
+   *    batch as processed only once it has been ingested, and as remaining until then.
+   *  - A processing request the browser loses ('monitoring-error', 'gateway-timeout') leaves the server handler
+   *    running: the batch stays "remaining" and is finished when the collapser request arrives, the latest
+   *    moment at which the wizard's final check would still find it complete.
+   */
+  function standInServer(options: StandInServerOptions = {}) {
+    return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = new URL(String(input), 'http://localhost');
+      const respond = (
+        event: { fileName: string | null; batch?: string | null },
+        body: unknown,
+        response: { status?: number; delayMs?: number; beforeResponse?: () => void; heldUntilReleased?: (release: () => void) => void } = {}
+      ): Promise<Response> => {
+        const logged = { path: url.pathname, fileName: event.fileName, batch: event.batch ?? null };
+        requestLog.push({ phase: 'request', ...logged });
+        return new Promise(resolve => {
+          const deliver = () => {
+            response.beforeResponse?.();
+            requestLog.push({ phase: 'response', ...logged });
+            resolve(jsonResponse(body, response.status));
+          };
+          if (response.heldUntilReleased) {
+            response.heldUntilReleased(deliver);
+          } else {
+            setTimeout(deliver, response.delayMs ?? 0);
+          }
+        });
+      };
+
+      if (url.pathname === SQL_PACKET_LOAD_PATH) {
+        const body = JSON.parse(String(init?.body));
+        if (body.fileName === options.failStagingOf) {
+          return respond({ fileName: body.fileName }, { error: `chunk of ${body.fileName} refused` }, { status: HTTP_BAD_REQUEST });
+        }
+        if (!body.rawRows) {
+          // A reference-form upload: the client validated the rows itself and sends only the valid ones.
+          return respond({ fileName: body.fileName }, { transactionCompleted: true, failingRows: [] });
+        }
+        const rawRows = body.rawRows as Record<string, string>[];
+        const failingRows = rawRows
+          .filter(row => isBlank(row.lx) || isBlank(row.ly))
+          .map(row => ({ tag: row.tag, spcode: row.spcode, quadrat: row.quadrat, lx: null, ly: null, date: row.date, failureReason: SERVER_REJECTION_REASON }));
+        const batch = batchKey(body.fileName, body.batchID);
+        stagedRowsByBatch.set(batch, (stagedRowsByBatch.get(batch) ?? 0) + rawRows.length - failingRows.length);
+        stagedCensusByFile.set(body.fileName, body.census.dateRanges[0].censusID);
+        return respond({ fileName: body.fileName, batch }, { transactionCompleted: true, batchID: body.batchID, failingRows });
+      }
+
+      if (url.pathname.startsWith(REJECTED_ROWS_PATH_PREFIX)) {
+        const rows = JSON.parse(String(init?.body)) as unknown[];
+        const event = { fileName: url.searchParams.get('fileID') };
+        const heldUntilReleased = options.holdRejectedRowAcknowledgements ? (release: () => void) => heldRejectedRowAcknowledgements.push(release) : undefined;
+        if (options.rejectedRowAcknowledgement === 'http-error') {
+          return respond(event, { message: 'Database error' }, { status: HTTP_INTERNAL_SERVER_ERROR, heldUntilReleased });
+        }
+        const confirmedRows = options.rejectedRowAcknowledgement === 'one-row-short' ? rows.length - 1 : rows.length;
+        return respond(event, { message: 'Inserted ingestion error rows', rowCount: confirmedRows }, { heldUntilReleased });
+      }
+
+      if (url.pathname.startsWith(INGEST_FILE_PATH_PREFIX)) {
+        const [fileName, batchID] = url.pathname.slice(INGEST_FILE_PATH_PREFIX.length).split('/').map(decodeURIComponent);
+        const batch = batchKey(fileName, batchID);
+        const event = { fileName, batch };
+        const ingestionResponse = options.ingestionResponseByFile?.[fileName] ?? 'answered';
+        if (ingestionResponse === 'monitoring-error') {
+          requestLog.push({ phase: 'request', path: url.pathname, ...event }, { phase: 'no-response', path: url.pathname, ...event });
+          batchesStillIngesting.add(batch);
+          return Promise.reject(new Error(MONITORING_ERROR_MESSAGE));
+        }
+        if (ingestionResponse === 'gateway-timeout') {
+          batchesStillIngesting.add(batch);
+          return respond(event, 'upstream request timeout', { status: HTTP_GATEWAY_TIMEOUT, delayMs: INGEST_RESPONSE_DELAY_MS });
+        }
+        if (ingestionResponse === 'setup-unavailable') {
+          // The real route's 503 body: { error, fileID, batchID } (setupbulkprocedure/[fileID]/[batchID]/route.ts).
+          batchesStillIngesting.add(batch);
+          return respond(
+            event,
+            { error: 'Batch setup failed', fileID: fileName, batchID },
+            { status: HTTP_SERVICE_UNAVAILABLE, delayMs: INGEST_RESPONSE_DELAY_MS }
+          );
+        }
+        const message = (stagedRowsByBatch.get(batch) ?? 0) > 0 ? 'processed' : 'No data found';
+        return respond(
+          event,
+          { attemptsNeeded: 1, batchFailedButHandled: false, message },
+          {
+            delayMs: INGEST_RESPONSE_DELAY_MS,
+            beforeResponse: () => ingestedBatches.add(batch),
+            heldUntilReleased: ingestionResponse === 'held' ? release => heldIngestionResponses.set(fileName, release) : undefined
+          }
+        );
+      }
+
+      if (url.pathname.startsWith(MOVE_BATCH_TO_FAILED_PATH_PREFIX)) {
+        const [fileName, batchID] = url.pathname.slice(MOVE_BATCH_TO_FAILED_PATH_PREFIX.length).split('/').map(decodeURIComponent);
+        const event = { fileName, batch: batchKey(fileName, batchID) };
+        return options.refuseMoveToFailedRows
+          ? respond(event, { error: 'batch is locked by a running ingestion' }, { status: HTTP_INTERNAL_SERVER_ERROR })
+          : respond(event, { message: 'moved' });
+      }
+
+      if (url.pathname.startsWith(COLLAPSER_PATH_PREFIX)) {
+        for (const batch of batchesStillIngesting) ingestedBatches.add(batch);
+        batchesStillIngesting.clear();
+        return respond({ fileName: null }, { message: 'collapsed' });
+      }
+
+      if (url.pathname.startsWith(DISCOVER_STAGED_BATCHES_PATH_PREFIX)) {
+        const requestedCensus = Number(url.pathname.split('/').pop());
+        const stagedAndNotIngested = [...stagedRowsByBatch.keys()]
+          .filter(batch => !ingestedBatches.has(batch))
+          .map(batch => ({ fileID: batch.slice(0, batch.lastIndexOf('/')), batchID: batch.slice(batch.lastIndexOf('/') + 1) }))
+          .filter(({ fileID }) => stagedCensusByFile.get(fileID) === requestedCensus);
+        return respond({ fileName: null }, stagedAndNotIngested);
+      }
+
+      if (url.pathname === VERIFY_UPLOAD_PATH) {
+        const fileName = url.searchParams.get('fileName') ?? '';
+        const batch = batchKey(fileName, url.searchParams.get('batchID') ?? '');
+        return respond({ fileName, batch }, { count: stagedRowsByBatch.get(batch) ?? 0 });
+      }
+
+      if (url.pathname === VERIFY_PROCESSING_PATH) return respond({ fileName: null }, { processedCount: 0, failedCount: 0, remainingCount: 0 });
+
+      if (url.pathname === VERIFY_SESSION_PATH) {
+        const fileName = url.searchParams.get('fileID') ?? '';
+        const batch = batchKey(fileName, url.searchParams.get('batchID') ?? '');
+        const stagedRows = stagedRowsByBatch.get(batch) ?? 0;
+        const processedCount = ingestedBatches.has(batch) ? stagedRows : 0;
+        // Rejected rows sit under /api/batchedupload's own batch, so the upload's batch never counts them.
+        return respond({ fileName, batch }, { processedCount, failedCount: 0, remainingCount: stagedRows - processedCount, totalAccounted: processedCount });
+      }
+
+      return respond({ fileName: null }, { message: 'ok' });
+    };
+  }
+
+  function wizardProps(uploadForm: FormType, acceptedFiles: FileWithStream[]): UploadFireProps {
+    return {
+      schema: WIZARD_SCHEMA,
+      uploadForm,
+      uploadMode: UploadMode.CLEAN_REUPLOAD,
+      sourceFormat: SourceFormat.csv,
+      personnelRecording: '',
+      acceptedFiles,
+      parsedData: {},
+      selectedDelimiters: Object.fromEntries(acceptedFiles.map(file => [file.name, ','])),
+      quadratOverlapAcknowledgment: null,
+      onQuadratOverlapAcknowledgmentRequired: vi.fn(),
+      setUploadOutcome,
+      setIsDataUnsaved,
+      setUploadError,
+      setErrorComponent,
+      setReviewState,
+      setAllRowToCMID
+    };
+  }
+
+  function renderMeasurementUpload(acceptedFiles: FileWithStream[]) {
+    return render(<UploadFireSQL {...wizardProps(FormType.measurements, acceptedFiles)} />);
+  }
+
+  function describeRequestLog(): string {
+    return requestLog.map((event, index) => `${index}:${event.phase} ${event.path}${event.fileName ? ` [${event.batch ?? event.fileName}]` : ''}`).join('\n');
+  }
+
+  function positionsOf(phase: WizardRequestEvent['phase'], pathPrefix: string, batch?: string): number[] {
+    return requestLog.flatMap((event, index) =>
+      event.phase === phase && event.path.startsWith(pathPrefix) && (batch === undefined || event.batch === batch) ? [index] : []
+    );
+  }
+
+  function rejectedRowCalls(): { url: URL; rows: { tag: unknown; failureReasons: unknown }[] }[] {
+    return fetchMock.mock.calls
+      .map(([input, init]) => ({ url: new URL(String(input), 'http://localhost'), init: init as RequestInit }))
+      .filter(({ url }) => url.pathname.startsWith(REJECTED_ROWS_PATH_PREFIX))
+      .map(({ url, init }) => ({ url, rows: JSON.parse(String(init.body)) as { tag: unknown; failureReasons: unknown }[] }));
+  }
+
+  /** What was recorded: per request, the file and each row's tag with the reason it was rejected for. */
+  function rejectedRowRequests(): { fileName: string | null; rows: { tag: unknown; failureReasons: unknown }[] }[] {
+    return rejectedRowCalls().map(({ url, rows }) => ({
+      fileName: url.searchParams.get('fileID'),
+      rows: rows.map(row => ({ tag: row.tag, failureReasons: row.failureReasons }))
+    }));
+  }
+
+  /** Where it was recorded: the route reads schema, plot and census from the query string before any cookie. */
+  function rejectedRowRequestScopes(): { path: string; schema: string | null; plotID: string | null; censusID: string | null }[] {
+    return rejectedRowCalls().map(({ url }) => ({
+      path: url.pathname,
+      schema: url.searchParams.get('schema'),
+      plotID: url.searchParams.get('plotID'),
+      censusID: url.searchParams.get('censusID')
+    }));
+  }
+
+  const WIZARD_SCOPE_ON_THE_REQUEST = {
+    path: `${REJECTED_ROWS_PATH_PREFIX}${WIZARD_SCHEMA}/${WIZARD_PLOT_ID}/${WIZARD_CENSUS_ID}`,
+    schema: WIZARD_SCHEMA,
+    plotID: String(WIZARD_PLOT_ID),
+    censusID: String(WIZARD_CENSUS_ID)
+  };
+
+  const rejectedRow = (tag: string) => ({ tag, failureReasons: SERVER_REJECTION_REASON });
+
+  function recordedOutcomes() {
+    return setUploadOutcome.mock.calls.map(([outcome]) => outcome).filter(outcome => outcome !== undefined);
+  }
+
+  function reviewStatesReached(): ReviewStates[] {
+    return setReviewState.mock.calls.map(([state]) => state as ReviewStates);
+  }
+
+  function uploadErrorMessage(): string {
+    return String(setUploadError.mock.calls[0]?.[0]?.message ?? '');
+  }
+
+  function uploadHasEnded(): boolean {
+    return reviewStatesReached().some(state => state === ReviewStates.UPLOAD_AZURE || state === ReviewStates.ERRORS);
+  }
+
+  function logRun(label: string): void {
+    console.log(
+      `[#610 ${label}] request log:\n${describeRequestLog()}\nreviewStates=${JSON.stringify(reviewStatesReached())} ` +
+        `outcomes=${JSON.stringify(recordedOutcomes())} uploadError=${uploadErrorMessage()}`
+    );
+  }
+
+  async function waitForUploadToEnd(label: string): Promise<void> {
+    await waitFor(() => expect(uploadHasEnded(), `the upload neither completed nor failed\n${describeRequestLog()}`).toBe(true), {
+      timeout: UPLOAD_COMPLETION_TIMEOUT_MS
+    });
+    logRun(label);
+  }
+
+  function expectUploadReportedComplete(): void {
+    expect(reviewStatesReached(), `the upload must end complete; it reported: ${uploadErrorMessage()}\n${describeRequestLog()}`).toEqual([
+      ReviewStates.UPLOAD_AZURE
+    ]);
+    expect(setUploadError).not.toHaveBeenCalled();
+  }
+
+  function expectUploadReportedFailed(): void {
+    expect(reviewStatesReached(), `the upload must end failed, never complete\n${describeRequestLog()}`).toEqual([ReviewStates.ERRORS]);
+    expect(recordedOutcomes(), 'a failed upload reports no outcome').toEqual([]);
+  }
+
+  /**
+   * Every batch that holds staged rows was ingested exactly once, and no rejected row was sent before the last
+   * of them had answered. A file with nothing staged has nothing to ingest, so no request is required for it.
+   */
+  function expectRejectedRowsRecordedOnlyAfterIngestion(): void {
+    const rejectedRowPosts = positionsOf('request', REJECTED_ROWS_PATH_PREFIX);
+    expect(rejectedRowPosts.length, `at least one ${REJECTED_ROWS_PATH_PREFIX} request\n${describeRequestLog()}`).toBeGreaterThan(0);
+    const firstRejectedRowPost = Math.min(...rejectedRowPosts);
+    const batchesWithStagedRows = [...stagedRowsByBatch].filter(([, stagedRows]) => stagedRows > 0).map(([batch]) => batch);
+    expect(batchesWithStagedRows.length, 'the scenario must stage at least one row').toBeGreaterThan(0);
+
+    for (const batch of batchesWithStagedRows) {
+      const ingestionResponses = positionsOf('response', INGEST_FILE_PATH_PREFIX, batch);
+      expect(ingestionResponses, `${batch} holds staged rows and must be ingested exactly once\n${describeRequestLog()}`).toHaveLength(1);
+      expect(
+        firstRejectedRowPost,
+        `the first ${REJECTED_ROWS_PATH_PREFIX} request (event ${firstRejectedRowPost}) must come after the ${INGEST_FILE_PATH_PREFIX} response ` +
+          `for ${batch} (event ${ingestionResponses[0]}); recorded earlier, the row is deleted by ingestion.\n${describeRequestLog()}`
+      ).toBeGreaterThan(ingestionResponses[0]);
+    }
+  }
+
+  function releaseNextRejectedRowAcknowledgement(): void {
+    const release = heldRejectedRowAcknowledgements.shift();
+    expect(release, 'a rejected-row request must be waiting for its acknowledgement').toBeDefined();
+    release!();
+  }
+
+  function releaseHeldIngestionResponse(fileName: string): void {
+    const release = heldIngestionResponses.get(fileName);
+    expect(release, `the processing request for ${fileName} must be waiting for its response\n${describeRequestLog()}`).toBeDefined();
+    heldIngestionResponses.delete(fileName);
+    release!();
+  }
+
+  /**
+   * Every rejected-row request addressed to a census other than the one its file was staged in. The census is
+   * read from the request path, which carries it on base too; the fixed wizard repeats it in the query string.
+   */
+  function rejectedRowRequestsOutsideTheirOwnCensus(): { fileName: string | null; recordedInCensus: string | undefined; stagedInCensus: number | undefined }[] {
+    return rejectedRowCalls()
+      .map(({ url }) => ({
+        fileName: url.searchParams.get('fileID'),
+        recordedInCensus: url.pathname.split('/').pop(),
+        stagedInCensus: stagedCensusByFile.get(url.searchParams.get('fileID') ?? '')
+      }))
+      .filter(request => request.recordedInCensus !== String(request.stagedInCensus));
+  }
+
+  /** Runs the wizard's two minutes of lost-response polling on the fake clock the test installed. */
+  async function runWizardClockUntilUploadEnds(): Promise<void> {
+    for (let elapsedMs = 0; !uploadHasEnded() && elapsedMs < WIZARD_CLOCK_LIMIT_MS; elapsedMs += WIZARD_CLOCK_STEP_MS) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(WIZARD_CLOCK_STEP_MS);
+        await new Promise(resolve => setImmediate(resolve));
+      });
+    }
+    expect(uploadHasEnded(), `the upload neither completed nor failed within ${WIZARD_CLOCK_LIMIT_MS} ms of wizard time`).toBe(true);
+  }
+
+  function resetWizardHarness(): void {
+    selectedCensus.censusID = WIZARD_CENSUS_ID;
+    uploadSession.onSessionExpired = null;
+    uploadSession.currentSessionId = DEFAULT_SESSION_ID;
+    uploadSession.sessionIdsForNextAttempts = [];
+    uploadSession.heartbeatAnswer = 'live';
+    uploadSession.heartbeatCalls = 0;
+  }
+
+  async function waitForRejectedRowRequests(count: number): Promise<void> {
+    await waitFor(() => expect(positionsOf('request', REJECTED_ROWS_PATH_PREFIX), describeRequestLog()).toHaveLength(count), {
+      timeout: UPLOAD_COMPLETION_TIMEOUT_MS
+    });
+  }
+
+  async function letTheWizardSendWhatItWouldSendNext(): Promise<void> {
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, WIZARD_SETTLE_MS));
+    });
+  }
+
+  const twoFilesWithOneRejectedRowEach = () => [
+    buildMeasurementFile('first.csv', [acceptedRow('A0001'), rowTheServerRejects('A0002')]),
+    buildMeasurementFile('second.csv', [rowTheServerRejects('B0001'), acceptedRow('B0002')])
+  ];
+
+  beforeEach(() => {
+    for (const mock of [fetchMock, setReviewState, setIsDataUnsaved, setUploadError, setErrorComponent, setUploadOutcome, setAllRowToCMID, startValidation])
+      mock.mockReset();
+    requestLog = [];
+    stagedRowsByBatch = new Map();
+    ingestedBatches = new Set();
+    batchesStillIngesting = new Set();
+    heldRejectedRowAcknowledgements = [];
+    heldIngestionResponses = new Map();
+    stagedCensusByFile = new Map();
+    resetWizardHarness();
+    vi.stubGlobal('fetch', fetchMock);
+  });
+
+  afterEach(() => {
+    resetWizardHarness();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('one file: records the rejected row, with its reason, after the file has been ingested, and counts it once', async () => {
+    fetchMock.mockImplementation(standInServer());
+    renderMeasurementUpload([
+      buildMeasurementFile('measurements.csv', [acceptedRow('T0001'), rowTheServerRejects('T0002'), acceptedRow('T0003'), acceptedRow('T0004')])
+    ]);
+
+    await waitForUploadToEnd('one file');
+
+    expectRejectedRowsRecordedOnlyAfterIngestion();
+    expectUploadReportedComplete();
+    expect(rejectedRowRequests()).toEqual([{ fileName: 'measurements.csv', rows: [rejectedRow('T0002')] }]);
+    expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: 4, insertedRows: 3, failedRows: 1 }]);
+  });
+
+  it("several files: records every file's rejected rows only after the LAST file with staged rows has been ingested", async () => {
+    fetchMock.mockImplementation(standInServer());
+    renderMeasurementUpload([
+      buildMeasurementFile('first.csv', [acceptedRow('A0001'), rowTheServerRejects('A0002')]),
+      buildMeasurementFile('second.csv', [rowTheServerRejects('B0001'), acceptedRow('B0002')]),
+      buildMeasurementFile('third-all-rejected.csv', [rowTheServerRejects('C0001'), rowTheServerRejects('C0002')])
+    ]);
+
+    await waitForUploadToEnd('several files');
+
+    expectRejectedRowsRecordedOnlyAfterIngestion();
+    expectUploadReportedComplete();
+    expect(rejectedRowRequests()).toEqual([
+      { fileName: 'first.csv', rows: [rejectedRow('A0002')] },
+      { fileName: 'second.csv', rows: [rejectedRow('B0001')] },
+      { fileName: 'third-all-rejected.csv', rows: [rejectedRow('C0001'), rejectedRow('C0002')] }
+    ]);
+    expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: 6, insertedRows: 2, failedRows: 4 }]);
+  });
+
+  it('one file sent in several chunks: records one request per chunk that had a rejected row, all after ingestion', async () => {
+    const tagOf = (rowNumber: number) => `M${String(rowNumber).padStart(5, '0')}`;
+    const rows = Array.from({ length: MULTI_CHUNK_ROW_COUNT }, (_, index) => {
+      const rowNumber = index + 1;
+      return rowNumber === 1 || rowNumber === MULTI_CHUNK_ROW_COUNT ? rowTheServerRejects(tagOf(rowNumber)) : acceptedRow(tagOf(rowNumber));
+    });
+    const file = buildMeasurementFile('large.csv', rows);
+    expect(file.size).toBeGreaterThan(UPLOAD_CHUNK_SIZE_BYTES);
+    fetchMock.mockImplementation(standInServer());
+    renderMeasurementUpload([file]);
+
+    await waitForUploadToEnd('several chunks');
+
+    expect(positionsOf('request', SQL_PACKET_LOAD_PATH).length, 'the file must really have been sent in more than one chunk').toBeGreaterThan(1);
+    expectRejectedRowsRecordedOnlyAfterIngestion();
+    expectUploadReportedComplete();
+    expect(rejectedRowRequests()).toEqual([
+      { fileName: 'large.csv', rows: [rejectedRow(tagOf(1))] },
+      { fileName: 'large.csv', rows: [rejectedRow(tagOf(MULTI_CHUNK_ROW_COUNT))] }
+    ]);
+    expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: MULTI_CHUNK_ROW_COUNT, insertedRows: MULTI_CHUNK_ROW_COUNT - 2, failedRows: 2 }]);
+  });
+
+  it('names its own schema, plot and census in the query string of every rejected-row request', async () => {
+    fetchMock.mockImplementation(standInServer());
+    renderMeasurementUpload(twoFilesWithOneRejectedRowEach());
+
+    await waitForUploadToEnd('request scope');
+
+    expect(rejectedRowRequestScopes(), 'without all three, the route takes the missing ones from cookies another tab may have changed').toEqual([
+      WIZARD_SCOPE_ON_THE_REQUEST,
+      WIZARD_SCOPE_ON_THE_REQUEST
+    ]);
+  });
+
+  it('an upload that fails while a later file is being staged records no rejected rows', async () => {
+    fetchMock.mockImplementation(standInServer({ failStagingOf: 'second.csv' }));
+    renderMeasurementUpload([
+      buildMeasurementFile('first.csv', [acceptedRow('A0001'), rowTheServerRejects('A0002')]),
+      buildMeasurementFile('second.csv', [acceptedRow('B0001')])
+    ]);
+
+    await waitForUploadToEnd('staging failure');
+
+    expectUploadReportedFailed();
+    expect(positionsOf('request', INGEST_FILE_PATH_PREFIX), 'no file is ingested after a staging failure').toEqual([]);
+    expect(rejectedRowRequests(), 'a failed upload must not leave rejected rows behind as if they had been accounted for').toEqual([]);
+  });
+
+  it.each<[string, RejectedRowAcknowledgement]>([
+    ['answers the rejected-row request with an error', 'http-error'],
+    ['confirms one row fewer than it was sent', 'one-row-short']
+  ])('does not report the upload complete when the server %s', async (_described, acknowledgement) => {
+    fetchMock.mockImplementation(standInServer({ rejectedRowAcknowledgement: acknowledgement }));
+    renderMeasurementUpload([buildMeasurementFile('measurements.csv', [acceptedRow('T0001'), rowTheServerRejects('T0002'), rowTheServerRejects('T0003')])]);
+
+    await waitForUploadToEnd(`acknowledgement ${acknowledgement}`);
+
+    expectRejectedRowsRecordedOnlyAfterIngestion();
+    expectUploadReportedFailed();
+    expect(startValidation, 'validation starts only for a completed upload').not.toHaveBeenCalled();
+  });
+
+  it('stops recording when the upload session expires while a rejected-row request is pending, and ends as failed', async () => {
+    fetchMock.mockImplementation(standInServer({ holdRejectedRowAcknowledgements: true }));
+    renderMeasurementUpload(twoFilesWithOneRejectedRowEach());
+    await waitForRejectedRowRequests(1);
+    expectRejectedRowsRecordedOnlyAfterIngestion();
+
+    expect(uploadSession.onSessionExpired, 'the wizard must have given the session hook its expiry callback').not.toBeNull();
+    uploadSession.onSessionExpired!();
+    releaseNextRejectedRowAcknowledgement();
+    await letTheWizardSendWhatItWouldSendNext();
+
+    expect(rejectedRowRequests(), "the second file's rows must not be written under a session that has ended").toEqual([
+      { fileName: 'first.csv', rows: [rejectedRow('A0002')] }
+    ]);
+    await waitForUploadToEnd('session expired during recording');
+    expectUploadReportedFailed();
+    expect(isUploadSessionRestartRequiredError(setUploadError.mock.calls[0]?.[0]), `reported: ${uploadErrorMessage()}`).toBe(true);
+  });
+
+  it("records nothing and does not report complete when a file's processing request ends in a monitoring error", async () => {
+    fetchMock.mockImplementation(standInServer({ ingestionResponseByFile: { 'measurements.csv': 'monitoring-error' } }));
+    renderMeasurementUpload([buildMeasurementFile('measurements.csv', [acceptedRow('T0001'), rowTheServerRejects('T0002'), acceptedRow('T0003')])]);
+
+    await waitForUploadToEnd('monitoring error on the processing request');
+
+    expect(rejectedRowRequests(), 'the server may still be ingesting measurements.csv, and ingestion deletes rejected rows it finds').toEqual([]);
+    expectUploadReportedFailed();
+  });
+
+  it('records nothing and does not report complete when a lost processing response is never confirmed and the move to failed rows is refused', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    fetchMock.mockImplementation(standInServer({ ingestionResponseByFile: { 'measurements.csv': 'gateway-timeout' }, refuseMoveToFailedRows: true }));
+    renderMeasurementUpload([buildMeasurementFile('measurements.csv', [acceptedRow('T0001'), rowTheServerRejects('T0002'), acceptedRow('T0003')])]);
+
+    await runWizardClockUntilUploadEnds();
+    logRun('lost processing response, unconfirmed');
+
+    expect(
+      positionsOf('response', MOVE_BATCH_TO_FAILED_PATH_PREFIX),
+      'the wizard must have tried to move the batch to failed rows and been refused'
+    ).toHaveLength(1);
+    expect(rejectedRowRequests(), 'the server may still be ingesting measurements.csv, and ingestion deletes rejected rows it finds').toEqual([]);
+    expectUploadReportedFailed();
+  });
+
+  it('records nothing and does not report complete when the check on a lost processing response is cut short', async () => {
+    fetchMock.mockImplementation(standInServer({ ingestionResponseByFile: { 'measurements.csv': 'gateway-timeout' } }));
+    const files = [buildMeasurementFile('measurements.csv', [acceptedRow('T0001'), rowTheServerRejects('T0002'), acceptedRow('T0003')])];
+    const { rerender } = renderMeasurementUpload(files);
+    await waitFor(() => expect(positionsOf('response', VERIFY_SESSION_PATH), describeRequestLog()).toHaveLength(1), { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
+    await letTheWizardSendWhatItWouldSendNext();
+
+    // A re-render with a changed prop identity re-runs the wizard's upload effect, whose cleanup stops the check.
+    rerender(<UploadFireSQL {...wizardProps(FormType.measurements, files)} />);
+    await waitForUploadToEnd('lost processing response, check cut short');
+
+    expect(positionsOf('request', MOVE_BATCH_TO_FAILED_PATH_PREFIX), 'a check that was cut short moves nothing').toEqual([]);
+    expect(rejectedRowRequests(), 'the server may still be ingesting measurements.csv, and ingestion deletes rejected rows it finds').toEqual([]);
+    expectUploadReportedFailed();
+  });
+
+  it("records no file's rejected rows when another file's ingestion is unconfirmed", async () => {
+    fetchMock.mockImplementation(standInServer({ ingestionResponseByFile: { 'a-clean.csv': 'monitoring-error' } }));
+    renderMeasurementUpload([
+      buildMeasurementFile('a-clean.csv', [acceptedRow('A0001')]),
+      buildMeasurementFile('b-has-reject.csv', [acceptedRow('B0001'), rowTheServerRejects('B0002')])
+    ]);
+
+    await waitForUploadToEnd('unconfirmed ingestion of another file');
+
+    expect(positionsOf('response', INGEST_FILE_PATH_PREFIX), `b-has-reject.csv itself must have been ingested\n${describeRequestLog()}`).toHaveLength(1);
+    expect(
+      rejectedRowRequests(),
+      "on a first upload the ingestion of a-clean.csv, which may still be running, deletes every failed row of the census, b-has-reject.csv's included"
+    ).toEqual([]);
+    expectUploadReportedFailed();
+  });
+
+  it("records nothing and does not report complete when the wizard takes a lost processing response for handled because of the file's name", async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    fetchMock.mockImplementation(
+      standInServer({ ingestionResponseByFile: { [FILE_NAME_THE_WIZARD_TAKES_FOR_HANDLED]: 'setup-unavailable' }, refuseMoveToFailedRows: true })
+    );
+    renderMeasurementUpload([
+      buildMeasurementFile(FILE_NAME_THE_WIZARD_TAKES_FOR_HANDLED, [acceptedRow('T0001'), rowTheServerRejects('T0002'), acceptedRow('T0003')])
+    ]);
+
+    await runWizardClockUntilUploadEnds();
+    logRun('lost processing response, file name taken for handled');
+
+    expect(
+      rejectedRowRequests(),
+      `the ingestion of ${FILE_NAME_THE_WIZARD_TAKES_FOR_HANDLED} was neither confirmed nor moved to failed rows, so the server may still be ingesting it`
+    ).toEqual([]);
+    expectUploadReportedFailed();
+  });
+
+  it("never records one upload attempt's rejected rows from another attempt's processing run", async () => {
+    uploadSession.sessionIdsForNextAttempts = [FIRST_ATTEMPT_SESSION_ID, SECOND_ATTEMPT_SESSION_ID];
+    fetchMock.mockImplementation(standInServer({ ingestionResponseByFile: { 'A.csv': 'held' } }));
+    const { rerender } = renderMeasurementUpload([buildMeasurementFile('A.csv', [acceptedRow('A0001'), rowTheServerRejects('A0002')])]);
+    await waitFor(() => expect(heldIngestionResponses.has('A.csv'), describeRequestLog()).toBe(true), { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
+
+    // The census selection changes under the mounted wizard (the hub layout reconciles a stale selection), which
+    // starts a second attempt while the first attempt's processing run is still waiting for A.csv.
+    selectedCensus.censusID = OTHER_CENSUS_ID;
+    const secondAttemptFiles = [buildMeasurementFile('B.csv', [acceptedRow('B0001'), rowTheServerRejects('B0002')])];
+    await act(async () => {
+      rerender(<UploadFireSQL {...wizardProps(FormType.measurements, secondAttemptFiles)} />);
+    });
+    await waitFor(() => expect(uploadSession.currentSessionId).toBe(SECOND_ATTEMPT_SESSION_ID), { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
+    // The second attempt parses B.csv and queues its staging behind the first attempt's pending processing request.
+    await letTheWizardSendWhatItWouldSendNext();
+    releaseHeldIngestionResponse('A.csv');
+    await waitFor(() => expect(stagedCensusByFile.get('B.csv'), `B.csv must be staged by the second attempt\n${describeRequestLog()}`).toBe(OTHER_CENSUS_ID), {
+      timeout: UPLOAD_COMPLETION_TIMEOUT_MS
+    });
+    await letTheWizardSendWhatItWouldSendNext();
+    logRun('second attempt on the same wizard');
+
+    const [firstAttemptIngestionResponse] = positionsOf('response', INGEST_FILE_PATH_PREFIX);
+    expect(
+      requestLog[firstAttemptIngestionResponse + 1],
+      `the scenario needs B.csv staged before the first attempt's processing run resumes, so that the run finds the second attempt's rows held\n${describeRequestLog()}`
+    ).toMatchObject({ phase: 'request', path: SQL_PACKET_LOAD_PATH, fileName: 'B.csv' });
+    expect(
+      rejectedRowRequestsOutsideTheirOwnCensus(),
+      `the first attempt's processing run (census ${WIZARD_CENSUS_ID}) must not record rows the second attempt holds for census ${OTHER_CENSUS_ID}`
+    ).toEqual([]);
+  });
+
+  it.each<[string, 'session-ended' | 'unanswered']>([
+    ['the server no longer holds the session as live (another tab completed it)', 'session-ended'],
+    ['the heartbeat is not answered', 'unanswered']
+  ])('records nothing and ends as failed when, just before recording, %s', async (_described, heartbeatAnswer) => {
+    uploadSession.heartbeatAnswer = heartbeatAnswer;
+    fetchMock.mockImplementation(standInServer());
+    renderMeasurementUpload([buildMeasurementFile('measurements.csv', [acceptedRow('T0001'), rowTheServerRejects('T0002'), acceptedRow('T0003')])]);
+
+    await waitForUploadToEnd(`heartbeat before recording: ${heartbeatAnswer}`);
+
+    expect(positionsOf('response', INGEST_FILE_PATH_PREFIX), `the file must have been ingested before the stop\n${describeRequestLog()}`).toHaveLength(1);
+    expect(rejectedRowRequests(), 'a session that ended on the server may belong to an upload whose census another upload has since replaced').toEqual([]);
+    expectUploadReportedFailed();
+    expect(isUploadSessionRestartRequiredError(setUploadError.mock.calls[0]?.[0]), `reported: ${uploadErrorMessage()}`).toBe(true);
+  });
+
+  it('an upload with no rejected row does not depend on the heartbeat: it completes as before', async () => {
+    uploadSession.heartbeatAnswer = 'unanswered';
+    fetchMock.mockImplementation(standInServer());
+    renderMeasurementUpload([buildMeasurementFile('measurements.csv', [acceptedRow('T0001'), acceptedRow('T0002')])]);
+
+    await waitForUploadToEnd('no rejected row, heartbeat unanswered');
+
+    expect(uploadSession.heartbeatCalls, 'a wizard that holds no rejected row must not send the heartbeat').toBe(0);
+    expect(rejectedRowRequests()).toEqual([]);
+    expectUploadReportedComplete();
+    expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: 2, insertedRows: 2, failedRows: 0 }]);
+  });
+
+  it('starts no further server work when the session expires while the last rejected-row request is pending', async () => {
+    fetchMock.mockImplementation(standInServer({ holdRejectedRowAcknowledgements: true }));
+    renderMeasurementUpload([buildMeasurementFile('measurements.csv', [acceptedRow('T0001'), rowTheServerRejects('T0002')])]);
+    await waitForRejectedRowRequests(1);
+    expectRejectedRowsRecordedOnlyAfterIngestion();
+
+    expect(uploadSession.onSessionExpired, 'the wizard must have given the session hook its expiry callback').not.toBeNull();
+    uploadSession.onSessionExpired!();
+    releaseNextRejectedRowAcknowledgement();
+    await waitForUploadToEnd('session expired during the last recording request');
+
+    expect(
+      positionsOf('request', VERIFY_PROCESSING_PATH),
+      `an upload whose session has ended must not go on to verification and collapsing\n${describeRequestLog()}`
+    ).toEqual([]);
+    expectUploadReportedFailed();
+    expect(isUploadSessionRestartRequiredError(setUploadError.mock.calls[0]?.[0]), `reported: ${uploadErrorMessage()}`).toBe(true);
+  });
+
+  it('a reference-form upload still records its rejected rows during the upload, before it completes', async () => {
+    fetchMock.mockImplementation(standInServer());
+    const file = new FileWithStream(new File([REFERENCE_FILE_CONTENT], REFERENCE_FILE_NAME, { type: 'text/csv' }), false);
+    render(<UploadFireSQL {...wizardProps(FormType.attributes, [file])} />);
+
+    await waitForUploadToEnd('reference form');
+
+    expectUploadReportedComplete();
+    expect(rejectedRowRequests(), 'a reference upload has no processing phase: rows held for it would never be recorded').toEqual([
+      { fileName: REFERENCE_FILE_NAME, rows: [{ tag: null, failureReasons: REFERENCE_REJECTION_REASON }] }
+    ]);
+    expect(positionsOf('request', INGEST_FILE_PATH_PREFIX), 'a reference upload is never ingested').toEqual([]);
+    const [stagingResponse] = positionsOf('response', SQL_PACKET_LOAD_PATH);
+    const [rejectedRowPost] = positionsOf('request', REJECTED_ROWS_PATH_PREFIX);
+    expect(rejectedRowPost, `recorded right after the file's rows were sent\n${describeRequestLog()}`).toBeGreaterThan(stagingResponse);
+    const rejectedRowFetchOrder =
+      fetchMock.mock.invocationCallOrder[fetchMock.mock.calls.findIndex(([input]) => String(input).includes(REJECTED_ROWS_PATH_PREFIX))];
+    const completionOrder = setReviewState.mock.invocationCallOrder[0];
+    expect(rejectedRowFetchOrder, 'recorded before the upload reports complete').toBeLessThan(completionOrder);
+    expect(rejectedRowRequestScopes()).toEqual([WIZARD_SCOPE_ON_THE_REQUEST]);
   });
 });
