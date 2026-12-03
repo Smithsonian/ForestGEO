@@ -118,6 +118,10 @@ export const SCHEMA_MIGRATION_MANIFEST: readonly MigrationManifestEntry[] = [
     file: 'schema-contract-repair/2026-11-11-01-add-measurementssummary-plot-census-scope-index.sql'
   },
   {
+    id: '2026-10-28-02-add-arcgis-import-commit-progress',
+    file: 'schema-contract-repair/2026-10-28-02-add-arcgis-import-commit-progress.sql'
+  },
+  {
     id: '2026-12-01-01-add-validation-run-heartbeat',
     file: 'schema-contract-repair/2026-12-01-01-add-validation-run-heartbeat.sql'
   }

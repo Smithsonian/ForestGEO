@@ -64,11 +64,6 @@ describe('transformMeasurementValue', () => {
     expect(transformMeasurementValue('12.12345678', 'ly', FormType.measurements)).toBe(12.123457);
   });
 
-  it('rounds dbh and hom to two decimal places', () => {
-    expect(transformMeasurementValue('15.678', 'dbh', FormType.measurements)).toBe(15.68);
-    expect(transformMeasurementValue('15.678', 'hom', FormType.measurements)).toBe(15.68);
-  });
-
   it('leaves numeric values untouched (as strings) for a non-measurements form', () => {
     // The coordinate/dbh/date special-casing is gated on FormType.measurements; other forms pass through.
     expect(transformMeasurementValue('12.12345678', 'lx', FormType.species)).toBe('12.12345678');
@@ -661,5 +656,66 @@ describe('coordinate sign handling', () => {
   it('rounds px/py to six decimals', () => {
     expect(transformMeasurementValue('1.23456789', 'px', FormType.measurements)).toBe(1.234568);
     expect(transformMeasurementValue('-1.23456789', 'py', FormType.measurements)).toBe(-1.234568);
+  });
+});
+
+describe('stored-scale rounding of uploaded measurements (#612, contract 7)', () => {
+  const STORED_DECIMAL_FIELDS = ['dbh', 'hom', 'lx', 'ly', 'px', 'py'] as const;
+
+  // Expected values are what MySQL 8 stores for CAST('<uploaded text>' AS DECIMAL(12,6)), the type of all
+  // six staging columns. The rounding matrix itself lives in storedfieldcomparison.test.ts.
+  it.each(STORED_DECIMAL_FIELDS)('%s: uploaded text is rounded to the six decimals its column stores', field => {
+    const transform = (uploadedText: string) => transformMeasurementValue(uploadedText, field, FormType.measurements);
+    expect(transform('12.3456789'), `${field}: the value reported in #612`).toBe(12.345679);
+    expect(transform('1.0000025'), `${field}: a 7th-decimal tie rounds away from zero`).toBe(1.000003);
+    expect(transform('-1.0000025'), `${field}: a negative tie rounds away from zero`).toBe(-1.000003);
+    expect(transform('15.678'), `${field}: fewer than six decimals are kept as uploaded`).toBe(15.678);
+  });
+
+  it.each([
+    ['1.234566499999999999', 1.234566, 'just under a tie'],
+    ['1.234566500000000001', 1.234567, 'just over a tie']
+  ])('dbh: rounds %s from its text, not from the double it parses to (%s)', (uploadedText, storedValue) => {
+    expect(Number('1.234566499999999999'), 'both fixtures must parse to the same double').toBe(Number('1.234566500000000001'));
+    expect(transformMeasurementValue(uploadedText, 'dbh', FormType.measurements)).toBe(storedValue);
+  });
+
+  it('dbh: numeric text that is not base-10 decimal keeps the arithmetic result', () => {
+    expect(transformMeasurementValue('0x10', 'dbh', FormType.measurements), 'the text rounder must not see a hex literal').toBe(16);
+  });
+
+  it.each([
+    ['1e400', Infinity],
+    ['-1e400', -Infinity]
+  ])('dbh: %s overflows to %s for validateMeasurementRow to reject', (uploadedText, parsedValue) => {
+    expect(transformMeasurementValue(uploadedText, 'dbh', FormType.measurements)).toBe(parsedValue);
+  });
+
+  it('the server staging resolver keeps six decimals of dbh and hom on an accepted row', () => {
+    const csvHeaders = ['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes'];
+    const rawRow = {
+      tag: 'T612',
+      stemtag: '1',
+      spcode: 'ACERRU',
+      quadrat: 'Q01',
+      lx: '1.5',
+      ly: '2.5',
+      dbh: '12.3456789',
+      hom: '1.3456789',
+      date: '2026-01-20',
+      codes: 'A'
+    };
+
+    const result = resolveMeasurementChunk([rawRow], csvHeaders.length, {
+      formType: FormType.measurements,
+      uploadMode: 'other',
+      delimiter: DEFAULT_DELIMITER,
+      requiredHeaders: MEASUREMENTS_REQUIRED,
+      csvHeaders
+    });
+    expect(result.invalidRows, JSON.stringify(result.invalidRows)).toHaveLength(0);
+    expect(result.validRows).toHaveLength(1);
+    expect(result.validRows[0].dbh).toBe(12.345679);
+    expect(result.validRows[0].hom).toBe(1.345679);
   });
 });

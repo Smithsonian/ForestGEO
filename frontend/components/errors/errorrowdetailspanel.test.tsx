@@ -127,7 +127,7 @@ describe('ErrorRowDetailsPanel (shared, P5-3, P5-5)', () => {
     const [attributeCard, ingestionCard] = screen.getAllByTestId(ERROR_CARD_TEST_ID);
     console.log('[view-errors sheet card facts]', JSON.stringify([attributeCard.textContent, ingestionCard.textContent]));
     expect(within(attributeCard).getByText('Code 14 · ValidateFindInvalidAttributeCodes')).toBeInTheDocument();
-    expect(within(attributeCard).getByText('Prior HOM 1.3 (HOM changed)')).toBeInTheDocument();
+    expect(within(attributeCard).getByText('Prior HOM 1.30 (HOM changed)')).toBeInTheDocument();
     expect(within(ingestionCard).getByText('Code INVALID_SPECIES'), 'no separator without a procedure name').toBeInTheDocument();
     expect(within(ingestionCard).queryByText(/Prior HOM/), 'no prior HOM without a comparison').toBeNull();
     expect(screen.getByText(DETAILS_SHEET_TEXT.descriptionHeading)).toBeInTheDocument();

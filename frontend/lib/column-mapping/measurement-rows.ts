@@ -1,4 +1,6 @@
 import moment from 'moment';
+import { BASE_10_NUMBER_PATTERN } from '@/config/editplan/fieldpolicy';
+import { roundDecimalTextToStoredScale, STORED_DECIMAL_SCALE } from '@/config/editplan/storedfieldcomparison';
 import { FileRow, FormType, SourceFormat } from '@/config/macros/formdetails';
 import { aliasesFor } from './fields';
 import { ColumnMapping } from './types';
@@ -42,6 +44,9 @@ const NUMERIC_MEASUREMENT_FIELDS = ['dbh', 'hom', 'lx', 'ly', 'px', 'py'] as con
 // a stem mapped just outside its quadrat, or west of the plot origin, has a negative offset.
 // Coordinate sign is a data-quality question, handled post-ingest by validation 8.
 const NON_NEGATIVE_MEASUREMENT_FIELDS = new Set<string>(['dbh', 'hom']);
+// All six are DECIMAL(12,6) columns in temporarymeasurements and coremeasurements.
+const STORED_DECIMAL_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(NUMERIC_MEASUREMENT_FIELDS);
+const STORED_DECIMAL_ROUNDING_FACTOR = 10 ** STORED_DECIMAL_SCALE;
 
 /** A value that is present (non-nullish) but does not strictly parse as a finite number. */
 function isPresentNonNumeric(value: unknown): boolean {
@@ -52,10 +57,23 @@ function isPresentNonNumeric(value: unknown): boolean {
 }
 
 /**
- * Per-cell transform for a measurement upload. Pure port of the client's inline `transform`:
- * NA/NULL/'' collapse to null; measurement dates parse through the format list then fall back to
- * flexible parsing (returning the original string when nothing parses); lx/ly round to 6 decimals;
- * dbh/hom round to 2 decimals; everything else passes through unchanged.
+ * Rounds a numeric cell to the stored DECIMAL(12,6) scale the way the column itself would: from the
+ * decimal text, half away from zero. Arithmetic on the parsed double cannot do this (1.0000025 * 1e6
+ * is 1000002.4999999999, and Math.round takes a negative half toward zero). A non-finite parse is
+ * returned as it is for validateMeasurementRow to reject; text the helper does not round (not base-10,
+ * or an exponent beyond its shift cap) keeps arithmetic rounding at the same scale.
+ */
+function roundToStoredScale(decimalText: string, parsed: number): number {
+  if (!Number.isFinite(parsed)) return parsed;
+  const roundedText = BASE_10_NUMBER_PATTERN.test(decimalText) ? roundDecimalTextToStoredScale(decimalText) : null;
+  return roundedText === null ? Math.round(parsed * STORED_DECIMAL_ROUNDING_FACTOR) / STORED_DECIMAL_ROUNDING_FACTOR : Number(roundedText);
+}
+
+/**
+ * Per-cell transform for a measurement upload: NA/NULL/'' collapse to null; measurement dates parse
+ * through the format list then fall back to flexible parsing (returning the original string when
+ * nothing parses); dbh, hom, lx, ly, px and py round to the six decimals their columns store;
+ * everything else passes through unchanged.
  */
 export function transformMeasurementValue(value: string, field: string, formType: FormType): unknown {
   const trimmed = value.trim();
@@ -73,14 +91,9 @@ export function transformMeasurementValue(value: string, field: string, formType
   // Strict numeric parsing: Number() rejects partially-numeric strings like '12.5abc' that
   // Number.parseFloat would silently truncate to 12.5. A non-numeric value is returned unchanged
   // (as a string) so validateMeasurementRow can reject the row instead of ingesting a coerced value.
-  if (formType === FormType.measurements && (field === 'lx' || field === 'ly' || field === 'px' || field === 'py')) {
-    const n = Number(trimmed);
-    if (!Number.isNaN(n)) return Math.round(n * 1000000) / 1000000;
-  }
-
-  if (formType === FormType.measurements && (field === 'dbh' || field === 'hom')) {
-    const n = Number(trimmed);
-    if (!Number.isNaN(n)) return Math.round(n * 100) / 100;
+  if (formType === FormType.measurements && STORED_DECIMAL_MEASUREMENT_FIELDS.has(field)) {
+    const parsed = Number(trimmed);
+    if (!Number.isNaN(parsed)) return roundToStoredScale(trimmed, parsed);
   }
 
   return value;

@@ -764,9 +764,7 @@ export const MeasurementsSummaryViewGridColumns: GridColDef[] = standardizeGridC
     editable: true,
     type: 'number',
     filterOperators: customNumericOperators,
-    valueFormatter: (value: number | null | undefined) => {
-      return Number(value ?? 0).toFixed(2);
-    },
+    valueFormatter: (value: number | null | undefined) => formatMeasurementForDisplay(value ?? 0),
     preProcessEditCellProps: params => preprocessor(params)
   },
   {
@@ -905,6 +903,8 @@ export const VIEW_FULL_TABLE_COLUMN_WIDTHS = {
   description: { minWidth: 220, flex: 1.2 }
 } as const;
 
+const formatStoredMeasurementOrBlank = (value: unknown): string => (value == null || value === '' ? '' : formatMeasurementForDisplay(value));
+
 export const ViewFullTableGridColumns: GridColDef[] = standardizeGridColumns([
   {
     field: 'id',
@@ -924,6 +924,7 @@ export const ViewFullTableGridColumns: GridColDef[] = standardizeGridColumns([
     field: 'measuredDBH',
     headerName: 'MeasuredDBH',
     ...VIEW_FULL_TABLE_COLUMN_WIDTHS.measurement,
+    valueFormatter: formatStoredMeasurementOrBlank,
     editable: false,
     filterable: false
   },
@@ -931,6 +932,7 @@ export const ViewFullTableGridColumns: GridColDef[] = standardizeGridColumns([
     field: 'measuredHOM',
     headerName: 'MeasuredHOM',
     ...VIEW_FULL_TABLE_COLUMN_WIDTHS.measurement,
+    valueFormatter: formatStoredMeasurementOrBlank,
     editable: false,
     filterable: false
   },
