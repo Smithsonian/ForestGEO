@@ -455,9 +455,9 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
     expect(new Set(sentTags)).toEqual(new Set(['1', '2']));
   });
 
-  // A row the server rejects (data.failingRows) is pushed straight to /api/batchedupload so the
-  // failed measurement can be recovered later. Its plot coordinates must survive that hop, or a
-  // failed row's RawPlotX/RawPlotY end up NULL even when the source file carried px/py.
+  // A row the server rejects (data.failingRows) is sent to /api/batchedupload once every file is
+  // ingested, so the failed measurement can be recovered later. Its plot coordinates must survive
+  // that hop, or a failed row's RawPlotX/RawPlotY end up NULL even when the source file carried px/py.
   it('carries plotX/plotY from a server-rejected row into the /api/batchedupload payload', async () => {
     const csvContent = ['tag,spcode,quadrat,lx,ly,date', '1,ABAL,Q0001,1.5,2.5,2020-01-01'].join('\n');
     const raw = new File([csvContent], 'measurements.csv', { type: 'text/csv' });
