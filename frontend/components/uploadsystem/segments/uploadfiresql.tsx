@@ -1804,9 +1804,9 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
 
         setProcessedChunks(0);
 
+        const attemptSessionId = getRequiredUploadSessionId();
         // Update session state to processing
         await updateState('processing');
-        const attemptSessionId = getRequiredUploadSessionId();
 
         ailogger.info(
           `Setting up bulk processor for schema: ${schema}, plotID: ${currentPlot?.plotID ?? -1}, censusID: ${currentCensus?.dateRanges?.[0]?.censusID}`
