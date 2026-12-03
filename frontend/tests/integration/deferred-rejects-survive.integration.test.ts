@@ -376,6 +376,17 @@ describe('rows rejected before staging survive when they are recorded after ever
     return rows.map(row => `${row.type}@${row.batchID}`);
   }
 
+  /** The census and its failed-row audit after an upload, logged under the scenario's label with the metrics and alerts. */
+  async function readCensusAfterUpload(label: string): Promise<{ rows: CensusRow[]; audit: string[] }> {
+    const rows = await censusRows();
+    const audit = await failedRowAudit();
+    console.log(`[${label}] census rows: ${JSON.stringify(rows, null, 2)}`);
+    console.log(
+      `[${label}] failed-row audit: ${JSON.stringify(audit)} metrics: ${JSON.stringify(await uploadMetrics())} alerts: ${JSON.stringify(await integrityAlerts())}`
+    );
+    return { rows, audit };
+  }
+
   /** GET /api/verifysession for one file's batch: what the wizard's final check reads. */
   async function serverAccounting(file: UploadedFile): Promise<{ processedCount: number; failedCount: number; remainingCount: number }> {
     const { GET } = await import('@/app/api/verifysession/route');
@@ -445,12 +456,7 @@ describe('rows rejected before staging survive when they are recorded after ever
       { fileName: 'first-upload.csv', chunks: [[rawRow('FU0001'), rejectedForBlankCoordinates('FU0002'), rawRow('FU0003'), rawRow('FU0004')]] }
     ]);
 
-    const rows = await censusRows();
-    const audit = await failedRowAudit();
-    console.log(`[S1] census rows: ${JSON.stringify(rows, null, 2)}`);
-    console.log(
-      `[S1] failed-row audit: ${JSON.stringify(audit)} metrics: ${JSON.stringify(await uploadMetrics())} alerts: ${JSON.stringify(await integrityAlerts())}`
-    );
+    const { rows, audit } = await readCensusAfterUpload('S1');
 
     expect(tagsIn(rows, 'resolved')).toEqual(['FU0001', 'FU0003', 'FU0004']);
     expect(tagsIn(rows, 'failed')).toEqual(['FU0002']);
@@ -471,12 +477,7 @@ describe('rows rejected before staging survive when they are recorded after ever
 
     const [file] = await runWizardUpload([{ fileName: sameFileName, chunks: [[rawRow('RP0001'), rejectedForNegativeDbh('RP0002'), rawRow('RP0003')]] }]);
 
-    const rows = await censusRows();
-    const audit = await failedRowAudit();
-    console.log(`[S2] census rows: ${JSON.stringify(rows, null, 2)}`);
-    console.log(
-      `[S2] failed-row audit: ${JSON.stringify(audit)} metrics: ${JSON.stringify(await uploadMetrics())} alerts: ${JSON.stringify(await integrityAlerts())}`
-    );
+    const { rows, audit } = await readCensusAfterUpload('S2');
 
     expect(tagsIn(rows, 'resolved')).toEqual(['RP0001', 'RP0003']);
     expect(tagsIn(rows, 'failed')).toEqual(['RP0002']);
@@ -500,12 +501,7 @@ describe('rows rejected before staging survive when they are recorded after ever
       { fileName: 'multi-c-all-rejected.csv', chunks: [[rejectedForBlankCoordinates('MC0001'), rejectedForNegativeDbh('MC0002')]] }
     ]);
 
-    const rows = await censusRows();
-    const audit = await failedRowAudit();
-    console.log(`[S3] census rows: ${JSON.stringify(rows, null, 2)}`);
-    console.log(
-      `[S3] failed-row audit: ${JSON.stringify(audit)} metrics: ${JSON.stringify(await uploadMetrics())} alerts: ${JSON.stringify(await integrityAlerts())}`
-    );
+    const { rows, audit } = await readCensusAfterUpload('S3');
 
     expect(fileC.ingestMessage, 'a file with no valid row is never ingested').toBe(NO_DATA_FOUND_MESSAGE);
     expect(tagsIn(rows, 'resolved')).toEqual(['MA0001', 'MB0002']);
@@ -533,12 +529,7 @@ describe('rows rejected before staging survive when they are recorded after ever
       }
     ]);
 
-    const rows = await censusRows();
-    const audit = await failedRowAudit();
-    console.log(`[S4] census rows: ${JSON.stringify(rows, null, 2)}`);
-    console.log(
-      `[S4] failed-row audit: ${JSON.stringify(audit)} metrics: ${JSON.stringify(await uploadMetrics())} alerts: ${JSON.stringify(await integrityAlerts())}`
-    );
+    const { rows, audit } = await readCensusAfterUpload('S4');
 
     expect(file.heldRejectedRowChunks, 'one held entry per chunk that had a rejected row').toHaveLength(2);
     expect(tagsIn(rows, 'resolved')).toEqual(['TC0001', 'TC0004']);
@@ -560,12 +551,7 @@ describe('rows rejected before staging survive when they are recorded after ever
       { fileName: 'file-b.csv', chunks: [[rawRow('X1', { dbh: '' }), rawRow('X2')]] }
     ]);
 
-    const rows = await censusRows();
-    const audit = await failedRowAudit();
-    console.log(`[S5] census rows: ${JSON.stringify(rows, null, 2)}`);
-    console.log(
-      `[S5] failed-row audit: ${JSON.stringify(audit)} metrics: ${JSON.stringify(await uploadMetrics())} alerts: ${JSON.stringify(await integrityAlerts())}`
-    );
+    const { rows, audit } = await readCensusAfterUpload('S5');
 
     expect(tagsIn(rows, 'resolved')).toEqual(['X1', 'X2']);
     expect(tagsIn(rows, 'failed')).toEqual(['X1']);
@@ -597,10 +583,7 @@ describe('rows rejected before staging survive when they are recorded after ever
 
       const [secondAttempt] = await resumeAndRunAgain(sessionID, [{ fileName: sameFileName, chunks: [[rawRow('A20001'), rejectedForNegativeDbh('A2REJ')]] }]);
 
-      const rows = await censusRows();
-      const audit = await failedRowAudit();
-      console.log(`[L2] census rows: ${JSON.stringify(rows, null, 2)}`);
-      console.log(`[L2] failed-row audit: ${JSON.stringify(audit)}`);
+      const { rows, audit } = await readCensusAfterUpload('L2');
       expect(tagsIn(rows, 'resolved'), "no census replacement ran: the first attempt's ingested row is still there").toEqual(['A10001', 'A20001']);
       expect(tagsIn(rows, 'failed')).toEqual(['A2REJ']);
       expectRejectedRow(rows, 'A2REJ', secondAttempt, { codes: NEGATIVE_DBH_CODES, reason: NEGATIVE_DBH_REASON });
