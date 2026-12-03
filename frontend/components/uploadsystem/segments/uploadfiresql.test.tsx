@@ -16,7 +16,10 @@ const uploadSession = vi.hoisted(() => ({
   /** How many times the wizard called sendManualHeartbeat in the current test. */
   heartbeatCalls: 0,
   /** What the server answers a heartbeat: the session is live, it has ended there (HTTP 404), or no answer. */
-  heartbeatAnswer: 'live' as 'live' | 'session-ended' | 'unanswered'
+  heartbeatAnswer: 'live' as 'live' | 'session-ended' | 'unanswered',
+  /** The next updateState call with this state waits until the test calls releaseHeldStateUpdate; later calls are not held. */
+  stateToHold: null as string | null,
+  releaseHeldStateUpdate: null as null | (() => void)
 }));
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
@@ -38,7 +41,13 @@ vi.mock('@/app/hooks/useuploadsession', () => ({
         uploadSession.currentSessionId = uploadSession.sessionIdsForNextAttempts.shift() ?? uploadSession.currentSessionId;
         return uploadSession.currentSessionId;
       }),
-      updateState: vi.fn().mockResolvedValue(undefined),
+      updateState: vi.fn(async (state: string) => {
+        if (state !== uploadSession.stateToHold) return;
+        uploadSession.stateToHold = null;
+        await new Promise<void>(resolve => {
+          uploadSession.releaseHeldStateUpdate = resolve;
+        });
+      }),
       completeSession: vi.fn().mockResolvedValue(undefined),
       cancelSession: vi.fn().mockResolvedValue(undefined),
       // As the real hook (app/hooks/useuploadsession.ts): true for a live session; on HTTP 404 it drops the
@@ -1124,6 +1133,8 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     uploadSession.sessionIdsForNextAttempts = [];
     uploadSession.heartbeatAnswer = 'live';
     uploadSession.heartbeatCalls = 0;
+    uploadSession.stateToHold = null;
+    uploadSession.releaseHeldStateUpdate = null;
   }
 
   async function waitForRejectedRowRequests(count: number): Promise<void> {
@@ -1407,6 +1418,57 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     expect(
       rejectedRowRequestsOutsideTheirOwnCensus(),
       `the first attempt's processing run (census ${WIZARD_CENSUS_ID}) must not record rows the second attempt holds for census ${OTHER_CENSUS_ID}`
+    ).toEqual([]);
+  });
+
+  it("never records the second attempt's rejected rows from the first attempt's processing run, which was still waiting to enter processing", async () => {
+    uploadSession.sessionIdsForNextAttempts = [FIRST_ATTEMPT_SESSION_ID, SECOND_ATTEMPT_SESSION_ID];
+    uploadSession.stateToHold = 'processing';
+    fetchMock.mockImplementation(standInServer());
+    const { rerender } = renderMeasurementUpload([buildMeasurementFile('A.csv', [acceptedRow('A0001'), rowTheServerRejects('A0002')])]);
+    await waitFor(
+      () => expect(uploadSession.releaseHeldStateUpdate, `the first attempt must be waiting to enter processing\n${describeRequestLog()}`).not.toBeNull(),
+      {
+        timeout: UPLOAD_COMPLETION_TIMEOUT_MS
+      }
+    );
+    expect(stagedCensusByFile.get('A.csv'), 'the first attempt must have staged A.csv in its own census').toBe(WIZARD_CENSUS_ID);
+
+    // The census selection changes under the mounted wizard, which starts a second attempt that stages a file of
+    // the same name with other rows, while the first attempt's processing run still waits to enter processing.
+    selectedCensus.censusID = OTHER_CENSUS_ID;
+    const secondAttemptFiles = [buildMeasurementFile('A.csv', [acceptedRow('N0001'), rowTheServerRejects('N0002')])];
+    await act(async () => {
+      rerender(<UploadFireSQL {...wizardProps(FormType.measurements, secondAttemptFiles)} />);
+    });
+    await waitFor(() => expect(uploadSession.currentSessionId).toBe(SECOND_ATTEMPT_SESSION_ID), { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
+    await waitFor(
+      () =>
+        expect(stagedCensusByFile.get('A.csv'), `the second attempt must stage its A.csv in census ${OTHER_CENSUS_ID}\n${describeRequestLog()}`).toBe(
+          OTHER_CENSUS_ID
+        ),
+      {
+        timeout: UPLOAD_COMPLETION_TIMEOUT_MS
+      }
+    );
+
+    await act(async () => {
+      uploadSession.releaseHeldStateUpdate!();
+    });
+    await letTheWizardSendWhatItWouldSendNext();
+    await letTheWizardSendWhatItWouldSendNext();
+    logRun('first attempt released into processing after the second attempt staged');
+
+    const secondAttemptRowsRecordedInFirstAttemptsCensus = rejectedRowCalls().filter(
+      ({ url, rows }) => url.pathname.split('/').pop() === String(WIZARD_CENSUS_ID) && rows.some(row => row.tag === 'N0002')
+    );
+    expect(
+      secondAttemptRowsRecordedInFirstAttemptsCensus.map(({ url, rows }) => ({
+        path: url.pathname,
+        fileName: url.searchParams.get('fileID'),
+        tags: rows.map(row => row.tag)
+      })),
+      `the first attempt's processing run (census ${WIZARD_CENSUS_ID}) must not record rows tagged N0002, which only the second attempt (census ${OTHER_CENSUS_ID}) rejected\n${describeRequestLog()}`
     ).toEqual([]);
   });
 
