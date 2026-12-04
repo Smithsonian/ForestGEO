@@ -1474,10 +1474,20 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       }
     );
 
+    const ingestionResponsesBeforeRelease = positionsOf('response', INGEST_FILE_PATH_PREFIX).length;
     await act(async () => {
       uploadSession.releaseHeldStateUpdate!();
     });
-    await letTheWizardSendWhatItWouldSendNext();
+    // The first attempt's run reaches its rejected-row step right after its processing request is answered, so the
+    // assertions below wait for that answer instead of a fixed time that a slow processing response could outlast.
+    await waitFor(
+      () =>
+        expect(
+          positionsOf('response', INGEST_FILE_PATH_PREFIX).length,
+          `the first attempt's processing request must have been answered\n${describeRequestLog()}`
+        ).toBeGreaterThan(ingestionResponsesBeforeRelease),
+      { timeout: UPLOAD_COMPLETION_TIMEOUT_MS }
+    );
     await letTheWizardSendWhatItWouldSendNext();
     logRun('first attempt released into processing after the second attempt staged');
 
