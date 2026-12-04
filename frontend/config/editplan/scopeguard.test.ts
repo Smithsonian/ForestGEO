@@ -154,7 +154,7 @@ describe('assertNoActiveMeasurementScopeConflict', () => {
 
   it('rejects fresh running validation runs in the requested scope', async () => {
     const cm = makeConnectionManager();
-    cm.executeQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([{ RunID: 99, StartedAt: new Date().toISOString() }]);
+    cm.executeQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([{ RunID: 99, IsAlive: 1 }]);
 
     await expect(
       assertNoActiveMeasurementScopeConflict(cm, {
@@ -163,6 +163,19 @@ describe('assertNoActiveMeasurementScopeConflict', () => {
         censusID: 2
       })
     ).rejects.toThrow(ScopeBusyError);
+  });
+
+  it('ignores a running validation run that is not alive', async () => {
+    const cm = makeConnectionManager();
+    cm.executeQuery.mockResolvedValueOnce([]).mockResolvedValueOnce([{ RunID: 99, IsAlive: 0 }]);
+
+    await expect(
+      assertNoActiveMeasurementScopeConflict(cm, {
+        schema: 'forestgeo_testing',
+        plotID: 1,
+        censusID: 2
+      })
+    ).resolves.toBeUndefined();
   });
 
   it('ignores missing optional activity tables for legacy schemas', async () => {

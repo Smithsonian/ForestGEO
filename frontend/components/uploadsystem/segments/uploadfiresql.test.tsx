@@ -115,7 +115,8 @@ const wizardCallbacks = {
   setUploadError: vi.fn(),
   setErrorComponent: vi.fn(),
   setReviewState: vi.fn(),
-  setAllRowToCMID: vi.fn()
+  setAllRowToCMID: vi.fn(),
+  setValidationRequested: vi.fn()
 };
 
 function resetWizardMocks(): void {
@@ -153,6 +154,7 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
   const setErrorComponent = vi.fn();
   const setUploadOutcome = vi.fn();
   const setAllRowToCMID = vi.fn();
+  const setValidationRequested = vi.fn();
 
   beforeEach(() => {
     fetchMock.mockReset();
@@ -162,6 +164,7 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
     setErrorComponent.mockReset();
     setUploadOutcome.mockReset();
     setAllRowToCMID.mockReset();
+    setValidationRequested.mockReset();
     startValidation.mockReset();
     fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({ transactionCompleted: true, batchID: 'BATCH-TEST' })));
     vi.stubGlobal('fetch', fetchMock);
@@ -188,7 +191,8 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
       setUploadError,
       setErrorComponent,
       setReviewState,
-      setAllRowToCMID
+      setAllRowToCMID,
+      setValidationRequested
     };
     return render(<UploadFireSQL {...props} />);
   }
@@ -252,7 +256,8 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
       setUploadError,
       setErrorComponent,
       setReviewState,
-      setAllRowToCMID
+      setAllRowToCMID,
+      setValidationRequested
     };
     render(<UploadFireSQL {...props} />);
 
@@ -280,7 +285,8 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
       setUploadError,
       setErrorComponent,
       setReviewState,
-      setAllRowToCMID
+      setAllRowToCMID,
+      setValidationRequested
     };
 
     render(<UploadFireSQL {...props} />);
@@ -332,6 +338,7 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
         setErrorComponent={setErrorComponent}
         setReviewState={setReviewState}
         setAllRowToCMID={setAllRowToCMID}
+        setValidationRequested={setValidationRequested}
       />
     );
 
@@ -371,6 +378,7 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
         setErrorComponent={setErrorComponent}
         setReviewState={setReviewState}
         setAllRowToCMID={setAllRowToCMID}
+        setValidationRequested={setValidationRequested}
       />
     );
     await waitFor(() => expect(setUploadError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('10,000 rows per file') })));
@@ -388,6 +396,7 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
   const setErrorComponent = vi.fn();
   const setUploadOutcome = vi.fn();
   const setAllRowToCMID = vi.fn();
+  const setValidationRequested = vi.fn();
 
   beforeEach(() => {
     fetchMock.mockReset();
@@ -397,6 +406,7 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
     setErrorComponent.mockReset();
     setUploadOutcome.mockReset();
     setAllRowToCMID.mockReset();
+    setValidationRequested.mockReset();
     startValidation.mockReset();
     fetchMock.mockImplementation(() => Promise.resolve(jsonResponse({ transactionCompleted: true, batchID: 'BATCH-TEST', failingRows: [] })));
     vi.stubGlobal('fetch', fetchMock);
@@ -429,7 +439,8 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
       setUploadError,
       setErrorComponent,
       setReviewState,
-      setAllRowToCMID
+      setAllRowToCMID,
+      setValidationRequested
     };
 
     render(<UploadFireSQL {...props} />);
@@ -494,7 +505,8 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
       setUploadError,
       setErrorComponent,
       setReviewState,
-      setAllRowToCMID
+      setAllRowToCMID,
+      setValidationRequested
     };
 
     render(<UploadFireSQL {...props} />);
@@ -559,7 +571,8 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
       setUploadError,
       setErrorComponent,
       setReviewState,
-      setAllRowToCMID
+      setAllRowToCMID,
+      setValidationRequested
     };
 
     render(<UploadFireSQL {...props} />);
@@ -583,7 +596,7 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
 // component calls, so the outcome is checked against what /api/verifysession returns.
 describe('UploadFireSQL — the reconciled upload outcome (#525 item 4)', () => {
   const fetchMock = wizardFetch;
-  const { setReviewState, setUploadError, setUploadOutcome } = wizardCallbacks;
+  const { setReviewState, setUploadError, setUploadOutcome, setValidationRequested } = wizardCallbacks;
   const ARCGIS_FILE_NAME = 'arcgis-import.xlsx';
   const ARCGIS_STAGED_ROWS = 4;
   const ARCGIS_COMMITTED_ROWS = 3;
@@ -652,6 +665,23 @@ describe('UploadFireSQL — the reconciled upload outcome (#525 item 4)', () => 
     expect(callOrderOf(setUploadOutcome, ([outcome]) => outcome !== undefined)).toBeLessThan(
       callOrderOf(setReviewState, ([state]) => state === ReviewStates.UPLOAD_AZURE)
     );
+  });
+
+  it('asks for validation, setting the request before starting it, once a measurements upload is verified (#611)', async () => {
+    fetchMock.mockImplementation(routeMeasurementUpload({ 'measurements.csv': 3 }, { 'measurements.csv': { processedCount: 2, failedCount: 1 } }));
+    renderMeasurementUpload([buildMeasurementFile('measurements.csv', 3)]);
+
+    await waitFor(() => expect(setReviewState).toHaveBeenCalledWith(ReviewStates.UPLOAD_AZURE), { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
+
+    console.log(
+      `[#611] setValidationRequested=${JSON.stringify(setValidationRequested.mock.calls)} startValidation=${JSON.stringify(startValidation.mock.calls)}`
+    );
+    expect(startValidation).toHaveBeenCalledTimes(1);
+    expect(startValidation).toHaveBeenCalledWith({ schema: 'forestgeo_testing', plotID: 7, censusID: 3 });
+    expect(setValidationRequested).toHaveBeenCalledTimes(1);
+    expect(setValidationRequested).toHaveBeenCalledWith(true);
+    expect(setValidationRequested.mock.invocationCallOrder[0]).toBeLessThan(startValidation.mock.invocationCallOrder[0]);
+    expect(startValidation.mock.invocationCallOrder[0]).toBeLessThan(callOrderOf(setReviewState, ([state]) => state === ReviewStates.UPLOAD_AZURE));
   });
 
   it('sums the verified totals across files', async () => {

@@ -2,7 +2,8 @@ import type { Session } from 'next-auth';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { ACTIVE_UPLOAD_SESSION_STATES } from '@/config/uploadsessiontracker';
-import { ACTIVE_UPLOAD_SESSION_HEARTBEAT_TIMEOUT_SECONDS, STALE_VALIDATION_RUN_THRESHOLD_MINUTES } from '@/config/measurementscopepolicy';
+import { ACTIVE_UPLOAD_SESSION_HEARTBEAT_TIMEOUT_SECONDS } from '@/config/measurementscopepolicy';
+import { readNewestRunningValidationRun } from '@/lib/validations/run-records';
 import { getErrorCode } from '@/lib/errorhelpers';
 
 export class ScopeAccessError extends Error {
@@ -98,31 +99,10 @@ async function probeActiveUploadSession(cm: ConnectionManager, schema: string, p
 }
 
 async function probeActiveValidationRun(cm: ConnectionManager, schema: string, plotID: number, censusID: number, transactionID?: string): Promise<void> {
-  const lockClause = transactionID ? ' FOR UPDATE' : '';
   try {
-    const rows = await cm.executeQuery(
-      safeFormatQuery(
-        schema,
-        `SELECT RunID, StartedAt
-         FROM ??.validation_runs
-         WHERE PlotID = ?
-           AND CensusID = ?
-           AND Status = 'running'
-         ORDER BY RunID DESC
-         LIMIT 1${lockClause}`
-      ),
-      [plotID, censusID],
-      transactionID
-    );
-
-    if (!Array.isArray(rows) || rows.length === 0) {
-      return;
-    }
-
-    const startedAt = new Date(rows[0].StartedAt).getTime();
-    const ageMinutes = Number.isNaN(startedAt) ? 0 : (Date.now() - startedAt) / 60_000;
-    if (ageMinutes < STALE_VALIDATION_RUN_THRESHOLD_MINUTES) {
-      throw new ScopeBusyError(`validation run ${rows[0].RunID} is active for this plot/census`);
+    const runningRun = await readNewestRunningValidationRun(cm, schema, plotID, censusID, transactionID);
+    if (runningRun?.isAlive) {
+      throw new ScopeBusyError(`validation run ${runningRun.runID} is active for this plot/census`);
     }
   } catch (error: unknown) {
     if (error instanceof ScopeBusyError) throw error;
@@ -158,8 +138,8 @@ export async function assertCanEditMeasurementScope(
 }
 
 /**
- * Conflict probe: rejects if a recent upload session or a fresh validation run
- * is active for the given scope. Pass the edit transaction ID after acquiring
+ * Conflict probe: rejects if a recent upload session or a validation run
+ * that is alive for the given scope. Pass the edit transaction ID after acquiring
  * the measurement scope lock to pin the probed rows with FOR UPDATE; omit it
  * for read-only preview checks.
  */

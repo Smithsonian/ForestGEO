@@ -306,10 +306,11 @@ vi.mock('@/components/uploadsystem/segments/uploaderror', () => ({
 }));
 
 vi.mock('@/components/uploadsystem/segments/uploadcomplete', () => ({
-  default: ({ handleCloseUploadModal, uploadOutcome }: any) => (
+  default: ({ handleCloseUploadModal, uploadOutcome, validationRequested }: any) => (
     <div data-testid="upload-complete">
       <div>Upload Complete!</div>
       <div data-testid="upload-complete-outcome">{JSON.stringify(uploadOutcome ?? null)}</div>
+      <div data-testid="upload-complete-validation-requested">{String(validationRequested)}</div>
       <button onClick={() => handleCloseUploadModal()}>Close</button>
     </div>
   )
@@ -334,12 +335,26 @@ vi.mock('@/components/uploadsystem/segments/uploadfireazure', () => {
 });
 
 vi.mock('@/components/uploadsystem/segments/uploadreingestion', () => ({
-  default: ({ setReviewState }: any) => (
+  default: ({ setReviewState, setValidationRequested }: any) => (
     <div data-testid="upload-reingestion">
       Reingestion
       <button onClick={() => setReviewState(ReviewStates.ERRORS)}>Fail Reingestion</button>
+      <button
+        onClick={() => {
+          setValidationRequested(true);
+          setReviewState(ReviewStates.UPLOAD_AZURE);
+        }}
+      >
+        Finish Reingestion
+      </button>
     </div>
   )
+}));
+
+const { startValidation } = vi.hoisted(() => ({ startValidation: vi.fn() }));
+
+vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
+  useBackgroundValidation: () => ({ startValidation })
 }));
 
 describe('UploadParent - Hook Integration Tests', () => {
@@ -660,6 +675,19 @@ describe('UploadParent - Hook Integration Tests', () => {
 
       await waitFor(() => expect(mockOnReset).toHaveBeenCalledTimes(1));
       expect(screen.queryByTestId('upload-parse-files'), 'a reingestion must not turn into a file upload').not.toBeInTheDocument();
+    });
+
+    it('hands the completion screen the fact that the re-ingestion asked for validation', async () => {
+      mockUploadFireAzureBehavior.advanceToComplete = true;
+      const user = userEvent.setup();
+      render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} skipToProcessing={true} />);
+      await waitFor(() => expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument());
+
+      await user.click(screen.getByText('Finish Reingestion'));
+
+      const requestedNode = await screen.findByTestId('upload-complete-validation-requested');
+      console.log(`[#611] validationRequested UploadComplete received after a re-ingestion: ${requestedNode.textContent}`);
+      expect(requestedNode).toHaveTextContent('true');
     });
   });
 });
@@ -1215,6 +1243,50 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
       applyErrorCount: 0,
       hasDuplicateCleanupOnlyRows: false
     });
+    const requestedNode = screen.getByTestId('upload-complete-validation-requested');
+    console.log(`[#611] validationRequested UploadComplete received when apply left no validation pending: ${requestedNode.textContent}`);
+    expect(requestedNode).toHaveTextContent('false');
+    expect(startValidation).not.toHaveBeenCalled();
+  });
+
+  it('hands the completion screen the fact that the revisions apply asked for validation (#611)', async () => {
+    const REVISION_APPLY_TO_COMPLETE_TIMEOUT_MS = 6000;
+    mockUploadFireAzureBehavior.advanceToComplete = true;
+    const user = userEvent.setup();
+    const changedRow = { tag: 'T611', stemtag: 'S1', quadrat: 'Q1', dbh: '12.5', date: '2024-01-01' };
+    const matchResponse = {
+      matchedRows: [
+        {
+          csvIndex: 0,
+          csvRow: changedRow,
+          coreMeasurementID: 611,
+          changes: { dbh: { from: '10', to: '12.5' } },
+          existingValues: { measuredDBH: 10, measuredHOM: null, measurementDate: '2024-01-01', rawCodes: null, description: null }
+        }
+      ],
+      newRows: [],
+      invalidRows: [],
+      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, total: 1 }
+    };
+    const applyResponse = {
+      updatedCount: 1,
+      skippedCount: 0,
+      insertedCount: 0,
+      deletedDuplicateCount: 0,
+      failedRowCount: 0,
+      applyErrors: [],
+      validationPending: true
+    };
+    mockRevisionUploadFetch({ matchResponse, applyResponse });
+
+    await driveToRevisionMatch(user);
+    await waitFor(() => expect(screen.getByText('1 rows to update')).toBeInTheDocument(), { timeout: 3000 });
+    await user.click(screen.getByTestId('revision-match-apply'));
+
+    const requestedNode = await screen.findByTestId('upload-complete-validation-requested', {}, { timeout: REVISION_APPLY_TO_COMPLETE_TIMEOUT_MS });
+    console.log(`[#611] validationRequested UploadComplete received when apply left validation pending: ${requestedNode.textContent}`);
+    expect(requestedNode).toHaveTextContent('true');
+    expect(startValidation).toHaveBeenCalledTimes(1);
   });
 });
 

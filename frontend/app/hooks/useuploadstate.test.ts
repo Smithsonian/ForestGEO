@@ -29,6 +29,7 @@ describe('useUploadState', () => {
         reviewState: ReviewStates.START,
         personnelRecording: '',
         isDataUnsaved: false,
+        validationRequested: false,
         dataViewActive: 1
       });
     });
@@ -282,6 +283,26 @@ describe('useUploadState', () => {
     });
   });
 
+  describe('Validation Requested (#611)', () => {
+    it('starts false, so an upload that asked for no validation shows no validation notice', () => {
+      const { result } = renderHook(() => useUploadState());
+      expect(result.current.state.validationRequested).toBe(false);
+    });
+
+    it('stores true once the upload that finished has asked for validation', () => {
+      const { result } = renderHook(() => useUploadState());
+      act(() => result.current.setValidationRequested(true));
+      expect(result.current.state.validationRequested).toBe(true);
+    });
+
+    it("resetToStart clears it, so the next upload does not inherit the last upload's request", () => {
+      const { result } = renderHook(() => useUploadState());
+      act(() => result.current.setValidationRequested(true));
+      act(() => result.current.resetToStart());
+      expect(result.current.state.validationRequested).toBe(false);
+    });
+  });
+
   describe('Data View Pagination', () => {
     it('should manage data view active page', () => {
       const { result } = renderHook(() => useUploadState());
@@ -321,6 +342,7 @@ describe('useUploadState', () => {
         reviewState: ReviewStates.UPLOAD_FILES,
         personnelRecording: '',
         isDataUnsaved: false,
+        validationRequested: false,
         dataViewActive: 1
       });
     });
@@ -367,6 +389,7 @@ describe('useUploadState', () => {
         reviewState: ReviewStates.START,
         personnelRecording: '',
         isDataUnsaved: false,
+        validationRequested: false,
         dataViewActive: 1
       });
     });

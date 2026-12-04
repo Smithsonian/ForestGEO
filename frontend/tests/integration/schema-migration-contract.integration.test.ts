@@ -87,6 +87,8 @@ const VALIDATION_19_PROCEDURE_NAME = 'ValidatePlotCoordinateConsistency';
 const VALIDATION_19_ERROR_SOURCE = 'validation';
 const VALIDATION_19_ERROR_CODE = '19';
 const VALIDATION_IDENTITY_CONFLICT_PATTERN = /Validation identity conflict/;
+const VALIDATION_RUN_HEARTBEAT_MIGRATION_ID = '2026-12-01-01-add-validation-run-heartbeat';
+const VALIDATION_RUN_HEARTBEAT_COLUMN = 'LastHeartbeatAt';
 
 /** sitespecificvalidations.IsEnabled is a MySQL `bit` column: mysql2 returns it as a Buffer. */
 function isEnabledFlag(value: unknown): boolean {
@@ -160,6 +162,8 @@ describe('Stale-schema migrate + verify pipeline', () => {
     // procedure it CALLs is not guaranteed to exist yet).
     await connection.query('DELETE FROM sitespecificvalidations WHERE ValidationID = 19');
     await connection.query(`DELETE FROM measurement_errors WHERE ErrorSource = 'validation' AND ErrorCode = '19'`);
+    // A site provisioned before the validation-run heartbeat (#611).
+    await connection.query(`ALTER TABLE validation_runs DROP COLUMN ${VALIDATION_RUN_HEARTBEAT_COLUMN}`);
   }, 90000);
 
   afterAll(async () => {
@@ -200,6 +204,12 @@ describe('Stale-schema migrate + verify pipeline', () => {
     // The generated-column table's non-generated text column is flagged too.
     expect(audit.collationViolations.some(v => v.startsWith('species.SpeciesName'))).toBe(true);
     expect(audit.collationViolations.some(v => v.startsWith('uploadintegrityalerts.message'))).toBe(true);
+    expect(
+      audit.contractFailures.some(
+        f => f.kind === 'missing' && f.category === 'column' && f.table === 'validation_runs' && f.object === VALIDATION_RUN_HEARTBEAT_COLUMN
+      ),
+      `contract failures: ${JSON.stringify(audit.contractFailures)}`
+    ).toBe(true);
   });
 
   it('(2) applying the manifest migrations succeeds', async () => {
@@ -405,6 +415,31 @@ describe('Stale-schema migrate + verify pipeline', () => {
     expect(roundTrip[0].SpeciesName).toBe('Repairus testus');
     // The STORED unique signature still recomputes on insert.
     expect(String(roundTrip[0].unique_sig)).toContain(insertedCode);
+  });
+
+  it('(7) adds validation_runs.LastHeartbeatAt as a nullable datetime, once', async () => {
+    const readHeartbeatColumn = async () => {
+      const [columns] = await connection.query<RowDataPacket[]>(
+        `SELECT DATA_TYPE AS dataType, IS_NULLABLE AS isNullable, COLUMN_DEFAULT AS columnDefault
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'validation_runs' AND COLUMN_NAME = ?`,
+        [schema, VALIDATION_RUN_HEARTBEAT_COLUMN]
+      );
+      return columns;
+    };
+
+    const afterApply = await readHeartbeatColumn();
+    console.log('[heartbeat column] after the manifest apply:', JSON.stringify(afterApply));
+    expect(afterApply).toHaveLength(1);
+    expect(afterApply[0]).toMatchObject({ dataType: 'datetime', isNullable: 'YES', columnDefault: null });
+
+    const migration = sources.find(source => source.id === VALIDATION_RUN_HEARTBEAT_MIGRATION_ID);
+    if (!migration) throw new Error(`Migration source ${VALIDATION_RUN_HEARTBEAT_MIGRATION_ID} not found in the manifest`);
+    for (const statement of splitSqlFile(migration.contents)) await connection.query(statement.sql);
+
+    const afterDirectRerun = await readHeartbeatColumn();
+    console.log('[heartbeat column] after running the migration SQL a second time:', JSON.stringify(afterDirectRerun));
+    expect(afterDirectRerun).toEqual(afterApply);
   });
 });
 
