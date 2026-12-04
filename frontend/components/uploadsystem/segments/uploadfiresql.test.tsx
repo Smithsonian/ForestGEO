@@ -795,6 +795,8 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
   // Enough rows that the wizard's 256 KB parser chunks split the file, with the first and the last row rejected.
   const MULTI_CHUNK_ROW_COUNT = 10_001;
   const SERVER_REJECTION_REASON = 'Missing required fields: lx, ly';
+  // What the wizard's own row check (validateMeasurementRow) gives a row with blank coordinates.
+  const BROWSER_REJECTION_REASON = 'Missing required fields: lx, ly';
   // What App Insights' fetch instrumentation throws; the wizard treats it as "not a data error".
   const MONITORING_ERROR_MESSAGE = 'AI (Internal): Maximum ajax per page view limit reached';
   // The lost-response check polls for about two minutes; the test's clock is advanced in these steps.
@@ -855,6 +857,14 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     return new FileWithStream(new File([[CSV_HEADER, ...rows].join('\n')], fileName, { type: 'text/csv' }), false);
   }
 
+  /**
+   * A blank first line makes the up-front header read (extractCsvHeaderRow: one preview row, blank rows skipped)
+   * return no headers, so the wizard falls back to checking the rows itself and sends only the valid ones.
+   */
+  function buildMeasurementFileWithBlankFirstLine(fileName: string, rows: string[]): FileWithStream {
+    return new FileWithStream(new File([['', CSV_HEADER, ...rows].join('\n')], fileName, { type: 'text/csv' }), false);
+  }
+
   function isBlank(value: unknown): boolean {
     return value === null || value === undefined || value === '';
   }
@@ -897,6 +907,14 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
         const body = JSON.parse(String(init?.body));
         if (body.fileName === options.failStagingOf) {
           return respond({ fileName: body.fileName }, { error: `chunk of ${body.fileName} refused` }, { status: HTTPResponses.BAD_REQUEST });
+        }
+        if (!body.rawRows && body.batchID) {
+          // A measurements file the wizard validated itself (its header row could not be read up front): it sends only
+          // the valid rows, all staged under the file's batch, and the server rejects none.
+          const batch = batchKey(body.fileName, body.batchID);
+          stagedRowsByBatch.set(batch, (stagedRowsByBatch.get(batch) ?? 0) + Object.keys(body.fileRowSet).length);
+          stagedCensusByFile.set(body.fileName, body.census.dateRanges[0].censusID);
+          return respond({ fileName: body.fileName, batch }, { transactionCompleted: true, batchID: body.batchID, failingRows: [] });
         }
         if (!body.rawRows) {
           // A reference-form upload: the client validated the rows itself and sends only the valid ones.
@@ -1259,6 +1277,28 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       { fileName: 'large.csv', rows: [rejectedRow(tagOf(MULTI_CHUNK_ROW_COUNT))] }
     ]);
     expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: MULTI_CHUNK_ROW_COUNT, insertedRows: MULTI_CHUNK_ROW_COUNT - 2, failedRows: 2 }]);
+  });
+
+  it('a file the wizard checks itself (its first line is blank): records the rows the wizard rejected, with their reason, after the file has been ingested', async () => {
+    fetchMock.mockImplementation(standInServer());
+    renderMeasurementUpload([
+      buildMeasurementFileWithBlankFirstLine('blank-first-line.csv', [acceptedRow('W0001'), rowTheServerRejects('W0002'), acceptedRow('W0003')])
+    ]);
+
+    await waitForUploadToEnd('rows rejected by the wizard itself');
+
+    const stagingRequests = fetchMock.mock.calls
+      .filter(([input]) => new URL(String(input), 'http://localhost').pathname === SQL_PACKET_LOAD_PATH)
+      .map(([, init]) => JSON.parse(String((init as RequestInit).body)) as { rawRows?: unknown; fileRowSet?: Record<string, unknown> });
+    expect(
+      stagingRequests.map(body => ({ sentRawRows: body.rawRows !== undefined, validRowsSent: Object.keys(body.fileRowSet ?? {}).length })),
+      'the wizard must check this file itself and send only its two valid rows; otherwise this test does not reach the browser-rejected path'
+    ).toEqual([{ sentRawRows: false, validRowsSent: 2 }]);
+    expectRejectedRowsRecordedOnlyAfterIngestion();
+    expectUploadReportedComplete();
+    expect(rejectedRowRequests()).toEqual([{ fileName: 'blank-first-line.csv', rows: [{ tag: 'W0002', failureReasons: BROWSER_REJECTION_REASON }] }]);
+    expect(rejectedRowRequestScopes()).toEqual([WIZARD_SCOPE_ON_THE_REQUEST]);
+    expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: 3, insertedRows: 2, failedRows: 1 }]);
   });
 
   it('an upload that fails while a later file is being staged records no rejected rows', async () => {
