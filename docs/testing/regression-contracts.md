@@ -114,7 +114,9 @@ Enforced by: `tests/setup/ingestion-outcome.ts` +
 **Ratified 2026-07-20 by the scientific-data owner (Option A: round).** An uploaded DBH or
 HOM value carrying more precision than the `DECIMAL(12,6)` column stores is rounded to 6
 decimal places and ingested as a normal success — no failure row, no warning. The
-rounding happens at the `DECIMAL(12,6)` boundary (staging → coremeasurements). This is
+rounding happens in the shared upload transform
+(`frontend/lib/column-mapping/measurement-rows.ts`) for a CSV upload, and at the
+`DECIMAL(12,6)` column otherwise; both round half away from zero. This is
 accepted because 6 decimal places is below instrument-meaningful resolution for the units
 in use. The exact submitted value is NOT preserved (there is no `RawDBH`/`RawHOM`
 column); if provenance is needed later, that is a separate, larger change (Option B).
@@ -137,8 +139,10 @@ Two consequences of rounding at the 6-decimal boundary:
   contract stops at `coremeasurements`; reconciling the two column widths is a separate,
   untracked follow-up.
 
-Enforced by: `tests/integration/ingestion-invariants.integration.test.ts` → "DBH/HOM
-precision" block.
+Enforced by: `lib/column-mapping/measurement-rows.test.ts`,
+`tests/integration/plot-coordinate-ingest.test.ts`,
+`tests/integration/upload-pipeline-equivalence.test.ts` and the "DBH/HOM precision" block
+of `tests/integration/ingestion-invariants.integration.test.ts`.
 
 ### 8. Smithsonian publish gate warns on data-quality, blocks on destination-integrity
 

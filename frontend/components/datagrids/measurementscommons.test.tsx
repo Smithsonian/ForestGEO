@@ -189,6 +189,12 @@ describe('MeasurementsCommons - Bug Fix Tests', () => {
       expect(shouldRefreshMeasurementsAfterValidationTransition('running', 'failed')).toBe(true);
       expect(shouldRefreshMeasurementsAfterValidationTransition('completed', 'completed')).toBe(false);
       expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'running')).toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('waiting', 'completed')).toBe(true);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('not_started', 'failed')).toBe(true);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('waiting', 'running')).toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'completed'), 'idle to completed: nothing was awaited, so no new verdicts').toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'failed'), 'idle to failed: nothing was awaited, so no new verdicts').toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('completed', 'failed'), 'completed to failed: the result was already showing').toBe(false);
     });
   });
 
@@ -686,8 +692,10 @@ describe('revertMeasurementEdit: undo refresh orchestration (U3)', () => {
 
 describe('describeMeasurementRow: delete-confirmation wording (#524 item 6)', () => {
   it.each([
-    ['a mysql2 DECIMAL string with trailing zeros', '120.000000', 'tree T1, stem S1 (DBH 120)'],
+    ['a mysql2 DECIMAL string with trailing zeros', '120.000000', 'tree T1, stem S1 (DBH 120.00)'],
+    ['a value with one significant decimal', '12.300000', 'tree T1, stem S1 (DBH 12.30)'],
     ['a value that rounds at two decimals', '12.345000', 'tree T1, stem S1 (DBH 12.35)'],
+    ['a six-decimal stored value', '12.345679', 'tree T1, stem S1 (DBH 12.35)'],
     ['a missing DBH', undefined, 'tree T1, stem S1'],
     ['a non-numeric DBH (returned unchanged)', 'n/a', 'tree T1, stem S1 (DBH n/a)']
   ])('formats %s like the grid column', (_label, measuredDBH, expected) => {

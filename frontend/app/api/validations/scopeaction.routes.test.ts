@@ -231,7 +231,7 @@ describe.each(ROUTES)('POST $endpoint (shared census-scope guard)', ({ name, end
 
   it.each([
     ['an active upload session', () => (state.uploadSessions = [{ session_id: 'upload-1' }])],
-    ['a running validation run', () => (state.validationRuns = [{ RunID: 9, StartedAt: new Date().toISOString() }])]
+    ['a running validation run', () => (state.validationRuns = [{ RunID: 9, IsAlive: 1 }])]
   ])('answers %s with 423, writes nothing and rolls back', async (_label, makeBusy) => {
     makeBusy();
     const response = await send(post, endpoint, BODY);

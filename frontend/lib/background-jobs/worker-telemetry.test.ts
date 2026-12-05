@@ -96,7 +96,7 @@ vi.mock('@/lib/uploads/record-invalid-rows', () => ({ recordInvalidRows: vi.fn()
 vi.mock('@/lib/uploads/collapse-census', () => ({ collapseCensus: mocks.collapse }));
 vi.mock('@/lib/uploads/validation-orchestrator', () => ({ runCensusValidations: mocks.validations }));
 
-import { runJobIfClaimable } from './worker';
+import { runJobIfClaimable, SESSION_CONFLICT_RETRY_DELAY_SECONDS } from './worker';
 import { NonRetryableJobError } from './errors';
 import { OversizedSubBatchError } from '@/lib/uploads/ingest-batch';
 import { SETUP_FAILURE_CODES, setupFailureSummary } from '@/lib/uploads/setup-failure';
@@ -275,5 +275,40 @@ describe('a header-plan misalignment fails the job without spending the retry bu
     expect(failureCause.cause).toBeInstanceOf(mocks.MeasurementChunkResolutionError);
     expect(mocks.stage, 'staging runs only if the census replacement did not refuse').toHaveBeenCalledTimes(expectedStageCalls);
     expect(mocks.complete).not.toHaveBeenCalled();
+  });
+});
+
+describe('a validation run that cannot proceed parks the job without spending the retry budget', () => {
+  const RUN_IN_PROGRESS_WORDING = 'already in progress';
+  const RUN_LOST_WORDING = 'no longer active';
+  const SCOPE_CONFLICT_ERROR_NAME = 'UploadScopeConflictError';
+
+  async function runJobWhoseValidationReturns(summary: { conflict: boolean; runLost?: boolean }) {
+    mocks.validations.mockResolvedValue({ totalSteps: 3, failedSteps: 0, errors: [], ...summary });
+    await runJobIfClaimable(72, { fetchFileText: mocks.fetch });
+    expect(mocks.retry, 'the job was parked once').toHaveBeenCalledOnce();
+    const [, , , parkedWith, delaySeconds, options] = mocks.retry.mock.calls[0];
+    console.log(`[validation-park] ${JSON.stringify(summary)} -> ${parkedWith.name}: ${parkedWith.message}`);
+    expect(parkedWith.name).toBe(SCOPE_CONFLICT_ERROR_NAME);
+    expect(delaySeconds).toBe(SESSION_CONFLICT_RETRY_DELAY_SECONDS);
+    expect(options.incrementRetry, 'no retry budget is spent').toBe(false);
+    expect(mocks.fail).not.toHaveBeenCalled();
+    expect(mocks.complete).not.toHaveBeenCalled();
+    return parkedWith.message as string;
+  }
+
+  it('a run another driver owns is reported as already in progress for the plot and census', async () => {
+    const message = await runJobWhoseValidationReturns({ conflict: true });
+
+    expect(message).toContain(RUN_IN_PROGRESS_WORDING);
+    expect(message).toContain(`plot ${job('running').plotID}, census ${job('running').censusID}`);
+  });
+
+  it('a run this worker lost is reported as no longer active, not as another run in progress', async () => {
+    const message = await runJobWhoseValidationReturns({ conflict: true, runLost: true });
+
+    expect(message).toContain(RUN_LOST_WORDING);
+    expect(message).not.toContain(RUN_IN_PROGRESS_WORDING);
+    expect(message).toContain(`plot ${job('running').plotID}, census ${job('running').censusID}`);
   });
 });

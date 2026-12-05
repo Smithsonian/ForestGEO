@@ -15,7 +15,6 @@ import {
 import { Alert, Box, LinearProgress, Stack, Typography, useTheme } from '@mui/joy';
 import { useOrgCensusContext, usePlotContext } from '@/app/contexts/compat-hooks';
 import Papa, { ParseResult } from 'papaparse';
-import moment from 'moment';
 import 'moment-duration-format';
 import { DotLottieReact } from '@lottiefiles/dotlottie-react';
 import { useSession } from 'next-auth/react';
@@ -24,6 +23,7 @@ import { v4 } from 'uuid';
 import ailogger from '@/ailogger';
 import { detectDelimiter, validateDelimiter } from '@/components/uploadsystemhelpers/delimiterdetection';
 import { useUploadSession } from '@/app/hooks/useuploadsession';
+import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
 import { ETACalculator, formatTimeRemaining, createTransactionAwareQueue } from '@/components/uploadsystemhelpers/uploadprocessingutils';
 import {
   buildUploadSessionRestartRequiredError,
@@ -122,6 +122,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
   uploadMode,
   sourceFormat,
   setUploadOutcome,
+  setValidationRequested,
   setIsDataUnsaved,
   schema,
   setUploadError,
@@ -158,6 +159,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
     updateState,
     completeSession,
     cancelSession,
+    sendManualHeartbeat,
     isSessionActive: _isSessionActive
   } = useUploadSession({
     schema,
@@ -199,6 +201,12 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
   const expectedRowCounts = useRef<Map<string, number>>(new Map());
   const expectedTemporaryRowCounts = useRef<Map<string, number>>(new Map());
   const persistedRejectedRowCounts = useRef<Map<string, number>>(new Map());
+  // Rows rejected before staging are recorded only after every file is ingested: ingestBatch deletes
+  // unresolved rows of the incoming file (and, on a first load, of the whole census) that it finds.
+  const heldRejectedRows = useRef<{ fileName: string; rejectedRows: FileRow[]; stagedInCensusID: number | null }[]>([]);
+  // A file whose processing request ended with neither a confirmed ingestion nor a confirmed transfer
+  // may still be ingesting on the server, so its cleanups can still run.
+  const filesWithUnconfirmedIngestion = useRef<Set<string>>(new Set());
   // Pre-stage rejections the SERVER persisted inside its own commit transaction (ArcGIS
   // dropped-duplicate rows). These land under the file's real batchID, so verifysession
   // already counts them in failedCount — they satisfy the rejected-row accounting check
@@ -430,30 +438,10 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
     async (errorRows: FileRow[], fileName: string): Promise<number> => {
       if (errorRows.length === 0) return 0;
 
-      const failedMeasurementsData = errorRows.map(row => ({
-        plotID: currentPlot?.plotID ?? -1,
-        censusID: currentCensus?.dateRanges?.[0]?.censusID ?? -1,
-        tag: row.tag || null,
-        stemTag: row.stemtag || null,
-        spCode: row.spcode || null,
-        quadrat: row.quadrat || null,
-        x: row.lx || null,
-        y: row.ly || null,
-        // Preserve numeric zero. The server boundary performs the authoritative
-        // finite-number normalization so malformed rejected values become NULL
-        // consistently with the background-worker path.
-        plotX: row.px ?? null,
-        plotY: row.py ?? null,
-        dbh: row.dbh || null,
-        hom: row.hom || null,
-        date: row.date ? moment(row.date).format('YYYY-MM-DD') : null,
-        codes: row.codes || null,
-        comments: row.comments || null,
-        failureReasons: row.failureReason || undefined
-      }));
+      const failedMeasurementsData = toFailedMeasurementRequestRows(errorRows, currentPlot?.plotID ?? -1, currentCensus?.dateRanges?.[0]?.censusID ?? -1);
 
       const response = await fetchWithTimeout(
-        `/api/batchedupload/${schema}/${currentPlot?.plotID}/${currentCensus?.dateRanges?.[0]?.censusID}?fileID=${encodeURIComponent(fileName)}`,
+        `/api/batchedupload/${schema}/${currentPlot?.plotID}/${currentCensus?.dateRanges?.[0]?.censusID}?fileID=${encodeURIComponent(fileName)}&schema=${schema}&plotID=${currentPlot?.plotID}&censusID=${currentCensus?.dateRanges?.[0]?.censusID}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -477,6 +465,52 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       return persistedCount;
     },
     [currentPlot?.plotID, currentCensus?.dateRanges, schema, fetchWithTimeout]
+  );
+
+  const persistHeldRejectedRows = useCallback(
+    async (attemptSessionId: string) => {
+      const stopIfAnotherAttemptOwnsTheWizard = () => {
+        if (getRequiredUploadSessionId() !== attemptSessionId) {
+          throw createAbortError('Stopped recording rejected rows: another upload attempt now owns this wizard');
+        }
+      };
+      stopIfAnotherAttemptOwnsTheWizard();
+      if (heldRejectedRows.current.length === 0) {
+        return;
+      }
+      if (filesWithUnconfirmedIngestion.current.size > 0) {
+        ailogger.error(
+          `Not recording ${heldRejectedRows.current.length} held rejected-row request(s): ingestion was not confirmed for ` +
+            Array.from(filesWithUnconfirmedIngestion.current).join(', ')
+        );
+        return;
+      }
+      if (heldRejectedRows.current.some(held => held.stagedInCensusID !== currentCensusID)) {
+        throw markFatalUploadError(
+          new Error(
+            'The selected census changed while the files were being staged; rejected rows belong to the census their file was staged in, ' +
+              'so none were recorded. Restart the upload.'
+          )
+        );
+      }
+      // Another tab can have completed this shared session and replaced the census since the last heartbeat.
+      const sessionIsStillLive = await sendManualHeartbeat();
+      if (!sessionIsStillLive) {
+        throw markFatalUploadError(buildUploadSessionRestartRequiredError('the rejected rows could be recorded'));
+      }
+      stopIfAnotherAttemptOwnsTheWizard();
+      const rejectedRowRequests = heldRejectedRows.current;
+      heldRejectedRows.current = [];
+      for (const { fileName, rejectedRows } of rejectedRowRequests) {
+        if (!isMountedRef.current) {
+          throw createAbortError(`Stopped recording rejected rows for ${fileName}: the upload was left`);
+        }
+        stopIfAnotherAttemptOwnsTheWizard();
+        await pushErrorRowsToFailedMeasurements(rejectedRows, fileName);
+      }
+      stopIfAnotherAttemptOwnsTheWizard();
+    },
+    [pushErrorRowsToFailedMeasurements, getRequiredUploadSessionId, sendManualHeartbeat, markFatalUploadError, isMountedRef, currentCensusID]
   );
 
   const estimateChunkCount = useCallback(
@@ -770,7 +804,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
   );
 
   const submitArcgisImportSession = useCallback(
-    async (file: File, batchID?: string) => {
+    async (file: File) => {
       if (!arcgisImportSession) {
         throw new Error(`ArcGIS submit failed: no import session found for ${file.name}. Re-run the pre-flight step.`);
       }
@@ -797,7 +831,6 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
             censusID: currentCensus?.dateRanges?.[0]?.censusID,
             importSessionId: arcgisImportSession.importSessionId,
             fileName: file.name,
-            batchID,
             uploadMode
           })
         },
@@ -806,7 +839,13 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       if (!response.ok) {
         throw await buildClientResponseError(response, `committing ArcGIS import for ${file.name}`);
       }
-      const payload = (await response.json()) as { rowCount?: number; alreadyCommitted?: boolean };
+      const payload = (await response.json()) as { rowCount?: number; alreadyCommitted?: boolean; batchID?: string };
+      // The server derives the commit's batch from the import session (#561) and refuses any other batch a page sends,
+      // so verification and ingestion must use the batch it returns.
+      if (typeof payload.batchID !== 'string' || payload.batchID.length === 0) {
+        throw new Error(`ArcGIS commit for ${file.name} returned no batch ID. Reload the page and run the import again.`);
+      }
+      measurementBatchIDs.current.set(file.name, payload.batchID);
       const committedTemporaryRows = Number.isFinite(Number(payload.rowCount)) ? Number(payload.rowCount) : stagedRowCount;
       expectedTemporaryRowCounts.current.set(file.name, committedTemporaryRows);
       // Rows the commit dropped (INSERT IGNORE duplicates) were persisted by the server as
@@ -841,7 +880,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
     async (file: File, delimiter: string, estimatedChunkCount: number, fileBatchID?: string) => {
       queue.clear();
       if (sourceFormat === SourceFormat.arcgis_xlsx) {
-        await submitArcgisImportSession(file, fileBatchID);
+        await submitArcgisImportSession(file);
         return;
       }
       const expectedHeaders = getTableHeaders(uploadForm!, currentPlot?.usesSubquadrats ?? false);
@@ -1163,7 +1202,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                       );
                       if (data?.failingRows?.length) {
                         serverFailingRowsCount += data.failingRows.length;
-                        await pushErrorRowsToFailedMeasurements(data.failingRows, file.name);
+                        heldRejectedRows.current.push({ fileName: file.name, rejectedRows: data.failingRows, stagedInCensusID: currentCensusID });
                       }
                       const ignoredColumnCount = Number(data?.mappingDiagnostics?.ignoredColumnCount ?? 0);
                       if (ignoredColumnCount > 0 && isMountedRef.current) {
@@ -1250,7 +1289,9 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
             }
 
             ailogger.info(`All database operations completed for ${file.name}`);
-            if (parsingInvalidRows.length > 0) {
+            if (parsingInvalidRows.length > 0 && uploadForm === FormType.measurements) {
+              heldRejectedRows.current.push({ fileName: file.name, rejectedRows: parsingInvalidRows, stagedInCensusID: currentCensusID });
+            } else if (parsingInvalidRows.length > 0) {
               ailogger.warn(`Found ${parsingInvalidRows.length} invalid rows from ${file.name}, pushing directly to failedmeasurements table`);
               // Push error rows directly to failedmeasurements table instead of storing in component state.
               // Papa discards this async callback's promise, so a throw here would leave the wrapping
@@ -1332,7 +1373,8 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       markFatalUploadError,
       submitArcgisImportSession,
       columnMappings,
-      uploadMode
+      uploadMode,
+      currentCensusID
     ]
   );
 
@@ -1359,6 +1401,8 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       batchProcessingStartedRef.current = false;
       fatalUploadErrorRef.current = null;
       persistedRejectedRowCounts.current.clear();
+      heldRejectedRows.current = [];
+      filesWithUnconfirmedIngestion.current.clear();
       serverAccountedRejectedRowCounts.current.clear();
       measurementBatchIDs.current.clear();
       return;
@@ -1373,6 +1417,8 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       expectedRowCounts.current.clear();
       expectedTemporaryRowCounts.current.clear();
       persistedRejectedRowCounts.current.clear();
+      heldRejectedRows.current = [];
+      filesWithUnconfirmedIngestion.current.clear();
       serverAccountedRejectedRowCounts.current.clear();
       measurementBatchIDs.current.clear();
       setTotalOperations(0);
@@ -1412,6 +1458,8 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         expectedRowCounts.current.clear();
         expectedTemporaryRowCounts.current.clear();
         persistedRejectedRowCounts.current.clear();
+        heldRejectedRows.current = [];
+        filesWithUnconfirmedIngestion.current.clear();
         serverAccountedRejectedRowCounts.current.clear();
         if (fatalUploadErrorRef.current) {
           throw fatalUploadErrorRef.current;
@@ -1751,6 +1799,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
 
         setProcessedChunks(0);
 
+        const attemptSessionId = getRequiredUploadSessionId();
         // Update session state to processing
         await updateState('processing');
 
@@ -1787,6 +1836,8 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         // If there are no batches to process, skip batch processing entirely
         if (output.length === 0) {
           ailogger.info('No batches to process - all data was processed directly or moved to failedmeasurements');
+
+          await persistHeldRejectedRows(attemptSessionId);
 
           // Check if component is still mounted
           if (!isMountedRef.current) {
@@ -1922,6 +1973,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                   if (isMonitoringError) {
                     ailogger.warn(`Batch ${fileID}-${batchID} encountered monitoring system error (not data error): ${errorMessage}`);
                     // Don't try to move to failedmeasurements for monitoring errors
+                    filesWithUnconfirmedIngestion.current.add(fileID);
                   } else if (isUploadSessionRestartRequiredError(e)) {
                     markFatalUploadError(e);
                     queue.clear();
@@ -1944,6 +1996,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                       );
                     } else if (recoveryResult.aborted || !isMountedRef.current) {
                       recoveryAborted = true;
+                      filesWithUnconfirmedIngestion.current.add(fileID);
                       ailogger.info(`Stopped post-failure recovery work for ${fileID}-${batchID} after component unmount/cancel`);
                     } else if (!errorMessage.includes('handled internally')) {
                       try {
@@ -1962,7 +2015,10 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                       } catch (failureError: unknown) {
                         const failErrObj = failureError instanceof Error ? failureError : new Error(String(failureError));
                         ailogger.error(`Failed to move ${fileID}-${batchID} to failedmeasurements:`, failErrObj);
+                        filesWithUnconfirmedIngestion.current.add(fileID);
                       }
+                    } else {
+                      filesWithUnconfirmedIngestion.current.add(fileID);
                     }
                   }
 
@@ -2011,6 +2067,8 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         if (fatalUploadErrorRef.current) {
           throw fatalUploadErrorRef.current;
         }
+
+        await persistHeldRejectedRows(attemptSessionId);
 
         // Check if component is still mounted before continuing with verification
         if (!isMountedRef.current) {
@@ -2304,6 +2362,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
     markFatalUploadError,
     updateState,
     verifyBatchOutcomeAfterRequestFailure,
+    persistHeldRejectedRows,
     isApplicationInsightsError
   ]);
 
@@ -2342,6 +2401,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
           hasUploaded.current = true;
           // Trigger background validation instead of blocking on VALIDATE state
           if (schema && currentPlotID && currentCensusID) {
+            setValidationRequested(true);
             startValidation({ schema, plotID: currentPlotID, censusID: currentCensusID });
           }
           setReviewState(ReviewStates.UPLOAD_AZURE);

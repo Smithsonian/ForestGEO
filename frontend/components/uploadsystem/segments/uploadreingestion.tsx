@@ -1,5 +1,5 @@
 'use client';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useIsMounted } from '@/app/hooks/useismounted';
 import { ReviewStates } from '@/config/macros/uploadsystemmacros';
 import { Box, LinearProgress, Stack, Typography, useTheme } from '@mui/joy';
@@ -15,6 +15,7 @@ interface UploadReingestionProps {
   schema: string;
   setReviewState: (state: ReviewStates) => void;
   setIsDataUnsaved: (value: boolean) => void;
+  setValidationRequested: Dispatch<SetStateAction<boolean>>;
 }
 
 /**
@@ -29,7 +30,7 @@ interface UploadReingestionProps {
  * 3. Runs collapser to consolidate data
  * 4. Provides real-time progress updates
  */
-const UploadReingestion: React.FC<UploadReingestionProps> = ({ schema, setReviewState, setIsDataUnsaved }) => {
+const UploadReingestion: React.FC<UploadReingestionProps> = ({ schema, setReviewState, setIsDataUnsaved, setValidationRequested }) => {
   const currentPlot = usePlotContext();
   const currentCensus = useOrgCensusContext();
   const { startValidation } = useBackgroundValidation();
@@ -520,6 +521,7 @@ const UploadReingestion: React.FC<UploadReingestionProps> = ({ schema, setReview
       const plotID = currentPlot?.plotID;
       const censusID = currentCensus?.dateRanges?.[0]?.censusID;
       if (schema && plotID && censusID) {
+        setValidationRequested(true);
         startValidation({ schema, plotID, censusID });
       }
       setReviewState(ReviewStates.UPLOAD_AZURE);

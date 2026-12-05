@@ -10,7 +10,8 @@ import ailogger from '@/ailogger';
 import { toError, INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
 import { ACTIVE_UPLOAD_SESSION_STATES, ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { buildMeasurementScopeLockName, MEASUREMENT_SCOPE_LOCK_TIMEOUT_MS } from '@/config/measurementscopelock';
-import { ACTIVE_UPLOAD_SESSION_HEARTBEAT_TIMEOUT_SECONDS, STALE_VALIDATION_RUN_THRESHOLD_MINUTES } from '@/config/measurementscopepolicy';
+import { ACTIVE_UPLOAD_SESSION_HEARTBEAT_TIMEOUT_SECONDS } from '@/config/measurementscopepolicy';
+import { readNewestRunningValidationRun } from '@/lib/validations/run-records';
 import { refreshMeasurementViewsForScope } from '@/lib/measurementviewrefresh';
 import { applyEditInTransaction, ScopeLockHeldError, SessionExpiredError } from '@/config/editplan/apply';
 import { analyzeBulk, assertBulkPlanCanApply, BulkInput, BulkPlanUnapplicableError, isGroupBlockingPreviewError } from '@/config/editplan/bulkanalyzer';
@@ -727,26 +728,9 @@ async function assertNoConflictingApplyActivity(
     );
   }
 
-  const validationLockSQL = safeFormatQuery(
-    schema,
-    `SELECT RunID, StartedAt
-     FROM ??.validation_runs
-     WHERE PlotID = ? AND CensusID = ? AND Status = 'running'
-     ORDER BY RunID DESC
-     LIMIT 1
-     FOR UPDATE`
-  );
-  const runningValidationRows = await connectionManager.executeQuery(validationLockSQL, [plotID, censusID], transactionID);
-
-  if (Array.isArray(runningValidationRows) && runningValidationRows.length > 0) {
-    const startedAt = new Date(runningValidationRows[0].StartedAt).getTime();
-    const ageMinutes = Number.isNaN(startedAt) ? 0 : (Date.now() - startedAt) / 60_000;
-
-    if (ageMinutes < STALE_VALIDATION_RUN_THRESHOLD_MINUTES) {
-      throw new ScopeBusyError(
-        `Cannot apply revisions while validation run ${runningValidationRows[0].RunID} is active for plot ${plotID}, census ${censusID}`
-      );
-    }
+  const runningValidation = await readNewestRunningValidationRun(connectionManager, schema, plotID, censusID, transactionID);
+  if (runningValidation?.isAlive) {
+    throw new ScopeBusyError(`Cannot apply revisions while validation run ${runningValidation.runID} is active for plot ${plotID}, census ${censusID}`);
   }
 }
 
