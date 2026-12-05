@@ -4,6 +4,8 @@ import UploadFireSQL from './uploadfiresql';
 import { FileWithStream, ReviewStates, type UploadFireProps } from '@/config/macros/uploadsystemmacros';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
+import { ConcurrentUploadError } from '@/app/hooks/useuploadsession';
+import { CONCURRENT_UPLOAD_MESSAGE } from '@/lib/errorhelpers';
 import { isUploadSessionRestartRequiredError } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
 import { HTTPResponses } from '@/config/macros';
 
@@ -32,16 +34,21 @@ vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
   useBackgroundValidation: () => ({ startValidation })
 }));
 
-vi.mock('@/app/hooks/useuploadsession', () => ({
+const createSession = vi.hoisted(() =>
+  vi.fn(async () => {
+    uploadSession.currentSessionId = uploadSession.sessionIdsForNextAttempts.shift() ?? uploadSession.currentSessionId;
+    return uploadSession.currentSessionId;
+  })
+);
+
+vi.mock('@/app/hooks/useuploadsession', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/app/hooks/useuploadsession')>()),
   useUploadSession: (options: { onSessionExpired?: () => void }) => {
     uploadSession.onSessionExpired = options.onSessionExpired ?? null;
     return {
       sessionId: uploadSession.currentSessionId,
       getCurrentSessionId: () => uploadSession.currentSessionId,
-      createSession: vi.fn(async () => {
-        uploadSession.currentSessionId = uploadSession.sessionIdsForNextAttempts.shift() ?? uploadSession.currentSessionId;
-        return uploadSession.currentSessionId;
-      }),
+      createSession,
       updateState: vi.fn(async (state: string) => {
         if (state !== uploadSession.stateToHold) return;
         uploadSession.stateToHold = null;
@@ -382,6 +389,18 @@ describe('UploadFireSQL — the /api/sqlpacketload request body', () => {
       />
     );
     await waitFor(() => expect(setUploadError).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('10,000 rows per file') })));
+    expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('/api/sqlpacketload'))).toHaveLength(0);
+  });
+
+  it('shows the one-upload-at-a-time message when the census already has an upload in progress (#615)', async () => {
+    createSession.mockRejectedValueOnce(new ConcurrentUploadError('Another upload is in progress for Plot 7, Census 3. Session: existing-session'));
+
+    renderQuadratUpload();
+
+    await waitFor(() => expect(setUploadError).toHaveBeenCalled());
+    const shownError = setUploadError.mock.calls[0]?.[0] as Error;
+    expect(shownError.message, `wizard showed: ${shownError.message}`).toBe(CONCURRENT_UPLOAD_MESSAGE);
+    expect(setReviewState).toHaveBeenCalledWith(ReviewStates.ERRORS);
     expect(fetchMock.mock.calls.filter(call => String(call[0]).includes('/api/sqlpacketload'))).toHaveLength(0);
   });
 });

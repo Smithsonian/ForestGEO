@@ -1,6 +1,8 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useUploadSession } from './useuploadsession';
+import { ConcurrentUploadError, useUploadSession } from './useuploadsession';
+import { HTTPResponses } from '@/config/macros';
+import { CONCURRENT_UPLOAD_MESSAGE } from '@/lib/errorhelpers';
 
 vi.mock('@/ailogger', () => ({
   default: {
@@ -112,5 +114,57 @@ describe('useUploadSession', () => {
     expect(result.current.session.isActive).toBe(false);
     expect(result.current.session.error).toBe('Session expired');
     expect(onSessionExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects with a concurrent-upload message when the server refuses the session with 409 (#615)', async () => {
+    const serverConflictMessage = 'Another upload is in progress for Plot 1, Census 2. Session: existing-session';
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: HTTPResponses.CONFLICT,
+      json: vi.fn().mockResolvedValue({ error: serverConflictMessage })
+    });
+
+    const { result } = renderHook(() =>
+      useUploadSession({
+        schema: 'forestgeo_testing',
+        plotId: 1,
+        censusId: 2
+      })
+    );
+
+    let rejection: unknown;
+    await act(async () => {
+      rejection = await result.current.createSession('census2.csv', 1, 'attempt-hash').catch((error: unknown) => error);
+    });
+
+    expect(rejection, `createSession resolved instead of rejecting: ${String(rejection)}`).toBeInstanceOf(ConcurrentUploadError);
+    expect((rejection as Error).message).toBe(CONCURRENT_UPLOAD_MESSAGE);
+    expect((rejection as ConcurrentUploadError).serverMessage).toBe(serverConflictMessage);
+    expect(result.current.getCurrentSessionId()).toBe(null);
+    expect(result.current.session.error).toBe(CONCURRENT_UPLOAD_MESSAGE);
+  });
+
+  it('still resolves null for a non-conflict failure so the wizard keeps its file-specific message', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: HTTPResponses.INTERNAL_SERVER_ERROR,
+      json: vi.fn().mockResolvedValue({ error: 'Failed to create session' })
+    });
+
+    const { result } = renderHook(() =>
+      useUploadSession({
+        schema: 'forestgeo_testing',
+        plotId: 1,
+        censusId: 2
+      })
+    );
+
+    let createdSessionId: string | null | undefined;
+    await act(async () => {
+      createdSessionId = await result.current.createSession('census2.csv', 1, 'attempt-hash');
+    });
+
+    expect(createdSessionId).toBe(null);
+    expect(result.current.session.error).toBe('Failed to create session');
   });
 });

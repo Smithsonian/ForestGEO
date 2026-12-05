@@ -13,6 +13,9 @@ export const INTERNAL_SERVER_ERROR_MESSAGE = 'The server could not complete this
 
 export const FOREIGN_KEY_CONFLICT_MESSAGE = 'Other records still use this row, so it cannot be deleted. Remove or reassign those records first.';
 
+export const CONCURRENT_UPLOAD_MESSAGE =
+  'Only one upload at a time is currently supported for a census. Another upload or data change is already in progress for this plot and census. Please try again once it finishes.';
+
 /**
  * MySQL-specific error interface
  * Extends Error with MySQL error properties
