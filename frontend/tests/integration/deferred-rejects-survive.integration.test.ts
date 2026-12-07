@@ -564,6 +564,39 @@ describe('rows rejected before staging survive when they are recorded after ever
     await expectWizardReconciliationToPass(fileB, { processed: 2, stagedFailures: 0, rejected: 0 });
   });
 
+  it('a Clean Re-Upload whose second chunk never arrives, then is cancelled, keeps the old census and leaves nothing staged', async () => {
+    await runWizardUpload([{ fileName: 'old-census.csv', chunks: [[rawRow('OLD1'), rawRow('OLD2'), rawRow('OLD3')]] }]);
+    const readMeasurements = async () =>
+      (await connection.query<RowDataPacket[]>('SELECT * FROM coremeasurements WHERE CensusID = ? ORDER BY CoreMeasurementID', [censusID]))[0];
+    const before = await readMeasurements();
+    expect(tagsIn(await censusRows(), 'resolved')).toEqual(['OLD1', 'OLD2', 'OLD3']);
+
+    const uploadSessionRoute = await import('@/app/api/uploadsession/route');
+    const createdResponse = await uploadSessionRoute.POST(
+      new NextRequest(`${ORIGIN}/api/uploadsession`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schema, plotId: plotID, censusId: censusID, fileId: 'new-census.csv', totalChunks: 2, mode: UploadMode.CLEAN_REUPLOAD })
+      })
+    );
+    const created = await createdResponse.json();
+    expect(createdResponse.status, JSON.stringify(created)).toBe(HTTPResponses.CREATED);
+    const sessionID: string = created.session.sessionId;
+    await setSessionState(sessionID, UploadSessionState.UPLOADING);
+    await stageFiles(sessionID, [{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1'), rawRow('NEW2')]] }]);
+
+    const cancelled = await uploadSessionRoute.DELETE(
+      new NextRequest(`${ORIGIN}/api/uploadsession?schema=${schema}&sessionId=${sessionID}&cleanup=true`, { method: 'DELETE' })
+    );
+    expect(cancelled.status).toBe(HTTPResponses.OK);
+
+    const after = await readMeasurements();
+    const [staged] = await connection.query<RowDataPacket[]>('SELECT COUNT(*) AS total FROM temporarymeasurements');
+    console.log(`[cancelled clean re-upload] rows before=${before.length} after=${JSON.stringify(await censusRows())} staged=${staged[0].total}`);
+    expect(Number(staged[0].total)).toBe(0);
+    expect(after, 'every prior coremeasurements row must be unchanged and no row added').toEqual(before);
+  });
+
   describe('a second attempt in the SAME upload session (no census replacement)', () => {
     /** A resumed session: same session row, replacement marker kept, the wizard has made new batch IDs. */
     async function resumeAndRunAgain(sessionID: string, specs: FileSpec[]): Promise<UploadedFile[]> {

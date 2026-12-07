@@ -851,6 +851,100 @@ describe('runJobIfClaimable — integration', () => {
     expect(await fetchIngestedIDs(FILE2_NAME)).toHaveLength(0);
   }, 180000);
 
+  describe('a Clean Re-Upload that stops before every file is stored keeps the old census', () => {
+    const PRIOR_MEASUREMENTS = [
+      { treeTag: 'OLD-1', stemTag: '1', speciesCode: 'ACERRU', quadratName: 'Q01', dbh: 11.25, hom: 1.3, measurementDate: MEASUREMENT_DATE },
+      { treeTag: 'OLD-2', stemTag: '1', speciesCode: 'QUERCO', quadratName: 'Q02', dbh: 22.5, hom: 1.3, measurementDate: MEASUREMENT_DATE },
+      { treeTag: 'OLD-3', stemTag: '1', speciesCode: 'PINUST', quadratName: 'Q03', dbh: 33.75, hom: 1.3, measurementDate: MEASUREMENT_DATE }
+    ];
+    const ROWS_PER_CHUNK = 2;
+    const CHUNK_ROWS_ENV = 'BACKGROUND_UPLOAD_CHUNK_ROWS';
+    const STAGING_FAULT_MESSAGE = 'injected fault while storing the second chunk of file two';
+
+    let originalChunkRows: string | undefined;
+
+    beforeEach(async () => {
+      originalChunkRows = process.env[CHUNK_ROWS_ENV];
+      process.env[CHUNK_ROWS_ENV] = String(ROWS_PER_CHUNK);
+      await insertDirectMeasurements(connection, testData, censusID, PRIOR_MEASUREMENTS);
+    });
+
+    afterEach(() => {
+      sharedState.onSchemaQuery = null;
+      if (originalChunkRows === undefined) delete process.env[CHUNK_ROWS_ENV];
+      else process.env[CHUNK_ROWS_ENV] = originalChunkRows;
+    });
+
+    async function censusSnapshot(): Promise<RowDataPacket[]> {
+      const [rows] = await connection.query<RowDataPacket[]>('SELECT * FROM coremeasurements WHERE CensusID = ? ORDER BY CoreMeasurementID', [censusID]);
+      return rows;
+    }
+
+    /** Runs `action` when the worker is about to store the given 1-based chunk of `fileName`. */
+    function whenStoringChunk(fileName: string, chunkNumber: number, action: () => Promise<void> | void): { reached: () => boolean } {
+      let chunksSeen = 0;
+      sharedState.onSchemaQuery = async (query, params) => {
+        if (!TEMPORARY_MEASUREMENTS_INSERT.test(query) || !params.includes(fileName)) return;
+        chunksSeen += 1;
+        if (chunksSeen === chunkNumber) await action();
+      };
+      return { reached: () => chunksSeen >= chunkNumber };
+    }
+
+    async function requestCancel(jobID: number): Promise<void> {
+      await catalogPool.query(`UPDATE catalog.background_jobs SET Status = 'cancel_requested' WHERE JobID = ? AND Status = 'running'`, [jobID]);
+    }
+
+    async function expectOldCensusUnchanged(label: string, before: RowDataPacket[]): Promise<void> {
+      const after = await censusSnapshot();
+      console.log(`[${label}] census rows before=${before.length} after=${after.length} staged=${await countTempRows()}`);
+      expect(before, 'setup: the census must hold the prior rows').toHaveLength(PRIOR_MEASUREMENTS.length);
+      expect(after, `${label}: every prior coremeasurements row must be unchanged and no row added`).toEqual(before);
+    }
+
+    it('cancelled while the first file is being stored', async () => {
+      const before = await censusSnapshot();
+      const jobID = await createTwoFileJob();
+      const cancelPoint = whenStoringChunk(FILE1_NAME, 1, () => requestCancel(jobID));
+
+      await runJobIfClaimable(jobID, healthyDeps());
+
+      expect(cancelPoint.reached()).toBe(true);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
+      expect(await countTempRows()).toBe(0);
+      await expectOldCensusUnchanged('cancel in file 1', before);
+    }, 180000);
+
+    it('two-file job cancelled while file 2 is being stored', async () => {
+      const before = await censusSnapshot();
+      const jobID = await createTwoFileJob();
+      const cancelPoint = whenStoringChunk(FILE2_NAME, 1, () => requestCancel(jobID));
+
+      await runJobIfClaimable(jobID, healthyDeps());
+
+      expect(cancelPoint.reached()).toBe(true);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
+      expect(await countTempRows()).toBe(0);
+      await expectOldCensusUnchanged('cancel in file 2', before);
+    }, 180000);
+
+    it('two-file job failing while file 2 is being stored', async () => {
+      const before = await censusSnapshot();
+      const jobID = await createTwoFileJob();
+      const faultPoint = whenStoringChunk(FILE2_NAME, 2, () => {
+        throw new Error(STAGING_FAULT_MESSAGE);
+      });
+
+      await runJobIfClaimable(jobID, healthyDeps());
+
+      const job = await getBackgroundJob(catalogPool, jobID);
+      expect(faultPoint.reached()).toBe(true);
+      expect(job!.status).toBe('waiting_retry');
+      expect(job!.lastError).toContain(STAGING_FAULT_MESSAGE);
+      await expectOldCensusUnchanged('failure in file 2', before);
+    }, 180000);
+  });
+
   /**
    * #507: every chunk of FILE1 shares ONE batchID (assigned once per file,
    * not per chunk — see createSingleFileJob's batchID reuse above and
