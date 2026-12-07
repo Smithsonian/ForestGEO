@@ -12,10 +12,10 @@
  * stageMeasurementChunk only issues statements against the provided
  * transactionID.
  *
- * Staging never deletes census rows. A CLEAN_REUPLOAD replaces its census in
- * replaceCensusForCleanReupload, in separately committed transactions that run
- * before the staging transaction opens; a first chunk whose replacement has not
- * completed is refused with CensusReplacementIncompleteError.
+ * Staging never deletes census rows. A CLEAN_REUPLOAD stores and verifies every
+ * file first, then replaces its census once in replaceCensusForCleanReupload, in
+ * separately committed transactions, and only then ingests. Until that
+ * replacement the old census is untouched.
  */
 
 import crypto from 'crypto';
@@ -24,7 +24,7 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import ailogger from '@/ailogger';
 import { FileRow, FormType, RequiredTableHeadersByFormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
-import { UploadSessionOwnershipError } from '@/config/uploadsessiontracker';
+import { UploadSessionOwnershipError, UploadSessionState } from '@/config/uploadsessiontracker';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { ColumnMapping } from '@/lib/column-mapping/types';
 import { resolveMeasurementChunk } from '@/lib/column-mapping/measurement-rows';
@@ -55,6 +55,7 @@ import { isEffectivelyEmptyMeasurementInput } from '@/lib/uploads/blank-measurem
 import {
   assertCallerBatchIDAllowed,
   buildSubBatchPattern,
+  familyRootOf,
   getIngestionBatchSize,
   LIKE_ESCAPE_CLAUSE,
   MAX_ORIGINAL_BATCH_ID_LENGTH,
@@ -65,6 +66,7 @@ import {
 import {
   CENSUS_REPLACEMENT_MARKER_COLUMN,
   ensureUploadSessionReplacementMarkerColumn,
+  lockActiveUploadSessionForCensus,
   lockUploadSessionForCensusReplacement,
   markUploadSessionReplacementCompleted,
   uploadSessionHasCompletedReplacement,
@@ -137,21 +139,27 @@ export function parseFirstRowOrdinal(value: unknown): number | null {
   return value;
 }
 
-/** A CLEAN_REUPLOAD's first chunk reached staging before its census replacement finished; staging would append to the old census. */
+/** The census replacement was requested for an upload session that has not finished storing its files. */
 export class CensusReplacementIncompleteError extends Error {
-  readonly fileName: string;
-  readonly batchID: string;
-  readonly uploadSessionID: string | null;
+  readonly uploadSessionID: string;
+  readonly sessionState: string;
 
-  constructor(fileName: string, batchID: string, uploadSessionID: string | null) {
+  constructor(uploadSessionID: string, sessionState: string) {
     super(
-      `Refusing to stage ${fileName} (batch ${batchID}): upload session ${uploadSessionID ?? '(none)'} has not completed the census replacement. ` +
-        `Run replaceCensusForCleanReupload before the first staging transaction.`
+      `Upload session ${uploadSessionID} is ${sessionState}; the census is replaced only once every file is stored and the session is ${UploadSessionState.UPLOADED}. ` +
+        `The existing census data was kept.`
     );
     this.name = 'CensusReplacementIncompleteError';
-    this.fileName = fileName;
-    this.batchID = batchID;
     this.uploadSessionID = uploadSessionID;
+    this.sessionState = sessionState;
+  }
+}
+
+/** The rows staged for a Clean Re-Upload are not the rows the caller declared, so nothing was replaced. */
+export class StagedRowsMismatchError extends Error {
+  constructor(uploadSessionID: string, differences: string[]) {
+    super(`Upload session ${uploadSessionID} did not store what was declared (${differences.join('; ')}). The existing census data was kept.`);
+    this.name = 'StagedRowsMismatchError';
   }
 }
 
@@ -207,18 +215,6 @@ export interface StageMeasurementChunkParams {
   preKeyedRows?: FileRow[];
   /** Recorded as unifiedchangelog.ChangedBy for the file-upload tracking row. */
   changedBy?: string;
-  /**
-   * Opt this chunk out of the CLEAN_REUPLOAD census replacement, and out of the
-   * guard that requires it, even when uploadMode is CLEAN_REUPLOAD. The async
-   * upload worker ingests file-by-file, so by the time its second file stages,
-   * the first file's batch is already 'completed' in uploadmetrics — replacing
-   * the census again would destroy that batch's freshly ingested rows (the
-   * replacement deletes every census batch except the current one). The worker
-   * therefore runs replaceCensusForCleanReupload only for the job's FIRST file.
-   * The synchronous upload route stages all files before any ingestion, so it
-   * never sets this.
-   */
-  suppressCensusReplacementCleanup?: boolean;
   /**
    * Invoked with the resolution's parse rejects as soon as resolution finishes,
    * BEFORE any database writes — so callers can surface partial failures even
@@ -284,10 +280,7 @@ function buildIngestionFailurePayload(droppedRows: DroppedMeasurementRow[], plot
   }));
 }
 
-export type CensusReplacementParams = Omit<StageMeasurementChunkParams, 'transactionID'> & {
-  /** Names the upload's Recent Changes summary row; defaults to the upload session (buildCensusReplacementSummaryRecordID). */
-  censusReplacementSummaryRecordID?: string;
-};
+export type StageChunkInput = Omit<StageMeasurementChunkParams, 'transactionID'>;
 export type { CensusReplacementSessionScope };
 
 export interface PreparedMeasurementChunk {
@@ -300,7 +293,7 @@ export interface PreparedMeasurementChunk {
 }
 
 /** Every input check staging makes, with no database access, so a bad file is rejected before anything is deleted (#504). */
-export function prepareMeasurementChunkForStaging(params: CensusReplacementParams): PreparedMeasurementChunk {
+export function prepareMeasurementChunkForStaging(params: StageChunkInput): PreparedMeasurementChunk {
   // ArcGIS commit batches are derived on the server from the import session (#561); a CSV upload must never write
   // into one, or into anything the case- and accent-insensitive batch columns would treat as one, or an ArcGIS
   // commit's F0 would take its rows for the import's own leftovers.
@@ -369,6 +362,21 @@ export function prepareMeasurementChunkForStaging(params: CensusReplacementParam
   return { firstRowOrdinal, chunkRows, chunkRowOffsets, rowBatchIDs, invalidRows, diagnostics };
 }
 
+const STAGING_ACCEPTING_SESSION_STATES: readonly string[] = [UploadSessionState.INITIALIZED, UploadSessionState.UPLOADING];
+
+/**
+ * A chunk of a Clean Re-Upload commits only while its session still accepts chunks. The row lock makes a chunk either
+ * commit before the replacement's row count (and be counted) or be refused, and stops a retired session from staging.
+ */
+async function requireSessionAcceptingChunks(connectionManager: ConnectionManager, scope: CensusReplacementSessionScope, transactionID: string): Promise<void> {
+  const session = await lockActiveUploadSessionForCensus(connectionManager, scope, transactionID);
+  if (!STAGING_ACCEPTING_SESSION_STATES.includes(String(session.state))) {
+    throw new UploadSessionOwnershipError(
+      `Upload session ${scope.uploadSessionID} is in state ${session.state}, not one of: ${STAGING_ACCEPTING_SESSION_STATES.join(', ')}`
+    );
+  }
+}
+
 export async function stageMeasurementChunk(connectionManager: ConnectionManager, params: StageMeasurementChunkParams): Promise<StageMeasurementChunkResult> {
   const { firstRowOrdinal, chunkRows, chunkRowOffsets, rowBatchIDs, invalidRows, diagnostics } = prepareMeasurementChunkForStaging(params);
   params.onInvalidRows?.(invalidRows);
@@ -377,11 +385,12 @@ export async function stageMeasurementChunk(connectionManager: ConnectionManager
 
   await ensureTemporaryMeasurementsSourceFormatColumn(connectionManager, schema);
 
-  // Only the census-replacing path reads the marker, so only it pays for the
+  // Only a Clean Re-Upload takes the session lock, so only it pays for the
   // column check — a revisions or append upload issues no extra statement.
-  const mayConsultCensusReplacementMarker = uploadSessionID !== null && uploadMode === UploadMode.CLEAN_REUPLOAD && !params.suppressCensusReplacementCleanup;
-  if (mayConsultCensusReplacementMarker) {
+  const locksUploadSession = uploadSessionID !== null && uploadMode === UploadMode.CLEAN_REUPLOAD;
+  if (locksUploadSession) {
     await ensureUploadSessionReplacementMarkerColumn(connectionManager, schema, CENSUS_REPLACEMENT_MARKER_COLUMN);
+    await requireSessionAcceptingChunks(connectionManager, { schema, plotID, censusID, uploadSessionID }, transactionID);
   }
 
   const fileUploadAttemptIdentity = uploadSessionID ?? batchID;
@@ -398,17 +407,9 @@ export async function stageMeasurementChunk(connectionManager: ConnectionManager
 
   const expectedRowCount = chunkRows.length;
 
-  // The family probe gates the guard: a chunk of a family that already staged rows
-  // belongs to an upload in progress, whose first chunk already passed the guard.
   // Batch IDs are fresh per upload attempt and the worker clears the family before
   // a retry, so only the first chunk to land cleans stale batches of this file.
   if (!(await familyHasStagedRows(connectionManager, schema, fileName, batchID, transactionID))) {
-    if (uploadMode === UploadMode.CLEAN_REUPLOAD && !params.suppressCensusReplacementCleanup) {
-      const censusReplacementCompleted =
-        uploadSessionID !== null &&
-        (await uploadSessionHasCompletedReplacement(connectionManager, schema, uploadSessionID, CENSUS_REPLACEMENT_MARKER_COLUMN, transactionID));
-      if (!censusReplacementCompleted) throw new CensusReplacementIncompleteError(fileName, batchID, uploadSessionID);
-    }
     await cleanupStaleMeasurementBatchesForFile(connectionManager, schema, fileName, batchID, plotID, censusID, transactionID);
   }
 
@@ -682,7 +683,7 @@ export const CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS = 60_000;
 export const CENSUS_REPLACEMENT_STARTED_EVENT = 'upload.census_replacement.started';
 export const CENSUS_REPLACEMENT_COMPLETED_EVENT = 'upload.census_replacement.completed';
 
-export type CensusReplacementOutcome = 'not_applicable' | 'already_completed' | 'upload_in_progress' | 'completed_by_peer' | 'replaced';
+export type CensusReplacementOutcome = 'already_completed' | 'completed_by_peer' | 'replaced';
 export interface CensusReplacementResult {
   outcome: CensusReplacementOutcome;
   deletedRows: number;
@@ -708,7 +709,8 @@ export interface CensusReplacementTarget {
   schema: string;
   plotID: number;
   censusID: number;
-  incomingBatchID: string;
+  /** Every file's batch family of the upload: none of them is deleted. */
+  incomingBatchIDs: readonly string[];
   /** The upload's one Recent Changes summary row; every measurement window adds its deletes to it. */
   summary: CensusReplacementSummaryIdentity;
 }
@@ -761,7 +763,7 @@ async function deleteMeasurementWindows(
       deleteCensusReplacementChunk(
         connectionManager,
         target.schema,
-        target.incomingBatchID,
+        target.incomingBatchIDs,
         target.plotID,
         target.censusID,
         windowCursor,
@@ -785,7 +787,7 @@ async function deleteLegacyFailureWindows(
 ): Promise<CensusReplacementLoopEnd> {
   for (;;) {
     const unit = await runCensusReplacementUnit(connectionManager, owner, progress, transactionID =>
-      deleteCensusReplacementLegacyFailuresWindow(connectionManager, target.schema, target.incomingBatchID, target.censusID, transactionID)
+      deleteCensusReplacementLegacyFailuresWindow(connectionManager, target.schema, target.incomingBatchIDs, target.censusID, transactionID)
     );
     if (unit.completedByPeer) return 'completed_by_peer';
     if (unit.value.legacyTableMissing || unit.value.deletedRows < CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE) return 'done';
@@ -800,7 +802,7 @@ async function deleteMetricsWindows(
 ): Promise<CensusReplacementLoopEnd> {
   for (;;) {
     const unit = await runCensusReplacementUnit(connectionManager, owner, progress, transactionID =>
-      deleteCensusReplacementMetricsWindow(connectionManager, target.schema, target.incomingBatchID, target.plotID, target.censusID, transactionID)
+      deleteCensusReplacementMetricsWindow(connectionManager, target.schema, target.incomingBatchIDs, target.plotID, target.censusID, transactionID)
     );
     if (unit.completedByPeer) return 'completed_by_peer';
     if (unit.value < CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE) return 'done';
@@ -842,15 +844,90 @@ export async function runCensusReplacementUnits(
   return finish(completion);
 }
 
+/** One file of a Clean Re-Upload as the caller declares it: the rows it must find staged under that file's batch family. */
+export interface IncomingBatch {
+  fileName: string;
+  batchID: string;
+  expectedRows: number;
+}
+
+export interface CensusReplacementParams {
+  schema: string;
+  plotID: number;
+  censusID: number;
+  uploadSessionID: string;
+  /** Every file of the upload, files with no row to store included. */
+  incomingBatches: IncomingBatch[];
+  changedBy?: string | null;
+  /** Names the upload's Recent Changes summary row; defaults to the upload session (buildCensusReplacementSummaryRecordID). */
+  summaryRecordID?: string;
+}
+
+const STAGED_ROWS_PER_FAMILY_SQL = `SELECT FileID, BatchID, COUNT(*) AS stagedRows FROM ??.temporarymeasurements
+     WHERE SessionID = ? AND PlotID = ? AND CensusID = ?
+     GROUP BY FileID, BatchID`;
+
+function stagedFamilyKey(fileName: string, batchID: string): string {
+  return JSON.stringify([fileName, batchID]);
+}
+
+function describeStagedFamilyDifferences(declared: Map<string, number>, staged: Map<string, number>): string[] {
+  const differences: string[] = [];
+  for (const key of new Set([...declared.keys(), ...staged.keys()])) {
+    const declaredRows = declared.get(key);
+    const stagedRows = staged.get(key) ?? 0;
+    if (declaredRows === stagedRows) continue;
+    const [fileName, batchID] = JSON.parse(key) as [string, string];
+    differences.push(
+      `${fileName} (batch ${batchID}): ${declaredRows === undefined ? 'not declared' : `declared ${declaredRows} row(s)`}, ${stagedRows} staged`
+    );
+  }
+  return differences;
+}
+
 /**
- * Replaces the census for a CLEAN_REUPLOAD before the caller opens its staging
- * transaction, as separately committed transactions (units A-D, issue #555).
- * The marker is set only by the last one, so an interrupted replacement leaves
- * it unset and the next call resumes with the rows that are left.
+ * Under the session lock and before anything is deleted: the session has finished storing, and the rows staged for it
+ * are exactly the rows the caller declared. A missing chunk, a second family of one file or a wrong count stops the
+ * replacement with the old census whole.
+ */
+async function verifyStagedRowsMatchDeclaration(
+  connectionManager: ConnectionManager,
+  scope: CensusReplacementSessionScope,
+  incomingBatches: IncomingBatch[]
+): Promise<void> {
+  await connectionManager.withTransaction(
+    async tx => {
+      const session = await lockActiveUploadSessionForCensus(connectionManager, scope, tx.id);
+      if (session.state !== UploadSessionState.UPLOADED) throw new CensusReplacementIncompleteError(scope.uploadSessionID, String(session.state));
+
+      const stagedSQL = safeFormatQuery(scope.schema, STAGED_ROWS_PER_FAMILY_SQL);
+      const stagedRows: { FileID: string; BatchID: string; stagedRows: number | string }[] = await connectionManager.executeQuery(
+        stagedSQL,
+        [scope.uploadSessionID, scope.plotID, scope.censusID],
+        tx.id
+      );
+      const staged = new Map<string, number>();
+      for (const row of stagedRows) {
+        const key = stagedFamilyKey(row.FileID, familyRootOf(String(row.BatchID)));
+        staged.set(key, (staged.get(key) ?? 0) + Number(row.stagedRows));
+      }
+      const declared = new Map(
+        incomingBatches.filter(batch => batch.expectedRows > 0).map(batch => [stagedFamilyKey(batch.fileName, batch.batchID), batch.expectedRows] as const)
+      );
+      const differences = describeStagedFamilyDifferences(declared, staged);
+      if (differences.length > 0) throw new StagedRowsMismatchError(scope.uploadSessionID, differences);
+    },
+    { timeoutMs: CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS }
+  );
+}
+
+/**
+ * Replaces the census of a Clean Re-Upload once every file of the upload is stored, as separately committed
+ * transactions (units A-D, issue #555) that spare every declared batch family. The declaration is checked against the
+ * staged rows under the session lock before the first delete. The marker is set only by the last unit, so an
+ * interrupted replacement leaves it unset and the next call resumes with the rows that are left.
  */
 export async function replaceCensusForCleanReupload(connectionManager: ConnectionManager, params: CensusReplacementParams): Promise<CensusReplacementResult> {
-  if (params.uploadMode !== UploadMode.CLEAN_REUPLOAD || params.suppressCensusReplacementCleanup) return { outcome: 'not_applicable', ...NO_REPLACEMENT_WORK };
-  if (params.uploadSessionID === null) throw new UploadSessionOwnershipError('An upload session is required to replace a census.');
   const scope: CensusReplacementSessionScope = {
     schema: params.schema,
     plotID: params.plotID,
@@ -862,25 +939,21 @@ export async function replaceCensusForCleanReupload(connectionManager: Connectio
   if (await uploadSessionHasCompletedReplacement(connectionManager, scope.schema, scope.uploadSessionID, CENSUS_REPLACEMENT_MARKER_COLUMN)) {
     return { outcome: 'already_completed', ...NO_REPLACEMENT_WORK };
   }
-  if (await familyHasStagedRows(connectionManager, scope.schema, params.fileName, params.batchID))
-    return { outcome: 'upload_in_progress', ...NO_REPLACEMENT_WORK };
+  await verifyStagedRowsMatchDeclaration(connectionManager, scope, params.incomingBatches);
 
-  const prepared = prepareMeasurementChunkForStaging(params);
-  params.onInvalidRows?.(prepared.invalidRows);
-
-  const logKeys = { schema: scope.schema, plotID: scope.plotID, censusID: scope.censusID, uploadSessionID: scope.uploadSessionID, batchID: params.batchID };
+  const [firstBatch] = params.incomingBatches;
+  const logKeys = { schema: scope.schema, plotID: scope.plotID, censusID: scope.censusID, uploadSessionID: scope.uploadSessionID, batchID: firstBatch.batchID };
   ailogger.info(CENSUS_REPLACEMENT_STARTED_EVENT, logKeys);
   const startedAt = Date.now();
   const target: CensusReplacementTarget = {
     schema: scope.schema,
     plotID: scope.plotID,
     censusID: scope.censusID,
-    incomingBatchID: params.batchID,
+    incomingBatchIDs: params.incomingBatches.map(batch => batch.batchID),
     summary: {
-      recordID:
-        params.censusReplacementSummaryRecordID ?? buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, scope.uploadSessionID),
-      fileName: params.fileName,
-      batchID: params.batchID,
+      recordID: params.summaryRecordID ?? buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, scope.uploadSessionID),
+      fileName: firstBatch.fileName,
+      batchID: firstBatch.batchID,
       changedBy: params.changedBy ?? null
     }
   };

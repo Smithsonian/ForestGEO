@@ -162,14 +162,14 @@ import { UploadMode } from '@/config/uploadmodes';
 import { generateShortBatchID } from '@/config/utils';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { detectDelimiter } from '@/lib/uploads/detect-delimiter';
-import { replaceCensusForCleanReupload, stageMeasurementChunk, type CensusReplacementParams } from '@/lib/uploads/stage-measurements';
+import type { StageChunkInput } from '@/lib/uploads/stage-measurements';
 import { ingestBatch } from '@/lib/uploads/ingest-batch';
 import { collapseCensus } from '@/lib/uploads/collapse-census';
 import { recordFailedMeasurementRows } from '@/lib/uploads/record-invalid-rows';
 import type { FailedMeasurementsRDS } from '@/lib/db/definitions/core';
 import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
 import { testDbServerOptions } from '../setup/test-db-connection';
-import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { stageThenReplaceCensus, startFreshUploadSession } from '../setup/upload-session-fixtures';
 
 // ---------------------------------------------------------------------------
 // Fixture — ONE CSV through both pipelines.
@@ -434,7 +434,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
     // delimiter, storedMapping undefined (no client mapping), preKeyedRows
     // undefined, caller-owned transaction.
     let invalidRows: FileRow[] = [];
-    const replacementParams: CensusReplacementParams = {
+    const chunk: StageChunkInput = {
       schema,
       fileName: FILE_NAME,
       batchID,
@@ -454,17 +454,8 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       }
     };
     await startFreshUploadSession(connection, { schema, sessionID: SYNC_UPLOAD_SESSION_ID, plotID: plotA, censusID: censusA });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    const { stageResult, replacement } = await stageThenReplaceCensus(connectionManager, connection, chunk);
     console.log(`[sync] replacement outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
-    const stagingTxn = await connectionManager.beginTransaction();
-    let stageResult;
-    try {
-      stageResult = await stageMeasurementChunk(connectionManager, { ...replacementParams, transactionID: stagingTxn });
-      await connectionManager.commitTransaction(stagingTxn);
-    } catch (error) {
-      await connectionManager.rollbackTransaction(stagingTxn);
-      throw error;
-    }
     console.log(
       `[sync] staged=${stageResult.insertedCount} expected=${stageResult.expectedCount} dropped=${stageResult.droppedCount} invalid=${invalidRows.length}`
     );

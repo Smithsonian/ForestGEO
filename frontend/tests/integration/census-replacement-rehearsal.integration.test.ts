@@ -69,7 +69,7 @@ import {
   replaceCensusForCleanReupload,
   stageMeasurementChunk,
   type CensusReplacementOutcome,
-  type CensusReplacementParams,
+  type StageChunkInput,
   type CensusReplacementResult
 } from '@/lib/uploads/stage-measurements';
 import { CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE } from '@/lib/ingestion/temporary-measurements';
@@ -202,6 +202,7 @@ const ARCGIS_SESSION_ID = {
   RESUMED_RUN: 'rehearsal-arcgis-resumed-session'
 } as const;
 const UPLOAD_SESSION_STATE_FAILED = 'failed';
+const SESSION_STATE_UPLOADED = 'uploaded';
 const FIRST_STATEMENT_OCCURRENCE = 1;
 
 const SPECIES_CODE = 'ACERRU';
@@ -247,6 +248,7 @@ const STATEMENT_PHASE = {
   UPLOADMETRICS_DELETE: 'uploadMetricsDelete',
   MARKER_UPDATE: 'markerUpdate',
   STAGING_INSERT: 'stagingInsert',
+  STAGED_ROW_COUNT: 'stagedRowCount',
   ARCGIS_CLAIM_UPDATE: 'arcgisClaimUpdate',
   STAGED_CLEAR_DELETE: 'stagedClearDelete',
   FAMILY_ID_SELECT: 'familyIdSelect',
@@ -281,6 +283,12 @@ const REPLACEMENT_RUN_PHASES: readonly StatementPhase[] = [
   STATEMENT_PHASE.MARKER_UPDATE,
   STATEMENT_PHASE.STAGING_INSERT
 ];
+
+/** Runs 1-3 also check the declaration against the staged rows, which an ArcGIS commit does not. */
+const CLEAN_REUPLOAD_RUN_PHASES: readonly StatementPhase[] = [...REPLACEMENT_RUN_PHASES, STATEMENT_PHASE.STAGED_ROW_COUNT];
+
+/** The retry of an interrupted replacement stages nothing: its chunk is already stored. */
+const REPLACEMENT_ONLY_RUN_PHASES = CLEAN_REUPLOAD_RUN_PHASES.filter(phase => phase !== STATEMENT_PHASE.STAGING_INSERT);
 
 /** Runs 5-7: the recovery's own statements plus the setup and sub-batch work that follows it. */
 const RECOVERY_RUN_PHASES: readonly StatementPhase[] = [
@@ -366,6 +374,7 @@ const STATEMENT_PHASE_PATTERNS: ReadonlyArray<{ phase: StatementPhase; pattern: 
   { phase: STATEMENT_PHASE.UPLOADMETRICS_DELETE, pattern: CENSUS_REPLACEMENT_STATEMENT.METRICS_DELETE },
   { phase: STATEMENT_PHASE.MARKER_UPDATE, pattern: CENSUS_REPLACEMENT_STATEMENT.MARKER_UPDATE },
   { phase: STATEMENT_PHASE.STAGING_INSERT, pattern: STAGING_INSERT_PATTERN },
+  { phase: STATEMENT_PHASE.STAGED_ROW_COUNT, pattern: CENSUS_REPLACEMENT_STATEMENT.STAGED_ROW_COUNT },
   { phase: STATEMENT_PHASE.FILE_UPLOAD_CHANGELOG_INSERT, pattern: ARCGIS_COMMIT_STATEMENT.FILE_UPLOAD_CHANGELOG_INSERT }
 ];
 
@@ -449,6 +458,7 @@ const TRANSACTION_KIND = {
   METRICS_WINDOW: 'metrics_window',
   COMPLETION: 'completion',
   STAGING: 'staging',
+  VERIFICATION: 'verification',
   ARCGIS_CLAIM: 'arcgis_claim',
   CLEAR_STAGED_WINDOW: 'clear_staged_window',
   CLEAR_FAMILY_WINDOW: 'clear_family_window',
@@ -479,6 +489,7 @@ const TRANSACTION_KIND_BY_PHASE: ReadonlyArray<{ phase: StatementPhase; kind: Tr
   { phase: STATEMENT_PHASE.CENSUS_LOCK, kind: TRANSACTION_KIND.RECOVERY_WINDOW },
   { phase: STATEMENT_PHASE.SUB_BATCH_CALL, kind: TRANSACTION_KIND.SUB_BATCH },
   { phase: STATEMENT_PHASE.STAGING_INSERT, kind: TRANSACTION_KIND.STAGING },
+  { phase: STATEMENT_PHASE.STAGED_ROW_COUNT, kind: TRANSACTION_KIND.VERIFICATION },
   { phase: STATEMENT_PHASE.COREMEASUREMENT_SELECT_FOR_UPDATE, kind: TRANSACTION_KIND.MEASUREMENT_WINDOW },
   { phase: STATEMENT_PHASE.LEGACY_DELETE, kind: TRANSACTION_KIND.LEGACY_PASS },
   { phase: STATEMENT_PHASE.UPLOADMETRICS_DELETE, kind: TRANSACTION_KIND.METRICS_WINDOW },
@@ -924,20 +935,33 @@ interface RunExpectation {
   budgeted: boolean;
   transactionKindCounts: Record<TransactionKind, number>;
   rolledBackTransactions: number;
-  expectsRetryAfterRollback: boolean;
+  /** What the retry after a staging rollback must do; null when the run has no retry. */
+  retryAfterRollback: RetryAfterRollbackExpectation | null;
+}
+
+interface RetryAfterRollbackExpectation {
+  outcome: RunOutcome;
+  replacementOutcome: CensusReplacementOutcome;
+  transactionKindCounts: Record<TransactionKind, number>;
 }
 
 function kindCounts(counts: Partial<Record<TransactionKind, number>>): Record<TransactionKind, number> {
   return { ...emptyKindCounts(), ...counts };
 }
 
+/** Staging the first chunk, then the replacement: the declaration check, the windows, the legacy pass, the metrics window and the completion. */
 function fullSequenceKindCounts(priorRows: number): Record<TransactionKind, number> {
+  return kindCounts({ ...replacementOnlyKindCounts(priorRows), [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION });
+}
+
+/** The replacement of rows that are already staged, as a retry of an interrupted replacement runs it. */
+function replacementOnlyKindCounts(priorRows: number): Record<TransactionKind, number> {
   return kindCounts({
+    [TRANSACTION_KIND.VERIFICATION]: SINGLE_TRANSACTION,
     [TRANSACTION_KIND.MEASUREMENT_WINDOW]: expectedMeasurementWindowCount(priorRows, CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE),
     [TRANSACTION_KIND.LEGACY_PASS]: SINGLE_TRANSACTION,
     [TRANSACTION_KIND.METRICS_WINDOW]: SINGLE_TRANSACTION,
-    [TRANSACTION_KIND.COMPLETION]: SINGLE_TRANSACTION,
-    [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION
+    [TRANSACTION_KIND.COMPLETION]: SINGLE_TRANSACTION
   });
 }
 
@@ -955,34 +979,38 @@ function buildRunExpectations(profile: RehearsalProfile): Record<RunKey, RunExpe
       budgeted: true,
       transactionKindCounts: fullSequenceKindCounts(priorRows),
       rolledBackTransactions: 0,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     },
     interruptedRun: {
       outcome: 'replacement_interrupted',
       replacementOutcome: null,
       injection: interruptedRunInjection,
       budgeted: false,
-      transactionKindCounts: kindCounts({ [TRANSACTION_KIND.MEASUREMENT_WINDOW]: interruptedWindow }),
+      transactionKindCounts: kindCounts({
+        [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION,
+        [TRANSACTION_KIND.VERIFICATION]: SINGLE_TRANSACTION,
+        [TRANSACTION_KIND.MEASUREMENT_WINDOW]: interruptedWindow
+      }),
       rolledBackTransactions: SINGLE_TRANSACTION,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     },
     resumedRun: {
       outcome: 'committed',
       replacementOutcome: 'replaced',
       injection: null,
       budgeted: true,
-      transactionKindCounts: fullSequenceKindCounts(rowsLeftAfterInterruption),
+      transactionKindCounts: replacementOnlyKindCounts(rowsLeftAfterInterruption),
       rolledBackTransactions: 0,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     },
     stagingRollbackRun: {
       outcome: 'staging_rolled_back',
-      replacementOutcome: 'replaced',
+      replacementOutcome: null,
       injection: { phase: STATEMENT_PHASE.STAGING_INSERT, occurrence: SINGLE_TRANSACTION },
       budgeted: false,
-      transactionKindCounts: fullSequenceKindCounts(priorRows),
+      transactionKindCounts: kindCounts({ [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION }),
       rolledBackTransactions: SINGLE_TRANSACTION,
-      expectsRetryAfterRollback: true
+      retryAfterRollback: { outcome: 'committed', replacementOutcome: 'replaced', transactionKindCounts: fullSequenceKindCounts(priorRows) }
     },
     ...buildArcgisRunExpectations(profile)
   };
@@ -1035,7 +1063,7 @@ function buildArcgisRunExpectations(profile: RehearsalProfile): Record<ArcgisRun
       budgeted: true,
       transactionKindCounts: arcgisFreshCommitKindCounts(importRows, priorRows),
       rolledBackTransactions: 0,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     },
     arcgisInterruptedRun: {
       outcome: 'finalize_interrupted',
@@ -1044,7 +1072,7 @@ function buildArcgisRunExpectations(profile: RehearsalProfile): Record<ArcgisRun
       budgeted: false,
       transactionKindCounts: arcgisFreshCommitKindCounts(importRows, priorRows),
       rolledBackTransactions: SINGLE_TRANSACTION,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     },
     arcgisResumedRun: {
       outcome: 'committed',
@@ -1053,16 +1081,10 @@ function buildArcgisRunExpectations(profile: RehearsalProfile): Record<ArcgisRun
       budgeted: true,
       transactionKindCounts: arcgisResumedKindCounts(importRows),
       rolledBackTransactions: 0,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     }
   };
 }
-
-const RETRY_AFTER_ROLLBACK_EXPECTATION = {
-  outcome: 'committed',
-  replacementOutcome: 'already_completed',
-  transactionKindCounts: kindCounts({ [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION })
-} as const;
 
 function sameInjection(first: FailureInjection | null, second: FailureInjection | null): boolean {
   return first?.phase === second?.phase && first?.occurrence === second?.occurrence;
@@ -1100,24 +1122,19 @@ function runFailedChecks(key: RunKey, run: RunSummary | undefined, expectation: 
       if (mismatches.length > 0) failed.push(`${key}: ${label}: ${mismatches.join('; ')}`);
     }
   }
-  failed.push(...retryAfterRollbackFailedChecks(key, run.retryAfterRollback, expectation.expectsRetryAfterRollback));
+  failed.push(...retryAfterRollbackFailedChecks(key, run.retryAfterRollback, expectation.retryAfterRollback));
   return failed;
 }
 
-function retryAfterRollbackFailedChecks(key: RunKey, retry: RetryAfterRollbackSummary | null, expected: boolean): string[] {
-  if (!expected) return retry === null ? [] : [`${key}: unexpected retry record`];
+function retryAfterRollbackFailedChecks(key: RunKey, retry: RetryAfterRollbackSummary | null, expected: RetryAfterRollbackExpectation | null): string[] {
+  if (expected === null) return retry === null ? [] : [`${key}: unexpected retry record`];
   if (retry === null) return [`${key}: the retry after the staging rollback never ran`];
   const failed: string[] = [];
-  if (retry.outcome !== RETRY_AFTER_ROLLBACK_EXPECTATION.outcome)
-    failed.push(`${key} retry: outcome ${retry.outcome}, expected ${RETRY_AFTER_ROLLBACK_EXPECTATION.outcome}`);
+  if (retry.outcome !== expected.outcome) failed.push(`${key} retry: outcome ${retry.outcome}, expected ${expected.outcome}`);
   if (retry.error !== null) failed.push(`${key} retry: unexpected error ${retry.error}`);
-  if (retry.replacementOutcome !== RETRY_AFTER_ROLLBACK_EXPECTATION.replacementOutcome)
-    failed.push(`${key} retry: replacement outcome ${retry.replacementOutcome}, expected ${RETRY_AFTER_ROLLBACK_EXPECTATION.replacementOutcome}`);
-  failed.push(
-    ...describeMismatches(RETRY_AFTER_ROLLBACK_EXPECTATION.transactionKindCounts, retry.transactionKindCounts).map(
-      mismatch => `${key} retry: transaction kind ${mismatch}`
-    )
-  );
+  if (retry.replacementOutcome !== expected.replacementOutcome)
+    failed.push(`${key} retry: replacement outcome ${retry.replacementOutcome}, expected ${expected.replacementOutcome}`);
+  failed.push(...describeMismatches(expected.transactionKindCounts, retry.transactionKindCounts).map(mismatch => `${key} retry: transaction kind ${mismatch}`));
   failed.push(...retry.stateMismatches.map(mismatch => `${key} retry: ${mismatch}`));
   return failed;
 }
@@ -1737,7 +1754,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     };
   }
 
-  function buildReplacementParams(batchID: string, sessionID: string): CensusReplacementParams {
+  function buildReplacementParams(batchID: string, sessionID: string): StageChunkInput {
     return {
       schema,
       fileName: REPLACEMENT_FILE,
@@ -1753,7 +1770,6 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       uploadSessionID: sessionID,
       firstRowOrdinal: FIRST_CHUNK_ROW_ORDINAL,
       changedBy: REHEARSAL_CHANGED_BY,
-      suppressCensusReplacementCleanup: false,
       chunkIdentity: `${batchID}:chunk${FIRST_CHUNK_INDEX}`
     };
   }
@@ -1770,20 +1786,26 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     transactions: TransactionRecord[];
   }
 
-  function outcomeOf(failure: unknown, stagingBegan: boolean): RunOutcome {
+  function outcomeOf(failure: unknown, replacementBegan: boolean): RunOutcome {
     if (failure === null) return 'committed';
     if (!(failure instanceof InjectedRehearsalFailureError)) return 'failed';
-    return stagingBegan ? 'staging_rolled_back' : 'replacement_interrupted';
+    return replacementBegan ? 'replacement_interrupted' : 'staging_rolled_back';
   }
 
   /**
-   * The worker's sequence for a job's first chunk (worker.ts): the census replacement in its own
-   * transactions, then one staging transaction with begin / stage / commit and a rollback on error.
+   * The worker's sequence for a job's first chunk (worker.ts): one staging transaction with begin / stage / commit and a
+   * rollback on error, then the census replacement in its own transactions. `stageFirst` false is a retry of an
+   * interrupted replacement: the chunk is already stored and the session already finished uploading.
    * It always returns a result, including on an unexpected error (outcome 'failed', with the message in
    * `error`), so the caller records the timings and the rollback status before any assertion runs. That is
    * recorded, not swallowed: runFailedChecks fails the test on any non-null `error`.
    */
-  async function runReplacementAndFirstChunk(batchID: string, sessionID: string, injection: FailureInjection | null): Promise<ReplacementAndFirstChunkResult> {
+  async function runReplacementAndFirstChunk(
+    batchID: string,
+    sessionID: string,
+    injection: FailureInjection | null,
+    stageFirst: boolean = true
+  ): Promise<ReplacementAndFirstChunkResult> {
     resetUploadSessionReplacementMarkerCacheForTests();
     const params = buildReplacementParams(batchID, sessionID);
     const statementTimer = installStatementTimer(connectionManager, injection);
@@ -1792,14 +1814,28 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     let replacement: CensusReplacementResult | null = null;
     let stagingTransactionID: string | null = null;
     let stagingCommitted = false;
+    let replacementBegan = false;
     let failure: unknown = null;
     let rollbackError: string | null = null;
     try {
-      replacement = await replaceCensusForCleanReupload(connectionManager, params);
-      stagingTransactionID = await connectionManager.beginTransaction();
-      await stageMeasurementChunk(connectionManager, { ...params, transactionID: stagingTransactionID });
-      await connectionManager.commitTransaction(stagingTransactionID);
-      stagingCommitted = true;
+      let stagedRows = WORKER_FIRST_CHUNK_ROWS;
+      if (stageFirst) {
+        stagingTransactionID = await connectionManager.beginTransaction();
+        const staged = await stageMeasurementChunk(connectionManager, { ...params, transactionID: stagingTransactionID });
+        await connectionManager.commitTransaction(stagingTransactionID);
+        stagingCommitted = true;
+        stagedRows = staged.insertedCount;
+        await query(`UPDATE upload_sessions SET state = ? WHERE session_id = ?`, [SESSION_STATE_UPLOADED, sessionID]);
+      }
+      replacementBegan = true;
+      replacement = await replaceCensusForCleanReupload(connectionManager, {
+        schema,
+        plotID,
+        censusID: censusIDs.three,
+        uploadSessionID: sessionID,
+        incomingBatches: [{ fileName: REPLACEMENT_FILE, batchID, expectedRows: stagedRows }],
+        changedBy: REHEARSAL_CHANGED_BY
+      });
     } catch (error) {
       failure = error;
       if (!(error instanceof InjectedRehearsalFailureError))
@@ -1817,7 +1853,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       transactionTimer.restore();
     }
     const endToEndMs = performance.now() - startedAt;
-    const outcome = outcomeOf(failure, stagingTransactionID !== null);
+    const outcome = outcomeOf(failure, replacementBegan);
     return {
       outcome,
       replacement,
@@ -1832,7 +1868,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
   }
 
   /** Records a run's timings in the summary immediately, before any verification query can fail. */
-  function recordRun(key: RunKey, result: ReplacementAndFirstChunkResult, requiredPhases: readonly StatementPhase[] = REPLACEMENT_RUN_PHASES): RunSummary {
+  function recordRun(key: RunKey, result: ReplacementAndFirstChunkResult, requiredPhases: readonly StatementPhase[] = CLEAN_REUPLOAD_RUN_PHASES): RunSummary {
     const phases = summarizePhases(result.statements);
     const transactionKindCounts = countKinds(result.transactions);
     const run: RunSummary = {
@@ -2053,6 +2089,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     const perRowAudits = deletesRecordedAs === DELETE_RECORDING.PER_ROW ? prefix.deletedRows : 0;
     return {
       ...seed,
+      stagedReplacementRows: WORKER_FIRST_CHUNK_ROWS,
       failedFamilyRows: seed.failedFamilyRows - prefix.deletedRows,
       failedFamilyErrorLinks: {
         MISSING_FIELD_SPECIESCODE: seed.failedFamilyErrorLinks.MISSING_FIELD_SPECIESCODE - prefix.deletedErrorLinks.MISSING_FIELD_SPECIESCODE,
@@ -2301,8 +2338,8 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     async () => {
       const expectation = runExpectations.resumedRun;
 
-      const result = await runReplacementAndFirstChunk(interruptedRunBatchID, SESSION_ID.INTERRUPTED_RUN, expectation.injection);
-      const run = recordRun('resumedRun', result);
+      const result = await runReplacementAndFirstChunk(interruptedRunBatchID, SESSION_ID.INTERRUPTED_RUN, expectation.injection, false);
+      const run = recordRun('resumedRun', result, REPLACEMENT_ONLY_RUN_PHASES);
       const { state, controls } = await verifyRun('resumedRun', run, expectedReplacedState(profile), interruptedRunBatchID, SESSION_ID.INTERRUPTED_RUN, []);
 
       expect(runFailedChecks('resumedRun', run, expectation), 'every resumed-run check (the same list feeds SUMMARY.passed)').toEqual([]);
@@ -2317,14 +2354,14 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     async () => {
       const expectation = runExpectations.stagingRollbackRun;
       const preRunMismatches = await reseedCensusThree(stagingRollbackRunBatchID, SESSION_ID.STAGING_ROLLBACK_RUN);
-      const replacedAndUnstaged: CensusThreeState = { ...expectedReplacedState(profile), stagedReplacementRows: 0 };
+      const untouchedBySecondFailure = expectedSeedState(profile);
 
       const result = await runReplacementAndFirstChunk(stagingRollbackRunBatchID, SESSION_ID.STAGING_ROLLBACK_RUN, expectation.injection);
       const run = recordRun('stagingRollbackRun', result);
       const { state, controls } = await verifyRun(
         'stagingRollbackRun',
         run,
-        replacedAndUnstaged,
+        untouchedBySecondFailure,
         stagingRollbackRunBatchID,
         SESSION_ID.STAGING_ROLLBACK_RUN,
         preRunMismatches
@@ -2343,7 +2380,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       console.log(`[census-replacement-rehearsal] stagingRollbackRun retry ${JSON.stringify(run.retryAfterRollback)} state=${JSON.stringify(retryState)}`);
 
       expect(runFailedChecks('stagingRollbackRun', run, expectation), 'every staging-rollback-run check (the same list feeds SUMMARY.passed)').toEqual([]);
-      expect(state).toEqual(replacedAndUnstaged);
+      expect(state, 'a staging failure leaves the old census whole and nothing staged').toEqual(untouchedBySecondFailure);
       expect(controls).toEqual(controlBaseline);
       expect(retryState).toEqual(expectedReplacedState(profile));
     },

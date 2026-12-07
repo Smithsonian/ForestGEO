@@ -90,8 +90,7 @@ import { CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE, cleanupPreviousFileUploads } from
 import { completeCensusReplacement, replaceCensusForCleanReupload, type CensusReplacementParams } from '@/lib/uploads/stage-measurements';
 import { commitArcgisImport } from '@/lib/uploads/arcgis-commit';
 import { CENSUS_REPLACEMENT_MARKER_COLUMN, resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
-import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
-import { SourceFormat } from '@/config/macros/formdetails';
+import { ensureUploadSessionsTable, UploadSessionState } from '@/config/uploadsessiontracker';
 import { UploadMode } from '@/config/uploadmodes';
 import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
 import {
@@ -173,21 +172,6 @@ const ARCGIS_IMPORT_ROW_COUNT = 3;
 const ARCGIS_IMPORT_TAG_PREFIX = 'arcgis-incoming-';
 const CSV_FAMILY_ONLY_SKIP_REASON = '[CSV family only: the ArcGIS family is derived from its import session; see AI5/AI17(b)]';
 
-const REPLACEMENT_CSV_HEADERS = ['treetag', 'stemtag', 'speciescode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes'];
-const REPLACEMENT_RAW_ROW = {
-  treetag: 'I2T1',
-  stemtag: '1',
-  speciescode: 'ACERRU',
-  quadrat: 'Q01',
-  lx: '1',
-  ly: '1',
-  dbh: '10',
-  hom: '1.3',
-  date: '2021-06-01',
-  codes: ''
-};
-const CSV_DELIMITER = ',';
-
 const SURVIVING_WINDOW_REMAINDER = 137;
 const I4_EXTRA_PRIOR_ROWS = 10;
 const I5B_EXTRA_PRIOR_ROWS = 50;
@@ -197,7 +181,9 @@ const I8_FAMILY_METRIC_COUNT = 2;
 const SECOND_FILE_FAILURE = { fileID: 'second-file.csv', batchID: 'second-file-batch' } as const;
 const SECOND_WINDOW = 2;
 const BULK_PRIOR_BATCH = 'bulk-prior-batch';
-const FIRST_WINDOW = 1;
+const VERIFICATION_LOCK_COUNT = 1;
+const FIRST_WINDOW_LOCK = VERIFICATION_LOCK_COUNT + 1;
+const SECOND_WINDOW_LOCK = VERIFICATION_LOCK_COUNT + 2;
 const REPLACEMENT_OUTCOME = { REPLACED: 'replaced', COMPLETED_BY_PEER: 'completed_by_peer', ALREADY_COMPLETED: 'already_completed' } as const;
 
 class InjectedWindowFailure extends Error {
@@ -622,23 +608,16 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
   function buildReplacementParams(uploadSessionID: string): CensusReplacementParams {
     return {
       schema,
-      fileName: INCOMING_FILE,
-      batchID: INCOMING_BATCH,
       plotID,
       censusID: targetCensusID,
-      uploadMode: UploadMode.CLEAN_REUPLOAD,
-      sourceFormat: SourceFormat.csv,
-      rawRows: [REPLACEMENT_RAW_ROW],
-      csvHeaders: REPLACEMENT_CSV_HEADERS,
-      delimiter: CSV_DELIMITER,
       uploadSessionID,
-      firstRowOrdinal: 0,
+      incomingBatches: [{ fileName: INCOMING_FILE, batchID: INCOMING_BATCH, expectedRows: 0 }],
       changedBy: TEST_CHANGED_BY
     };
   }
 
   function startSession(sessionID: string): Promise<void> {
-    return startFreshUploadSession(connection, { schema, sessionID, plotID, censusID: targetCensusID });
+    return startFreshUploadSession(connection, { schema, sessionID, plotID, censusID: targetCensusID, state: UploadSessionState.UPLOADED });
   }
 
   async function runBoundedReplacement(): Promise<ExpectedReplacementSummary> {
@@ -1421,7 +1400,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
         const harness = createSessionLockHarness(realManager);
 
         await runBarrierScenario(harness, async () => {
-          const beforeFirstLock = harness.placeBarrier(FIRST_WINDOW, 'before');
+          const beforeFirstLock = harness.placeBarrier(FIRST_WINDOW_LOCK, 'before');
           const runner = harness.track(replaceCensusForCleanReupload(realManager, buildReplacementParams(SESSION_ID.I4)));
           await withinDeadline(beforeFirstLock.reached, 'runner reaching its first session lock', harness.renderStatementLog);
 
@@ -1459,7 +1438,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
         const harness = createSessionLockHarness(realManager);
 
         await runBarrierScenario(harness, async () => {
-          const afterFirstLock = harness.placeBarrier(FIRST_WINDOW, 'after');
+          const afterFirstLock = harness.placeBarrier(FIRST_WINDOW_LOCK, 'after');
           const runner = harness.track(replaceCensusForCleanReupload(realManager, buildReplacementParams(SESSION_ID.I5)));
           await withinDeadline(afterFirstLock.reached, 'runner holding its first session lock', harness.renderStatementLog);
 
@@ -1470,7 +1449,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
           expect(await sessionMarker(SESSION_ID.I5), 'the peer is blocked, so the marker is still unset').toBeNull();
           expect(peerSettled, 'the peer is blocked behind the runner').toBe(false);
 
-          const beforeSecondLock = harness.placeBarrier(SECOND_WINDOW, 'before');
+          const beforeSecondLock = harness.placeBarrier(SECOND_WINDOW_LOCK, 'before');
           afterFirstLock.release();
           const peerOutcome = await settle(peer, 'peer to set the marker', harness);
           const runnerFirstTransaction = harness.runnerTransactionIDs[0];

@@ -41,6 +41,7 @@ import { generateShortBatchID } from '@/config/utils';
 import { UploadMode } from '@/config/uploadmodes';
 import { FormType, SourceFormat, type FileRow } from '@/config/macros/formdetails';
 import { HTTPResponses } from '@/config/macros';
+import { replaceCensusForCleanReupload } from '@/lib/uploads/stage-measurements';
 import { SUB_BATCH_SEPARATOR } from '@/lib/uploads/batch-family';
 import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
 
@@ -59,6 +60,7 @@ vi.mock('@/lib/contextvalidation', () => ({
 const LOCAL_HOSTS = ['127.0.0.1', 'localhost'];
 const ORIGIN = 'http://localhost';
 const UPLOAD_SESSION_HEADER = 'x-upload-session-id';
+const UPLOADING_USER = 'Deferred Rejects Tester';
 const MEASUREMENT_DATE = '2024-03-15';
 const CSV_HEADERS = ['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes', 'comments'];
 const CSV_DELIMITER = ',';
@@ -112,6 +114,8 @@ interface UploadedFile {
   fileName: string;
   batchID: string;
   sourceRows: number;
+  /** Rows the route reported inserting into staging, summed over the file's chunks. */
+  stagedRows: number;
   /** One entry per chunk that had rejected rows: what the wizard holds until ingestion has finished. */
   heldRejectedRowChunks: FileRow[][];
   ingestMessage: string;
@@ -178,7 +182,12 @@ describe('rows rejected before staging survive when they are recorded after ever
   }
 
   /** POST /api/sqlpacketload with the body the wizard sends for one raw-rows chunk. */
-  async function stageChunk(sessionID: string, file: UploadedFile, rawRows: RawRow[], chunkSequence: number): Promise<FileRow[]> {
+  async function stageChunk(
+    sessionID: string,
+    file: UploadedFile,
+    rawRows: RawRow[],
+    chunkSequence: number
+  ): Promise<{ rejectedRows: FileRow[]; insertedCount: number }> {
     const { POST } = await import('@/app/api/sqlpacketload/route');
     const response = await POST(
       new NextRequest(`${ORIGIN}/api/sqlpacketload`, {
@@ -192,7 +201,7 @@ describe('rows rejected before staging survive when they are recorded after ever
           fileName: file.fileName,
           plot: { plotID },
           census: { dateRanges: [{ censusID }] },
-          user: 'Deferred Rejects Tester',
+          user: UPLOADING_USER,
           rawRows,
           csvHeaders: CSV_HEADERS,
           mapping: null,
@@ -209,7 +218,7 @@ describe('rows rejected before staging survive when they are recorded after ever
         `failingRows=${JSON.stringify((payload.failingRows ?? []).map((row: FileRow) => ({ tag: row.tag, reason: row.failureReason })))}`
     );
     expect(response.status, JSON.stringify(payload)).toBe(HTTPResponses.OK);
-    return payload.failingRows as FileRow[];
+    return { rejectedRows: payload.failingRows as FileRow[], insertedCount: Number(payload.insertedCount) };
   }
 
   /**
@@ -272,13 +281,15 @@ describe('rows rejected before staging survive when they are recorded after ever
         fileName: spec.fileName,
         batchID: generateShortBatchID(),
         sourceRows: 0,
+        stagedRows: 0,
         heldRejectedRowChunks: [],
         ingestMessage: '',
         echoedRejectedRows: 0
       };
       for (const [chunkIndex, chunk] of spec.chunks.entries()) {
-        const rejectedRows = await stageChunk(sessionID, file, chunk, chunkIndex + 1);
+        const { rejectedRows, insertedCount } = await stageChunk(sessionID, file, chunk, chunkIndex + 1);
         file.sourceRows += chunk.length;
+        file.stagedRows += insertedCount;
         if (rejectedRows.length > 0) file.heldRejectedRowChunks.push(rejectedRows);
       }
       files.push(file);
@@ -286,9 +297,23 @@ describe('rows rejected before staging survive when they are recorded after ever
     return files;
   }
 
+  /** The census replacement that follows the last stored file, declaring what each file staged. */
+  async function replaceCensus(sessionID: string, files: UploadedFile[]): Promise<void> {
+    const replacement = await replaceCensusForCleanReupload(connectionManager, {
+      schema,
+      plotID,
+      censusID,
+      uploadSessionID: sessionID,
+      incomingBatches: files.map(file => ({ fileName: file.fileName, batchID: file.batchID, expectedRows: file.stagedRows })),
+      changedBy: UPLOADING_USER
+    });
+    console.log(`[replacement] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windows=${replacement.windowCount}`);
+  }
+
   /** Processing phase in the fixed wizard's order: ingest every file, then record the held rows, then collapse. */
   async function processFiles(sessionID: string, files: UploadedFile[]): Promise<void> {
     await setSessionState(sessionID, UploadSessionState.UPLOADED);
+    await replaceCensus(sessionID, files);
     await setSessionState(sessionID, UploadSessionState.PROCESSING);
     for (const file of files) file.ingestMessage = await ingestFile(sessionID, file);
     const failedRowsBeforeTheyAreRecorded = (await censusRows()).filter(row => row.state === 'failed').map(row => row.tag);

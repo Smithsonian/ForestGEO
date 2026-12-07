@@ -421,7 +421,6 @@ describe('pre-partitioned staging primitives — integration', () => {
       plotID,
       censusID,
       uploadMode: UploadMode.CLEAN_REUPLOAD,
-      suppressCensusReplacementCleanup: true,
       sourceFormat: SourceFormat.csv,
       rawRows: rawRows.slice(chunkIndex * chunkRows, (chunkIndex + 1) * chunkRows),
       csvHeaders: STAGING_CSV_HEADERS,

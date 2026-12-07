@@ -1,5 +1,14 @@
 import type { Connection } from 'mysql2/promise';
+import type ConnectionManager from '@/lib/db/connectionmanager';
+import { UploadMode } from '@/config/uploadmodes';
 import { ACTIVE_UPLOAD_SESSION_STATES, UploadSessionState } from '@/config/uploadsessiontracker';
+import {
+  replaceCensusForCleanReupload,
+  stageMeasurementChunk,
+  type CensusReplacementResult,
+  type StageChunkInput,
+  type StageMeasurementChunkResult
+} from '@/lib/uploads/stage-measurements';
 
 export const TEST_UPLOAD_SESSION_USER = 'integration-test@forestgeo.test';
 
@@ -8,6 +17,9 @@ export interface ActiveUploadSessionFixture {
   sessionID: string;
   plotID: number;
   censusID: number;
+  /** The session's stored upload mode; the Clean Re-Upload every test upload is unless it says otherwise. */
+  mode?: UploadMode | null;
+  state?: UploadSessionState;
 }
 
 /**
@@ -23,9 +35,49 @@ export async function startFreshUploadSession(connection: Connection, fixture: A
     [UploadSessionState.COMPLETED, fixture.schema, fixture.plotID, fixture.censusID, fixture.sessionID, [...ACTIVE_UPLOAD_SESSION_STATES]]
   );
   await connection.query(
-    `INSERT INTO upload_sessions (session_id, schema_name, plot_id, census_id, user_id, state)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON DUPLICATE KEY UPDATE plot_id = VALUES(plot_id), census_id = VALUES(census_id), state = VALUES(state), census_replacement_completed_at = NULL`,
-    [fixture.sessionID, fixture.schema, fixture.plotID, fixture.censusID, TEST_UPLOAD_SESSION_USER, UploadSessionState.UPLOADING]
+    `INSERT INTO upload_sessions (session_id, schema_name, plot_id, census_id, user_id, state, mode)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE plot_id = VALUES(plot_id), census_id = VALUES(census_id), state = VALUES(state), mode = VALUES(mode),
+       census_replacement_completed_at = NULL`,
+    [
+      fixture.sessionID,
+      fixture.schema,
+      fixture.plotID,
+      fixture.censusID,
+      TEST_UPLOAD_SESSION_USER,
+      fixture.state ?? UploadSessionState.UPLOADING,
+      fixture.mode === undefined ? UploadMode.CLEAN_REUPLOAD : fixture.mode
+    ]
   );
+}
+
+/**
+ * The order of a Clean Re-Upload: store one chunk, finish the session's upload, then replace the census sparing the
+ * stored file. Leaves the file staged for ingestion. The session must have been started with startFreshUploadSession.
+ */
+export async function stageThenReplaceCensus(
+  connectionManager: ConnectionManager,
+  connection: Connection,
+  chunk: StageChunkInput
+): Promise<{ stageResult: StageMeasurementChunkResult; replacement: CensusReplacementResult }> {
+  if (chunk.uploadSessionID === null) throw new Error('stageThenReplaceCensus needs an upload session');
+  const transactionID = await connectionManager.beginTransaction();
+  let stageResult: StageMeasurementChunkResult;
+  try {
+    stageResult = await stageMeasurementChunk(connectionManager, { ...chunk, transactionID });
+    await connectionManager.commitTransaction(transactionID);
+  } catch (error) {
+    await connectionManager.rollbackTransaction(transactionID);
+    throw error;
+  }
+  await connection.query(`UPDATE upload_sessions SET state = ? WHERE session_id = ?`, [UploadSessionState.UPLOADED, chunk.uploadSessionID]);
+  const replacement = await replaceCensusForCleanReupload(connectionManager, {
+    schema: chunk.schema,
+    plotID: chunk.plotID,
+    censusID: chunk.censusID,
+    uploadSessionID: chunk.uploadSessionID,
+    incomingBatches: [{ fileName: chunk.fileName, batchID: chunk.batchID, expectedRows: stageResult.insertedCount }],
+    changedBy: chunk.changedBy
+  });
+  return { stageResult, replacement };
 }

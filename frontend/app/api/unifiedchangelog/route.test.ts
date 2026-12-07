@@ -1,6 +1,7 @@
 import { buildFileUploadChangelogRecordID } from '@/lib/uploads/file-names';
 import { handleUpsert } from '@/config/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { UploadSessionState } from '@/config/uploadsessiontracker';
 import { HTTPResponses } from '@/config/macros';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { resetTemporaryMeasurementsSourceFormatColumnCacheForTests } from '@/lib/ingestion/temporary-measurements';
@@ -129,7 +130,7 @@ vi.mock('@/auth', () => ({
 }));
 
 vi.mock('@/config/uploadsessiontracker', () => ({
-  requireUploadSessionOwnership: vi.fn(async () => undefined),
+  requireUploadSessionOwnership: vi.fn(async () => ({ mode: 'clean_reupload' })),
   UploadSessionOwnershipError: class UploadSessionOwnershipError extends Error {
     status: number;
 
@@ -185,16 +186,14 @@ function mockMeasurementUploadQueries(
     .mockResolvedValueOnce([{ PlotID: 1 }])
     // sqlpacketload family scope sample: nothing staged for this batch family yet.
     .mockResolvedValueOnce([])
-    // ensureUploadSessionReplacementMarkerColumn: upload_sessions exists and already has the marker column.
-    .mockResolvedValueOnce([{ tableCount: 1, columnCount: 1 }])
-    // uploadSessionHasCompletedReplacement: this session has not replaced the census yet.
-    .mockResolvedValueOnce([{ census_replacement_completed_at: null }])
-    // replaceCensusForCleanReupload's familyHasStagedRows: an earlier chunk is already staged, so the replacement ends as upload_in_progress.
-    .mockResolvedValueOnce([{ staged: 1 }])
     // ensureTemporaryMeasurementsSourceFormatColumn: information_schema column existence check
     // (count > 0 means the SourceFormat column already exists, so no ALTER TABLE runs).
     .mockResolvedValueOnce([{ count: 1 }])
-    // stageMeasurementChunk's familyHasStagedRows: the same answer, so no stale cleanup runs.
+    // ensureUploadSessionReplacementMarkerColumn: upload_sessions exists and already has the marker column.
+    .mockResolvedValueOnce([{ tableCount: 1, columnCount: 1 }])
+    // requireSessionAcceptingChunks: the session row lock finds an upload still taking chunks.
+    .mockResolvedValueOnce([{ state: UploadSessionState.UPLOADING, plot_id: 1, census_id: 10, census_replacement_completed_at: null }])
+    // stageMeasurementChunk's familyHasStagedRows: an earlier chunk is already staged, so no stale cleanup runs.
     .mockResolvedValueOnce([{ staged: 1 }])
     // temporarymeasurements INSERT: the server reports the rows it inserted.
     .mockResolvedValueOnce({ affectedRows: insertedRowCount });

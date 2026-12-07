@@ -143,15 +143,10 @@ vi.mock('@/ailogger', () => ({
 }));
 
 import ConnectionManager from '@/lib/db/connectionmanager';
-import {
-  replaceCensusForCleanReupload,
-  stageMeasurementChunk,
-  type CensusReplacementParams,
-  type StageMeasurementChunkParams
-} from '@/lib/uploads/stage-measurements';
+import type { StageChunkInput } from '@/lib/uploads/stage-measurements';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
-import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { startFreshUploadSession, stageThenReplaceCensus } from '../setup/upload-session-fixtures';
 import { ingestBatch, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
 import { refreshMeasurementsSummaryForScope, refreshViewFullTableForScope } from '@/lib/measurementviewrefresh';
 import { checkFinishedCensus, partitionPreconditionFailures } from '@/lib/ctfs-export';
@@ -261,7 +256,7 @@ describe('plot-coordinate-validation — integration', () => {
 
   async function stageRows(rows: Record<string, string>[], fileName: string, batchID: string, uploadMode: UploadMode): Promise<void> {
     const uploadSessionID = `${batchID}-session`;
-    const replacementParams: CensusReplacementParams = {
+    const replacementParams: StageChunkInput = {
       schema,
       fileName,
       batchID,
@@ -277,12 +272,8 @@ describe('plot-coordinate-validation — integration', () => {
       changedBy: CHANGED_BY
     };
     await startFreshUploadSession(connection, { schema, sessionID: uploadSessionID, plotID, censusID });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    const { stageResult: result, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
     console.log(`[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = { ...replacementParams, transactionID };
-    const result = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
     console.log(`[stage] fileName=${fileName} batchID=${batchID} insertedCount=${result.insertedCount} invalidRows=${result.invalidRows.length}`);
     expect(result.invalidRows, `staging must not reject any fixture row: ${JSON.stringify(result.invalidRows)}`).toHaveLength(0);
     expect(result.insertedCount).toBe(rows.length);
