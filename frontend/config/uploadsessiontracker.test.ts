@@ -51,6 +51,7 @@ import {
   cleanupOrphanedData,
   createUploadSession,
   runSessionCleanup,
+  UploadSessionOwnershipError,
   UploadSessionState
 } from './uploadsessiontracker';
 
@@ -172,7 +173,7 @@ describe('cleanupOrphanedData', () => {
     expect(mocks.commitTransaction).not.toHaveBeenCalled();
   });
 
-  const SESSION_LOCK_SQL = /^\s*SELECT state FROM\s+\S+\.upload_sessions\s+WHERE session_id = \? FOR UPDATE/;
+  const SESSION_LOCK_SQL = /^\s*SELECT state, mode, census_replacement_completed_at FROM\s+\S+\.upload_sessions\s+WHERE session_id = \? FOR UPDATE/;
   const abandonedSession = {
     sessionId: 'sweep-session',
     plotId: 1,
@@ -213,6 +214,42 @@ describe('cleanupOrphanedData', () => {
     expect(lockIndex).toBe(0);
     expect(firstStagedIndex).toBeGreaterThan(lockIndex);
     expect(result).toEqual({ temporaryDeleted: 4, failedDeleted: 4, skipped: false });
+  });
+
+  describe('staged rows of an abandoned Clean Re-Upload', () => {
+    const CSV_BATCH = 'lq1k2m3n-abc';
+    const MARKER_SET_AT = '2026-12-07 10:00:00';
+    const SUMMARY_ROW_EXISTS = [{ 1: 1 }];
+    const SUMMARY_ROW_ABSENT: unknown[] = [];
+    const CLEAN = 'clean_reupload';
+
+    it.each([
+      ['mode clean, marker unset, no summary row: deleted, nothing moved', CLEAN, null, SUMMARY_ROW_ABSENT, { deleted: 2, moved: 0 }],
+      ['mode clean, summary row written (deleting had started): moved to failed rows', CLEAN, null, SUMMARY_ROW_EXISTS, { deleted: 0, moved: 2 }],
+      ['mode clean, marker set: moved to failed rows', CLEAN, MARKER_SET_AT, undefined, { deleted: 0, moved: 2 }],
+      ['mode unset (an old-code session): moved to failed rows', null, null, undefined, { deleted: 0, moved: 2 }],
+      ['mode revisions: moved to failed rows', 'revisions', null, undefined, { deleted: 0, moved: 2 }]
+    ])(
+      "%s (catches: an abandoned upload's rows added to the census it never replaced)",
+      async (_label, mode, marker, summaryRows, expected: { deleted: number; moved: number }) => {
+        mocks.executeQuery.mockResolvedValueOnce([{ state: UploadSessionState.ABANDONED, mode, census_replacement_completed_at: marker }]);
+        if (summaryRows !== undefined) mocks.executeQuery.mockResolvedValueOnce(summaryRows);
+        mocks.executeQuery.mockResolvedValueOnce([{ FileID: 'new.csv', BatchID: CSV_BATCH }]);
+        if (expected.deleted > 0) mocks.executeQuery.mockResolvedValueOnce({ affectedRows: expected.deleted });
+        mocks.executeQuery.mockResolvedValueOnce([]).mockResolvedValueOnce({ affectedRows: 1 });
+        mocks.moveTemporaryBatchToFailedMeasurements.mockResolvedValue(expected.moved);
+
+        const result = await cleanupOrphanedData('forestgeo_testing', abandonedSession);
+
+        const statements = mocks.executeQuery.mock.calls.map(([sql]) => String(sql).replace(/\s+/g, ' ').trim());
+        console.log(
+          `[abandoned clean re-upload] mode=${mode} marker=${marker} result=${JSON.stringify(result)} statements=${JSON.stringify(statements.map(sql => sql.slice(0, 70)))}`
+        );
+        expect(mocks.moveTemporaryBatchToFailedMeasurements).toHaveBeenCalledTimes(expected.moved > 0 ? 1 : 0);
+        expect(statements.filter(sql => sql.startsWith('DELETE'))).toHaveLength(expected.deleted > 0 ? 1 : 0);
+        expect(result).toEqual({ temporaryDeleted: expected.deleted + expected.moved, failedDeleted: expected.moved, skipped: false });
+      }
+    );
   });
 
   describe('ArcGIS staged rows (the import row restages them, so the sweep deletes instead of moving)', () => {
@@ -533,4 +570,54 @@ describe('createUploadSession', () => {
     expect(String(insertCall?.[1])).toContain('INSERT INTO');
     expect(insertCall?.[2]).toEqual([created.sessionId, schema, 7, 9, 'mason', 'initialized', 'species.csv', 1, 'idem-completed', 'clean_reupload']);
   });
+
+  it.each([
+    [UploadSessionState.INITIALIZED, 'clean_reupload', true],
+    [UploadSessionState.UPLOADING, 'clean_reupload', true],
+    [UploadSessionState.UPLOADED, 'clean_reupload', false],
+    [UploadSessionState.PROCESSING, 'clean_reupload', false],
+    [UploadSessionState.COLLAPSING, 'clean_reupload', false],
+    [UploadSessionState.UPLOADED, 'revisions', true]
+  ])(
+    'a session in state %s with mode %s with the same idempotency key is handed back: %s (catches: a second tab joining an upload that is replacing or ingesting)',
+    async (state, mode, handedBack) => {
+      const schema = 'forestgeo_uploadsession_join_test';
+      const now = new Date().toISOString();
+      const existingRow = {
+        session_id: 'existing-session',
+        schema_name: schema,
+        plot_id: 7,
+        census_id: 9,
+        user_id: 'mason',
+        state,
+        file_id: 'a.csv',
+        total_chunks: 1,
+        uploaded_chunks: 1,
+        processed_batches: 0,
+        total_batches: 0,
+        last_heartbeat: now,
+        created_at: now,
+        updated_at: now,
+        error_message: null,
+        idempotency_key: 'idem-join',
+        mode
+      };
+      const activeScopeCollision = Object.assign(new Error('Duplicate entry for key uq_upload_sessions_active_scope'), { code: 'ER_DUP_ENTRY', errno: 1062 });
+      mocks.getConn.mockResolvedValue({ release: vi.fn() });
+      mocks.runQuery.mockImplementation(async (_conn: unknown, sql: string) => {
+        const statement = String(sql);
+        if (statement.includes('idempotency_key = ?')) return [existingRow];
+        if (statement.includes('INSERT INTO')) throw activeScopeCollision;
+        if (statement.includes('COUNT(*)')) return [{ count: 1 }];
+        if (statement.includes('active_scope_key') || statement.includes('plot_id = ?'))
+          return statement.includes('SELECT') ? [existingRow] : { affectedRows: 0 };
+        return [];
+      });
+
+      const outcome = createUploadSession(schema, 7, 9, 'mason', 'a.csv', 1, 'idem-join', mode);
+
+      if (handedBack) await expect(outcome).resolves.toMatchObject({ sessionId: 'existing-session' });
+      else await expect(outcome).rejects.toBeInstanceOf(UploadSessionOwnershipError);
+    }
+  );
 });

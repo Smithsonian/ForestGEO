@@ -900,9 +900,9 @@ describe('runJobIfClaimable — integration', () => {
 
   describe('a Clean Re-Upload that stops before every file is stored keeps the old census', () => {
     const PRIOR_MEASUREMENTS = [
-      { treeTag: 'OLD-1', stemTag: '1', speciesCode: 'ACERRU', quadratName: 'Q01', dbh: 11.25, hom: 1.3, measurementDate: MEASUREMENT_DATE },
-      { treeTag: 'OLD-2', stemTag: '1', speciesCode: 'QUERCO', quadratName: 'Q02', dbh: 22.5, hom: 1.3, measurementDate: MEASUREMENT_DATE },
-      { treeTag: 'OLD-3', stemTag: '1', speciesCode: 'PINUST', quadratName: 'Q03', dbh: 33.75, hom: 1.3, measurementDate: MEASUREMENT_DATE }
+      { treeTag: 'OLD-1', stemTag: '1', speciesCode: 'ACERRU', quadratName: 'Q01', x: 1.1, y: 1.1, dbh: 11.25, hom: 1.3, date: MEASUREMENT_DATE },
+      { treeTag: 'OLD-2', stemTag: '1', speciesCode: 'QUERCO', quadratName: 'Q02', x: 2.2, y: 2.2, dbh: 22.5, hom: 1.3, date: MEASUREMENT_DATE },
+      { treeTag: 'OLD-3', stemTag: '1', speciesCode: 'PINUST', quadratName: 'Q03', x: 3.3, y: 3.3, dbh: 33.75, hom: 1.3, date: MEASUREMENT_DATE }
     ];
     const ROWS_PER_CHUNK = 2;
     const CHUNK_ROWS_ENV = 'BACKGROUND_UPLOAD_CHUNK_ROWS';

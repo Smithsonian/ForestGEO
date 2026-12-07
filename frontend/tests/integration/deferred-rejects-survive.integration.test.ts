@@ -35,7 +35,7 @@ import {
   type TestDatabaseConfig
 } from '../setup/local-db-setup';
 import { startFreshUploadSession } from '../setup/upload-session-fixtures';
-import { ensureUploadSessionsTable, UploadSessionState } from '@/config/uploadsessiontracker';
+import { abandonActiveSession, cleanupOrphanedData, ensureUploadSessionsTable, getSession, UploadSessionState } from '@/config/uploadsessiontracker';
 import { evaluateUploadReconciliation } from '@/lib/ingestion/reconciliation';
 import { generateShortBatchID } from '@/config/utils';
 import { UploadMode } from '@/config/uploadmodes';
@@ -620,6 +620,31 @@ describe('rows rejected before staging survive when they are recorded after ever
     console.log(`[cancelled clean re-upload] rows before=${before.length} after=${JSON.stringify(await censusRows())} staged=${staged[0].total}`);
     expect(Number(staged[0].total)).toBe(0);
     expect(after, 'every prior coremeasurements row must be unchanged and no row added').toEqual(before);
+  });
+
+  it('a Clean Re-Upload abandoned after its replacement began deleting keeps the staged rows as failed rows, because the old census is already gone', async () => {
+    await runWizardUpload([{ fileName: 'old-census.csv', chunks: [[rawRow('OLD1'), rawRow('OLD2')]] }]);
+    const sessionID = await startUploadSession();
+    const files = await stageFiles(sessionID, [{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1'), rawRow('NEW2')]] }]);
+    await setSessionState(sessionID, UploadSessionState.UPLOADED);
+    await replaceCensus(sessionID, files);
+    await connection.query('UPDATE upload_sessions SET census_replacement_completed_at = NULL, file_id = ? WHERE session_id = ?', [
+      files[0].fileName,
+      sessionID
+    ]);
+    console.log(`[abandoned after deleting began] census after the replacement, marker cleared: ${JSON.stringify(await censusRows())}`);
+
+    await abandonActiveSession(schema, sessionID, 'tab closed while replacing');
+    const abandoned = await getSession(schema, sessionID);
+    await cleanupOrphanedData(schema, abandoned!);
+
+    const rows = await censusRows();
+    const [staged] = await connection.query<RowDataPacket[]>('SELECT COUNT(*) AS total FROM temporarymeasurements');
+    console.log(`[abandoned after deleting began] census=${JSON.stringify(rows)} staged=${staged[0].total}`);
+    expect(Number(staged[0].total)).toBe(0);
+    expect(tagsIn(rows, 'resolved')).toEqual([]);
+    expect(tagsIn(rows, 'failed')).toEqual(['NEW1', 'NEW2']);
+    expect(rows.map(row => row.errorCodes)).toEqual(['INTERRUPTED_UPLOAD', 'INTERRUPTED_UPLOAD']);
   });
 
   describe('a second attempt in the SAME upload session (no census replacement)', () => {
