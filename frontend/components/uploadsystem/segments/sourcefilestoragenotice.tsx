@@ -43,7 +43,7 @@ export default function SourceFileStorageNotice({ sourceFilesNotStored }: Readon
   if (storedFileCount !== null) {
     const subject = storedFileCount === SINGLE_FILE ? 'The source file is' : 'The source files are';
     return (
-      <Alert color="success" variant="soft" role="status" startDecorator={<CheckCircleIcon />} sx={{ width: '100%', textAlign: 'left' }}>
+      <Alert color="success" variant="soft" role="status" startDecorator={<CheckCircleIcon />} sx={{ width: '100%', mt: 2, textAlign: 'left' }}>
         {`${subject} now stored.`}
       </Alert>
     );
@@ -53,7 +53,13 @@ export default function SourceFileStorageNotice({ sourceFilesNotStored }: Readon
   const fileNoun = pluralizeFiles(filesNotStored.length);
   const sourceFilePhrase = filesNotStored.length === SINGLE_FILE ? 'the source file was' : 'the source files were';
   return (
-    <Alert color="warning" variant="soft" role="alert" startDecorator={<WarningIcon />} sx={{ width: '100%', textAlign: 'left', alignItems: 'flex-start' }}>
+    <Alert
+      color="warning"
+      variant="soft"
+      role="alert"
+      startDecorator={<WarningIcon />}
+      sx={{ width: '100%', mt: 2, textAlign: 'left', alignItems: 'flex-start' }}
+    >
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0 }}>
         <Typography level="body-sm" sx={{ overflowWrap: 'anywhere' }}>
           {`Your data was loaded, but ${sourceFilePhrase} not stored: ${filesNotStored.map(file => file.name).join(', ')}.`}

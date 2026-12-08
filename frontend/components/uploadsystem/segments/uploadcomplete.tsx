@@ -397,6 +397,7 @@ export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
         px: 3
       }}
     >
+      <SourceFileStorageNotice sourceFilesNotStored={sourceFilesNotStored} />
       {!allLoadsCompleted ? (
         <Stack spacing={4} sx={{ width: '100%', alignItems: 'center', mt: 4 }} role="status" aria-live="polite">
           {/* Header */}
@@ -477,8 +478,6 @@ export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
               </Box>
             </Alert>
           )}
-
-          <SourceFileStorageNotice sourceFilesNotStored={sourceFilesNotStored} />
 
           {validationNotice}
 

@@ -114,6 +114,26 @@ describe('UploadComplete when source files were not stored', () => {
     expect(within(warning).getByRole('button', { name: RETRY_ONE_NAME })).toBeEnabled();
   });
 
+  it('warns while application data is still refreshing, and the end of the refresh does not reset a retry that already succeeded', async () => {
+    const user = userEvent.setup();
+    let finishRefresh!: () => void;
+    const refreshHeld = new Promise<void>(resolve => (finishRefresh = resolve));
+    vi.mocked(fetch).mockImplementation(async input => {
+      if (String(input).startsWith('/api/fetchall/')) await refreshHeld;
+      return routeRequests(input as RequestInfo | URL);
+    });
+    render(<UploadComplete handleCloseUploadModal={vi.fn()} uploadForm={FormType.measurements} sourceFilesNotStored={notStored(FIRST_FILE)} />);
+
+    expect(screen.getByText('Refreshing application data...')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: RETRY_ONE_NAME }));
+    await screen.findByText('The source file is now stored.');
+
+    await act(async () => finishRefresh());
+    await screen.findByRole('button', { name: CLOSE_BUTTON_NAME });
+    expect(screen.getByText('The source file is now stored.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: RETRY_ONE_NAME })).not.toBeInTheDocument();
+  });
+
   it('names every file that was not stored and pluralises the retry button', async () => {
     await renderCompletedDialog(notStored(FIRST_FILE, SECOND_FILE));
 
