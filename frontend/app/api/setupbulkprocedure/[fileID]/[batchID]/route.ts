@@ -4,8 +4,9 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import ailogger from '@/ailogger';
 import { validateSchemaOrThrow } from '@/lib/db/sqlsecurity';
 import { requireUploadSessionOwnership, UploadSessionOwnershipError, UploadSessionState } from '@/config/uploadsessiontracker';
+import { buildCensusNotReplacedConflictBody, isUnreplacedCleanReuploadSession } from '@/lib/uploads/upload-session-replacement-marker';
 import { ingestBatch, IngestBatchAbortedError, OversizedSubBatchError, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
-import { BatchFamilyScopeError, discoverBatchFamily } from '@/lib/uploads/batch-family';
+import { BatchFamilyScopeError, discoverBatchFamily, familyRootOf, isArcgisCommitBatchShape } from '@/lib/uploads/batch-family';
 import { SETUP_FAILURE_CODES, setupFailureSummary } from '@/lib/uploads/setup-failure';
 import { fromQuery, withRouteAuthz, type RouteContext } from '@/lib/route-authz';
 import { auth } from '@/auth';
@@ -81,6 +82,10 @@ async function handler(request: NextRequest, context: RouteContext) {
   // 106,227 rows were still staged. Only a genuinely empty family may return
   // early; otherwise authorize the discovered scope and let ingestBatch resume.
   try {
+    if (!isArcgisCommitBatchShape(familyRootOf(batchID)) && (await isUnreplacedCleanReuploadSession(connectionManager, schema, sessionId))) {
+      ailogger.warn(`Refused ${fileID}-${batchID} for session ${sessionId}: its Clean Re-Upload has not replaced the census`);
+      return new NextResponse(JSON.stringify(buildCensusNotReplacedConflictBody(sessionId, fileID, batchID)), { status: HTTPResponses.CONFLICT });
+    }
     const family = await discoverBatchFamily((sql, sqlParams) => connectionManager.executeQuery(sql, sqlParams), schema, fileID, batchID);
 
     if (!family) {

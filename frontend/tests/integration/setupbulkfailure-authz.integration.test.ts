@@ -74,7 +74,7 @@ vi.mock('@/lib/batchfailuretransfer', () => ({
 }));
 
 const dbSpies = vi.hoisted(() => ({
-  executeQuery: vi.fn(async () => EXACT_ONLY_FAMILY),
+  executeQuery: vi.fn(async (_sql?: unknown) => EXACT_ONLY_FAMILY),
   closeConnection: vi.fn(async () => undefined)
 }));
 
@@ -218,7 +218,8 @@ describe('GET /api/setupbulkfailure/[fileID]/[batchID] failure-kind classificati
       user: { email: MEMBER_EMAIL, userStatus: 'field crew', sites: [{ schemaName: MEMBER_SCHEMA }] }
     } as any);
     const mixedFamily = [familyRow(TEST_BATCH_ID, 1), familyRow(`${TEST_BATCH_ID}__sub001`, 4), familyRow(`${TEST_BATCH_ID}__sub002`, 2)];
-    dbSpies.executeQuery.mockResolvedValueOnce(mixedFamily);
+    const isFamilyDiscovery = (sql: unknown) => String(sql).includes('temporarymeasurements');
+    dbSpies.executeQuery.mockImplementation(async (sql: unknown) => (isFamilyDiscovery(sql) ? mixedFamily : []));
 
     const { GET } = await import('@/app/api/setupbulkfailure/[fileID]/[batchID]/route');
     const res = await GET(buildRequest(MEMBER_SCHEMA, INTERRUPTION_REASON), makeContext());
@@ -226,7 +227,7 @@ describe('GET /api/setupbulkfailure/[fileID]/[batchID] failure-kind classificati
     const movedBatchIDs = transferSpies.moveTemporaryBatchToFailedMeasurements.mock.calls.map(call => (call as unknown[])[3]);
     console.log('[mixed-family] status=', res.status, 'route queries=', dbSpies.executeQuery.mock.calls.length, 'moved members=', movedBatchIDs);
     expect(res.status).toBe(HTTP_OK);
-    expect(dbSpies.executeQuery).toHaveBeenCalledTimes(1);
+    expect(dbSpies.executeQuery.mock.calls.filter(([sql]: unknown[]) => isFamilyDiscovery(sql))).toHaveLength(1);
     expect(movedBatchIDs).toEqual(mixedFamily.map(row => row.BatchID));
     for (const row of mixedFamily) {
       expect(transferSpies.moveTemporaryBatchToFailedMeasurements).toHaveBeenCalledWith(

@@ -178,7 +178,10 @@ export const ROUTE_POLICIES = {
   // Read-only "how many rows would a Clean Re-Upload replace" preview
   // (issue #504): withRouteAuthz + fromQuery('schema'), plus the handler's own
   // assertCanEditMeasurementScope plot/census check.
-  'uploads/replacement-preview': 'site-scoped'
+  'uploads/replacement-preview': 'site-scoped',
+  // Clean Re-Upload census replacement: withRouteAuthz + fromBody('schema'), plus the handler's own
+  // upload-session owner check (the session's userId must be the caller).
+  'uploadsession/censusreplacement': 'site-scoped'
 } satisfies Record<string, RoutePolicy>;
 
 /** Compile-time union of every declared route key. Adoption sites use this so a

@@ -124,6 +124,7 @@ Cypress.Commands.add('interceptMappingUploadFlow', (options: MappingUploadFlowOp
     statusCode: 200,
     body: options.sqlpacketload ?? { responseMessage: 'Bulk insert to SQL completed', insertedCount: 2, batchID: 'cm-e2e-batch' }
   }).as('sqlpacketload');
+  cy.intercept('POST', '/api/uploadsession/censusreplacement', { statusCode: 200, body: { completed: true, deletedRows: 0 } }).as('censusReplacement');
   cy.intercept('GET', '/api/setupbulkprocedure/**', {
     statusCode: 200,
     body: { attemptsNeeded: 1, batchFailedButHandled: false, message: 'ok' }

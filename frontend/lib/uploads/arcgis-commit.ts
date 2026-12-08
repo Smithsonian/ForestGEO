@@ -255,7 +255,7 @@ async function replaceCensus(
       schema: attempt.schema,
       plotID: attempt.plotID,
       censusID: attempt.censusID,
-      incomingBatchID: attempt.batchID,
+      incomingBatchIDs: [attempt.batchID],
       // Keyed by the import session, which every retry and takeover of this import shares, so their windows add to one row.
       summary: {
         recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, attempt.importSessionId),

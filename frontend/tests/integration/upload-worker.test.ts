@@ -12,14 +12,15 @@
  *   1. Happy path — a 2-file job completes: coremeasurements populated for both
  *      files, parse reject recorded, job at completed/100%, per-file counts,
  *      validation_runs completed, upload session released.
- *   2. Retry matrix — file 2's blob fetch fails: job parks waiting_retry with
+ *   2. Retry matrix — file 2's ingest fails after every file was stored and the
+ *      census replaced: job parks waiting_retry with
  *      RetryCount=1 while file 1's batch is 'completed' in uploadmetrics. A
  *      re-run with healthy deps completes WITHOUT touching file 1 (uploadmetrics
  *      completed guard: no re-fetch, identical CoreMeasurementIDs, parse reject
  *      not duplicated, zero duplicate rows anywhere).
  *   3. Budget exhaustion — an always-failing fetch drives the job through
  *      UPLOAD_JOB_MAX_RETRIES fenced transitions into terminal 'failed'.
- *   4. Cancellation — cancel_requested set mid-run (during file 2's fetch):
+ *   4. Cancellation — cancel_requested set mid-run (as file 2 is about to ingest):
  *      job finalizes 'cancelled', file 2's non-completed batch is cleaned,
  *      file 1's completed batch is untouched. A second scenario cancels a
  *      RETRY attempt before it reaches file 2 and asserts the cleanup also
@@ -34,12 +35,14 @@
  *      reject rows; the re-run produces exactly one clean row set.
  *   8. Issue #504 — a header-only or otherwise entirely blank CSV must fail
  *      the job permanently (NonRetryableJobError) instead of completing.
- *      CLEAN_REUPLOAD stages a census-wide coremeasurements DELETE on the
- *      first successfully-staged chunk, so this has to be caught BEFORE the
- *      chunk/staging loop runs at all: pre-existing rows in both the job's
+ *      CLEAN_REUPLOAD replaces the census once every file is stored, so a blank
+ *      file must fail the job while the files are still being stored: pre-existing rows in both the job's
  *      own target census and a wholly unrelated census must survive comma,
  *      tab, BOM+CRLF, and delimiter-only/blank-cell variants, and a header-
  *      only second file must fail the job even when the first file is valid.
+ *   9. Clean Re-Upload order — every file is stored, the census is replaced
+ *      once, then the files ingest; cancellation, lease loss, old-code sessions
+ *      and first-census recovery around that point.
  *
  * Prerequisites: docker compose up -d mysql
  *
@@ -92,6 +95,10 @@ const sharedState = vi.hoisted(() => ({
   statementLog: [] as Array<{ transactionID: string | null; sql: string }>,
   // Transaction starts a test parks before BEGIN (see parkNextTransactionStart); checked by withTransaction.
   parkedStarts: [] as import('../setup/single-connection-manager-mock').ParkedTransactionStart[],
+  // Test hook: awaited before a worker's progress write reaches the catalog, to change the job's state at that exact moment.
+  onJobStatusWrite: null as null | ((update: { eventMessage?: string }) => Promise<void> | void),
+  // Test hook: awaited after that write committed.
+  afterJobStatusWrite: null as null | ((update: { eventMessage?: string }) => Promise<void> | void),
   // Workers whose lease heartbeat is held back: the tick neither touches the catalog nor ever learns of a lost lease.
   suppressedHeartbeatWorkers: new Set<string>(),
   // Every ailogger call in order, so a test can prove what a worker did and did not do after a point in time.
@@ -218,6 +225,11 @@ vi.mock('@/lib/background-jobs/repository', async importOriginal => {
   const actual = await importOriginal<typeof import('@/lib/background-jobs/repository')>();
   return {
     ...actual,
+    setBackgroundJobStatus: async (...args: Parameters<typeof actual.setBackgroundJobStatus>) => {
+      await sharedState.onJobStatusWrite?.(args[3]);
+      await actual.setBackgroundJobStatus(...args);
+      await sharedState.afterJobStatusWrite?.(args[3]);
+    },
     heartbeatBackgroundJob: (...args: Parameters<typeof actual.heartbeatBackgroundJob>) => {
       const [, , workerID] = args;
       return sharedState.suppressedHeartbeatWorkers.has(workerID) ? Promise.resolve(true) : actual.heartbeatBackgroundJob(...args);
@@ -305,12 +317,23 @@ const FILE2_CSV = [
   `W2004,1,FAGUGR,Q01,6.5,5.5,17.2,1.3,${MEASUREMENT_DATE},A`
 ].join('\n');
 
+const PRIOR_MEASUREMENTS = [
+  { treeTag: 'OLD-1', stemTag: '1', speciesCode: 'ACERRU', quadratName: 'Q01', x: 1.1, y: 1.1, dbh: 11.25, hom: 1.3, date: MEASUREMENT_DATE },
+  { treeTag: 'OLD-2', stemTag: '1', speciesCode: 'QUERCO', quadratName: 'Q02', x: 2.2, y: 2.2, dbh: 22.5, hom: 1.3, date: MEASUREMENT_DATE },
+  { treeTag: 'OLD-3', stemTag: '1', speciesCode: 'PINUST', quadratName: 'Q03', x: 3.3, y: 3.3, dbh: 33.75, hom: 1.3, date: MEASUREMENT_DATE }
+];
+
 const FIXTURE_TEXTS: Record<string, string> = {
   [FILE1_NAME]: FILE1_CSV,
   [FILE2_NAME]: FILE2_CSV
 };
 
 const UPLOADMETRICS_STATUS_COMPLETED = 'completed';
+const BULK_INGESTION_CALL = /^\s*CALL\s+\S+\.bulkingestionprocess/i;
+const STAGED_ROW_RECOUNT = /SELECT COUNT\(\*\) as count FROM\s+\S+\.temporarymeasurements/i;
+const REPLACING_CENSUS_PROGRESS_MESSAGE = 'Replacing existing census data';
+const EXISTING_CENSUS_KEPT_MESSAGE = 'existing census data was kept';
+const INGEST_FAULT_MESSAGE = 'injected fault while ingesting the second file';
 /** Fixture files are far below the sub-batch size, so each stages as one `__sub001` member. */
 const SINGLE_MEMBER_ORDINAL = 1;
 
@@ -371,6 +394,8 @@ describe('runJobIfClaimable — integration', () => {
 
   beforeEach(async () => {
     sharedState.onSchemaQuery = null;
+    sharedState.onJobStatusWrite = null;
+    sharedState.afterJobStatusWrite = null;
     sharedState.statementLog = [];
     sharedState.parkedStarts.length = 0;
     sharedState.suppressedHeartbeatWorkers.clear();
@@ -482,6 +507,47 @@ describe('runJobIfClaimable — integration', () => {
        VALUES (?, ?, ?, ?, ?, '1', 'ACERRU', ?, 1.5, 2.5, ?, 1.3, ?, 'A')`,
       [fileName, batchID, plotID, censusID, tag, quadrat, dbh, MEASUREMENT_DATE]
     );
+  }
+
+  async function readWorkerSessionMarkers(jobID: number): Promise<Array<{ state: string; markerSet: boolean }>> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT state, census_replacement_completed_at IS NOT NULL AS markerSet FROM upload_sessions WHERE file_id = ? ORDER BY created_at`,
+      [`async-job-${jobID}`]
+    );
+    return rows.map(row => ({ state: String(row.state), markerSet: Number(row.markerSet) === 1 }));
+  }
+
+  /** Fails the worker when it is about to ingest `fileName`: by then every file is stored and the census is replaced. */
+  function failWhenIngesting(fileName: string, message: string): { reached: () => boolean } {
+    let reached = false;
+    sharedState.onJobStatusWrite = update => {
+      if (update.eventMessage !== `Ingesting ${fileName}`) return;
+      reached = true;
+      throw new Error(message);
+    };
+    return { reached: () => reached };
+  }
+
+  /** Runs `action` when the worker re-counts the staged rows of `fileName` after an earlier file began ingesting. */
+  function whenAboutToIngest(fileName: string, action: () => Promise<void>): { reached: () => boolean } {
+    let earlierFileIngesting = false;
+    let reached = false;
+    sharedState.onSchemaQuery = async (query, params) => {
+      if (BULK_INGESTION_CALL.test(query)) earlierFileIngesting = true;
+      if (!earlierFileIngesting || reached || !STAGED_ROW_RECOUNT.test(query) || !params.includes(fileName)) return;
+      reached = true;
+      await action();
+    };
+    return { reached: () => reached };
+  }
+
+  async function censusSnapshot(): Promise<RowDataPacket[]> {
+    const [rows] = await connection.query<RowDataPacket[]>('SELECT * FROM coremeasurements WHERE CensusID = ? ORDER BY CoreMeasurementID', [censusID]);
+    return rows;
+  }
+
+  async function requestCancel(jobID: number): Promise<void> {
+    await catalogPool.query(`UPDATE catalog.background_jobs SET Status = 'cancel_requested' WHERE JobID = ? AND Status = 'running'`, [jobID]);
   }
 
   // -------------------------------------------------------------------------
@@ -644,24 +710,19 @@ describe('runJobIfClaimable — integration', () => {
   // 2. Retry matrix — uploadmetrics-keyed recovery
   // -------------------------------------------------------------------------
 
-  it('parks waiting_retry when file 2 fetch fails, then recovers without touching file 1 (completed guard)', async () => {
+  it('parks waiting_retry when file 2 fails to ingest, then recovers without touching file 1 (completed guard)', async () => {
     const jobID = await createTwoFileJob();
-    const FETCH_FAILURE_MESSAGE = 'simulated blob outage for file two';
+    const faultPoint = failWhenIngesting(FILE2_NAME, INGEST_FAULT_MESSAGE);
 
-    const failingOnFile2: WorkerDeps = {
-      fetchFileText: async file => {
-        if (file.fileName === FILE2_NAME) throw new Error(FETCH_FAILURE_MESSAGE);
-        return FIXTURE_TEXTS[file.fileName];
-      }
-    };
-
-    await runJobIfClaimable(jobID, failingOnFile2);
+    await runJobIfClaimable(jobID, healthyDeps());
+    sharedState.onJobStatusWrite = null;
+    expect(faultPoint.reached()).toBe(true);
 
     const parked = await getBackgroundJob(catalogPool, jobID);
     console.log(`[retry] after run 1: status=${parked?.status} retryCount=${parked?.retryCount} lastError=${parked?.lastError}`);
     expect(parked!.status).toBe('waiting_retry');
     expect(parked!.retryCount).toBe(1);
-    expect(parked!.lastError).toContain(FETCH_FAILURE_MESSAGE);
+    expect(parked!.lastError).toContain(INGEST_FAULT_MESSAGE);
     expect(parked!.workerID).toBeNull();
 
     // File 1 fully completed in run 1.
@@ -675,6 +736,7 @@ describe('runJobIfClaimable — integration', () => {
 
     // Re-run with healthy deps after the retry delay elapses.
     await setNextAttemptPast(jobID);
+    sharedState.statementLog = [];
     const run2FetchCalls: string[] = [];
     await runJobIfClaimable(jobID, healthyDeps(run2FetchCalls));
 
@@ -685,6 +747,17 @@ describe('runJobIfClaimable — integration', () => {
 
     // Completed guard: file 1 was never re-fetched (skipped entirely).
     expect(run2FetchCalls).toEqual([FILE2_NAME]);
+
+    // The first attempt already replaced the census, so the retry only records that on its new session: no delete runs again.
+    const retryWrites = sharedState.statementLog.filter(entry => CENSUS_REPLACEMENT_WRITE_PATTERNS.some(pattern => pattern.test(entry.sql)));
+    const retryMarkerWrites = retryWrites.filter(entry => CENSUS_REPLACEMENT_STATEMENT.MARKER_UPDATE.test(entry.sql));
+    console.log(`[retry] census-replacement writes during run 2: ${retryWrites.length} (marker writes ${retryMarkerWrites.length})`);
+    expect(retryMarkerWrites).toHaveLength(1);
+    expect(retryWrites.filter(entry => !retryMarkerWrites.includes(entry)).map(entry => entry.sql)).toEqual([]);
+    expect(await readWorkerSessionMarkers(jobID)).toEqual([
+      { state: 'failed', markerSet: true },
+      { state: 'completed', markerSet: true }
+    ]);
 
     // File 1's rows were not re-staged or re-ingested: identical CoreMeasurementIDs.
     const file1IDsAfterRun2 = await fetchIngestedIDs(FILE1_NAME);
@@ -712,12 +785,11 @@ describe('runJobIfClaimable — integration', () => {
     const jobID = await createTwoFileJob();
     const rejectedRows = Array.from({ length: 5 }, (_, i) => `R${i + 1},1,ACERRU,,${i + 1}.5,2.5,10.5,1.3,${MEASUREMENT_DATE},A`);
     const csv = `${FILE1_CSV}\n${rejectedRows.join('\n')}`;
+    failWhenIngesting(FILE2_NAME, INGEST_FAULT_MESSAGE);
     await runJobIfClaimable(jobID, {
-      fetchFileText: async file => {
-        if (file.fileName === FILE2_NAME) throw new Error('interrupt after file one');
-        return csv;
-      }
+      fetchFileText: async file => (file.fileName === FILE1_NAME ? csv : FILE2_CSV)
     });
+    sharedState.onJobStatusWrite = null;
     expect((await getBackgroundJob(catalogPool, jobID))?.status).toBe('waiting_retry');
     expect(await fetchRejectIDs(FILE1_NAME)).toHaveLength(6);
     await setNextAttemptPast(jobID);
@@ -765,19 +837,10 @@ describe('runJobIfClaimable — integration', () => {
 
   it('cancels mid-run: non-completed batch cleaned, completed batch untouched', async () => {
     const jobID = await createTwoFileJob();
+    const cancelPoint = whenAboutToIngest(FILE2_NAME, () => requestCancel(jobID));
 
-    const cancellingDeps: WorkerDeps = {
-      fetchFileText: async file => {
-        if (file.fileName === FILE2_NAME) {
-          // User cancels while the worker is mid-run (file 1 already completed).
-          await catalogPool.query(`UPDATE catalog.background_jobs SET Status = 'cancel_requested' WHERE JobID = ? AND Status = 'running'`, [jobID]);
-          console.log('[cancel] cancel_requested set during file 2 fetch');
-        }
-        return FIXTURE_TEXTS[file.fileName];
-      }
-    };
-
-    await runJobIfClaimable(jobID, cancellingDeps);
+    await runJobIfClaimable(jobID, healthyDeps());
+    expect(cancelPoint.reached(), 'the cancellation must arrive after file 1 ingested and before file 2 did').toBe(true);
 
     const job = await getBackgroundJob(catalogPool, jobID);
     console.log(`[cancel] job status=${job?.status} phase=${job?.phase}`);
@@ -791,7 +854,7 @@ describe('runJobIfClaimable — integration', () => {
     expect(await fetchIngestedIDs(FILE1_NAME)).toHaveLength(FILE1_VALID_ROW_COUNT);
     expect(await fetchRejectIDs(FILE1_NAME)).toHaveLength(FILE1_REJECT_ROW_COUNT);
 
-    // File 2's non-completed batch is fully cleaned: no temp rows, no
+    // File 2 was stored but never ingested; its non-completed batch is fully cleaned: no temp rows, no
     // unresolved coremeasurements, no ingested rows.
     expect(await countTempRows(FILE2_NAME)).toBe(0);
     expect(await fetchIngestedIDs(FILE2_NAME)).toHaveLength(0);
@@ -851,6 +914,80 @@ describe('runJobIfClaimable — integration', () => {
     expect(await fetchIngestedIDs(FILE2_NAME)).toHaveLength(0);
   }, 180000);
 
+  describe('a Clean Re-Upload that stops before every file is stored keeps the old census', () => {
+    const ROWS_PER_CHUNK = 2;
+    const CHUNK_ROWS_ENV = 'BACKGROUND_UPLOAD_CHUNK_ROWS';
+    const STAGING_FAULT_MESSAGE = 'injected fault while storing the second chunk of file two';
+
+    let originalChunkRows: string | undefined;
+
+    beforeEach(async () => {
+      originalChunkRows = process.env[CHUNK_ROWS_ENV];
+      process.env[CHUNK_ROWS_ENV] = String(ROWS_PER_CHUNK);
+      await insertDirectMeasurements(connection, testData, censusID, PRIOR_MEASUREMENTS);
+    });
+
+    afterEach(() => {
+      sharedState.onSchemaQuery = null;
+      if (originalChunkRows === undefined) delete process.env[CHUNK_ROWS_ENV];
+      else process.env[CHUNK_ROWS_ENV] = originalChunkRows;
+    });
+
+    /** Runs `action` when the worker is about to store the given 1-based chunk of `fileName`. */
+    function whenStoringChunk(fileName: string, chunkNumber: number, action: () => Promise<void> | void): { reached: () => boolean } {
+      let chunksSeen = 0;
+      sharedState.onSchemaQuery = async (query, params) => {
+        if (!TEMPORARY_MEASUREMENTS_INSERT.test(query) || !params.includes(fileName)) return;
+        chunksSeen += 1;
+        if (chunksSeen === chunkNumber) await action();
+      };
+      return { reached: () => chunksSeen >= chunkNumber };
+    }
+
+    async function expectOldCensusUnchanged(label: string, before: RowDataPacket[]): Promise<void> {
+      const after = await censusSnapshot();
+      console.log(`[${label}] census rows before=${before.length} after=${after.length} staged=${await countTempRows()}`);
+      expect(before, 'setup: the census must hold the prior rows').toHaveLength(PRIOR_MEASUREMENTS.length);
+      expect(after, `${label}: every prior coremeasurements row must be unchanged and no row added`).toEqual(before);
+    }
+
+    it.each([
+      ['first', FILE1_NAME],
+      ['second', FILE2_NAME]
+    ])(
+      'cancelled while the %s file is being stored',
+      async (_position, cancelledFileName) => {
+        const before = await censusSnapshot();
+        const jobID = await createTwoFileJob();
+        const cancelPoint = whenStoringChunk(cancelledFileName, 1, () => requestCancel(jobID));
+
+        await runJobIfClaimable(jobID, healthyDeps());
+
+        expect(cancelPoint.reached()).toBe(true);
+        expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
+        expect(await countTempRows()).toBe(0);
+        await expectOldCensusUnchanged(`cancel in ${cancelledFileName}`, before);
+      },
+      180000
+    );
+
+    it('two-file job failing while file 2 is being stored', async () => {
+      const before = await censusSnapshot();
+      const jobID = await createTwoFileJob();
+      const faultPoint = whenStoringChunk(FILE2_NAME, 2, () => {
+        throw new Error(STAGING_FAULT_MESSAGE);
+      });
+
+      await runJobIfClaimable(jobID, healthyDeps());
+
+      const job = await getBackgroundJob(catalogPool, jobID);
+      expect(faultPoint.reached()).toBe(true);
+      expect(job!.status).toBe('waiting_retry');
+      expect(job!.lastError).toContain(STAGING_FAULT_MESSAGE);
+      await expectOldCensusUnchanged('failure in file 2', before);
+    }, 180000);
+  });
+
   /**
    * #507: every chunk of FILE1 shares ONE batchID (assigned once per file,
    * not per chunk — see createSingleFileJob's batchID reuse above and
@@ -896,14 +1033,11 @@ describe('runJobIfClaimable — integration', () => {
   it('cancel during a retry attempt also cleans prior-attempt batches the attempt never reached', async () => {
     const jobID = await createTwoFileJob();
 
-    // Attempt 1: file 1 fully completes; file 2's fetch crashes AFTER its
+    // Attempt 1: both files are stored, file 1 fully completes; file 2's ingest crashes AFTER its
     // BatchID was durably assigned in the catalog.
-    await runJobIfClaimable(jobID, {
-      fetchFileText: async file => {
-        if (file.fileName === FILE2_NAME) throw new Error('simulated crash after file 2 batch assignment');
-        return FIXTURE_TEXTS[file.fileName];
-      }
-    });
+    failWhenIngesting(FILE2_NAME, 'simulated crash after file 2 batch assignment');
+    await runJobIfClaimable(jobID, healthyDeps());
+    sharedState.onJobStatusWrite = null;
     const parked = await getBackgroundJob(catalogPool, jobID);
     console.log(`[cancel-prior-attempt] after attempt 1: status=${parked?.status} retryCount=${parked?.retryCount}`);
     expect(parked!.status).toBe('waiting_retry');
@@ -911,12 +1045,9 @@ describe('runJobIfClaimable — integration', () => {
     const batch1 = await batchIDForFile(jobID, FILE1_NAME);
     const batch2 = await batchIDForFile(jobID, FILE2_NAME);
 
-    // Simulate attempt 1 having staged file 2 before it crashed: leftover
-    // temporarymeasurements rows plus a recorded parse reject under file 2's
-    // persisted batch (the worker records rejects in the negative index
-    // namespace, mirrored here).
-    await insertStagedTempRow(FILE2_NAME, batch2, 'W2001', 'Q01', 12.5);
-    await insertStagedTempRow(FILE2_NAME, batch2, 'W2002', 'Q02', 22.4);
+    // Attempt 1 stored file 2 before it crashed, leaving its temporarymeasurements rows; simulate also a recorded
+    // parse reject under file 2's persisted batch (the worker records rejects in the negative index namespace,
+    // mirrored here).
     const priorAttemptReject: FileRow = {
       tag: 'W2099',
       stemtag: '1',
@@ -933,7 +1064,7 @@ describe('runJobIfClaimable — integration', () => {
     await recordInvalidRows(ConnectionManager.getInstance(), { schema, plotID, censusID, fileName: FILE2_NAME, batchID: batch2, sourceRowIndexOffset: -2 }, [
       priorAttemptReject
     ]);
-    expect(await countTempRows(FILE2_NAME)).toBe(2);
+    expect(await countTempRows(FILE2_NAME)).toBe(FILE2_VALID_ROW_COUNT);
     expect(await fetchRejectIDs(FILE2_NAME)).toHaveLength(1);
 
     // Attempt 2: the user cancels while the worker is probing completed
@@ -1105,15 +1236,12 @@ describe('runJobIfClaimable — integration', () => {
   it('recovers a crash mid-ingestion of file 1: exactly one clean row set, no duplicate rows or rejects', async () => {
     const jobID = await createTwoFileJob();
 
-    // Phase 1: run the job partially — file 1 stages AND ingests fully, then
-    // the attempt halts at file 2's fetch so file 1's real post-ingest state
+    // Phase 1: run the job partially — both files are stored, file 1 ingests fully, then
+    // the attempt halts at file 2's ingest so file 1's real post-ingest state
     // (ingested rows, recorded reject, completed uploadmetrics) exists.
-    await runJobIfClaimable(jobID, {
-      fetchFileText: async file => {
-        if (file.fileName === FILE2_NAME) throw new Error('halt before file 2 to isolate file 1 state');
-        return FIXTURE_TEXTS[file.fileName];
-      }
-    });
+    failWhenIngesting(FILE2_NAME, 'halt before file 2 ingests to isolate file 1 state');
+    await runJobIfClaimable(jobID, healthyDeps());
+    sharedState.onJobStatusWrite = null;
     const batch1 = await batchIDForFile(jobID, FILE1_NAME);
     expect(await fetchUploadMetricsStatus(batch1)).toEqual([UPLOADMETRICS_STATUS_COMPLETED]);
     const ingestedAfterAttempt1 = await fetchIngestedIDs(FILE1_NAME);
@@ -1298,7 +1426,41 @@ describe('runJobIfClaimable — integration', () => {
       await assertJobFailedWithoutDamage(jobID, GUARD_FILE_NAME);
     }, 120000);
 
-    it('two-file job: a valid first file still ingests, but a header-only second file fails the job instead of completing', async () => {
+    describe('a file in which no row can be stored', () => {
+      const ALL_REJECTED_FILE_NAME = 'worker-all-rejected.csv';
+      const ALL_REJECTED_ROW_COUNT = 2;
+      const ALL_REJECTED_CSV = [
+        CSV_HEADER,
+        `W3001,1,ACERRU,,1.5,2.5,10.5,1.3,${MEASUREMENT_DATE},A`,
+        `W3002,1,QUERCO,,3.5,4.5,20.4,1.3,${MEASUREMENT_DATE},A`
+      ].join('\n');
+
+      it('fails the job permanently and keeps the census when it holds data', async () => {
+        const jobID = await createSingleGuardFileJob(ALL_REJECTED_FILE_NAME, ',');
+
+        await runJobIfClaimable(jobID, depsForText(ALL_REJECTED_FILE_NAME, ALL_REJECTED_CSV));
+
+        const job = await getBackgroundJob(catalogPool, jobID);
+        console.log(`[nothing stored, full census] status=${job?.status} lastError=${job?.lastError} census=${await countCensusRows(censusID)}`);
+        expect(job!.status).toBe('failed');
+        expect(job!.lastError).toContain(EXISTING_CENSUS_KEPT_MESSAGE);
+        expect(await countCensusRows(censusID), 'the seeded census row is still the only row').toBe(1);
+        expect(await fetchRejectIDs(ALL_REJECTED_FILE_NAME), 'no reject was recorded into the census that was kept').toHaveLength(0);
+      }, 120000);
+
+      it('continues into an empty census and records its rejects', async () => {
+        await connection.query('DELETE FROM coremeasurements WHERE CensusID = ?', [censusID]);
+        const jobID = await createSingleGuardFileJob(ALL_REJECTED_FILE_NAME, ',');
+
+        await runJobIfClaimable(jobID, depsForText(ALL_REJECTED_FILE_NAME, ALL_REJECTED_CSV));
+
+        const job = await getBackgroundJob(catalogPool, jobID);
+        console.log(`[nothing stored, empty census] status=${job?.status} lastError=${job?.lastError} census=${await countCensusRows(censusID)}`);
+        expect(await fetchRejectIDs(ALL_REJECTED_FILE_NAME), 'the rejects are recorded').toHaveLength(ALL_REJECTED_ROW_COUNT);
+      }, 120000);
+    });
+
+    it('two-file job: a header-only second file fails the job before the valid first file is ingested, and the old census stays', async () => {
       const job = await createUploadBackgroundJob(
         catalogPool,
         {
@@ -1332,19 +1494,12 @@ describe('runJobIfClaimable — integration', () => {
       expect(result!.status).toBe('failed');
       expect(result!.lastError).toMatch(/no data rows/i);
 
-      // File 1 is a real, nonempty file: its own Clean Re-Upload replacement
-      // of the target census is legitimate (and already covered by the
-      // happy-path test above) — it is expected to have ingested here.
-      expect(await fetchIngestedIDs(FILE1_NAME)).toHaveLength(FILE1_VALID_ROW_COUNT);
-
-      // The decisive assertion: the header-only second file never staged
-      // anything, and file 1's just-ingested rows in the SAME target census
-      // (asserted above) were not wiped by a second CLEAN_REUPLOAD cleanup
-      // pass. The unrelated census' row is checked too as a scope sanity
-      // check, though cleanupPreviousFileUploads' DELETE is scoped by
-      // CensusID and would never reach it regardless.
+      // The decisive assertions: file 2 fails while the files are still being stored, so the census is not replaced
+      // and file 1 is not ingested; the pre-existing rows of the target census and of an unrelated census both stay.
+      expect(await fetchIngestedIDs(FILE1_NAME)).toHaveLength(0);
       expect(await countTempRows(GUARD_FILE_NAME)).toBe(0);
       expect(await fetchIngestedIDs(GUARD_FILE_NAME)).toHaveLength(0);
+      expect(await countCensusRows(censusID)).toBe(1);
       expect(await countCensusRows(otherCensusID)).toBe(1);
     }, 180000);
 
@@ -2104,10 +2259,10 @@ describe('runJobIfClaimable — integration', () => {
     }, 120000);
   });
   // -------------------------------------------------------------------------
-  // Issue #555 — the census is replaced in its own transactions, before staging
+  // Issue #555 — the census is replaced in its own transactions, never inside the staging transaction
   // -------------------------------------------------------------------------
 
-  describe('issue #555 — census replacement runs before the staging transaction', () => {
+  describe('issue #555 — census replacement runs in its own transactions, never in the staging transaction', () => {
     const PRIOR_CENSUS_BATCH_ID = 'prior-census-batch';
     const PRIOR_CENSUS_FILE_ID = 'prior.csv';
     const PRIOR_BATCH_AUDIT_JSON_PATH = '$.UploadBatchID';
@@ -2218,14 +2373,6 @@ describe('runJobIfClaimable — integration', () => {
       };
     }
 
-    async function readWorkerSessionMarkers(jobID: number): Promise<Array<{ state: string; markerSet: boolean }>> {
-      const [rows] = await connection.query<RowDataPacket[]>(
-        `SELECT state, census_replacement_completed_at IS NOT NULL AS markerSet FROM upload_sessions WHERE file_id = ? ORDER BY created_at`,
-        [`async-job-${jobID}`]
-      );
-      return rows.map(row => ({ state: String(row.state), markerSet: Number(row.markerSet) === 1 }));
-    }
-
     it('the transaction that stages chunk 0 issues no census-replacement statement (catches: worker not wired; replacement left inside the staging transaction)', async () => {
       await seedPriorCensusRows(PRIOR_ROW_COUNT);
       await seedControlCensusRows();
@@ -2291,7 +2438,7 @@ describe('runJobIfClaimable — integration', () => {
         perRowAudits: 0
       });
       expect(sessionsAfterFailure).toEqual([{ state: SESSION_STATE_FAILED, markerSet: false }]);
-      expect(await countTempRows(FILE1_NAME)).toBe(0);
+      expect(await countTempRows(FILE1_NAME), 'the stored file waits for the retry').toBe(FILE1_VALID_ROW_COUNT);
 
       await setNextAttemptPast(jobID);
       await runJobIfClaimable(jobID, healthyDeps());
@@ -2311,6 +2458,170 @@ describe('runJobIfClaimable — integration', () => {
         perRowAudits: 0
       });
       expect(controlAfter).toEqual(controlBefore);
+    }, 180000);
+  });
+
+  // -------------------------------------------------------------------------
+  // A Clean Re-Upload stores every file, replaces the census once, then ingests
+  // -------------------------------------------------------------------------
+
+  describe('a Clean Re-Upload worker replaces the census once, after every file is stored', () => {
+    const RESIDUE_FROM_DEAD_ATTEMPT = {
+      treeTag: 'RESIDUE-1',
+      stemTag: '1',
+      speciesCode: 'ACERRU',
+      quadratName: 'Q01',
+      dbh: 9.5,
+      hom: 1.3,
+      x: 3.3,
+      y: 3.3,
+      date: MEASUREMENT_DATE
+    };
+    const STAGED_ROWS_CHANGED_MESSAGE = 'changed before ingestion';
+    const SESSION_MODE_CLEAN_REUPLOAD = UploadMode.CLEAN_REUPLOAD;
+    const OLD_CODE_SESSION_CHUNK_ESTIMATE = 1;
+
+    beforeEach(async () => {
+      await insertDirectMeasurements(connection, testData, censusID, PRIOR_MEASUREMENTS);
+    });
+
+    function censusReplacementWrites(): string[] {
+      return sharedState.statementLog.filter(entry => CENSUS_REPLACEMENT_WRITE_PATTERNS.some(pattern => pattern.test(entry.sql))).map(entry => entry.sql);
+    }
+
+    function indexOfStatement(pattern: RegExp, fromEnd = false): number {
+      const indices = sharedState.statementLog.flatMap((entry, index) => (pattern.test(entry.sql) ? [index] : []));
+      return fromEnd ? (indices.at(-1) ?? -1) : (indices[0] ?? -1);
+    }
+
+    it('stores both files, then deletes the old rows once, then ingests the first file (catches: replacement before storing, or per file)', async () => {
+      const jobID = await createTwoFileJob();
+
+      await runJobIfClaimable(jobID, healthyDeps());
+
+      const lastStagingInsert = indexOfStatement(TEMPORARY_MEASUREMENTS_INSERT, true);
+      const firstDelete = indexOfStatement(CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE);
+      const lastDelete = indexOfStatement(CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE, true);
+      const firstIngest = indexOfStatement(BULK_INGESTION_CALL);
+      console.log(`[order] last staging insert=${lastStagingInsert} first delete=${firstDelete} last delete=${lastDelete} first ingest=${firstIngest}`);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('completed');
+      expect(lastStagingInsert).toBeGreaterThanOrEqual(0);
+      expect(firstDelete, 'the old rows are deleted').toBeGreaterThan(lastStagingInsert);
+      expect(firstIngest, 'ingestion starts after the delete').toBeGreaterThan(lastDelete);
+      const [summaries] = await connection.query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS total FROM unifiedchangelog WHERE TableName = 'census_replacement' AND CensusID = ?`,
+        [censusID]
+      );
+      expect(Number(summaries[0].total), 'one summary row for the whole job').toBe(1);
+      expect(await fetchIngestedIDs(FILE1_NAME)).toHaveLength(FILE1_VALID_ROW_COUNT);
+      expect(await fetchIngestedIDs(FILE2_NAME)).toHaveLength(FILE2_VALID_ROW_COUNT);
+    }, 180000);
+
+    it('retries when first-census recovery during file 1 ingest removed the staged rows of file 2, then ingests exactly the new rows (catches: ingesting a file whose stored rows are gone)', async () => {
+      const jobID = await createTwoFileJob();
+      failWhenIngesting(FILE1_NAME, INGEST_FAULT_MESSAGE);
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('waiting_retry');
+      expect(await censusSnapshot(), 'attempt 1 replaced the census before it died').toHaveLength(0);
+
+      const batch1Member = buildSubBatchID(await batchIDForFile(jobID, FILE1_NAME), SINGLE_MEMBER_ORDINAL);
+      const batch2Member = buildSubBatchID(await batchIDForFile(jobID, FILE2_NAME), SINGLE_MEMBER_ORDINAL);
+      for (const [fileName, batchID] of [
+        [FILE1_NAME, batch1Member],
+        [FILE2_NAME, batch2Member]
+      ]) {
+        await connection.query(
+          `INSERT INTO uploadmetrics (uploadId, fileID, batchID, schema_name, plotID, censusID, sourceRecords, processedRecords, failedRecords, status, startTime)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, 'processing', NOW())`,
+          [`upload-${batchID}`, fileName, batchID, schema, plotID, censusID]
+        );
+      }
+      await insertDirectMeasurements(connection, testData, censusID, [RESIDUE_FROM_DEAD_ATTEMPT]);
+
+      await setNextAttemptPast(jobID);
+      await runJobIfClaimable(jobID, healthyDeps());
+      const afterRecovery = await getBackgroundJob(catalogPool, jobID);
+      console.log(`[recovery wipes file 2] attempt 2: status=${afterRecovery?.status} lastError=${afterRecovery?.lastError}`);
+      expect(afterRecovery!.status).toBe('waiting_retry');
+      expect(afterRecovery!.lastError).toContain(STAGED_ROWS_CHANGED_MESSAGE);
+      expect(await fetchIngestedIDs(FILE2_NAME), 'file 2 was not ingested from rows that were wiped').toHaveLength(0);
+
+      await setNextAttemptPast(jobID);
+      await runJobIfClaimable(jobID, healthyDeps());
+
+      const completed = await getBackgroundJob(catalogPool, jobID);
+      const finalCensus = await censusSnapshot();
+      console.log(`[recovery wipes file 2] attempt 3: status=${completed?.status} census rows=${finalCensus.length}`);
+      expect(completed!.status).toBe('completed');
+      expect(await fetchIngestedIDs(FILE1_NAME)).toHaveLength(FILE1_VALID_ROW_COUNT);
+      expect(await fetchIngestedIDs(FILE2_NAME)).toHaveLength(FILE2_VALID_ROW_COUNT);
+      expect(finalCensus.filter(row => row.StemGUID !== null)).toHaveLength(FILE1_VALID_ROW_COUNT + FILE2_VALID_ROW_COUNT);
+      expect(await countTempRows()).toBe(0);
+    }, 180000);
+
+    it('a cancel requested while the replacement progress is written leaves the old census unchanged (catches: checking for cancellation before the progress write)', async () => {
+      const before = await censusSnapshot();
+      const jobID = await createTwoFileJob();
+      let progressWrites = 0;
+      sharedState.onJobStatusWrite = async update => {
+        if (update.eventMessage !== REPLACING_CENSUS_PROGRESS_MESSAGE) return;
+        progressWrites += 1;
+        await requestCancel(jobID);
+      };
+
+      await runJobIfClaimable(jobID, healthyDeps());
+
+      const after = await censusSnapshot();
+      console.log(
+        `[cancel at replacement] progress writes=${progressWrites} census before=${before.length} after=${after.length} writes=${censusReplacementWrites().length}`
+      );
+      expect(progressWrites).toBe(1);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
+      expect(censusReplacementWrites(), 'no delete may run once a cancel is requested').toEqual([]);
+      expect(after).toEqual(before);
+      expect(await countTempRows()).toBe(0);
+    }, 180000);
+
+    it.each([
+      ['before', 'onJobStatusWrite'],
+      ['after', 'afterJobStatusWrite']
+    ] as const)(
+      'a worker whose lease was reclaimed just %s the last progress write deletes nothing (catches: replacing without a final ownership check)',
+      async (_moment, hook) => {
+        const before = await censusSnapshot();
+        const jobID = await createTwoFileJob();
+        sharedState[hook] = async update => {
+          if (update.eventMessage !== REPLACING_CENSUS_PROGRESS_MESSAGE) return;
+          expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', 'sweeper: heartbeat expired')).toBe(true);
+        };
+
+        await expect(runJobIfClaimable(jobID, healthyDeps())).resolves.toBeUndefined();
+
+        const job = await getBackgroundJob(catalogPool, jobID);
+        console.log(`[lease lost at replacement] job=${job?.status} writes=${censusReplacementWrites().length}`);
+        expect(job!.status).toBe('waiting_retry');
+        expect(censusReplacementWrites()).toEqual([]);
+        expect(await censusSnapshot()).toEqual(before);
+      },
+      180000
+    );
+
+    it('replaces an old-code session that stored no upload mode with a new Clean Re-Upload session (catches: reusing a session the guards cannot recognise)', async () => {
+      const jobID = await createTwoFileJob();
+      const oldCodeSession = await createUploadSession(schema, plotID, censusID, TEST_USER, `async-job-${jobID}`, OLD_CODE_SESSION_CHUNK_ESTIMATE);
+
+      await runJobIfClaimable(jobID, healthyDeps());
+
+      const [sessions] = await connection.query<RowDataPacket[]>(`SELECT session_id, state, mode FROM upload_sessions WHERE file_id = ? ORDER BY created_at`, [
+        `async-job-${jobID}`
+      ]);
+      console.log(`[old-code session] ${JSON.stringify(sessions)}`);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('completed');
+      expect(sessions).toHaveLength(2);
+      expect(sessions[0]).toMatchObject({ session_id: oldCodeSession.sessionId, state: 'failed', mode: null });
+      expect(sessions[1]).toMatchObject({ state: 'completed', mode: SESSION_MODE_CLEAN_REUPLOAD });
+      expect(await fetchIngestedIDs(FILE1_NAME)).toHaveLength(FILE1_VALID_ROW_COUNT);
     }, 180000);
   });
 

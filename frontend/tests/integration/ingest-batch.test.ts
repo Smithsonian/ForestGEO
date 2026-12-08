@@ -128,15 +128,10 @@ vi.mock('@/ailogger', () => ({
 }));
 
 import ConnectionManager from '@/lib/db/connectionmanager';
-import {
-  replaceCensusForCleanReupload,
-  stageMeasurementChunk,
-  type CensusReplacementParams,
-  type StageMeasurementChunkParams
-} from '@/lib/uploads/stage-measurements';
+import { stageMeasurementChunk, type StageChunkInput } from '@/lib/uploads/stage-measurements';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
-import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { startFreshUploadSession, stageThenReplaceCensus } from '../setup/upload-session-fixtures';
 import { ingestBatch, IngestBatchAbortedError, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
 import { BatchFamilyScopeError, familyRootOf } from '@/lib/uploads/batch-family';
 import { classifyChangesAfter, describeExportedRows, exportedRowsForPlot } from './helpers/changeexportprobe';
@@ -259,7 +254,7 @@ describe('ingestBatch — integration', () => {
   // -------------------------------------------------------------------------
 
   async function stageFixtureRows(fileName: string = FILE_NAME): Promise<void> {
-    const replacementParams: CensusReplacementParams = {
+    const replacementParams: StageChunkInput = {
       schema,
       fileName,
       batchID: BATCH_ID,
@@ -275,12 +270,8 @@ describe('ingestBatch — integration', () => {
       changedBy: CHANGED_BY
     };
     await startFreshUploadSession(connection, { schema, sessionID: UPLOAD_SESSION_ID, plotID, censusID });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    const { stageResult: result, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
     console.log(`[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = { ...replacementParams, transactionID };
-    const result = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
     console.log(`[stage] insertedCount=${result.insertedCount} invalidRows=${result.invalidRows.length} droppedCount=${result.droppedCount}`);
     expect(result.insertedCount).toBe(EXPECTED_ROW_COUNT);
     expect(result.invalidRows).toHaveLength(0);
@@ -1766,7 +1757,7 @@ describe('ingestBatch — integration', () => {
 
   it('ingests a negative local coordinate instead of hard-failing it', async () => {
     const fileName = 'ingest-batch-negative-coord.csv';
-    const replacementParams: CensusReplacementParams = {
+    const replacementParams: StageChunkInput = {
       schema,
       fileName,
       batchID: BATCH_ID,
@@ -1784,12 +1775,8 @@ describe('ingestBatch — integration', () => {
       changedBy: CHANGED_BY
     };
     await startFreshUploadSession(connection, { schema, sessionID: UPLOAD_SESSION_ID, plotID, censusID });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    const { stageResult: stageResult, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
     console.log(`[negative-coord] replacement outcome=${replacement.outcome} deletedRows=${replacement.deletedRows}`);
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = { ...replacementParams, transactionID };
-    const stageResult = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
     console.log(`[negative-coord] insertedCount=${stageResult.insertedCount} invalidRows=${stageResult.invalidRows.length}`);
     expect(stageResult.insertedCount).toBe(1);
     expect(stageResult.invalidRows).toHaveLength(0);

@@ -35,13 +35,14 @@ import {
   type TestDatabaseConfig
 } from '../setup/local-db-setup';
 import { startFreshUploadSession } from '../setup/upload-session-fixtures';
-import { ensureUploadSessionsTable, UploadSessionState } from '@/config/uploadsessiontracker';
+import { abandonActiveSession, cleanupOrphanedData, ensureUploadSessionsTable, getSession, UploadSessionState } from '@/config/uploadsessiontracker';
 import { evaluateUploadReconciliation } from '@/lib/ingestion/reconciliation';
 import { generateShortBatchID } from '@/config/utils';
 import { UploadMode } from '@/config/uploadmodes';
 import { FormType, SourceFormat, type FileRow } from '@/config/macros/formdetails';
 import { HTTPResponses } from '@/config/macros';
-import { SUB_BATCH_SEPARATOR } from '@/lib/uploads/batch-family';
+import { CensusReplacementBudgetSpentError, replaceCensusForCleanReupload } from '@/lib/uploads/stage-measurements';
+import { deriveArcgisCommitBatchID, SUB_BATCH_SEPARATOR } from '@/lib/uploads/batch-family';
 import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
 
 const TEST_USER_EMAIL = 'deferred-rejects-tester@forestgeo.test';
@@ -59,6 +60,7 @@ vi.mock('@/lib/contextvalidation', () => ({
 const LOCAL_HOSTS = ['127.0.0.1', 'localhost'];
 const ORIGIN = 'http://localhost';
 const UPLOAD_SESSION_HEADER = 'x-upload-session-id';
+const UPLOADING_USER = 'Deferred Rejects Tester';
 const MEASUREMENT_DATE = '2024-03-15';
 const CSV_HEADERS = ['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes', 'comments'];
 const CSV_DELIMITER = ',';
@@ -68,6 +70,7 @@ const CHANGELOG_INSERT = 'INSERT';
 const CHANGELOG_DELETE = 'DELETE';
 const METRIC_STATUS_COMPLETED = 'completed';
 const NO_DATA_FOUND_MESSAGE = 'No data found';
+const EXISTING_CENSUS_KEPT_MESSAGE = 'existing census data was kept';
 const FIRST_SUB_BATCH_SUFFIX = `${SUB_BATCH_SEPARATOR}001`;
 const CENSUS_REPLACEMENT_SUMMARY_TABLE = 'census_replacement';
 
@@ -112,6 +115,8 @@ interface UploadedFile {
   fileName: string;
   batchID: string;
   sourceRows: number;
+  /** Rows the route reported inserting into staging, summed over the file's chunks. */
+  stagedRows: number;
   /** One entry per chunk that had rejected rows: what the wizard holds until ingestion has finished. */
   heldRejectedRowChunks: FileRow[][];
   ingestMessage: string;
@@ -169,7 +174,7 @@ describe('rows rejected before staging survive when they are recorded after ever
   async function startUploadSession(): Promise<string> {
     sessionCounter += 1;
     const sessionID = `deferred-rejects-upload-${sessionCounter}`;
-    await startFreshUploadSession(connection, { schema, sessionID, plotID, censusID });
+    await startFreshUploadSession(connection, { schema, sessionID, plotID, censusID, userID: TEST_USER_EMAIL });
     return sessionID;
   }
 
@@ -178,7 +183,12 @@ describe('rows rejected before staging survive when they are recorded after ever
   }
 
   /** POST /api/sqlpacketload with the body the wizard sends for one raw-rows chunk. */
-  async function stageChunk(sessionID: string, file: UploadedFile, rawRows: RawRow[], chunkSequence: number): Promise<FileRow[]> {
+  async function stageChunk(
+    sessionID: string,
+    file: UploadedFile,
+    rawRows: RawRow[],
+    chunkSequence: number
+  ): Promise<{ rejectedRows: FileRow[]; insertedCount: number }> {
     const { POST } = await import('@/app/api/sqlpacketload/route');
     const response = await POST(
       new NextRequest(`${ORIGIN}/api/sqlpacketload`, {
@@ -192,7 +202,7 @@ describe('rows rejected before staging survive when they are recorded after ever
           fileName: file.fileName,
           plot: { plotID },
           census: { dateRanges: [{ censusID }] },
-          user: 'Deferred Rejects Tester',
+          user: UPLOADING_USER,
           rawRows,
           csvHeaders: CSV_HEADERS,
           mapping: null,
@@ -209,7 +219,7 @@ describe('rows rejected before staging survive when they are recorded after ever
         `failingRows=${JSON.stringify((payload.failingRows ?? []).map((row: FileRow) => ({ tag: row.tag, reason: row.failureReason })))}`
     );
     expect(response.status, JSON.stringify(payload)).toBe(HTTPResponses.OK);
-    return payload.failingRows as FileRow[];
+    return { rejectedRows: payload.failingRows as FileRow[], insertedCount: Number(payload.insertedCount) };
   }
 
   /**
@@ -266,19 +276,22 @@ describe('rows rejected before staging survive when they are recorded after ever
 
   /** Upload phase: every chunk of every file is staged; rejected rows are held, not recorded. */
   async function stageFiles(sessionID: string, specs: FileSpec[]): Promise<UploadedFile[]> {
+    await connection.query('UPDATE upload_sessions SET total_chunks = ? WHERE session_id = ?', [specs.length, sessionID]);
     const files: UploadedFile[] = [];
     for (const spec of specs) {
       const file: UploadedFile = {
         fileName: spec.fileName,
         batchID: generateShortBatchID(),
         sourceRows: 0,
+        stagedRows: 0,
         heldRejectedRowChunks: [],
         ingestMessage: '',
         echoedRejectedRows: 0
       };
       for (const [chunkIndex, chunk] of spec.chunks.entries()) {
-        const rejectedRows = await stageChunk(sessionID, file, chunk, chunkIndex + 1);
+        const { rejectedRows, insertedCount } = await stageChunk(sessionID, file, chunk, chunkIndex + 1);
         file.sourceRows += chunk.length;
+        file.stagedRows += insertedCount;
         if (rejectedRows.length > 0) file.heldRejectedRowChunks.push(rejectedRows);
       }
       files.push(file);
@@ -286,9 +299,35 @@ describe('rows rejected before staging survive when they are recorded after ever
     return files;
   }
 
+  /** POST /api/uploadsession/censusreplacement with the declaration the wizard sends: every file, its batch and its staged row count. */
+  async function requestCensusReplacement(sessionID: string, declaredFiles: Record<string, unknown>[]): Promise<{ status: number; payload: any }> {
+    const { POST } = await import('@/app/api/uploadsession/censusreplacement/route');
+    const response = await POST(
+      new NextRequest(`${ORIGIN}/api/uploadsession/censusreplacement`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', [UPLOAD_SESSION_HEADER]: sessionID },
+        body: JSON.stringify({ schema, files: declaredFiles })
+      }),
+      { params: Promise.resolve({}) }
+    );
+    const payload = await response.json();
+    console.log(`[censusreplacement] HTTP ${response.status} ${JSON.stringify(payload)} for ${JSON.stringify(declaredFiles)}`);
+    return { status: response.status, payload };
+  }
+
+  const declarationOf = (files: UploadedFile[]) => files.map(file => ({ fileName: file.fileName, batchID: file.batchID, expectedRows: file.stagedRows }));
+
+  /** The census replacement that follows the last stored file, as the wizard requests it. */
+  async function replaceCensus(sessionID: string, files: UploadedFile[]): Promise<void> {
+    const { status, payload } = await requestCensusReplacement(sessionID, declarationOf(files));
+    expect(status, JSON.stringify(payload)).toBe(HTTPResponses.OK);
+    expect(payload.completed).toBe(true);
+  }
+
   /** Processing phase in the fixed wizard's order: ingest every file, then record the held rows, then collapse. */
   async function processFiles(sessionID: string, files: UploadedFile[]): Promise<void> {
     await setSessionState(sessionID, UploadSessionState.UPLOADED);
+    await replaceCensus(sessionID, files);
     await setSessionState(sessionID, UploadSessionState.PROCESSING);
     for (const file of files) file.ingestMessage = await ingestFile(sessionID, file);
     const failedRowsBeforeTheyAreRecorded = (await censusRows()).filter(row => row.state === 'failed').map(row => row.tag);
@@ -562,6 +601,250 @@ describe('rows rejected before staging survive when they are recorded after ever
     expect(await integrityAlerts()).toEqual([]);
     await expectWizardReconciliationToPass(fileA, { processed: 0, stagedFailures: 0, rejected: 1 });
     await expectWizardReconciliationToPass(fileB, { processed: 2, stagedFailures: 0, rejected: 0 });
+  });
+
+  it('a Clean Re-Upload whose second chunk never arrives, then is cancelled, keeps the old census and leaves nothing staged', async () => {
+    await runWizardUpload([{ fileName: 'old-census.csv', chunks: [[rawRow('OLD1'), rawRow('OLD2'), rawRow('OLD3')]] }]);
+    const readMeasurements = async () =>
+      (await connection.query<RowDataPacket[]>('SELECT * FROM coremeasurements WHERE CensusID = ? ORDER BY CoreMeasurementID', [censusID]))[0];
+    const before = await readMeasurements();
+    expect(tagsIn(await censusRows(), 'resolved')).toEqual(['OLD1', 'OLD2', 'OLD3']);
+
+    const uploadSessionRoute = await import('@/app/api/uploadsession/route');
+    const createdResponse = await uploadSessionRoute.POST(
+      new NextRequest(`${ORIGIN}/api/uploadsession`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schema, plotId: plotID, censusId: censusID, fileId: 'new-census.csv', totalChunks: 2, mode: UploadMode.CLEAN_REUPLOAD })
+      })
+    );
+    const created = await createdResponse.json();
+    expect(createdResponse.status, JSON.stringify(created)).toBe(HTTPResponses.CREATED);
+    const sessionID: string = created.session.sessionId;
+    await setSessionState(sessionID, UploadSessionState.UPLOADING);
+    await stageFiles(sessionID, [{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1'), rawRow('NEW2')]] }]);
+
+    const cancelled = await uploadSessionRoute.DELETE(
+      new NextRequest(`${ORIGIN}/api/uploadsession?schema=${schema}&sessionId=${sessionID}&cleanup=true`, { method: 'DELETE' })
+    );
+    expect(cancelled.status).toBe(HTTPResponses.OK);
+
+    const after = await readMeasurements();
+    const [staged] = await connection.query<RowDataPacket[]>('SELECT COUNT(*) AS total FROM temporarymeasurements');
+    console.log(`[cancelled clean re-upload] rows before=${before.length} after=${JSON.stringify(await censusRows())} staged=${staged[0].total}`);
+    expect(Number(staged[0].total)).toBe(0);
+    expect(after, 'every prior coremeasurements row must be unchanged and no row added').toEqual(before);
+  });
+
+  it('a Clean Re-Upload abandoned after its replacement began deleting keeps the staged rows as failed rows, because the old census is already gone', async () => {
+    await runWizardUpload([{ fileName: 'old-census.csv', chunks: [[rawRow('OLD1'), rawRow('OLD2')]] }]);
+    const sessionID = await startUploadSession();
+    const files = await stageFiles(sessionID, [{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1'), rawRow('NEW2')]] }]);
+    await setSessionState(sessionID, UploadSessionState.UPLOADED);
+    await replaceCensus(sessionID, files);
+    await connection.query('UPDATE upload_sessions SET census_replacement_completed_at = NULL, file_id = ? WHERE session_id = ?', [
+      files[0].fileName,
+      sessionID
+    ]);
+    console.log(`[abandoned after deleting began] census after the replacement, marker cleared: ${JSON.stringify(await censusRows())}`);
+
+    await abandonActiveSession(schema, sessionID, 'tab closed while replacing');
+    const abandoned = await getSession(schema, sessionID);
+    await cleanupOrphanedData(schema, abandoned!);
+
+    const rows = await censusRows();
+    const [staged] = await connection.query<RowDataPacket[]>('SELECT COUNT(*) AS total FROM temporarymeasurements');
+    console.log(`[abandoned after deleting began] census=${JSON.stringify(rows)} staged=${staged[0].total}`);
+    expect(Number(staged[0].total)).toBe(0);
+    expect(tagsIn(rows, 'resolved')).toEqual([]);
+    expect(tagsIn(rows, 'failed')).toEqual(['NEW1', 'NEW2']);
+    expect(rows.map(row => row.errorCodes)).toEqual(['INTERRUPTED_UPLOAD', 'INTERRUPTED_UPLOAD']);
+  });
+
+  describe('the census replacement request and the ingest refusal (Clean Re-Upload stores first, replaces second)', () => {
+    const OLD_TAGS = ['OLD1', 'OLD2', 'OLD3'];
+    const STALE_SESSION_REASON = 'stale_session';
+    const ARCGIS_SHAPED_BATCH_ID = deriveArcgisCommitBatchID('6f1c2d3e-4a5b-4c6d-8e7f-901234567890');
+
+    /** A healthy old census and a new upload session of the signed-in user that has stored `specs` and finished storing. */
+    async function storeNewUploadOverOldCensus(specs: FileSpec[]): Promise<{ sessionID: string; files: UploadedFile[]; oldCensus: CensusRow[] }> {
+      await runWizardUpload([{ fileName: 'old-census.csv', chunks: [OLD_TAGS.map(tag => rawRow(tag))] }]);
+      const oldCensus = await censusRows();
+      expect(tagsIn(oldCensus, 'resolved'), 'setup: the old census is in place').toEqual(OLD_TAGS);
+      const sessionID = await startUploadSession();
+      const files = await stageFiles(sessionID, specs);
+      await setSessionState(sessionID, UploadSessionState.UPLOADED);
+      return { sessionID, files, oldCensus };
+    }
+
+    async function stagedRowTotal(): Promise<number> {
+      const [rows] = await connection.query<RowDataPacket[]>('SELECT COUNT(*) AS total FROM temporarymeasurements');
+      return Number(rows[0].total);
+    }
+
+    async function callIngestRoute(
+      handler: 'setupbulkprocedure' | 'setupbulkfailure',
+      sessionID: string,
+      fileName: string,
+      batchID: string
+    ): Promise<{ status: number; payload: any }> {
+      const route =
+        handler === 'setupbulkprocedure'
+          ? await import('@/app/api/setupbulkprocedure/[fileID]/[batchID]/route')
+          : await import('@/app/api/setupbulkfailure/[fileID]/[batchID]/route');
+      const response = await route.GET(
+        new NextRequest(`${ORIGIN}/api/${handler}/${encodeURIComponent(fileName)}/${batchID}?schema=${schema}`, {
+          headers: { [UPLOAD_SESSION_HEADER]: sessionID }
+        }),
+        { params: Promise.resolve({ fileID: fileName, batchID }) }
+      );
+      const payload = await response.json();
+      console.log(`[${handler}] ${fileName}-${batchID}: HTTP ${response.status} ${JSON.stringify(payload)}`);
+      return { status: response.status, payload };
+    }
+
+    it('replaces the old census with the stored file, then reports the replacement as already done', async () => {
+      const { sessionID, files } = await storeNewUploadOverOldCensus([{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1'), rawRow('NEW2')]] }]);
+
+      const first = await requestCensusReplacement(sessionID, declarationOf(files));
+      const again = await requestCensusReplacement(sessionID, declarationOf(files));
+
+      expect(first).toEqual({ status: HTTPResponses.OK, payload: { completed: true, deletedRows: OLD_TAGS.length } });
+      expect(again, 'a repeated request deletes nothing').toEqual({ status: HTTPResponses.OK, payload: { completed: true, deletedRows: 0 } });
+      expect(await censusRows(), 'only the stored file is staged now; the old rows are gone').toEqual([]);
+      expect(await stagedRowTotal()).toBe(2);
+      expect(await measurementsRemovedByCensusReplacement(), 'one summary row with the exact count').toEqual([OLD_TAGS.length]);
+    });
+
+    it('resumes after the request budget was spent before any window: the old census is untouched, the next request finishes', async () => {
+      const { sessionID, files } = await storeNewUploadOverOldCensus([{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1')]] }]);
+
+      await expect(
+        replaceCensusForCleanReupload(connectionManager, {
+          schema,
+          plotID,
+          censusID,
+          uploadSessionID: sessionID,
+          incomingBatches: declarationOf(files),
+          deadlineAt: Date.now() - 1
+        })
+      ).rejects.toBeInstanceOf(CensusReplacementBudgetSpentError);
+      expect(tagsIn(await censusRows(), 'resolved'), 'a spent budget stops before the first delete').toEqual(OLD_TAGS);
+
+      expect(await requestCensusReplacement(sessionID, declarationOf(files))).toEqual({
+        status: HTTPResponses.OK,
+        payload: { completed: true, deletedRows: OLD_TAGS.length }
+      });
+    });
+
+    it.each([
+      [
+        'a chunk never arrived (declared 2 rows, 1 staged)',
+        (files: UploadedFile[]) => [{ ...declarationOf(files)[0], expectedRows: 2 }],
+        HTTPResponses.CONFLICT
+      ],
+      [
+        'a declared file stored nothing (declared 3 rows, none staged)',
+        (files: UploadedFile[]) => [...declarationOf(files), { fileName: 'never-stored.csv', batchID: generateShortBatchID(), expectedRows: 3 }],
+        HTTPResponses.CONFLICT
+      ],
+      ['a staged file is not declared', () => [{ fileName: 'other.csv', batchID: generateShortBatchID(), expectedRows: 0 }], HTTPResponses.CONFLICT],
+      ['the declaration lists a file twice', (files: UploadedFile[]) => [...declarationOf(files), ...declarationOf(files)], HTTPResponses.BAD_REQUEST],
+      [
+        'the declaration names an ArcGIS commit batch',
+        (files: UploadedFile[]) => [{ ...declarationOf(files)[0], batchID: ARCGIS_SHAPED_BATCH_ID }],
+        HTTPResponses.BAD_REQUEST
+      ]
+    ])('refuses and keeps every old row when %s', async (_label, declare, expectedStatus) => {
+      const { sessionID, files, oldCensus } = await storeNewUploadOverOldCensus([{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1')]] }]);
+      const stagedBefore = await stagedRowTotal();
+      await connection.query('UPDATE upload_sessions SET total_chunks = ? WHERE session_id = ?', [declare(files).length, sessionID]);
+
+      const { status } = await requestCensusReplacement(sessionID, declare(files));
+
+      expect(status).toBe(expectedStatus);
+      expect(await censusRows(), 'the census is exactly as it was').toEqual(oldCensus);
+      expect(await stagedRowTotal(), 'the staged rows are exactly as they were').toBe(stagedBefore);
+      expect(await measurementsRemovedByCensusReplacement()).toEqual([]);
+    });
+
+    it.each([
+      [
+        'the session belongs to another user',
+        async (sessionID: string) =>
+          connection.query('UPDATE upload_sessions SET user_id = ? WHERE session_id = ?', ['someone-else@forestgeo.test', sessionID]),
+        HTTPResponses.FORBIDDEN
+      ],
+      ['the session is still uploading', async (sessionID: string) => setSessionState(sessionID, UploadSessionState.UPLOADING), HTTPResponses.CONFLICT],
+      [
+        'the session is not a Clean Re-Upload',
+        async (sessionID: string) => connection.query('UPDATE upload_sessions SET mode = ? WHERE session_id = ?', [UploadMode.REVISIONS, sessionID]),
+        HTTPResponses.CONFLICT
+      ]
+    ])('refuses to replace when %s, and keeps every old row', async (_label, breakSession, expectedStatus) => {
+      const { sessionID, files, oldCensus } = await storeNewUploadOverOldCensus([{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1')]] }]);
+      await breakSession(sessionID);
+
+      const { status } = await requestCensusReplacement(sessionID, declarationOf(files));
+
+      expect(status).toBe(expectedStatus);
+      expect(await censusRows()).toEqual(oldCensus);
+      expect(await measurementsRemovedByCensusReplacement()).toEqual([]);
+    });
+
+    it.each([
+      ['setupbulkprocedure', 'a file with staged rows', 'staged'],
+      ['setupbulkfailure', 'a file with staged rows', 'staged'],
+      ['setupbulkprocedure', 'a file whose rows were all rejected (nothing staged)', 'all-rejected'],
+      ['setupbulkfailure', 'a file whose rows were all rejected (nothing staged)', 'all-rejected']
+    ] as const)(
+      '%s refuses %s before the census was replaced, as a tab running the old JavaScript reads it: stale_session',
+      async (handler, _label, fileKind) => {
+        const { sessionID, files, oldCensus } = await storeNewUploadOverOldCensus([
+          { fileName: 'new-census.csv', chunks: [[rawRow('NEW1')]] },
+          { fileName: 'all-rejected.csv', chunks: [[rejectedForBlankCoordinates('REJ1')]] }
+        ]);
+        const file = files[fileKind === 'staged' ? 0 : 1];
+        const stagedBefore = await stagedRowTotal();
+
+        const { status, payload } = await callIngestRoute(handler, sessionID, file.fileName, file.batchID);
+
+        expect(status).toBe(HTTPResponses.CONFLICT);
+        expect(payload.details.reason).toBe(STALE_SESSION_REASON);
+        expect(String(payload.error).toLowerCase()).toContain('upload session');
+        expect(await censusRows(), 'nothing was ingested or recorded').toEqual(oldCensus);
+        expect(await stagedRowTotal()).toBe(stagedBefore);
+      }
+    );
+
+    it('does not refuse the ingest of an ArcGIS commit batch, whose marker lives on the import session', async () => {
+      const { sessionID } = await storeNewUploadOverOldCensus([{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1')]] }]);
+
+      const { status, payload } = await callIngestRoute('setupbulkprocedure', sessionID, 'arcgis.xlsx', ARCGIS_SHAPED_BATCH_ID);
+
+      expect(status).toBe(HTTPResponses.OK);
+      expect(payload.message).toBe(NO_DATA_FOUND_MESSAGE);
+    });
+
+    it('answers 422 and keeps the old census when no row of the upload could be stored', async () => {
+      const { sessionID, files, oldCensus } = await storeNewUploadOverOldCensus([
+        { fileName: 'only-rejects.csv', chunks: [[rejectedForBlankCoordinates('REJ1'), rejectedForNegativeDbh('REJ2')]] }
+      ]);
+      expect(await stagedRowTotal(), 'setup: every row of the upload was rejected, none staged').toBe(0);
+
+      const { status, payload } = await requestCensusReplacement(sessionID, declarationOf(files));
+
+      expect(status).toBe(HTTPResponses.UNPROCESSABLE_ENTITY);
+      expect(payload.error).toContain(EXISTING_CENSUS_KEPT_MESSAGE);
+      expect(await censusRows(), 'the census is exactly as it was').toEqual(oldCensus);
+      expect(await measurementsRemovedByCensusReplacement()).toEqual([]);
+    });
+
+    it('an upload whose only file has no valid row still replaces the census and records its rejects', async () => {
+      await runWizardUpload([{ fileName: 'only-rejects.csv', chunks: [[rejectedForBlankCoordinates('REJ1'), rejectedForNegativeDbh('REJ2')]] }]);
+
+      expect(tagsIn(await censusRows(), 'failed')).toEqual(['REJ1', 'REJ2']);
+    });
   });
 
   describe('a second attempt in the SAME upload session (no census replacement)', () => {
