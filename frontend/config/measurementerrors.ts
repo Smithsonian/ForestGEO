@@ -458,7 +458,7 @@ export function ingestionFailureRowKey(row: IngestionFailureRowInput, index: num
  */
 function tagThatFitsColumn(tag: string | null | undefined, maxLength: number): string | null {
   if (tag == null) return null;
-  return exceedsColumnLength(tag, maxLength) ? null : tag;
+  return exceedsColumnLength(String(tag), maxLength) ? null : tag;
 }
 
 function prepareIngestionFailureRows(rows: IngestionFailureRowInput[]): PreparedIngestionFailureRow[] {

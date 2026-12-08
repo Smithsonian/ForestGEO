@@ -245,6 +245,13 @@ describe('measurementerrors helpers', () => {
       expect(stored.rawStemTag, 'RawStemTag').toBeNull();
     });
 
+    it('measures a tag the request body sent as a JSON number instead of throwing', async () => {
+      const numericTags = JSON.parse('{"tag": 1234, "stemTag": 12345678901}');
+      const stored = await storedFailureRow(numericTags.tag, numericTags.stemTag, BULK_PATH);
+      expect(stored.rawTreeTag, 'RawTreeTag').toBe(1234);
+      expect(stored.rawStemTag, 'RawStemTag').toBeNull();
+    });
+
     it('stores a 20-character tag and a 10-character stem tag whole, and one padded with trailing spaces', async () => {
       const whole = await storedFailureRow('T'.repeat(20), 'S'.repeat(10), BULK_PATH);
       expect([whole.rawTreeTag, whole.rawStemTag]).toEqual(['T'.repeat(20), 'S'.repeat(10)]);
