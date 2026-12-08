@@ -21,7 +21,7 @@ import {
 
 export const runtime = 'nodejs';
 
-export const CENSUS_REPLACEMENT_REQUEST_BUDGET_MS = 120_000;
+const CENSUS_REPLACEMENT_REQUEST_BUDGET_MS = 120_000;
 const UPLOAD_SESSION_HEADER = 'x-upload-session-id';
 
 interface CensusReplacementResponse {
