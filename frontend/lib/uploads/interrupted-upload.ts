@@ -9,7 +9,7 @@ import {
   UploadSessionState
 } from '@/config/uploadsessiontracker';
 import { BACKGROUND_JOB_FILE_ID_PREFIX } from '@/lib/background-jobs/worker';
-import { buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_TABLE_NAME, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
+import { CENSUS_REPLACEMENT_TABLE_NAME } from '@/lib/changelog/deletion-summary';
 import { INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 
 const UPLOAD_SESSIONS_TABLE = 'upload_sessions';
@@ -95,15 +95,20 @@ async function readArcgisImportsCommittedBy(
   }
 }
 
-async function replacementSummaryExists(connectionManager: ConnectionManager, schema: string, censusID: number, recordIDs: string[]): Promise<boolean> {
+/**
+ * Matched by time, not by upload: an ArcGIS import's summary row is keyed by its import session, whose own row can be deleted
+ * after a day. Nothing completed since that session began, so any replacement since then was left unfinished.
+ */
+async function replacementRecordedSince(connectionManager: ConnectionManager, schema: string, censusID: number, sessionID: string): Promise<boolean> {
   const rows = await connectionManager.executeQuery(
     safeFormatQuery(
       schema,
       `SELECT 1 FROM ??.unifiedchangelog
-       WHERE TableName = '${CENSUS_REPLACEMENT_TABLE_NAME}' AND CensusID = ? AND RecordID IN (${buildInPlaceholders(recordIDs.length)})
+       WHERE TableName = '${CENSUS_REPLACEMENT_TABLE_NAME}' AND CensusID = ?
+         AND ChangeTimestamp >= (SELECT created_at FROM ??.${UPLOAD_SESSIONS_TABLE} WHERE session_id = ?)
        LIMIT 1`
     ),
-    [censusID, ...recordIDs]
+    [censusID, sessionID]
   );
   return Array.isArray(rows) && rows.length > 0;
 }
@@ -122,11 +127,8 @@ async function anyReplacementStarted(
   const arcgisImports = await readArcgisImportsCommittedBy(connectionManager, schema, uploadSessionIDs);
   if (arcgisImports.some(arcgisImport => arcgisImport.replacementMarkerSet)) return true;
 
-  const summaryRecordIDs = [
-    ...uploadSessionIDs.map(sessionID => buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, sessionID)),
-    ...arcgisImports.map(arcgisImport => buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, arcgisImport.importSessionID))
-  ];
-  return replacementSummaryExists(connectionManager, schema, censusID, summaryRecordIDs);
+  const oldestInterruptedSession = interruptedSessions[interruptedSessions.length - 1];
+  return replacementRecordedSince(connectionManager, schema, censusID, oldestInterruptedSession.sessionID);
 }
 
 /**

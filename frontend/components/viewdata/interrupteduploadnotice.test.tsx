@@ -318,6 +318,16 @@ describe('InterruptedUploadNotice', () => {
       expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete);
     });
 
+    it('keeps the notice and keeps asking when a later poll gets a 502', async () => {
+      answerEveryRequestWith(interrupted(SESSION_ID, true));
+      await renderNotice();
+      fetchMock.mockImplementationOnce(async () => jsonResponse({ error: 'bad gateway' }, 502));
+      await advance(POLL_INTERVAL_MS);
+      expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete);
+      await advance(POLL_INTERVAL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    });
+
     it('logs an answer of an unknown shape and shows nothing', async () => {
       fetchMock.mockImplementation(async () => jsonResponse({ status: 'surprise' }));
       await renderNotice();

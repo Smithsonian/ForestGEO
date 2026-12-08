@@ -329,9 +329,10 @@ describe('findInterruptedUpload', () => {
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
     });
 
-    it("ignores another upload session's replacement summary row", async () => {
+    it('ignores a replacement recorded before the interrupted upload began', async () => {
       const sessionID = await seed({ label: 'untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
-      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, 'upload_someone_else'));
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, 'upload_earlier'));
+      await connection.query(`UPDATE unifiedchangelog SET ChangeTimestamp = DATE_SUB(NOW(), INTERVAL 2 HOUR) WHERE TableName = 'census_replacement'`);
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
     });
 
@@ -356,6 +357,14 @@ describe('findInterruptedUpload', () => {
       const sessionID = await seed({ label: 'arcgis-summary', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
       await seedArcgisImport('import-summary', sessionID);
       await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, 'import-summary'));
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
+    it('is still true after the ArcGIS import row has been deleted by its own cleanup', async () => {
+      const sessionID = await seed({ label: 'arcgis-expired', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await seedArcgisImport('import-expired', sessionID, { replacementMarker: true });
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, 'import-expired'));
+      await connection.query(`DELETE FROM arcgis_import_sessions WHERE import_session_id = 'import-expired'`);
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
     });
 

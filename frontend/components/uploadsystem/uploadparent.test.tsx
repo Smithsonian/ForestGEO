@@ -264,17 +264,19 @@ vi.mock('@/components/uploadsystem/segments/uploadarcgispreflight', () => ({
 // because `vi.mock` factories are hoisted above the rest of the module: a plain
 // module-scope `const` referenced inside the factory below would still be in its
 // temporal dead zone when the factory actually runs.
-const { mockUploadFireSqlBehavior, mockUploadFireAzureBehavior } = vi.hoisted(() => ({
+const { mockUploadFireSqlBehavior, mockUploadFireAzureBehavior, uploadErrorCallbacksPassed } = vi.hoisted(() => ({
   mockUploadFireSqlBehavior: {
     mode: 'complete' as 'complete' | 'error' | 'stay',
     errorMessage: 'Upload failed',
     errorComponent: 'UploadFireSQL'
   },
-  mockUploadFireAzureBehavior: { advanceToComplete: false }
+  mockUploadFireAzureBehavior: { advanceToComplete: false },
+  uploadErrorCallbacksPassed: new Set<unknown>()
 }));
 
 vi.mock('@/components/uploadsystem/segments/uploadfiresql', () => {
   const MockUploadFireSQL = ({ acceptedFiles, personnelRecording, setReviewState, setUploadError, setErrorComponent, onCensusReplacementStarting }: any) => {
+    uploadErrorCallbacksPassed.add(setUploadError);
     React.useEffect(() => {
       if (mockUploadFireSqlBehavior.mode === 'stay') return;
       if (mockUploadFireSqlBehavior.mode === 'error') {
@@ -1852,6 +1854,27 @@ describe('UploadParent - what closing the dialog would leave behind', () => {
     await user.click(screen.getByText('Start census replacement'));
 
     expect(latestConsequence()).toBe(UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE);
+  });
+
+  it('keeps the same error callback when the dialog re-renders, so opening the stop question does not cancel the running upload recovery', async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderUploadParent();
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+    uploadErrorCallbacksPassed.clear();
+
+    for (let render = 0; render < 3; render++) {
+      rerender(
+        <UploadParent
+          onReset={() => mockOnReset()}
+          overrideUploadForm={FormType.measurements}
+          overrideUploadMode={UploadMode.CLEAN_REUPLOAD}
+          onCloseConsequenceChange={onCloseConsequenceChange}
+        />
+      );
+    }
+
+    expect(uploadErrorCallbacksPassed.size, 'different setUploadError callbacks handed to UploadFireSQL').toBe(1);
   });
 
   it('ArcGIS import: the census may be incomplete from the start of the commit, and nothing is reported on the preflight screen', async () => {

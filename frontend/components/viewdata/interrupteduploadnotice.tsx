@@ -12,6 +12,7 @@ export const INTERRUPTED_UPLOAD_NOTICE_TEXT = {
 } as const;
 
 const POLL_INTERVAL_MS = 15_000;
+const GATEWAY_FAILURE_STATUSES: readonly number[] = [502, 503, 504];
 const DISMISSED_SESSION_STORAGE_KEY_PREFIX = 'forestgeo:dismissed-interrupted-upload:';
 const DISMISSED_MARKER = '1';
 
@@ -90,15 +91,17 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
     const query = new URLSearchParams({ schema: schema as string, plotID: String(plotID), censusID: String(censusID) });
 
     async function readAnswer() {
+      let gatewayFailed = false;
       try {
         const response = await fetch(`${INTERRUPTED_UPLOAD_ENDPOINT}?${query}`, { signal: controller.signal });
+        gatewayFailed = GATEWAY_FAILURE_STATUSES.includes(response.status);
         if (!response.ok) throw new Error(`Interrupted-upload request returned ${response.status}`);
         const result = parseInterruptedUploadAnswer(await response.json());
         if (!controller.signal.aborted) setAnswer({ scope: requestScope, result });
       } catch (error: unknown) {
         if (controller.signal.aborted) return;
         ailogger.error(`Failed to read the interrupted-upload state for ${requestScope}:`, error instanceof Error ? error : new Error(String(error)));
-        const connectionLost = error instanceof TypeError;
+        const connectionLost = gatewayFailed || error instanceof TypeError;
         setAnswer(previous =>
           connectionLost ? answerWhileDisconnected(previous, requestScope) : { scope: requestScope, result: { status: INTERRUPTED_UPLOAD_STATUS.none } }
         );
