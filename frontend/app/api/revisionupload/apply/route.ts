@@ -165,7 +165,7 @@ interface ApplyRequest {
 }
 
 interface NewRowIngestionOutcome {
-  /** Rows written to temporarymeasurements; every one of them ends up stored, as inserted or as failed. */
+  /** Rows written to temporarymeasurements. Any not counted below were stored nowhere (the procedure's RECONCILIATION_MISMATCH case). */
   stagedCount: number;
   insertedCount: number;
   failedCount: number;
@@ -1394,6 +1394,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       const { insertedCount } = newRowIngestion;
       failedRowCount += newRowIngestion.failedCount;
       const newRowsWereStored = newRowIngestion.stagedCount > 0;
+      const unaccountedNewRowCount = Math.max(0, newRowIngestion.stagedCount - insertedCount - newRowIngestion.failedCount);
+      for (let missing = 0; missing < unaccountedNewRowCount; missing++) {
+        applyErrors.push({ coreMeasurementID: 0, error: 'A new row was neither inserted nor recorded as failed. Compare the file with the census.' });
+      }
 
       if (updatedCount > 0 || newRowsWereStored || deletedDuplicateCount > 0 || speciesCorrections !== null) {
         const viewRefreshStartedAt = Date.now();
@@ -1444,6 +1448,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
                   insertedCount,
                   deletedDuplicateCount,
                   ...(speciesCorrections ? { speciesCorrections } : {}),
+                  ...(unaccountedNewRowCount > 0 ? { unaccountedNewRowCount } : {}),
                   // Only rendered by recentchangesexplorer.tsx when present —
                   // never written as 0 for an apply that rejected nothing.
                   failedRowCount

@@ -421,9 +421,9 @@ function ingestedBatchSnapshot(stemGUIDPerStagedRow: Array<number | null>): Map<
   return new Map(stemGUIDPerStagedRow.map((stemGUID, index) => [500 + index, { CoreMeasurementID: 500 + index, StemGUID: stemGUID }]));
 }
 
-function mockIngestionOutcome(stemGUIDPerStagedRow: Array<number | null>) {
+function mockIngestionOutcome(stemGUIDPerStagedRow: Array<number | null>, stagedRowCount = stemGUIDPerStagedRow.length) {
   mocks.executeQuery.mockImplementation(async (query: string) => {
-    if (query.includes('INSERT INTO ??.temporarymeasurements')) return { affectedRows: stemGUIDPerStagedRow.length, warningStatus: 0 };
+    if (query.includes('INSERT INTO ??.temporarymeasurements')) return { affectedRows: stagedRowCount, warningStatus: 0 };
     return [];
   });
   mocks.auditCoreMeasurementsScopeDiff.mockResolvedValue({
@@ -2054,6 +2054,18 @@ describe('POST /api/revisionupload/apply', () => {
         const body = await response.json();
         expect(body).toMatchObject({ insertedCount: 1, failedRowCount: 1, validationPending: true });
         expect(readLedgerSummaryRow()).toMatchObject({ insertedCount: 1, failedRowCount: 1 });
+      });
+
+      it('reports a staged row the procedure stored nowhere as an apply error instead of a silent success', async () => {
+        mockIngestionOutcome([41], TWO_NEW_ROWS.length);
+
+        const response = await POST(buildRequest(buildValidBody({ newRows: TWO_NEW_ROWS, confirmNewRows: true })));
+
+        expect(response.status, 'the rows that were stored stay stored').toBe(HTTPResponses.OK);
+        const body = await response.json();
+        expect(body).toMatchObject({ insertedCount: 1, failedRowCount: 0 });
+        expect(body.applyErrors, 'two rows staged, one stored: exactly one is missing').toHaveLength(1);
+        expect(readLedgerSummaryRow()).toMatchObject({ insertedCount: 1, unaccountedNewRowCount: 1 });
       });
 
       it('adds the ingestion failures to the rows rejected at review', async () => {
