@@ -204,4 +204,23 @@ describe('dashboard metrics routes: first-census New Recruits equals Total Stems
     expect(Number(legacy.CountOldStems)).toBe(THIRD_CENSUS_EXPECTED_OLD_STEMS);
     expect(Number(legacy.CountNewRecruits)).toBe(THIRD_CENSUS_EXPECTED_NEW_RECRUITS);
   });
+
+  it('decides which census is earlier by census number, not entry order, and ignores inactive censuses', async () => {
+    const newerCensus = await createAdditionalCensus(connection, testData, { plotCensusNumber: 6, startDate: '2044-01-01', endDate: '2044-12-31' });
+    const olderCensusEnteredLater = await createAdditionalCensus(connection, testData, { plotCensusNumber: 5, startDate: '2039-01-01', endDate: '2039-12-31' });
+    const { SpeciesCode: speciesCode } = testData.species[0];
+    const { QuadratName: quadratName } = testData.quadrats[0];
+    const measured = { treeTag: 'DMR_OUT_OF_ORDER', stemTag: STEM_TAG, speciesCode, quadratName, x: 1, y: 1, dbh: SEED_DBH, hom: SEED_HOM };
+    await insertDirectMeasurements(connection, testData, olderCensusEnteredLater.censusID, [{ ...measured, date: '2039-06-15' }]);
+    await insertDirectMeasurements(connection, testData, newerCensus.censusID, [{ ...measured, date: '2044-06-15' }]);
+
+    for (const counts of [(await getAggregateMetrics(newerCensus.censusID)).stemTypes, await getLegacyMetric('StemTypes', newerCensus.censusID)]) {
+      expect([Number(counts.CountOldStems), Number(counts.CountNewRecruits)]).toEqual([1, 0]);
+    }
+
+    await connection.query('UPDATE census SET IsActive = 0 WHERE CensusID = ?', [olderCensusEnteredLater.censusID]);
+    for (const counts of [(await getAggregateMetrics(newerCensus.censusID)).stemTypes, await getLegacyMetric('StemTypes', newerCensus.censusID)]) {
+      expect([Number(counts.CountOldStems), Number(counts.CountNewRecruits)]).toEqual([0, 1]);
+    }
+  });
 });

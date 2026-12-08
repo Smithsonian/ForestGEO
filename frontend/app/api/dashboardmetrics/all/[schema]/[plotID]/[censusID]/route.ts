@@ -17,7 +17,13 @@ import { validateSchemaOrThrow } from '@/lib/db/sqlsecurity';
 import { auth } from '@/auth';
 import { assertSchemaAccess } from '@/lib/authz';
 import { findUnknownSchemaResponse } from '@/lib/schema-existence';
-import { buildMeasuredStemCountSql, buildMeasuredTreeCountSql, buildStemTypesComparisonSql, MULTI_STEM_TREES_SUBQUERY } from '@/config/dashboardmetricsqueries';
+import {
+  buildMeasuredStemCountSql,
+  buildMeasuredTreeCountSql,
+  buildPreviousCensusSql,
+  buildStemTypesComparisonSql,
+  MULTI_STEM_TREES_SUBQUERY
+} from '@/config/dashboardmetricsqueries';
 import ailogger from '@/ailogger';
 
 // Force Node.js runtime for database compatibility
@@ -101,10 +107,7 @@ export async function GET(
   const connectionManager = ConnectionManager.getInstance();
 
   try {
-    const previousCensusPromise = connectionManager.executeQuery(
-      `SELECT MAX(c.CensusID) as PrevCensusID FROM ${schema}.census c WHERE c.PlotID = ? AND c.CensusID < ?`,
-      [plotID, censusID]
-    );
+    const previousCensusPromise = connectionManager.executeQuery(buildPreviousCensusSql(schema), [plotID, censusID]);
 
     // Start independent dashboard reads immediately. These cards are
     // informational and can tolerate eventual consistency.
@@ -209,7 +212,7 @@ export async function GET(
       stemTypes: {
         CountOldStems: isFirstCensus ? null : (stemTypesResults[0]?.CountOldStems ?? 0),
         CountMultiStems: stemTypesResults[0]?.CountMultiStems ?? 0,
-        // A first census has no lower CensusID in the plot, so every measured stem is a
+        // A first census has no earlier census in the plot, so every measured stem is a
         // recruit: reuse the Total Stems result so the two tiles are equal by construction.
         CountNewRecruits: isFirstCensus ? (countStemsResults[0]?.CountStems ?? 0) : (stemTypesResults[0]?.CountNewRecruits ?? 0),
         isFirstCensus

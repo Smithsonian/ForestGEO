@@ -6,7 +6,13 @@ import { validatedSchema, type SchemaName } from '@/lib/db/sqlsecurity';
 import { auth } from '@/auth';
 import { assertSchemaAccess } from '@/lib/authz';
 import { findUnknownSchemaResponse } from '@/lib/schema-existence';
-import { buildMeasuredStemCountSql, buildMeasuredTreeCountSql, buildStemTypesComparisonSql, MULTI_STEM_TREES_SUBQUERY } from '@/config/dashboardmetricsqueries';
+import {
+  buildMeasuredStemCountSql,
+  buildMeasuredTreeCountSql,
+  buildPreviousCensusSql,
+  buildStemTypesComparisonSql,
+  MULTI_STEM_TREES_SUBQUERY
+} from '@/config/dashboardmetricsqueries';
 import ailogger from '@/ailogger';
 
 // Force Node.js runtime for database and Azure SDK compatibility
@@ -160,7 +166,7 @@ async function processMetrics(metric: string, schema: SchemaName, plotID: number
         return NextResponse.json({ CountStems: csResults[0]?.CountStems ?? 0 }, { status: HTTPResponses.OK });
       case 'StemTypes':
         // First check if previous census exists (fast path for first census)
-        const prevCensusQuery = `SELECT MAX(c.CensusID) as PrevCensusID FROM ${schema}.census c WHERE c.PlotID = ? AND c.CensusID < ?`;
+        const prevCensusQuery = buildPreviousCensusSql(schema);
         const prevCensusResult = await connectionManager.executeQuery(prevCensusQuery, [plotID, censusID]);
         const previousCensusID = prevCensusResult[0]?.PrevCensusID;
 

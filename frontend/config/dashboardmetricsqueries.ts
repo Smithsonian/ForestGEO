@@ -39,6 +39,16 @@ export const MULTI_STEM_TREES_SUBQUERY = `(SELECT COUNT(*) FROM (
                SELECT TreeTag FROM measured_stems GROUP BY TreeTag HAVING COUNT(DISTINCT StemTag) > 1
              ) multi)`;
 
+/** Earlier by census number, because older censuses can be entered later. Matches the upload's stem labels. Binds [plotID, censusID]. */
+function earlierCensusCondition(schema: string): string {
+  return `c.PlotID = ? AND c.IsActive = 1 AND c.PlotCensusNumber < (SELECT PlotCensusNumber FROM ${schema}.census WHERE CensusID = ?)`;
+}
+
+/** PrevCensusID is null on a plot's first census. Binds [plotID, censusID]. */
+export function buildPreviousCensusSql(schema: string): string {
+  return `SELECT MAX(c.CensusID) as PrevCensusID FROM ${schema}.census c WHERE ${earlierCensusCondition(schema)}`;
+}
+
 /**
  * Old-stem, multi-stem and new-recruit counts for a census that has an earlier one. A stem counts as
  * old when ANY earlier census of the plot has its tags, so a census that missed it changes nothing.
@@ -47,6 +57,7 @@ export const MULTI_STEM_TREES_SUBQUERY = `(SELECT COUNT(*) FROM (
  * Binds [censusID, censusID, plotID, censusID, plotID, censusID].
  */
 export function buildStemTypesComparisonSql(schema: string): string {
+  const earlierCensus = earlierCensusCondition(schema);
   return `
           WITH measured_stems AS (
             SELECT DISTINCT s.StemGUID, t.TreeTag, s.StemTag
@@ -64,7 +75,7 @@ export function buildStemTypesComparisonSql(schema: string): string {
                 JOIN ${schema}.census c ON c.CensusID = t_earlier.CensusID
                 JOIN ${schema}.stems s_earlier ON s_earlier.TreeID = t_earlier.TreeID AND s_earlier.CensusID = t_earlier.CensusID
                 WHERE t_earlier.TreeTag = ms.TreeTag AND s_earlier.StemTag = ms.StemTag
-                  AND c.PlotID = ? AND c.CensusID < ?
+                  AND ${earlierCensus}
                   AND t_earlier.IsActive = 1 AND s_earlier.IsActive = 1
               ) AS StemSeenEarlier,
               EXISTS (
@@ -72,7 +83,7 @@ export function buildStemTypesComparisonSql(schema: string): string {
                 FROM ${schema}.trees t_earlier
                 JOIN ${schema}.census c ON c.CensusID = t_earlier.CensusID
                 WHERE t_earlier.TreeTag = ms.TreeTag
-                  AND c.PlotID = ? AND c.CensusID < ?
+                  AND ${earlierCensus}
                   AND t_earlier.IsActive = 1
               ) AS TreeSeenEarlier
             FROM measured_stems ms
