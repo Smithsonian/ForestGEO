@@ -174,6 +174,18 @@ function mutationRefusalFrom(error: unknown): MutationRequestError | undefined {
   return tooLongMessage ? new MutationRequestError(tooLongMessage) : undefined;
 }
 
+const SPECIES_LIMIT_SCOPE_COLUMNS = ['PlotID', 'CensusID'] as const;
+const SPECIES_LIMIT_SCOPE_CHANGED_MESSAGE =
+  'This species limit belongs to a different census or plot than the one being edited. Reload the page and try again.';
+
+function refuseSpeciesLimitScopeChange(requestedChanges: Record<string, unknown>, storedRow: Record<string, unknown>): void {
+  const wouldMove = SPECIES_LIMIT_SCOPE_COLUMNS.some(column => {
+    const requested = requestedChanges[column];
+    return requested !== undefined && requested !== null && Number(requested) !== Number(storedRow[column]);
+  });
+  if (wouldMove) throw new MutationRequestError(SPECIES_LIMIT_SCOPE_CHANGED_MESSAGE, HTTPResponses.CONFLICT);
+}
+
 function refuseInvalidPlot(fieldErrors: PlotFieldErrors): void {
   const messages = Object.values(fieldErrors);
   if (messages.length > 0) throw new MutationRequestError(messages.join(' '));
@@ -467,6 +479,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         if (rawRequestedChanges.Code === previousGridIDKey) requestedChanges.Code = rawRequestedChanges.Code;
         else if (typeof requestedChanges.Code === 'string' && requestedChanges.Code === '') throw new MutationRequestError('Attribute code cannot be blank');
       }
+      if (dataType === 'specieslimits') refuseSpeciesLimitScopeChange(requestedChanges, persistedBefore);
       const newRowData = { ...persistedBefore, ...requestedChanges };
       const censusDatesRequested = dataType === 'census' && ('StartDate' in requestedChanges || 'EndDate' in requestedChanges);
       if (censusDatesRequested) {

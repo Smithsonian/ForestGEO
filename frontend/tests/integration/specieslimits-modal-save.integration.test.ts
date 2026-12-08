@@ -42,6 +42,7 @@ const EDITED_LOWER_BOUND = 8;
 const EDITED_UPPER_BOUND = 150;
 const NEW_SPECIES_LIMIT_ID = 0;
 const SPECIES_COUNT_NEEDED = 2;
+const OTHER_PLOT_CENSUS_NUMBER = 2;
 
 interface LimitRow extends RowDataPacket {
   SpeciesLimitID: number;
@@ -61,6 +62,8 @@ let plotID: number;
 let censusID: number;
 let editedSpeciesID: number;
 let otherSpeciesID: number;
+let otherCensusID: number;
+let otherPlotID: number;
 
 const connectionManager = ConnectionManager.getInstance();
 
@@ -138,6 +141,14 @@ beforeAll(async () => {
   );
   if (speciesRows.length < SPECIES_COUNT_NEEDED) throw new Error(`the seeded schema needs ${SPECIES_COUNT_NEEDED} species, found ${speciesRows.length}`);
   [editedSpeciesID, otherSpeciesID] = speciesRows.map(row => row.SpeciesID as number);
+
+  const [otherCensus] = await setupConnection.query<ResultSetHeader>(
+    `INSERT INTO \`${schema}\`.census (PlotID, PlotCensusNumber, StartDate, EndDate, IsActive) VALUES (?, ?, '2030-01-01', '2030-12-31', 1)`,
+    [plotID, OTHER_PLOT_CENSUS_NUMBER]
+  );
+  otherCensusID = otherCensus.insertId;
+  const [otherPlot] = await setupConnection.query<ResultSetHeader>(`INSERT INTO \`${schema}\`.plots (PlotName) VALUES ('Species limit scope plot')`);
+  otherPlotID = otherPlot.insertId;
 }, 90000);
 
 beforeEach(async () => {
@@ -194,6 +205,26 @@ describe('Species limits modal save against the production fixeddata routes', ()
     console.log(`[species-limits-modal] PATCH with speciesLimitID=0 -> ${response.status} ${JSON.stringify(body)}`);
 
     expect(response.status).toBe(HTTPResponses.NOT_FOUND);
+    expect(await readLimitRows()).toEqual(before);
+  });
+
+  it.each([
+    { movedTo: 'another census', scope: () => ({ censusID: otherCensusID }) },
+    { movedTo: 'another plot', scope: () => ({ plotID: otherPlotID }) }
+  ])('a stale edit that would move the limit to $movedTo is a 409 that changes nothing', async ({ scope }) => {
+    const original = await loadOriginalLimit(editedSpeciesID);
+    const before = await readLimitRows();
+
+    const response = await sendFromModal(PATCH, 'PATCH', {
+      oldRow: original,
+      newRow: { ...editedRowAsModalSendsIt(original, original.speciesLimitID!), ...scope() }
+    });
+    const body = await response.json();
+    console.log(`[species-limits-modal] stale scope PATCH -> ${response.status} ${JSON.stringify(body)}`);
+
+    expect(response.status).toBe(HTTPResponses.CONFLICT);
+    expect(body.message).toBe(body.error);
+    expect(body.message).toEqual(expect.stringContaining('different'));
     expect(await readLimitRows()).toEqual(before);
   });
 

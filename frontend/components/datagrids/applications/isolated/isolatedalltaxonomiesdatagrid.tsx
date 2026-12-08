@@ -44,7 +44,11 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
   const [isManualEntryFormOpen, setIsManualEntryFormOpen] = useState(false);
   const [isSpeciesLimitsDialogOpen, setIsSpeciesLimitsDialogOpen] = useState(false);
   const [selectedSpeciesRow, setSelectedSpeciesRow] = useState<SpeciesRDS | null>(null);
-  const [loadedSpeciesLimits, setLoadedSpeciesLimits] = useState<{ scopeKey: string; limits: SpeciesLimitsRDS[] }>({ scopeKey: '', limits: [] });
+  const [loadedSpeciesLimits, setLoadedSpeciesLimits] = useState<{ scopeKey: string; reloadCount: number; limits: SpeciesLimitsRDS[] }>({
+    scopeKey: '',
+    reloadCount: 0,
+    limits: []
+  });
   const [speciesLimitsReloadCount, setSpeciesLimitsReloadCount] = useState(0);
   const [speciesLimitsNotice, setSpeciesLimitsNotice] = useState<{ open: boolean; message: string; color: 'success' | 'danger' }>({
     open: false,
@@ -60,6 +64,8 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
   const schemaName = currentSite?.schemaName;
   const speciesLimitsScopeKey = `${schemaName}/${plotID}/${plotCensusNumber}`;
   const allSpeciesLimits = loadedSpeciesLimits.scopeKey === speciesLimitsScopeKey ? loadedSpeciesLimits.limits : NO_SPECIES_LIMITS;
+  // Offering "Add" before the current answer arrives would let a species that already has a limit get a second one.
+  const areSpeciesLimitsCurrent = loadedSpeciesLimits.scopeKey === speciesLimitsScopeKey && loadedSpeciesLimits.reloadCount === speciesLimitsReloadCount;
 
   useEffect(() => {
     if (!plotID || !plotCensusNumber || !schemaName) return;
@@ -69,7 +75,7 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
       const response = await fetch(`/api/specieslimits/${plotID}/${plotCensusNumber}?schema=${schemaName}`, { method: 'GET' });
       if (!response.ok) throw new Error(`Species limits request failed with status ${response.status}`);
       const limits: SpeciesLimitsRDS[] = await response.json();
-      if (isCurrentScope) setLoadedSpeciesLimits({ scopeKey: speciesLimitsScopeKey, limits });
+      if (isCurrentScope) setLoadedSpeciesLimits({ scopeKey: speciesLimitsScopeKey, reloadCount: speciesLimitsReloadCount, limits });
     }
 
     fetchLimits().catch(ailogger.error);
@@ -107,6 +113,7 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
           <Button
             variant={'plain'}
             startDecorator={hasLimits ? <CheckCircleOutlineIcon color="success" /> : <HighlightOffIcon color="warning" />}
+            disabled={!areSpeciesLimitsCurrent}
             onClick={() => handleOpenSpeciesLimitsModal(params.row as SpeciesRDS)}
             sx={{
               display: 'flex',
@@ -124,7 +131,7 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
         </Box>
       );
     },
-    [allSpeciesLimits, handleOpenSpeciesLimitsModal]
+    [allSpeciesLimits, areSpeciesLimitsCurrent, handleOpenSpeciesLimitsModal]
   );
 
   const columns = useMemo(() => {

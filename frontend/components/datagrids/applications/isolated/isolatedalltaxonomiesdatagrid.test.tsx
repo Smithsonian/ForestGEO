@@ -153,6 +153,77 @@ describe('IsolatedAllTaxonomiesViewDataGrid - species limits scope and refresh',
     expect(listCalls(fetchMock)).toHaveLength(1);
   });
 
+  describe('species limits button availability', () => {
+    const speciesLimitsButton = () => screen.findByRole('button', { name: /species limits/i });
+
+    it('is disabled while the current census limits load, then enabled with the right label', async () => {
+      let answerSecondCensus: (response: Response) => void = () => {};
+      const secondCensusAnswer = new Promise<Response>(resolve => {
+        answerSecondCensus = resolve;
+      });
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === speciesLimitsListUrl(SECOND_CENSUS.plotCensusNumber)) return secondCensusAnswer;
+        return new Response(JSON.stringify([limitFor(FIRST_CENSUS.dateRanges[0].censusID, 5)]), { status: HTTPResponses.OK });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const { rerender } = render(<IsolatedAllTaxonomiesViewDataGrid />);
+      await waitFor(async () => expect(await speciesLimitsButton()).toBeEnabled());
+
+      TEST_FIXTURES.census = SECOND_CENSUS;
+      rerender(<IsolatedAllTaxonomiesViewDataGrid />);
+      await waitFor(() => expect(listCalls(fetchMock)).toHaveLength(2));
+      console.log(
+        `[alltaxonomies button loading] disabled=${(await speciesLimitsButton()).hasAttribute('disabled')} text=${JSON.stringify(screen.getByTestId('species-limits-cell').textContent)}`
+      );
+      expect(await speciesLimitsButton(), 'the second census limits have not arrived, so Add must not be offered').toBeDisabled();
+
+      answerSecondCensus(new Response(JSON.stringify([limitFor(SECOND_CENSUS.dateRanges[0].censusID, 5)]), { status: HTTPResponses.OK }));
+      await waitFor(async () => expect(await speciesLimitsButton()).toBeEnabled());
+      expect(screen.getByTestId('species-limits-cell').textContent).toMatch(/modify/i);
+    });
+
+    it('stays disabled when the limits request fails', async () => {
+      const fetchMock = vi.fn(async () => new Response(JSON.stringify({ error: 'boom' }), { status: HTTPResponses.INTERNAL_SERVER_ERROR }));
+      vi.stubGlobal('fetch', fetchMock);
+      render(<IsolatedAllTaxonomiesViewDataGrid />);
+      await waitFor(() => expect(listCalls(fetchMock)).toHaveLength(1));
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      console.log(`[alltaxonomies button failed load] disabled=${(await speciesLimitsButton()).hasAttribute('disabled')}`);
+      expect(await speciesLimitsButton()).toBeDisabled();
+    });
+
+    it('is disabled between a save and the answer of the reload that follows it', async () => {
+      let answerReload: (response: Response) => void = () => {};
+      const reloadAnswer = new Promise<Response>(resolve => {
+        answerReload = resolve;
+      });
+      const savedLimit = limitFor(FIRST_CENSUS.dateRanges[0].censusID, 8);
+      let listRequests = 0;
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        if (!String(input).startsWith(SPECIES_LIMITS_LIST_PATH_PREFIX)) return new Response(JSON.stringify({}), { status: HTTPResponses.OK });
+        listRequests += 1;
+        return listRequests === 1
+          ? new Response(JSON.stringify([limitFor(FIRST_CENSUS.dateRanges[0].censusID, 5)]), { status: HTTPResponses.OK })
+          : reloadAnswer;
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      render(<IsolatedAllTaxonomiesViewDataGrid />);
+      await waitFor(async () => expect(await speciesLimitsButton()).toBeEnabled());
+
+      fireEvent.click(await speciesLimitsButton());
+      fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      await waitFor(() => expect(listRequests).toBe(2));
+
+      console.log(`[alltaxonomies button after save] disabled=${(await speciesLimitsButton()).hasAttribute('disabled')}`);
+      expect(await speciesLimitsButton(), 'the list still lacks what was just saved; reopening now could POST a duplicate').toBeDisabled();
+
+      answerReload(new Response(JSON.stringify([savedLimit]), { status: HTTPResponses.OK }));
+      await waitFor(async () => expect(await speciesLimitsButton()).toBeEnabled());
+    });
+  });
+
   it('shows the new value after each of two saves in a row', async () => {
     const firstEditedLower = 8;
     const secondEditedLower = 9;
