@@ -57,13 +57,13 @@ export interface RevisionInvalidRow {
 
 /**
  * A later row that shares a match key (stemid, or tag+stemtag) with an
- * earlier row in the same upload and differs from it only beyond the stored
+ * earlier row in the same upload and stores the same values: a number written
+ * differently (`11.50` and `11.5`), or a difference beyond the stored
  * precision of coremeasurements' DECIMAL(12,6) measurement/coordinate
- * columns (frontend/db/sql/tablestructures.sql). Export-tool float rounding
- * can introduce a difference in, e.g., the 7th decimal of DBH that can never
- * be represented in storage — collapsing the row into the earlier occurrence
- * is accounting-only (no DB write at apply time): it is neither a failure
- * nor a silent drop, it is the same stored measurement counted once.
+ * columns (frontend/db/sql/tablestructures.sql), e.g. export-tool float
+ * rounding in the 7th decimal of DBH. Collapsing the row into the earlier
+ * occurrence is accounting-only (no DB write at apply time): it is neither a
+ * failure nor a silent drop, it is the same stored measurement counted once.
  */
 export interface RevisionCollapsedRow {
   csvRow: FileRow;
