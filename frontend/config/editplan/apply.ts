@@ -69,6 +69,9 @@ export interface ApplyInput {
 
 export interface ApplyInTransactionInput extends ApplyInput {
   transactionID: string;
+  // Set only by a revert: the exact cmattributes codes to store when the edit changes Attributes,
+  // used instead of parsing the Attributes text.
+  restoredAttributeCodes?: readonly string[];
 }
 
 export async function applyEdit(cm: ConnectionManager, input: ApplyInput): Promise<ApplyResult> {
