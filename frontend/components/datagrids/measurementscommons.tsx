@@ -63,8 +63,8 @@ import { CMError, CoreMeasurementError, ErrorMap, ValidationPair } from '@/confi
 import { useOrgCensusContext, useOrgCensusListContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
 import { useRouter } from 'next/navigation';
 import moment from 'moment';
-import { formatMeasurementDateForCsv, measurementDateToSaveString } from '@/components/datagrids/measurementdatecolumn';
-import { bitToBoolean, HTTPResponses } from '@/config/macros';
+import { measurementDateToSaveString } from '@/components/datagrids/measurementdatecolumn';
+import { HTTPResponses } from '@/config/macros';
 import { useLoading } from '@/app/contexts/loadingprovider';
 import { useSession } from 'next-auth/react';
 import { useBackgroundValidationState } from '@/config/store/appstore';
@@ -73,7 +73,6 @@ import { getGridTypeLabel } from '@/config/macros/siteconfigs';
 import { applyFilterToColumns } from '@/components/datagrids/filtrationsystem';
 import { InputChip } from '@/components/client/datagridcolumns';
 import ValidationOverrideModal from '@/components/client/modals/validationoverridemodal';
-import { MeasurementsSummaryResult } from '@/lib/db/definitions/views';
 import MapperFactory from '@/config/datamapper';
 import { AttributesRDS, AttributesResult } from '@/lib/db/definitions/core';
 import ValidationCore from '@/components/client/validationcore';
@@ -89,7 +88,7 @@ import { EditOperationCancelledError, useEditPreviewFlow } from '@/app/hooks/use
 import PreviewDialog from '@/components/editplan/previewdialog';
 import UndoToast, { UndoRevertOutcome } from '@/components/editplan/undotoast';
 import { isFieldEditableByRole, isFieldEditableOnSurface } from '@/config/editplan/fieldpolicy';
-import { getMeasurementCsvErrorValue } from './measurementsexportutils';
+import { buildMeasurementsTableCsv, EXPORT_FAILED_SNACKBAR_MESSAGE, readExportResponse } from './measurementsexportutils';
 import { describeValidationScopeActionProblem, requestValidationReset } from '@/lib/validations/request-validation-scope-action';
 import { VALIDATION_RESET_FAILED_MESSAGE, VALIDATION_RESET_SUCCESS_MESSAGE } from '@/config/validationscopeactions';
 import {
@@ -732,7 +731,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     [isMountedRef, sortModel, setPaginationModel]
   );
 
-  const fetchRowsForExport = async (visibility: VisibleFilter[], exportType: 'csv' | 'form') => {
+  const buildExportCsvText = async (visibility: VisibleFilter[], exportType: 'csv' | 'form'): Promise<string> => {
     const tempFilter: ExtendedGridFilterModel = {
       ...filterModel,
       visible: visibility
@@ -742,7 +741,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         `/api/formdownload/measurements/${currentSite?.schemaName ?? ''}/${currentPlot?.plotID ?? 0}/${currentCensus?.dateRanges?.[0]?.censusID ?? 0}/${JSON.stringify(tempFilter)}`,
         { method: 'GET' }
       );
-      const data = await response.json();
+      const data = await readExportResponse<Record<string, unknown>[]>(response, 'Form export');
       let csvRows =
         getTableHeaders(FormType.measurements)
           .map(row => row.label)
@@ -799,38 +798,33 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         currentCensus?.plotCensusNumber
       );
 
-      const { finishedQuery } = await (
+      const { finishedQuery } = await readExportResponse<{ finishedQuery: string }>(
         await fetch(tempQuery, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ filterModel: tempFilter })
-        })
-      ).json();
-      const results: MeasurementsSummaryResult[] = await (
+        }),
+        'Export query build'
+      );
+      const results = await readExportResponse<Record<string, unknown>[]>(
         await fetch(`/api/query`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(toUnpaginatedExportQuery(finishedQuery))
-        })
-      ).json();
-      const headers = Object.keys(results[0] ?? []).filter(header => !['CoreMeasurementID', 'SpeciesID', 'QuadratID', 'PlotID', 'CensusID'].includes(header));
-      let csvRows = headers.join(',') + '\n';
-      Object.entries(results).forEach(([_, row]) => {
-        const rowValues = headers.map(header => {
-          const value =
-            header === 'Errors' || header === 'errors'
-              ? getMeasurementCsvErrorValue(row as Record<string, unknown>, validationErrors)
-              : row[header as keyof MeasurementsSummaryResult];
-          if (header === 'StemGUID' || header === 'TreeID') return Number(row[header]);
-          if (header === 'IsValidated') return bitToBoolean(row[header]);
-          if (header === 'MeasurementDate') return formatMeasurementDateForCsv(value);
-          if (Object.prototype.toString.call(value) === '[object Object]') return `"${JSON.stringify(value).replace(/"/g, '""')}"`;
-          if (typeof value === 'string' && value.includes(',')) return `"${value.replace(/"/g, '""')}"`;
-          return value ?? 'NULL';
-        });
-        csvRows += rowValues.join(',') + '\n';
-      });
-      return csvRows;
+        }),
+        'Export rows query'
+      );
+      return buildMeasurementsTableCsv(results, validationErrors);
+    }
+  };
+
+  const fetchRowsForExport = async (visibility: VisibleFilter[], exportType: 'csv' | 'form'): Promise<string | null> => {
+    try {
+      return await buildExportCsvText(visibility, exportType);
+    } catch (error: unknown) {
+      ailogger.error('Measurements export failed:', error instanceof Error ? error : new Error(String(error)));
+      setSnackbar({ children: EXPORT_FAILED_SNACKBAR_MESSAGE, severity: 'error' });
+      return null;
     }
   };
 

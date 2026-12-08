@@ -23,7 +23,7 @@ describe('MeasurementsExportModal', () => {
     vi.unstubAllGlobals();
   });
 
-  function renderModal(handleExport: (visibility: string[], type: 'csv' | 'form') => Promise<string>, onClose = vi.fn()) {
+  function renderModal(handleExport: (visibility: string[], type: 'csv' | 'form') => Promise<string | null>, onClose = vi.fn()) {
     render(
       <MeasurementsExportModal
         open
@@ -57,5 +57,13 @@ describe('MeasurementsExportModal', () => {
     await user.click(screen.getByRole('switch'));
     await user.click(screen.getByRole('button', { name: 'Export selected data/visibility and close the modal' }));
     await waitFor(() => expect(handleExport).toHaveBeenCalledWith([...ALL_VISIBLE], 'form'));
+  });
+
+  it('downloads nothing but still closes when the export produced no file', async () => {
+    const user = userEvent.setup();
+    const onClose = renderModal(async () => null);
+    await user.click(screen.getByRole('button', { name: 'Export selected data/visibility and close the modal' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(downloads).toEqual([]);
   });
 });

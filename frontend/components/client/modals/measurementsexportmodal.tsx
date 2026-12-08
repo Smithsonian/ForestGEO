@@ -28,7 +28,7 @@ export type MeasurementsExportType = 'csv' | 'form';
 export interface MeasurementsExportModalProps {
   open: boolean;
   onClose: () => void;
-  handleExport: (visibility: VisibleFilter[], exportType: MeasurementsExportType) => Promise<string>;
+  handleExport: (visibility: VisibleFilter[], exportType: MeasurementsExportType) => Promise<string | null>;
   initialVisibility: VisibleFilter[];
   csvHeaders: string[];
   formHeaders: string[];
@@ -58,6 +58,7 @@ export default function MeasurementsExportModal({
     setIsExporting(true);
     try {
       const data = await handleExport(exportVisibility, exportType);
+      if (data === null) return;
       const blob = new Blob([data], { type: CSV_MIME_TYPE });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');

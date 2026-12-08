@@ -10,6 +10,7 @@ import { VIEW_DATA_COLUMN_ORDER, VIEW_DATA_DEFAULT_HIDDEN_COLUMNS, VIEW_DATA_ROW
 import { ALWAYS_VISIBLE_COLUMN_MENU_SX } from '@/config/styleddatagrid';
 import { CLEAR_UNCONFIRMED_MESSAGE, CLEAR_VALIDATION_ERRORS_SUCCESS, DETAILS_SHEET_TEXT, formatOpenRow, formatTreeStemLine } from '@/config/errorsexplorer';
 import { PENDING_VALIDATION_SNACKBAR_MESSAGE, ROW_DELETED_MESSAGE, ROW_UPDATED_MESSAGE, UNRESOLVED_ERRORS_SNACKBAR_MESSAGE } from './measurementscommonsutils';
+import { EXPORT_FAILED_SNACKBAR_MESSAGE } from './measurementsexportutils';
 import { INFINITE_DEFAULT_CHUNK } from './hooks/useinfinitegridrows';
 import type { ViewDataRowDetailsProps } from '@/components/viewdata/viewdatarowdetails';
 import { HTTPResponses } from '@/config/macros';
@@ -281,6 +282,27 @@ describe('MeasurementsCommons View Data page controls', () => {
     expect(await screen.findByTestId('validation-override-modal')).toBeInTheDocument();
     act(() => latestControls().onResetValidations());
     expect(await screen.findByText('Reset Validation States?')).toBeInTheDocument();
+  });
+
+  it('shows the export failure in the grid snackbar and downloads no file when the export query fails', async () => {
+    const downloads: string[] = [];
+    vi.stubGlobal('URL', { ...URL, createObjectURL: () => 'blob:export', revokeObjectURL: () => undefined });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    });
+    render(<MeasurementsGridHarness initialRows={[ROW]} gridColumns={GRID_COLUMNS} renderAboveGrid={renderAboveGrid} />);
+    await waitFor(() => expect(latestControls()).toBeDefined());
+    fetchMock.mockImplementation((input: RequestInfo | URL) =>
+      String(input).startsWith(GRID_URL_PREFIX)
+        ? Promise.resolve({ ok: false, status: SERVER_ERROR_STATUS, json: async () => ({ message: 'boom' }) } as Response)
+        : route(input)
+    );
+    act(() => latestControls().onOpenExport());
+    await screen.findByText('Exporting Data');
+    await userEvent.click(screen.getByRole('button', { name: 'Export selected data/visibility and close the modal' }));
+    expect(await screen.findByText(EXPORT_FAILED_SNACKBAR_MESSAGE)).toBeInTheDocument();
+    console.log('[export failure] downloads', JSON.stringify(downloads));
+    expect(downloads).toEqual([]);
   });
 
   const resetRequests = () =>
