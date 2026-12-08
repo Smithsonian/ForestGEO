@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import ailogger from '@/ailogger';
 import { HTTPResponses } from '@/config/macros';
 import { CONCURRENT_UPLOAD_MESSAGE } from '@/lib/errorhelpers';
+import { sendWithTransientRetry, uploadConnectionLostMessage } from '@/components/uploadsystemhelpers/uploadconnection';
 
 export class ConcurrentUploadError extends Error {
   constructor(readonly serverMessage: string) {
@@ -269,20 +270,18 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
    */
   const updateState = useCallback(
     async (state: string, errorMessage?: string): Promise<void> => {
-      if (!sessionIdRef.current) return;
+      const requestedSessionId = sessionIdRef.current;
+      if (!requestedSessionId) return;
 
       try {
-        const response = await fetch('/api/uploadsession', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            schema,
-            sessionId: sessionIdRef.current,
-            action: 'updateState',
-            state,
-            errorMessage
-          })
-        });
+        const requestBody = JSON.stringify({ schema, sessionId: requestedSessionId, action: 'updateState', state, errorMessage });
+        const response = await sendWithTransientRetry(
+          () => fetch('/api/uploadsession', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: requestBody }),
+          {
+            canContinue: () => isMountedRef.current && sessionIdRef.current === requestedSessionId,
+            connectionLostMessage: uploadConnectionLostMessage('updating the upload session')
+          }
+        );
 
         if (!response.ok) {
           const payload = await response.json().catch(() => null);

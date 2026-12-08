@@ -200,20 +200,6 @@ const UploadError = (props: Readonly<UploadErrorProps>) => {
         }}
       >
         {renderErrorAction()}
-        <Button
-          onClick={resetError}
-          variant="outlined"
-          color="neutral"
-          sx={{
-            transition: 'all 0.3s ease',
-            '&:hover': {
-              transform: 'translateY(-2px)',
-              boxShadow: 'sm'
-            }
-          }}
-        >
-          Retry
-        </Button>
       </Stack>
     </Box>
   );

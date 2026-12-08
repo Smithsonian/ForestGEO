@@ -36,6 +36,14 @@ import {
 import { abortChunkProcessingAfterPermanentUploadFailure, shouldTimeoutPausedParser } from '@/components/uploadsystemhelpers/uploadqueueguards';
 import { generateShortBatchID } from '@/config/utils';
 import { UploadRefusedError } from '@/lib/uploads/upload-refused-error';
+import {
+  isNetworkFailure,
+  sendWithTransientRetry,
+  UPLOAD_REQUEST_MAX_RETRIES,
+  uploadConnectionLostMessage,
+  UploadConnectionLostError,
+  uploadRetryDelayMs
+} from '@/components/uploadsystemhelpers/uploadconnection';
 import { useBackgroundValidation } from '@/app/hooks/usebackgroundvalidation';
 import { chooseEffectiveCsvMapping, headerBasisMatches, type CsvMappingRejectionCode } from '@/lib/column-mapping/mapping';
 import type { ColumnMapping } from '@/lib/column-mapping/types';
@@ -333,6 +341,9 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         }
 
         throw createAbortError(`Request aborted for ${url}`);
+      }
+      if (isNetworkFailure(error)) {
+        throw new UploadConnectionLostError(undefined, { cause: error });
       }
       throw error;
     } finally {
@@ -690,8 +701,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         throw createAbortError(`Upload cancelled before starting ${fileName}`);
       }
 
-      const maxRetries = 3;
-      const baseDelay = 1000; // 1 second base delay
+      const maxRetries = UPLOAD_REQUEST_MAX_RETRIES;
       const operationId = `${fileName}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
 
       // Track this operation (once for all retries)
@@ -750,8 +760,9 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                     }
               )
             },
-            300000
-          ); // 5 minute timeout for large batches
+            300000,
+            true
+          ); // 5 minute timeout for large batches; the body is read inside so a connection dropped mid-answer is caught here
 
           if (!response.ok) {
             // Enhanced error handling for different HTTP status codes
@@ -827,13 +838,14 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
             retryCount < maxRetries &&
             !(errorObj instanceof UploadRefusedError) &&
             (isRetriableServerError ||
+              errorObj instanceof UploadConnectionLostError ||
               errorMessage.includes('Rate limit exceeded') ||
               errorMessage.includes('timeout') ||
               errorMessage.includes('ECONNRESET') ||
               errorMessage.includes('PROTOCOL_CONNECTION_LOST'));
 
           if (shouldRetry) {
-            const delay = baseDelay * Math.pow(2, retryCount) + Math.random() * 1000; // Exponential backoff with jitter
+            const delay = uploadRetryDelayMs(retryCount);
             ailogger.info(`Retrying upload for ${fileName} in ${delay.toFixed(0)}ms... (attempt ${retryCount + 2}/${maxRetries + 1})`);
             await new Promise(resolve => setTimeout(resolve, delay));
             // Continue to next iteration of retry loop
@@ -850,7 +862,9 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
               operationCompletionCallbacks.current = [];
             }
 
-            throw errorObj;
+            throw errorObj instanceof UploadConnectionLostError
+              ? new UploadConnectionLostError(uploadConnectionLostMessage(`uploading ${fileName}`), { cause: errorObj })
+              : errorObj;
           }
         }
       }
@@ -1680,8 +1694,14 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                 continue;
               }
 
-              const verificationResponse = await fetch(
-                `/api/verifyupload?schema=${schema}&fileName=${encodeURIComponent(file.name)}${fileBatchID ? `&batchID=${encodeURIComponent(fileBatchID)}` : ''}&plotID=${currentPlotID}&censusID=${currentCensusID}`
+              const verifyUploadUrl = `/api/verifyupload?schema=${schema}&fileName=${encodeURIComponent(file.name)}${fileBatchID ? `&batchID=${encodeURIComponent(fileBatchID)}` : ''}&plotID=${currentPlotID}&censusID=${currentCensusID}`;
+              const verificationResponse = await sendWithTransientRetry(
+                async () => {
+                  const response = await fetch(verifyUploadUrl);
+                  if (response.ok) await response.clone().arrayBuffer();
+                  return response;
+                },
+                { canContinue: () => isMountedRef.current, connectionLostMessage: uploadConnectionLostMessage(`checking the stored rows of ${file.name}`) }
               );
               if (!verificationResponse.ok) {
                 throw new Error(`Upload verification failed for ${file.name}: ${verificationResponse.status}`);
