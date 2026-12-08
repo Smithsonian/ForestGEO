@@ -56,15 +56,18 @@ export async function startFreshUploadSession(connection: Connection, fixture: A
   );
 }
 
+const NO_REPLACEMENT = { outcome: 'not_replaced', deletedRows: 0, windowCount: 0 } as const;
+
 /**
  * The order of a Clean Re-Upload: store one chunk, finish the session's upload, then replace the census sparing the
- * stored file. Leaves the file staged for ingestion. The session must have been started with startFreshUploadSession.
+ * stored file. A Revisions upload stores the chunk and replaces nothing. Leaves the file staged for ingestion. The
+ * session must have been started with startFreshUploadSession.
  */
 export async function stageThenReplaceCensus(
   connectionManager: ConnectionManager,
   connection: Connection,
   chunk: StageChunkInput
-): Promise<{ stageResult: StageMeasurementChunkResult; replacement: CensusReplacementResult }> {
+): Promise<{ stageResult: StageMeasurementChunkResult; replacement: CensusReplacementResult | typeof NO_REPLACEMENT }> {
   if (chunk.uploadSessionID === null) throw new Error('stageThenReplaceCensus needs an upload session');
   const transactionID = await connectionManager.beginTransaction();
   let stageResult: StageMeasurementChunkResult;
@@ -75,6 +78,7 @@ export async function stageThenReplaceCensus(
     await connectionManager.rollbackTransaction(transactionID);
     throw error;
   }
+  if (chunk.uploadMode !== UploadMode.CLEAN_REUPLOAD) return { stageResult, replacement: NO_REPLACEMENT };
   await connection.query(`UPDATE upload_sessions SET state = ? WHERE session_id = ?`, [UploadSessionState.UPLOADED, chunk.uploadSessionID]);
   const replacement = await replaceCensusForCleanReupload(connectionManager, {
     schema: chunk.schema,
