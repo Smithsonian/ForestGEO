@@ -54,70 +54,70 @@ export async function computeTreeStemState(
   plotID: number,
   transactionID?: string
 ): Promise<TreeStemStateLabel> {
-  const prevCensusRows = await connectionManager.executeQuery(
+  const [earlierMatches] = await connectionManager.executeQuery(
     safeFormatQuery(
       schema,
-      `SELECT c_prev.CensusID
+      `SELECT COUNT(t.TreeID) AS TreeCount, COUNT(s.StemGUID) AS StemCount
        FROM ??.census c_curr
-       INNER JOIN ??.census c_prev
-         ON c_prev.PlotID = c_curr.PlotID
-         AND c_prev.PlotCensusNumber = c_curr.PlotCensusNumber - 1
-         AND c_prev.IsActive = 1
+       INNER JOIN ??.census c_earlier
+         ON c_earlier.PlotID = c_curr.PlotID
+         AND c_earlier.PlotCensusNumber < c_curr.PlotCensusNumber
+         AND c_earlier.IsActive = 1
+       INNER JOIN ??.trees t
+         ON t.CensusID = c_earlier.CensusID AND t.TreeTag = ? AND t.IsActive = 1
+       LEFT JOIN ??.stems s
+         ON s.TreeID = t.TreeID AND s.CensusID = t.CensusID AND s.StemTag = ? AND s.IsActive = 1
        WHERE c_curr.CensusID = ?
          AND c_curr.PlotID = ?
-         AND c_curr.IsActive = 1
-       ORDER BY c_prev.CensusID DESC
-       LIMIT 1`
+         AND c_curr.IsActive = 1`
     ),
-    [currentCensusID, plotID],
+    [treeTag, stemTag, currentCensusID, plotID],
     transactionID
   );
 
-  if (prevCensusRows.length === 0) {
-    return 'new recruit';
-  }
-
-  const previousCensusID = prevCensusRows[0].CensusID;
-
-  const prevStemMatch = await connectionManager.executeQuery(
-    safeFormatQuery(
-      schema,
-      `SELECT COUNT(*) AS MatchCount
-       FROM ??.stems s
-       INNER JOIN ??.trees t
-         ON s.TreeID = t.TreeID AND s.CensusID = t.CensusID
-       WHERE t.TreeTag = ?
-         AND s.StemTag = ?
-         AND t.CensusID = ?
-         AND t.IsActive = 1
-         AND s.IsActive = 1`
-    ),
-    [treeTag, stemTag, previousCensusID],
-    transactionID
-  );
-
-  if (prevStemMatch[0]?.MatchCount > 0) {
-    return 'old tree';
-  }
-
-  const prevTreeMatch = await connectionManager.executeQuery(
-    safeFormatQuery(
-      schema,
-      `SELECT COUNT(*) AS MatchCount
-       FROM ??.trees t
-       WHERE t.TreeTag = ?
-         AND t.CensusID = ?
-         AND t.IsActive = 1`
-    ),
-    [treeTag, previousCensusID],
-    transactionID
-  );
-
-  if (prevTreeMatch[0]?.MatchCount > 0) {
-    return 'multi stem';
-  }
-
+  if (earlierMatches?.StemCount > 0) return 'old tree';
+  if (earlierMatches?.TreeCount > 0) return 'multi stem';
   return 'new recruit';
+}
+
+/**
+ * The StemCrossID held by the same tags in the latest earlier census that has them, or null.
+ * Mirrors bulkingestionprocess: two matches are ambiguous, and a match with both another species
+ * and another quadrat is probably a reused tag.
+ */
+async function findEarlierStemCrossID(
+  connectionManager: ConnectionManager,
+  schema: string,
+  treeID: number,
+  stemTag: string,
+  quadratID: number,
+  transactionID?: string
+): Promise<number | null> {
+  const earlierStems = await connectionManager.executeQuery(
+    safeFormatQuery(
+      schema,
+      `SELECT s.StemCrossID, c_earlier.PlotCensusNumber,
+              (t.SpeciesID = t_curr.SpeciesID OR s.QuadratID = ?) AS IsSameStem
+       FROM ??.trees t_curr
+       INNER JOIN ??.census c_curr ON c_curr.CensusID = t_curr.CensusID
+       INNER JOIN ??.census c_earlier
+         ON c_earlier.PlotID = c_curr.PlotID
+         AND c_earlier.PlotCensusNumber < c_curr.PlotCensusNumber
+         AND c_earlier.IsActive = 1
+       INNER JOIN ??.trees t
+         ON t.CensusID = c_earlier.CensusID AND t.TreeTag = t_curr.TreeTag AND t.IsActive = 1
+       INNER JOIN ??.stems s
+         ON s.TreeID = t.TreeID AND s.CensusID = t.CensusID AND s.StemTag = ? AND s.IsActive = 1
+       WHERE t_curr.TreeID = ?
+       ORDER BY c_earlier.PlotCensusNumber DESC
+       LIMIT 2`
+    ),
+    [quadratID, stemTag, treeID],
+    transactionID
+  );
+  const [latest, next] = earlierStems;
+  if (!latest?.IsSameStem || next?.PlotCensusNumber === latest.PlotCensusNumber) return null;
+  return latest.StemCrossID;
 }
 
 export async function resolveMeasurementSummaryQuadratID(
@@ -270,10 +270,12 @@ export async function resolveMeasurementSummaryStem(
     return blockingStem.StemGUID;
   }
 
+  const earlierStemCrossID = await findEarlierStemCrossID(connectionManager, schema, normalizedTreeID, StemTag, normalizedQuadratID, transactionID);
   const insertResult = await connectionManager.executeQuery(
     format(`INSERT INTO ?? SET ?`, [
       `${schema}.stems`,
       {
+        StemCrossID: earlierStemCrossID,
         TreeID: normalizedTreeID,
         QuadratID: normalizedQuadratID,
         CensusID: normalizedCensusID,
@@ -286,5 +288,12 @@ export async function resolveMeasurementSummaryStem(
     [],
     transactionID
   );
+  if (earlierStemCrossID === null) {
+    await connectionManager.executeQuery(
+      safeFormatQuery(schema, `UPDATE ??.stems SET StemCrossID = StemGUID WHERE StemGUID = ?`),
+      [insertResult.insertId],
+      transactionID
+    );
+  }
   return insertResult.insertId;
 }

@@ -265,11 +265,13 @@ describe('resolveMeasurementSummaryStem', () => {
     const cm = makeConnectionManager([
       [], // exact-match SELECT → no hit
       [], // blocking SELECT → no blocker
-      { insertId: 200 } as unknown as never[] // INSERT result
+      [], // earlier-census SELECT → no earlier stem
+      { insertId: 200 } as unknown as never[], // INSERT result
+      [] // UPDATE → the new stem's own ID
     ]);
     const result = await resolveMeasurementSummaryStem(cm as unknown as ConnectionManager, TEST_SCHEMA, BASE_STEM_DATA);
     expect(result).toBe(200);
-    expect(cm.executeQuery).toHaveBeenCalledTimes(3);
+    expect(cm.executeQuery).toHaveBeenCalledTimes(5);
   });
 });
 

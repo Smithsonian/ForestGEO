@@ -1793,7 +1793,8 @@ BEGIN
                     published_stemid_batch_id_conflicts, published_stemid_batch_group_conflicts,
                     core_insert_candidates, source_row_insert_conflicts, core_insert_failures, resolved_coremeasurements,
                     orphaned_rows, tempcodes, idf_first_occurrence, same_batch_species_conflicts,
-                    species_mismatch_records, quadrat_mismatch_failures, coordinate_drift_failures, leftover_stems;
+                    species_mismatch_records, quadrat_mismatch_failures, coordinate_drift_failures, leftover_stems,
+                    earlier_tree_lookup, earlier_stem_lookup;
             END;
 
             IF vFailureRecoveryUnsafe THEN
@@ -2100,7 +2101,8 @@ BEGIN
         published_stemid_batch_id_conflicts, published_stemid_batch_group_conflicts,
         core_insert_candidates, source_row_insert_conflicts, core_insert_failures, resolved_coremeasurements,
         orphaned_rows, tempcodes, idf_first_occurrence, same_batch_species_conflicts,
-        species_mismatch_records, quadrat_mismatch_failures, coordinate_drift_failures, leftover_stems;
+        species_mismatch_records, quadrat_mismatch_failures, coordinate_drift_failures, leftover_stems,
+        earlier_tree_lookup, earlier_stem_lookup;
 
     IF NOT vCallerOwnsTransaction THEN
         START TRANSACTION;
@@ -2593,6 +2595,52 @@ BEGIN
         INNER JOIN prev_match_ambiguities pma ON pma.id = f.id;
     END IF;
 
+    -- A stem the previous census missed is still the same stem. Older censuses only supply its label and
+    -- identity: the quadrat and coordinate rejections below compare with the previous census alone.
+    CREATE TEMPORARY TABLE earlier_tree_lookup (INDEX idx_earlier_tree_lookup_tag (TreeTag)) AS
+    SELECT DISTINCT f.TreeTag
+    FROM filtered f
+    LEFT JOIN prev_tree_lookup ptl ON ptl.TreeTag = f.TreeTag
+    INNER JOIN trees t ON t.TreeTag = f.TreeTag AND t.IsActive = 1
+    INNER JOIN census c
+        ON c.CensusID = t.CensusID
+        AND c.PlotID = vCurrentPlotID
+        AND c.PlotCensusNumber < vCurrentPlotCensusNumber - 1
+        AND c.IsActive = 1
+    WHERE ptl.TreeTag IS NULL;
+
+    CREATE TEMPORARY TABLE earlier_stem_lookup (INDEX idx_earlier_stem_lookup_tags (TreeTag, StemTag)) AS
+    SELECT ranked.TreeTag,
+           ranked.StemTag,
+           COUNT(*) AS MatchCount,
+           MIN(ranked.SpeciesID) AS EarlierSpeciesID,
+           MIN(ranked.QuadratID) AS EarlierQuadratID,
+           MIN(ranked.StemCrossID) AS EarlierStemCrossID,
+           MIN(ranked.PublishedStemID) AS EarlierPublishedStemID
+    FROM (
+        SELECT missed.TreeTag, missed.StemTag, t.SpeciesID, s.QuadratID, s.StemCrossID, s.PublishedStemID,
+               RANK() OVER (PARTITION BY missed.TreeTag, missed.StemTag ORDER BY c.PlotCensusNumber DESC) AS CensusRecency
+        FROM (
+            SELECT DISTINCT f.TreeTag, f.StemTag
+            FROM filtered f
+            LEFT JOIN prev_stem_lookup psl ON psl.TreeTag = f.TreeTag AND psl.StemTag = f.StemTag
+            WHERE psl.TreeTag IS NULL
+        ) missed
+        INNER JOIN trees t ON t.TreeTag = missed.TreeTag AND t.IsActive = 1
+        INNER JOIN census c
+            ON c.CensusID = t.CensusID
+            AND c.PlotID = vCurrentPlotID
+            AND c.PlotCensusNumber < vCurrentPlotCensusNumber - 1
+            AND c.IsActive = 1
+        INNER JOIN stems s
+            ON s.TreeID = t.TreeID
+            AND s.CensusID = t.CensusID
+            AND s.StemTag = missed.StemTag
+            AND s.IsActive = 1
+    ) ranked
+    WHERE ranked.CensusRecency = 1
+    GROUP BY ranked.TreeTag, ranked.StemTag;
+
     CREATE TEMPORARY TABLE classified_filtered (
         INDEX idx_classified_id (id),
         INDEX idx_classified_tree_census (TreeTag, CensusID),
@@ -2602,13 +2650,15 @@ BEGIN
     ) AS
     SELECT f.*,
            CASE
-               WHEN COALESCE(psl.MatchCount, 0) = 1 THEN 'old tree'
-               WHEN COALESCE(ptl.MatchCount, 0) = 1 THEN 'multi stem'
+               WHEN COALESCE(psl.MatchCount, 0) = 1 OR esl.TreeTag IS NOT NULL THEN 'old tree'
+               WHEN COALESCE(ptl.MatchCount, 0) = 1 OR etl.TreeTag IS NOT NULL THEN 'multi stem'
                ELSE 'new recruit'
            END AS tree_state
     FROM filtered f
     LEFT JOIN prev_tree_lookup ptl ON ptl.TreeTag = f.TreeTag
-    LEFT JOIN prev_stem_lookup psl ON psl.TreeTag = f.TreeTag AND psl.StemTag = f.StemTag;
+    LEFT JOIN prev_stem_lookup psl ON psl.TreeTag = f.TreeTag AND psl.StemTag = f.StemTag
+    LEFT JOIN earlier_tree_lookup etl ON etl.TreeTag = f.TreeTag
+    LEFT JOIN earlier_stem_lookup esl ON esl.TreeTag = f.TreeTag AND esl.StemTag = f.StemTag;
 
     SET vPrevLookupMs = TIMESTAMPDIFF(MICROSECOND, vStageStart, NOW(6)) DIV 1000;
 
@@ -2811,11 +2861,11 @@ BEGIN
            ctl.TreeID,
            CASE
                WHEN psl.MatchCount = 1 AND psl.PrevStemCrossID IS NOT NULL THEN psl.PrevStemCrossID
-               ELSE NULL
+               ELSE esl.EarlierStemCrossID
            END AS PrevStemCrossID,
            CASE
                WHEN psl.MatchCount = 1 AND psl.PrevPublishedStemID IS NOT NULL THEN psl.PrevPublishedStemID
-               ELSE NULL
+               ELSE esl.EarlierPublishedStemID
            END AS PrevPublishedStemID
     FROM classified_filtered cf
     INNER JOIN current_tree_lookup ctl
@@ -2825,6 +2875,13 @@ BEGIN
     LEFT JOIN prev_stem_lookup psl
         ON psl.TreeTag = cf.TreeTag
         AND psl.StemTag = cf.StemTag
+    -- When both species and quadrat differ, or the PublishedStemIDs do, the tag was probably reused for another tree.
+    LEFT JOIN earlier_stem_lookup esl
+        ON esl.TreeTag = cf.TreeTag
+        AND esl.StemTag = cf.StemTag
+        AND esl.MatchCount = 1
+        AND (esl.EarlierSpeciesID = cf.SpeciesID OR esl.EarlierQuadratID = cf.QuadratID)
+        AND (cf.PublishedStemID IS NULL OR esl.EarlierPublishedStemID IS NULL OR esl.EarlierPublishedStemID = cf.PublishedStemID)
     WHERE cf.CensusID = vCurrentCensusID;
 
     -- Leftover stems (issue #489): current-census stems no measurement references, named by an incoming
@@ -3600,7 +3657,8 @@ BEGIN
         published_stemid_batch_id_conflicts, published_stemid_batch_group_conflicts,
         core_insert_candidates, source_row_insert_conflicts, core_insert_failures, resolved_coremeasurements,
         orphaned_rows, tempcodes, idf_first_occurrence, same_batch_species_conflicts,
-        species_mismatch_records, quadrat_mismatch_failures, coordinate_drift_failures, leftover_stems;
+        species_mismatch_records, quadrat_mismatch_failures, coordinate_drift_failures, leftover_stems,
+        earlier_tree_lookup, earlier_stem_lookup;
 
     DELETE FROM temporarymeasurements WHERE FileID = vFileID AND BatchID = vBatchID;
 
@@ -3663,7 +3721,8 @@ BEGIN
             published_stemid_batch_id_conflicts, published_stemid_batch_group_conflicts,
             core_insert_candidates, source_row_insert_conflicts, core_insert_failures, resolved_coremeasurements,
             orphaned_rows, tempcodes, idf_first_occurrence, same_batch_species_conflicts,
-            species_mismatch_records, quadrat_mismatch_failures, coordinate_drift_failures, leftover_stems;
+            species_mismatch_records, quadrat_mismatch_failures, coordinate_drift_failures, leftover_stems,
+            earlier_tree_lookup, earlier_stem_lookup;
 
         SET @disable_triggers = 0;
 
