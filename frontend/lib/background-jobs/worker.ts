@@ -537,8 +537,10 @@ async function handleRunFailure(ctx: WorkerRunContext, error: unknown): Promise<
 // Upload-session serialization
 // ---------------------------------------------------------------------------
 
+export const BACKGROUND_JOB_FILE_ID_PREFIX = 'async-job-';
+
 function uploadSessionFileID(jobID: number): string {
-  return `async-job-${jobID}`;
+  return `${BACKGROUND_JOB_FILE_ID_PREFIX}${jobID}`;
 }
 
 async function registerUploadSession(ctx: WorkerRunContext): Promise<string> {

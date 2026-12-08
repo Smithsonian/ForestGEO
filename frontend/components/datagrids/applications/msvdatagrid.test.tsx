@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import MeasurementsSummaryViewDataGrid from './msvdatagrid';
 import MeasurementsCommons from '@/components/datagrids/measurementscommons';
+import { INTERRUPTED_UPLOAD_ENDPOINT, INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 
 const { routerReplaceMock, sessionState, uploadModalProps, multilineModalProps } = vi.hoisted(() => ({
   routerReplaceMock: vi.fn(),
@@ -75,6 +76,8 @@ vi.mock('@/ailogger', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
 
+let interruptedUploadAnswer: InterruptedUploadResult = { status: INTERRUPTED_UPLOAD_STATUS.none };
+
 function mockFailedRowCount(recordCount: number) {
   vi.stubGlobal(
     'fetch',
@@ -82,6 +85,9 @@ function mockFailedRowCount(recordCount: number) {
       const url = String(input);
       if (url.includes('/api/failedmeasurements/count/')) {
         return { ok: true, json: async () => ({ recordCount }) } as Response;
+      }
+      if (url.startsWith(INTERRUPTED_UPLOAD_ENDPOINT)) {
+        return { ok: true, status: 200, json: async () => interruptedUploadAnswer } as Response;
       }
       return { ok: true, json: async () => ({}) } as Response;
     })
@@ -135,6 +141,8 @@ describe('MeasurementsSummaryViewDataGrid', () => {
     sessionState.userStatus = 'global';
     // Default: no failed rows, so pre-existing tests see no recovery button.
     mockFailedRowCount(0);
+    interruptedUploadAnswer = { status: INTERRUPTED_UPLOAD_STATUS.none };
+    window.localStorage.clear();
   });
 
   it('renders the summary grid without a pre-applied visible filter by default', () => {
@@ -315,6 +323,56 @@ describe('MeasurementsSummaryViewDataGrid', () => {
     );
     expect(screen.queryByText('Changes detected!')).not.toBeInTheDocument();
     expect(screen.queryByText('CORE CHANGES DETECTED!')).not.toBeInTheDocument();
+  });
+
+  describe('interrupted upload notice', () => {
+    function interruptedUploadRequests(): string[] {
+      return vi
+        .mocked(global.fetch)
+        .mock.calls.map(([url]) => String(url))
+        .filter(url => url.startsWith(INTERRUPTED_UPLOAD_ENDPOINT));
+    }
+
+    it('shows the notice for the selected schema, plot and census above the grid', async () => {
+      interruptedUploadAnswer = { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: 'upload_mj3k2_abc', censusMayBeIncomplete: true };
+      render(<MeasurementsSummaryViewDataGrid />);
+      renderLatestHeader();
+
+      const notice = await screen.findByRole('status');
+      console.log('[notice]', notice.textContent, interruptedUploadRequests());
+      expect(notice).toHaveTextContent('The last upload did not finish. This census may be incomplete. Upload the file again.');
+      expect(interruptedUploadRequests()).toEqual([`${INTERRUPTED_UPLOAD_ENDPOINT}?schema=testschema&plotID=1&censusID=1`]);
+    });
+
+    it('does not ask for a pending, read-only user', async () => {
+      sessionState.userStatus = 'pending';
+      render(<MeasurementsSummaryViewDataGrid />);
+      renderLatestHeader();
+      await act(async () => undefined);
+      expect(interruptedUploadRequests()).toEqual([]);
+    });
+
+    it('asks again when the upload dialog closes, not while it is open', async () => {
+      const user = userEvent.setup();
+      render(<MeasurementsSummaryViewDataGrid />);
+      const above = renderLatestHeader();
+      await waitFor(() => expect(interruptedUploadRequests()).toHaveLength(1));
+
+      await user.click(screen.getByRole('button', { name: 'Add measurements' }));
+      await user.click(screen.getByRole('menuitem', { name: /Upload a CSV/ }));
+      await waitFor(() => expect(uploadModalProps.some(props => props.isUploadModalOpen === true)).toBe(true));
+      above.rerender(<>{(latestCommonsProps()?.renderAboveGrid as (controls: typeof FAKE_CONTROLS) => React.ReactNode)(FAKE_CONTROLS)}</>);
+      expect(interruptedUploadRequests()).toHaveLength(1);
+
+      await act(async () => {
+        [...uploadModalProps]
+          .reverse()
+          .find(props => !props.sourceFormat)
+          ?.handleCloseUploadModal();
+      });
+      above.rerender(<>{(latestCommonsProps()?.renderAboveGrid as (controls: typeof FAKE_CONTROLS) => React.ReactNode)(FAKE_CONTROLS)}</>);
+      await waitFor(() => expect(interruptedUploadRequests()).toHaveLength(2));
+    });
   });
 
   it('appends the read-only line for a pending user', () => {

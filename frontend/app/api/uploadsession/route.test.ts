@@ -143,7 +143,7 @@ describe('POST /api/uploadsession', () => {
     expect(response.status).toBe(201);
     await expect(response.json()).resolves.toEqual({ session: { sessionId: 'session-2' } });
     expect(mocks.ensureUploadSessionsTable).toHaveBeenCalledWith('forestgeo_testing');
-    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'hash-1', undefined);
+    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'hash-1', undefined, undefined);
     expect(mocks.buildMeasurementScopeLockName).toHaveBeenCalledWith('forestgeo_testing', 1, 2);
     expect(mocks.acquireApplicationLock).toHaveBeenCalledWith('measurement-scope:forestgeo_testing:1:2', 'tx-1', 0);
     expect(mocks.assertCanEditMeasurementScope).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ user: expect.any(Object) }), {
@@ -191,7 +191,47 @@ describe('POST /api/uploadsession', () => {
 
     expect(response.status).toBe(201);
     expect(mocks.createUploadSession).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'spplist.csv', 1, 'idem-1', 'clean_reupload');
-    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'hash-2', 'clean_reupload');
+    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith(
+      'forestgeo_testing',
+      1,
+      2,
+      'mason@example.com',
+      'hash-2',
+      'clean_reupload',
+      undefined
+    );
+  });
+
+  it('passes the form type to the idempotency key so a measurements upload gets the measurements key', async () => {
+    mocks.createUploadSession.mockResolvedValue({ sessionId: 'session-4' });
+
+    const request = new Request('http://localhost/api/uploadsession', {
+      method: 'POST',
+      body: JSON.stringify({
+        schema: 'forestgeo_testing',
+        plotId: 1,
+        censusId: 2,
+        userId: 'mason',
+        fileId: 'census.csv',
+        totalChunks: 1,
+        fileHash: 'hash-3',
+        mode: 'clean_reupload',
+        formType: 'measurements'
+      })
+    }) as any;
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(201);
+    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith(
+      'forestgeo_testing',
+      1,
+      2,
+      'mason@example.com',
+      'hash-3',
+      'clean_reupload',
+      'measurements'
+    );
   });
 
   it('rejects session creation when permissions are unavailable', async () => {

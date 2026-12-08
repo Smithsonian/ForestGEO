@@ -21,6 +21,7 @@ import { moveTemporaryBatchToFailedMeasurements } from '@/lib/batchfailuretransf
 import { deleteStagedBatchFamilyOfSessionWindow, SESSION_STAGED_ROW_DELETE_WINDOW_ROWS } from '@/lib/ingestion/temporary-measurements';
 import { familyRootOf, isArcgisCommitBatchShape } from '@/lib/uploads/batch-family';
 import { UploadMode } from '@/config/uploadmodes';
+import { FormType } from '@/config/macros/formdetails';
 import { buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_TABLE_NAME, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
 
 /**
@@ -74,6 +75,10 @@ export const SESSION_TIMEOUTS = {
   PROCESSING_TIMEOUT: 900000, // 15 minutes max for processing phase
   CLEANUP_GRACE_PERIOD: 300000 // 5 minutes grace before cleanup
 };
+
+export const UPLOAD_IDEMPOTENCY_KEY_PREFIX = 'upload:';
+export const MEASUREMENT_UPLOAD_IDEMPOTENCY_KEY_PREFIX = `${UPLOAD_IDEMPOTENCY_KEY_PREFIX}${FormType.measurements}:`;
+export const UPLOAD_SESSION_RETENTION_DAYS = 30;
 
 export const ACTIVE_UPLOAD_SESSION_STATES = [
   UploadSessionState.INITIALIZED,
@@ -258,9 +263,18 @@ export function generateIdempotencyKey(schema: string, plotId: number, censusId:
   return `${schema}_${plotId}_${censusId}_${fileHash}`;
 }
 
-export function generateUploadSessionIdempotencyKey(schema: string, plotId: number, censusId: number, userId: string, fileHash: string, mode?: string): string {
+export function generateUploadSessionIdempotencyKey(
+  schema: string,
+  plotId: number,
+  censusId: number,
+  userId: string,
+  fileHash: string,
+  mode?: string,
+  formType?: string
+): string {
   const rawKey = JSON.stringify([schema, plotId, censusId, userId.trim().toLowerCase(), fileHash, mode || 'mode:unspecified']);
-  return `upload:${createHash('sha256').update(rawKey).digest('hex')}`;
+  const keyPrefix = formType === FormType.measurements ? MEASUREMENT_UPLOAD_IDEMPOTENCY_KEY_PREFIX : UPLOAD_IDEMPOTENCY_KEY_PREFIX;
+  return `${keyPrefix}${createHash('sha256').update(rawKey).digest('hex')}`;
 }
 
 function buildCreateUploadSessionInsertValues(
@@ -964,7 +978,7 @@ export async function runSessionCleanup(schema: string): Promise<{
 /**
  * Delete old completed/cleaned sessions (housekeeping)
  */
-export async function purgeOldSessions(schema: string, maxAgeDays: number = 30): Promise<number> {
+export async function purgeOldSessions(schema: string, maxAgeDays: number = UPLOAD_SESSION_RETENTION_DAYS): Promise<number> {
   const deleteSQL = `
     DELETE FROM ${schema}.upload_sessions
     WHERE state IN ('completed', 'cleaned_up')

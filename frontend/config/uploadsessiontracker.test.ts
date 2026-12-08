@@ -50,6 +50,7 @@ import {
   ACTIVE_UPLOAD_SESSION_STATES,
   cleanupOrphanedData,
   createUploadSession,
+  generateUploadSessionIdempotencyKey,
   runSessionCleanup,
   UploadSessionOwnershipError,
   UploadSessionState
@@ -620,4 +621,36 @@ describe('createUploadSession', () => {
       else await expect(outcome).rejects.toBeInstanceOf(UploadSessionOwnershipError);
     }
   );
+});
+
+describe('generateUploadSessionIdempotencyKey', () => {
+  const SCHEMA = 'forestgeo_testing';
+  const PLOT_ID = 1;
+  const CENSUS_ID = 2;
+  const USER = 'mason@example.com';
+  const FILE_HASH = 'hash-1';
+  const CLEAN_REUPLOAD_MODE = 'clean_reupload';
+  const KEY_BEFORE_THIS_RELEASE_UNSPECIFIED_MODE = 'upload:6e54ee3eaec26536d463304e601085cfa2e9df138c5f1a0044f3bcd3b0133da5';
+  const KEY_BEFORE_THIS_RELEASE_CLEAN_REUPLOAD = 'upload:2787542fa6735d796d16559e12f2c194279d3230c6b5fda470a5926927ab4f1b';
+  const MEASUREMENT_KEY_PREFIX = 'upload:measurements:';
+
+  it('keeps the format the live site writes when no form type is given, because keys are only ever compared for equality', () => {
+    const keys = {
+      unspecifiedMode: generateUploadSessionIdempotencyKey(SCHEMA, PLOT_ID, CENSUS_ID, USER, FILE_HASH),
+      cleanReupload: generateUploadSessionIdempotencyKey(SCHEMA, PLOT_ID, CENSUS_ID, USER, FILE_HASH, CLEAN_REUPLOAD_MODE)
+    };
+    console.log('[keys without form type]', JSON.stringify(keys));
+    expect(keys).toEqual({ unspecifiedMode: KEY_BEFORE_THIS_RELEASE_UNSPECIFIED_MODE, cleanReupload: KEY_BEFORE_THIS_RELEASE_CLEAN_REUPLOAD });
+  });
+
+  it('marks a measurements upload with the measurements prefix in front of the same hash', () => {
+    const key = generateUploadSessionIdempotencyKey(SCHEMA, PLOT_ID, CENSUS_ID, USER, FILE_HASH, CLEAN_REUPLOAD_MODE, 'measurements');
+    console.log('[measurements key]', key);
+    expect(key).toBe(KEY_BEFORE_THIS_RELEASE_CLEAN_REUPLOAD.replace('upload:', MEASUREMENT_KEY_PREFIX));
+  });
+
+  it.each(['species', 'attributes', 'personnel', 'quadrats', 'Measurements', '', 'anything'])('keeps the old key for the form type "%s"', formType => {
+    const key = generateUploadSessionIdempotencyKey(SCHEMA, PLOT_ID, CENSUS_ID, USER, FILE_HASH, CLEAN_REUPLOAD_MODE, formType);
+    expect(key).toBe(KEY_BEFORE_THIS_RELEASE_CLEAN_REUPLOAD);
+  });
 });
