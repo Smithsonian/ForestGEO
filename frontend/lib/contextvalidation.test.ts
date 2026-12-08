@@ -26,6 +26,7 @@ vi.mock('@/ailogger', () => ({
 import { validateContextualValues } from '@/lib/contextvalidation';
 // Globally mocked in tests/mocks/db-mocks.ts; these cases drive it per test.
 import { findSchemaQuarantine } from '@/lib/schema-quarantine';
+import { findUnknownSchemaResponse, unknownSchemaResponse } from '@/lib/schema-existence';
 
 const AUTHORIZED_SCHEMA = 'forestgeo_testing';
 const STATUS_UNAUTHENTICATED = 401;
@@ -33,6 +34,8 @@ const STATUS_FORBIDDEN = 403;
 const STATUS_SERVICE_UNAVAILABLE = 503;
 const CATALOG_FAILURE_MESSAGE = "Table 'catalog.schema_quarantine' doesn't exist";
 const STATUS_OK = 200;
+const STATUS_NOT_FOUND = 404;
+const MISSING_SCHEMA = 'forestgeo_nope';
 
 function makeRequest(schema?: string) {
   const url = new URL('http://localhost/api/example');
@@ -158,6 +161,36 @@ describe('validateContextualValues — per-site schema authorization', () => {
     expect(result.success).toBe(false);
     expect(result.response?.status).toBe(STATUS_SERVICE_UNAVAILABLE);
     expect(body.code).toBe('SCHEMA_QUARANTINED');
+  });
+
+  it('refuses an authorized caller on a schema that does not exist with 404 UNKNOWN_SCHEMA, before the quarantine lookup', async () => {
+    authMock.mockResolvedValueOnce(sessionWithSites([], 'global'));
+    vi.mocked(findUnknownSchemaResponse).mockResolvedValueOnce(unknownSchemaResponse());
+
+    const result = await validateContextualValues(makeRequest(MISSING_SCHEMA), { requireSchema: true });
+    const body = await result.response!.json();
+    console.log(`[ctx unknown schema] status=${result.response!.status} body=${JSON.stringify(body)}`);
+
+    expect(result.success).toBe(false);
+    expect(result.response?.status).toBe(STATUS_NOT_FOUND);
+    expect(body.code).toBe('UNKNOWN_SCHEMA');
+    expect(findUnknownSchemaResponse).toHaveBeenCalledWith(MISSING_SCHEMA, 'contextvalidation');
+    expect(findSchemaQuarantine).not.toHaveBeenCalled();
+  });
+
+  it('answers 403 without any existence lookup for a caller who may not see the schema', async () => {
+    authMock.mockResolvedValueOnce(sessionWithSites([AUTHORIZED_SCHEMA], 'field crew'));
+
+    const result = await validateContextualValues(makeRequest(MISSING_SCHEMA), { requireSchema: true });
+
+    expect(result.response?.status).toBe(STATUS_FORBIDDEN);
+    expect(findUnknownSchemaResponse).not.toHaveBeenCalled();
+  });
+
+  it('never looks the schema up when requireSchemaAccess is false', async () => {
+    await validateContextualValues(makeRequest(MISSING_SCHEMA), { requireSchema: true, requireSchemaAccess: false });
+
+    expect(findUnknownSchemaResponse).not.toHaveBeenCalled();
   });
 
   it('never consults quarantine when requireSchemaAccess is false', async () => {
