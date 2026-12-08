@@ -21,6 +21,11 @@ import { FORM_DIMENSION_LABELS, fractionalQuadratDimensionError } from '@/lib/in
 import { dataTooLongMessage } from '@/lib/db/datatoolong';
 import { UploadRefusedError } from '@/lib/uploads/upload-refused-error';
 
+/** Measurement uploads store these identifiers trimmed, and stored ones are compared with spaces counted. */
+function withoutOuterSpaces(identifier: string | null): string | null {
+  return typeof identifier === 'string' ? identifier.trim() : identifier;
+}
+
 // Force Node.js runtime for database and Azure SDK compatibility
 // mysql2 and @azure/storage-* are not compatible with Edge Runtime
 export const runtime = 'nodejs';
@@ -108,10 +113,10 @@ export async function POST(request: NextRequest) {
         batchID,
         plotID,
         censusID,
-        row.tag,
-        row.stemtag,
-        row.spcode,
-        row.quadrat,
+        withoutOuterSpaces(row.tag),
+        withoutOuterSpaces(row.stemtag),
+        withoutOuterSpaces(row.spcode),
+        withoutOuterSpaces(row.quadrat),
         row.lx,
         row.ly,
         row.dbh,

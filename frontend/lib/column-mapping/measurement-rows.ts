@@ -61,6 +61,9 @@ const NON_NEGATIVE_MEASUREMENT_FIELDS = new Set<string>(['dbh', 'hom']);
 const STORED_DECIMAL_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(NUMERIC_MEASUREMENT_FIELDS);
 const STORED_DECIMAL_ROUNDING_FACTOR = 10 ** STORED_DECIMAL_SCALE;
 
+// Stored identifiers are compared with spaces counted, so a stray one would make a known species, quadrat or tree look new.
+const TRIMMED_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(['tag', 'stemtag', 'spcode', 'quadrat']);
+
 /** Whether MySQL would have to cut `text` to fit a varchar(maxLength): it counts code points and drops excess trailing spaces without loss. */
 export function exceedsColumnLength(text: string, maxLength: number): boolean {
   return Array.from(text.replace(TRAILING_SPACES, '')).length > maxLength;
@@ -132,6 +135,7 @@ function roundToStoredScale(decimalText: string, parsed: number): number {
  * Per-cell transform for a measurement upload: NA/NULL/'' collapse to null; measurement dates parse
  * through the format list then fall back to flexible parsing (returning the original string when
  * nothing parses); dbh, hom, lx, ly, px and py round to the six decimals their columns store;
+ * tag, stemtag, spcode and quadrat lose the spaces around them;
  * everything else passes through unchanged.
  */
 export function transformMeasurementValue(value: string, field: string, formType: FormType): unknown {
@@ -148,6 +152,8 @@ export function transformMeasurementValue(value: string, field: string, formType
   if (formType === FormType.measurements && STORED_DECIMAL_MEASUREMENT_FIELDS.has(field) && BASE_10_NUMBER_PATTERN.test(trimmed)) {
     return roundToStoredScale(trimmed, Number(trimmed));
   }
+
+  if (formType === FormType.measurements && TRIMMED_MEASUREMENT_FIELDS.has(field)) return trimmed;
 
   return value;
 }

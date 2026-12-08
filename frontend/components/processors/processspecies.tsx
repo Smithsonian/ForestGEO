@@ -1,3 +1,4 @@
+import { trimReferenceTextFields } from '@/lib/reference-text';
 import { FamilyResult, GenusResult, SpeciesResult } from '@/lib/db/definitions/taxonomies';
 import { createError, handleUpsert } from '@/config/utils';
 import { SpecialProcessingProps } from '@/config/macros';
@@ -59,7 +60,7 @@ export async function processSpecies(props: Readonly<SpecialProcessingProps>): P
         GenusID: genusID
       };
 
-      const cleanedSpeciesData = cleanInputData(speciesData);
+      const cleanedSpeciesData = cleanInputData(trimReferenceTextFields('species', speciesData));
       const speciesResult = await handleUpsert<SpeciesResult>(connectionManager, schema, 'species', cleanedSpeciesData, 'SpeciesID', transactionID);
       await auditHandleUpsertResult(connectionManager, schema, transactionID, 'species', 'SpeciesID', speciesResult, changedBy);
     }

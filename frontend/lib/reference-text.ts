@@ -8,7 +8,11 @@
  */
 const TRIMMED_REFERENCE_FIELDS: Record<string, readonly string[]> = {
   // Demapped (DB column) names, as produced by MapperFactory.demapData.
-  attributes: ['Code', 'Description']
+  attributes: ['Code', 'Description'],
+  // Measurement uploads look these up without outer spaces.
+  species: ['SpeciesCode'],
+  alltaxonomiesview: ['SpeciesCode'],
+  quadrats: ['QuadratName']
 };
 
 export function trimReferenceTextFields<T extends Record<string, unknown>>(dataType: string, row: T): T {

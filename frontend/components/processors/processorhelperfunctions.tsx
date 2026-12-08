@@ -217,7 +217,7 @@ export async function handleUpsertForSlices<Result>(
   const mapper = MapperFactory.getMapper<AllTaxonomiesViewRDS, AllTaxonomiesViewResult>('alltaxonomiesview');
 
   // Convert newRow from RDS to Result upfront
-  const mappedNewRow = mapper.demapData([newRow as any])[0];
+  const mappedNewRow = trimReferenceTextFields('alltaxonomiesview', mapper.demapData([newRow as any])[0]);
 
   for (const sliceKey in config.slices) {
     const { range, primaryKey } = config.slices[sliceKey];
