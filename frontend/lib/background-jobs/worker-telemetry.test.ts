@@ -313,3 +313,28 @@ describe('a validation run that cannot proceed parks the job without spending th
     expect(message).toContain(`plot ${job('running').plotID}, census ${job('running').censusID}`);
   });
 });
+
+describe('a tab-separated (.tsv) measurements file', () => {
+  const TSV_FILE_NAME = 'sample.tsv';
+  const COMMENT_WITH_OTHER_DELIMITERS = 'dead, standing; maybe | check';
+  const TSV_TEXT =
+    'tag\tstemtag\tspcode\tquadrat\tlx\tly\tdbh\thom\tdate\tcodes\tcomments\n' +
+    `A\t1\tACERRU\tQ01\t1\t2\t12\t1\t2024-01-01\tA\t${COMMENT_WITH_OTHER_DELIMITERS}`;
+
+  it('is read with tabs, so commas, semicolons and pipes inside a cell stay in that cell', async () => {
+    mocks.claim.mockImplementation(async (_pool: unknown, _jobID: number, workerID: string) => ({
+      ...job('running'),
+      workerID,
+      files: [{ ...file, fileName: TSV_FILE_NAME }]
+    }));
+    mocks.fetch.mockResolvedValue(TSV_TEXT);
+
+    await runJobIfClaimable(72, { fetchFileText: mocks.fetch });
+
+    expect(mocks.stage, `job outcome: complete=${mocks.complete.mock.calls.length} fail=${JSON.stringify(mocks.fail.mock.calls)}`).toHaveBeenCalledOnce();
+    const stagedChunk = mocks.stage.mock.calls[0][1];
+    expect(stagedChunk.delimiter).toBe('\t');
+    expect(stagedChunk.csvHeaders).toEqual(['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes', 'comments']);
+    expect(stagedChunk.rawRows).toEqual([expect.objectContaining({ tag: 'A', spcode: 'ACERRU', codes: 'A', comments: COMMENT_WITH_OTHER_DELIMITERS })]);
+  });
+});
