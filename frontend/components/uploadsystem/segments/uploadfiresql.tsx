@@ -283,7 +283,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
     );
   }, []);
 
-  const fetchWithTimeout = useCallback(async (url: string | URL | Request, options: RequestInit | undefined, timeout = 60000) => {
+  const fetchWithTimeout = useCallback(async (url: string | URL | Request, options: RequestInit | undefined, timeout = 60000, includeBody = false) => {
     const upstreamSignal = options?.signal;
     const controller = new AbortController();
     let timedOut = false;
@@ -321,6 +321,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         throw new Error(`Server error ${response.status}: ${serverMessage}`);
       }
 
+      if (includeBody) await response.clone().arrayBuffer();
       return response;
     } catch (error: unknown) {
       if (error instanceof Error && error.name === 'AbortError') {
@@ -499,10 +500,12 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
               headers: { 'Content-Type': 'application/json', 'x-upload-session-id': attemptSessionId },
               body: JSON.stringify({ schema, files: declaredFiles })
             },
-            CENSUS_REPLACEMENT_REQUEST_TIMEOUT_MS
+            CENSUS_REPLACEMENT_REQUEST_TIMEOUT_MS,
+            true
           );
         } catch (error: unknown) {
           if (error instanceof Error && error.name === 'AbortError') throw error;
+          stopIfAttemptIsOver();
           consecutiveFailures += 1;
           if (consecutiveFailures >= CENSUS_REPLACEMENT_MAX_CONSECUTIVE_FAILURES) throw error;
           ailogger.warn(`Census replacement request failed (${consecutiveFailures} in a row); repeating it`, toError(error));
@@ -514,6 +517,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         if (!response.ok) throw await buildClientResponseError(response, 'replacing the existing census data');
         consecutiveFailures = 0;
         const { completed } = (await response.json()) as { completed?: boolean };
+        stopIfAttemptIsOver();
         if (completed === true) return;
         if (completed !== false) throw new Error('The census replacement answered without saying whether it completed.');
       }
