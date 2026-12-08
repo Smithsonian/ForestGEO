@@ -1,5 +1,5 @@
-import moment from 'moment';
 import type { FileRow } from '@/config/macros/formdetails';
+import { toRejectedRowDate } from '@/lib/column-mapping/measurement-rows';
 
 /** The body rows POST /api/batchedupload records as failed measurements, one per row the server rejected. */
 export function toFailedMeasurementRequestRows(rejectedRows: FileRow[], plotID: number, censusID: number) {
@@ -10,16 +10,16 @@ export function toFailedMeasurementRequestRows(rejectedRows: FileRow[], plotID: 
     stemTag: row.stemtag || null,
     spCode: row.spcode || null,
     quadrat: row.quadrat || null,
-    x: row.lx || null,
-    y: row.ly || null,
-    // Preserve numeric zero. The server boundary performs the authoritative
+    // Preserve numeric zero here and below. The server boundary performs the authoritative
     // finite-number normalization so malformed rejected values become NULL
     // consistently with the background-worker path.
+    x: row.lx ?? null,
+    y: row.ly ?? null,
     plotX: row.px ?? null,
     plotY: row.py ?? null,
-    dbh: row.dbh || null,
-    hom: row.hom || null,
-    date: row.date ? moment(row.date).format('YYYY-MM-DD') : null,
+    dbh: row.dbh ?? null,
+    hom: row.hom ?? null,
+    date: toRejectedRowDate(row.date),
     codes: row.codes || null,
     comments: row.comments || null,
     failureReasons: row.failureReason || undefined

@@ -225,6 +225,34 @@ describe('recordInvalidRows', () => {
     expect(rows[0].date).toBeNull();
   });
 
+  it.each(['0x1A', '0b101', '0o17'])('records a rejected dbh of %s as no number, not as the value JavaScript reads it as', async text => {
+    await recordInvalidRows(makeConnectionManager(), BASE_CTX, [{ tag: 'T009', dbh: text, hom: text, lx: text, ly: text, px: text, py: text }]);
+
+    const { rows } = recordAuditedIngestionFailureRowsMock.mock.calls[0][0];
+    expect([rows[0].dbh, rows[0].hom, rows[0].x, rows[0].y, rows[0].plotX, rows[0].plotY]).toEqual([null, null, null, null, null, null]);
+  });
+
+  describe('the date of a rejected row', () => {
+    async function recordedDateOf(date: unknown): Promise<string | null> {
+      await recordInvalidRows(makeConnectionManager(), BASE_CTX, [{ tag: 'T009', date } as unknown as FileRow]);
+      return recordAuditedIngestionFailureRowsMock.mock.calls[0][0].rows[0].date;
+    }
+
+    it('keeps the day a Date shows in the zone it was parsed in', async () => {
+      const lateEvening = new Date(2024, 5, 15, 23, 30);
+      expect(await recordedDateOf(lateEvening), `local date of ${lateEvening.toString()}`).toBe('2024-06-15');
+    });
+
+    it.each([
+      ['45366', 'an Excel serial left as text'],
+      ['2024', 'a bare year left as text'],
+      ['2024-02-30', 'text that is not a calendar date'],
+      ['not a date', 'free text']
+    ])('records %s (%s) as no date at all', async text => {
+      expect(await recordedDateOf(text)).toBeNull();
+    });
+  });
+
   describe('sourceRowIndexOffset arithmetic', () => {
     it('offset=0 (default): first row gets sourceRowIndex=1', async () => {
       await recordInvalidRows(makeConnectionManager(), BASE_CTX, [{ tag: 'T010' }, { tag: 'T011' }, { tag: 'T012' }]);

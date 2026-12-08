@@ -26,6 +26,7 @@ import FailedMeasurementsModal from '@/components/client/modals/failedmeasuremen
 import ailogger from '@/ailogger';
 import { useFileManagement } from '@/app/hooks/usefilemanagement';
 import { ColumnMapping } from '@/lib/column-mapping/types';
+import type { SourceFilesNotStored } from '@/components/uploadsystemhelpers/storesourcefile';
 import { useUploadState } from '@/app/hooks/useuploadstate';
 import { useErrorHandling } from '@/app/hooks/useerrorhandling';
 import { ErrorBoundary } from '@/components/errorboundary';
@@ -171,6 +172,7 @@ function UploadParentInner(props: UploadParentProps) {
   const [parsedData, setParsedData] = useState<FileCollectionRowSet>({});
   const [allRowToCMID, setAllRowToCMID] = useState<DetailedCMIDRow[]>([]);
   const [selectedDelimiters, setSelectedDelimiters] = useState<Record<string, string>>({});
+  const [sourceFilesNotStored, setSourceFilesNotStored] = useState<SourceFilesNotStored | null>(null);
   // The uploader's confirmation that overlapping quadrat footprints reflect field measurements.
   // Held here (rather than inside UploadParseFiles) because it is confirmed in UploadParseFiles but
   // UploadFireSQL, in a later ReviewStates screen, must still see it when it sends the requests.
@@ -206,6 +208,13 @@ function UploadParentInner(props: UploadParentProps) {
   }, []);
   const dropColumnMapping = useCallback((fileName: string) => {
     setColumnMappings(prev => {
+      if (!(fileName in prev)) return prev;
+      const { [fileName]: _dropped, ...rest } = prev;
+      return rest;
+    });
+  }, []);
+  const dropSelectedDelimiter = useCallback((fileName: string) => {
+    setSelectedDelimiters(prev => {
       if (!(fileName in prev)) return prev;
       const { [fileName]: _dropped, ...rest } = prev;
       return rest;
@@ -432,6 +441,8 @@ function UploadParentInner(props: UploadParentProps) {
       uploadState.resetToStart();
       fileManagement.clearFiles();
       setColumnMappings({});
+      setSelectedDelimiters({});
+      setSourceFilesNotStored(null);
       setParsedData({});
       setIsReingestionMode(false);
       setRevisionMatchResult(null);
@@ -470,6 +481,8 @@ function UploadParentInner(props: UploadParentProps) {
     uploadState.resetToStart();
     fileManagement.clearFiles();
     setColumnMappings({});
+    setSelectedDelimiters({});
+    setSourceFilesNotStored(null);
     setParsedData({});
     setIsReingestionMode(false);
     setRevisionMatchResult(null);
@@ -498,7 +511,10 @@ function UploadParentInner(props: UploadParentProps) {
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
     const removed = fileManagement.files[fileIndex];
-    if (removed) dropColumnMapping(removed.name);
+    if (removed) {
+      dropColumnMapping(removed.name);
+      dropSelectedDelimiter(removed.name);
+    }
     const remainingFileCount = fileManagement.files.length - 1;
     uploadState.setDataViewActive(current => {
       const selectedFileIndex = current - FIRST_FILE_VIEW_INDEX;
@@ -513,7 +529,10 @@ function UploadParentInner(props: UploadParentProps) {
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
     const replaced = fileManagement.files[fileIndex];
-    if (replaced) dropColumnMapping(replaced.name);
+    if (replaced) {
+      dropColumnMapping(replaced.name);
+      dropSelectedDelimiter(replaced.name);
+    }
     fileManagement.replaceFile(fileIndex, newFile);
   };
 
@@ -923,6 +942,7 @@ function UploadParentInner(props: UploadParentProps) {
             setErrorComponent={errorHandling.setErrorComponent}
             user={session?.user?.name ? session?.user?.name : ''}
             allRowToCMID={allRowToCMID}
+            setSourceFilesNotStored={setSourceFilesNotStored}
           />
         );
       case ReviewStates.COMPLETE:
@@ -932,6 +952,7 @@ function UploadParentInner(props: UploadParentProps) {
             uploadForm={uploadState.state.uploadForm}
             uploadOutcome={uploadState.state.uploadOutcome}
             validationRequested={uploadState.state.validationRequested}
+            sourceFilesNotStored={sourceFilesNotStored}
           />
         );
       default:

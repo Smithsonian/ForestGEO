@@ -281,7 +281,7 @@ const { mockUploadFireSqlBehavior, mockUploadFireAzureBehavior, uploadErrorCallb
     errorMessage: 'Upload failed',
     errorComponent: 'UploadFireSQL'
   },
-  mockUploadFireAzureBehavior: { advanceToComplete: false },
+  mockUploadFireAzureBehavior: { advanceToComplete: false, leaveFileNotStored: null as string | null },
   uploadErrorCallbacksPassed: new Set<unknown>()
 }));
 
@@ -335,8 +335,9 @@ vi.mock('@/components/uploadsystem/segments/uploaderror', () => ({
 }));
 
 vi.mock('@/components/uploadsystem/segments/uploadcomplete', () => ({
-  default: ({ handleCloseUploadModal, uploadOutcome, validationRequested }: any) => (
+  default: ({ handleCloseUploadModal, uploadOutcome, validationRequested, sourceFilesNotStored }: any) => (
     <div data-testid="upload-complete">
+      <div data-testid="upload-complete-source-files-not-stored">{JSON.stringify(sourceFilesNotStored?.files.map((file: File) => file.name) ?? null)}</div>
       <div>Upload Complete!</div>
       <div data-testid="upload-complete-outcome">{JSON.stringify(uploadOutcome ?? null)}</div>
       <div data-testid="upload-complete-validation-requested">{String(validationRequested)}</div>
@@ -354,10 +355,13 @@ vi.mock('@/components/uploadsystem/segments/uploadupdatevalidations', () => ({
 }));
 
 vi.mock('@/components/uploadsystem/segments/uploadfireazure', () => {
-  const MockUploadFireAzure = ({ setReviewState }: any) => {
+  const MockUploadFireAzure = ({ setReviewState, setSourceFilesNotStored }: any) => {
     React.useEffect(() => {
+      if (mockUploadFireAzureBehavior.leaveFileNotStored) {
+        setSourceFilesNotStored({ scope: null, files: [new File([], mockUploadFireAzureBehavior.leaveFileNotStored)] });
+      }
       if (mockUploadFireAzureBehavior.advanceToComplete) setReviewState(ReviewStates.COMPLETE);
-    }, [setReviewState]);
+    }, [setReviewState, setSourceFilesNotStored]);
     return <div data-testid="upload-fire-azure">Fire Azure</div>;
   };
   return { default: MockUploadFireAzure };
@@ -396,6 +400,7 @@ describe('UploadParent - Hook Integration Tests', () => {
     mockUploadFireSqlBehavior.errorMessage = 'Upload failed';
     mockUploadFireSqlBehavior.errorComponent = 'UploadFireSQL';
     mockUploadFireAzureBehavior.advanceToComplete = false;
+    mockUploadFireAzureBehavior.leaveFileNotStored = null;
   });
 
   describe('Hook Integration - useUploadState', () => {
@@ -704,6 +709,18 @@ describe('UploadParent - Hook Integration Tests', () => {
 
       await waitFor(() => expect(mockOnReset).toHaveBeenCalledTimes(1));
       expect(screen.queryByTestId('upload-parse-files'), 'a reingestion must not turn into a file upload').not.toBeInTheDocument();
+    });
+
+    it('hands the completion screen the source files the storage step could not store', async () => {
+      mockUploadFireAzureBehavior.advanceToComplete = true;
+      mockUploadFireAzureBehavior.leaveFileNotStored = 'left-behind.csv';
+      const user = userEvent.setup();
+      render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} skipToProcessing={true} />);
+      await waitFor(() => expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument());
+
+      await user.click(screen.getByText('Finish Reingestion'));
+
+      expect(await screen.findByTestId('upload-complete-source-files-not-stored')).toHaveTextContent('["left-behind.csv"]');
     });
 
     it('hands the completion screen the fact that the re-ingestion asked for validation', async () => {

@@ -2576,6 +2576,37 @@ describe('sqlpacketload server-side CSV resolution (rawRows path)', () => {
     expect(body.failingRows[0].failureReason).toMatch(/Missing required fields/i);
   });
 
+  describe('the date of a rejected row in the response', () => {
+    const REJECTED_ROW_DATE = '2023-05-18';
+    const validRow = { MyX: '12.5', tag: 'T1', spcode: 'abc', quadrat: 'q1', ly: '3.0', date: '2023-05-17' };
+    const rowMissingTag = { MyX: '13.0', tag: '', spcode: 'def', quadrat: 'q2', ly: '4.0', date: REJECTED_ROW_DATE };
+
+    it('is the plain calendar day the file named, not a UTC timestamp, when the chunk is staged', async () => {
+      primeMeasurementQueries(mockConnectionManager);
+
+      const res = (await POST(makeRawRowsRequest([validRow, rowMissingTag])))!;
+
+      const body = await res.json();
+      expect(res.status, JSON.stringify(body)).toBe(200);
+      expect(body.failingRows.map((row: any) => [row.spcode, row.date])).toEqual([['def', REJECTED_ROW_DATE]]);
+    });
+
+    it('is the plain calendar day the file named when staging fails and the error response carries the rejected rows', async () => {
+      primeMeasurementQueries(mockConnectionManager);
+      const stagingAnswers = mockConnectionManager.executeQuery.getMockImplementation();
+      mockConnectionManager.executeQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (String(sql).includes('INSERT IGNORE INTO `forestgeo_testing`.temporarymeasurements')) throw new Error('simulated staging failure');
+        return stagingAnswers(sql, params);
+      });
+
+      const res = (await POST(makeRawRowsRequest([validRow, rowMissingTag])))!;
+
+      const body = await res.json();
+      expect(res.status, JSON.stringify(body)).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
+      expect(body.failingRows.map((row: any) => [row.spcode, row.date])).toEqual([['def', REJECTED_ROW_DATE]]);
+    });
+  });
+
   it('rejects a ragged raw row (papaparse __parsed_extra) instead of injecting a phantom column into the insert', async () => {
     const validRow = { MyX: '12.5', tag: 'T1', spcode: 'abc', quadrat: 'q1', ly: '3.0', date: '2023-05-17' };
     // papaparse parks an over-wide line's leftover cell under `__parsed_extra` (an array). The server

@@ -906,3 +906,37 @@ describe('GET /api/uploadjobs', () => {
     expect(mocks.listBackgroundJobs).not.toHaveBeenCalled();
   });
 });
+
+describe('POST /api/uploadjobs with a .tsv measurements file', () => {
+  const TSV_FILE_NAME = 'measurements.tsv';
+  const TAB = '\t';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    primeOwnedBlob();
+    mocks.auth.mockResolvedValue(session);
+    mocks.createUploadBackgroundJob.mockResolvedValue({ jobID: 43, status: 'queued', phase: 'queued' });
+  });
+
+  it('queues the job and hands the worker the tab the user selected for it', async () => {
+    const tsvFile = {
+      ...makeCreateBody().files[0],
+      fileName: TSV_FILE_NAME,
+      blobName: `${TEST_ATTEMPT_ID}/${TSV_FILE_NAME}`,
+      contentType: 'text/tab-separated-values'
+    };
+
+    const response = await callPost(makeCreateRequest(makeCreateBody({ files: [tsvFile], payload: { selectedDelimiters: { [TSV_FILE_NAME]: TAB } } })));
+    const body = await response.json();
+
+    expect(response.status, JSON.stringify(body)).toBe(HTTPResponses.ACCEPTED);
+    expect(mocks.createUploadBackgroundJob).toHaveBeenCalledWith(
+      'catalog-pool',
+      expect.objectContaining({
+        files: [expect.objectContaining({ fileName: TSV_FILE_NAME })],
+        payload: expect.objectContaining({ selectedDelimiters: { [TSV_FILE_NAME]: TAB } })
+      }),
+      'mason@example.com'
+    );
+  });
+});

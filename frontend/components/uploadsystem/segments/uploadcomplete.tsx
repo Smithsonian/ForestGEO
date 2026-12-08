@@ -15,6 +15,7 @@ import { withTimeout } from '@/components/uploadsystemhelpers/withtimeout';
 import ailogger from '@/ailogger';
 import RevisionApplyCounts from '@/components/uploadsystem/segments/revisionapplycounts';
 import ValidationRunNotice from '@/components/client/validationrunnotice';
+import SourceFileStorageNotice from '@/components/uploadsystem/segments/sourcefilestoragenotice';
 
 type LoadStatus = 'pending' | 'success' | 'warning' | 'error' | 'skipped';
 const CLEANUP_TIMEOUT_MS = 5000;
@@ -49,7 +50,7 @@ function IngestionOutcomeSummary({ outcome }: Readonly<{ outcome: IngestionUploa
 }
 
 export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
-  const { handleCloseUploadModal, uploadForm, uploadOutcome, validationRequested } = props;
+  const { handleCloseUploadModal, uploadForm, uploadOutcome, validationRequested, sourceFilesNotStored } = props;
   const [progress, setProgress] = useState({ census: 0, plots: 0, quadrats: 0 });
   const [progressText, setProgressText] = useState({ census: '', plots: '', quadrats: '' });
   const [loadStatus, setLoadStatus] = useState<{ census: LoadStatus; plots: LoadStatus; quadrats: LoadStatus }>({
@@ -396,6 +397,7 @@ export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
         px: 3
       }}
     >
+      <SourceFileStorageNotice sourceFilesNotStored={sourceFilesNotStored} />
       {!allLoadsCompleted ? (
         <Stack spacing={4} sx={{ width: '100%', alignItems: 'center', mt: 4 }} role="status" aria-live="polite">
           {/* Header */}

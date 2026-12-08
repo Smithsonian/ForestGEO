@@ -62,6 +62,10 @@ describe('INGESTION_ERROR_FIELD_MAP', () => {
     expect(INGESTION_ERROR_FIELD_MAP.MALFORMED_ROW).toEqual(['treeTag', 'stemTag']);
   });
 
+  it('points FIELD_TOO_LONG at the tag cells an upload rejects for length', () => {
+    expect(INGESTION_ERROR_FIELD_MAP.FIELD_TOO_LONG).toEqual(['treeTag', 'stemTag']);
+  });
+
   it('keeps the retired MISSING_FIELD_COORDINATES entry so pre-split rows still highlight their coordinates', () => {
     expect(INGESTION_ERROR_FIELD_MAP.MISSING_FIELD_COORDINATES).toEqual(['stemLocalX', 'stemLocalY']);
     expect(INGESTION_ERROR_FIELD_MAP.MISSING_FIELD_LOCALX).toEqual(['stemLocalX']);

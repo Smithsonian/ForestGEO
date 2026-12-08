@@ -9,11 +9,11 @@
  * app/api/uploadjobs/[jobId]/process/route.ts (removed; see git history e01cdb33).
  */
 
-import { parseLineWithDelimiter } from '@/components/uploadsystemhelpers/csvparserutils';
+import Papa from 'papaparse';
 
 export const SUPPORTED_DELIMITERS = [',', '\t', ';', '|'] as const;
 
-const DETECTION_SAMPLE_LINE_COUNT = 10;
+const DETECTION_SAMPLE_RECORD_COUNT = 10;
 const TSV_FILE_EXTENSION = '.tsv';
 const TAB_DELIMITER = '\t';
 const COMMA_DELIMITER = ',';
@@ -46,12 +46,16 @@ export function detectDelimiter(text: string, fileName: string, selected?: strin
  * Analyzes text content to determine the most likely delimiter
  */
 export function analyzeDelimiters(content: string): DelimiterDetectionResult {
-  const lines = content.split('\n').slice(0, DETECTION_SAMPLE_LINE_COUNT);
   const results: Array<DelimiterDetectionResult> = [];
 
   for (const delimiter of SUPPORTED_DELIMITERS) {
-    const analysis = analyzeDelimiter(lines, delimiter);
-    results.push(analysis);
+    const sampleRecords = Papa.parse<string[]>(content, {
+      delimiter,
+      header: false,
+      skipEmptyLines: 'greedy',
+      preview: DETECTION_SAMPLE_RECORD_COUNT
+    }).data;
+    results.push(analyzeDelimiter(sampleRecords, delimiter));
   }
 
   // Return the delimiter with highest confidence
@@ -59,17 +63,17 @@ export function analyzeDelimiters(content: string): DelimiterDetectionResult {
 }
 
 /**
- * Analyzes how well a specific delimiter works for the given lines
+ * Analyzes how well a specific delimiter works for the given parsed records
  */
-function analyzeDelimiter(lines: string[], delimiter: string): DelimiterDetectionResult {
+function analyzeDelimiter(records: string[][], delimiter: string): DelimiterDetectionResult {
   let totalColumns = 0;
   let validRows = 0;
   const columnCounts: number[] = [];
 
-  for (const line of lines) {
-    if (line.trim().length === 0) continue;
+  // A delimiter that does not split the header only occurs inside cells, such as the commas of a comment.
+  const header = records[0] ?? [];
 
-    const columns = parseLineWithDelimiter(line, delimiter);
+  for (const columns of header.length > 1 ? records : []) {
     const columnCount = columns.length;
 
     if (columnCount > 1) {
@@ -96,7 +100,7 @@ function analyzeDelimiter(lines: string[], delimiter: string): DelimiterDetectio
   // 2. Average number of columns (more columns usually = more confident)
   // 3. Number of valid rows processed
   const consistencyScore = Math.max(0, 1 - columnVariance / Math.max(avgColumns, 1));
-  const volumeScore = Math.min(1, validRows / lines.length);
+  const volumeScore = Math.min(1, validRows / records.length);
   const columnScore = Math.min(1, avgColumns / 10); // Normalize around 10 columns
 
   const confidence = (consistencyScore * 0.6 + volumeScore * 0.2 + columnScore * 0.2) * 100;

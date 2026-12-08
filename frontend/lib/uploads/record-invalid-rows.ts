@@ -14,11 +14,11 @@
  * Data and audit always commit or roll back together.
  */
 
-import moment from 'moment/moment';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { normalizeFailureDescription, toFiniteNumber } from '@/config/measurementerrors';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { FileRow } from '@/config/macros/formdetails';
+import { toRejectedRowDate } from '@/lib/column-mapping/measurement-rows';
 import { FailedMeasurementsRDS } from '@/lib/db/definitions/core';
 import { buildSubBatchPattern, LIKE_ESCAPE_CLAUSE } from '@/lib/uploads/batch-family';
 import { recordAuditedIngestionFailureRows } from '@/lib/changelog/ingestion-failure-audit';
@@ -137,7 +137,7 @@ export async function recordInvalidRows(
     plotY: toFiniteNumber(row.py),
     dbh: toFiniteNumber(row.dbh),
     hom: toFiniteNumber(row.hom),
-    date: row.date ? moment(row.date).format('YYYY-MM-DD') : null,
+    date: toRejectedRowDate(row.date),
     codes: row.codes || null,
     comments: row.comments || null,
     failureReason: row.failureReason ? String(row.failureReason) : null,

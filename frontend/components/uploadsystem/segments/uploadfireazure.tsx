@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useIsMounted } from '@/app/hooks/useismounted';
 import { ReviewStates, UploadFireAzureProps } from '@/config/macros/uploadsystemmacros';
 import { FileWithPath } from 'react-dropzone';
@@ -9,15 +9,18 @@ import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/conte
 import { DotLottieReact } from '@lottiefiles/dotlottie-react';
 import ailogger from '@/ailogger';
 import { useAnimationCacheContext } from '@/app/contexts/animationcacheprovider';
+import { SourceFormat } from '@/config/macros/formdetails';
+import { SourceFileStorageOutcome, SourceFileStorageScope, storeSourceFile } from '@/components/uploadsystemhelpers/storesourcefile';
+
+const MISSING_STORAGE_CONTEXT_REASON = 'the site, plot, census or form type was not known';
 
 const UploadFireAzure: React.FC<UploadFireAzureProps> = ({
   acceptedFiles,
   uploadForm,
   sourceFormat,
   setIsDataUnsaved,
-  setUploadError,
-  setErrorComponent,
-  setReviewState
+  setReviewState,
+  setSourceFilesNotStored
 }) => {
   const [loading, setLoading] = useState<boolean>(true);
   const [_results, setResults] = useState<string[]>([]);
@@ -27,6 +30,8 @@ const UploadFireAzure: React.FC<UploadFireAzureProps> = ({
   const [refreshError, setRefreshError] = useState<string | null>(null); // For tracking refresh errors
   const [continueDisabled, setContinueDisabled] = useState<boolean>(true); // To control the Continue button
 
+  const [filesNotStoredCount, setFilesNotStoredCount] = useState(0);
+
   const hasUploaded = useRef(false);
   const { isMountedRef } = useIsMounted();
   const currentSite = useSiteContext();
@@ -34,65 +39,21 @@ const UploadFireAzure: React.FC<UploadFireAzureProps> = ({
   const currentCensus = useOrgCensusContext();
   const { getAnimationUrl } = useAnimationCacheContext();
 
-  const uploadToStorage = useCallback(
-    async (file: FileWithPath) => {
-      try {
-        setCurrentlyRunning(`File ${file.name} uploading to Azure Storage...`);
-        const formData = new FormData();
-        formData.append(file.name, file);
-        if (uploadForm === 'measurements') {
-          // this is causing massive slowdown. removing for now
-          // const fileRowErrors = mapCMErrorsToFileRowErrors(file.name);
-          // formData.append('fileRowErrors', JSON.stringify(fileRowErrors)); // Append validation errors to formData
-        }
-        const censusNumber = currentCensus?.plotCensusNumber;
-
-        // Validate context before attempting upload
-        if (!currentSite?.schemaName || !currentPlot?.plotName || !currentPlot?.plotID || !censusNumber || !uploadForm) {
-          const errorMsg = 'Missing required context for upload (site, plot, census, or form type)';
-          ailogger.error(errorMsg, new Error(errorMsg));
-          throw new Error(errorMsg);
-        }
-
-        const params = new URLSearchParams({
-          fileName: file.name,
-          schema: currentSite.schemaName,
-          plotID: currentPlot.plotID.toString(),
-          plotName: currentPlot.plotName.trim(),
-          census: censusNumber.toString(),
-          formType: uploadForm,
-          sourceFormat: sourceFormat ?? 'csv'
-        });
-
-        const response = await fetch(`/api/files/upload?${params.toString()}`, {
-          method: 'POST',
-          body: formData
-        });
-        if (isMountedRef.current) {
-          setCompletedOperations(prevCompleted => prevCompleted + 1);
-        }
-        return response.ok ? 'Storage load successful' : 'Storage load failed';
-      } catch (error) {
-        ailogger.error(`Upload failed for ${file.name}:`, error instanceof Error ? error : new Error(String(error)));
-        if (isMountedRef.current) {
-          setUploadError(error);
-          setErrorComponent('UploadFire');
-          setReviewState(ReviewStates.ERRORS);
-        }
-      }
-    },
-    [
-      currentCensus?.plotCensusNumber,
-      currentPlot?.plotID,
-      currentPlot?.plotName,
-      currentSite?.schemaName,
-      setErrorComponent,
-      setReviewState,
-      setUploadError,
-      uploadForm,
-      sourceFormat
-    ]
-  );
+  const buildStorageScope = (): SourceFileStorageScope | null => {
+    const plotCensusNumber = currentCensus?.plotCensusNumber;
+    if (!currentSite?.schemaName || !currentPlot?.plotName || !currentPlot?.plotID || !plotCensusNumber || !uploadForm) {
+      ailogger.error('Missing required context for upload (site, plot, census, or form type)');
+      return null;
+    }
+    return {
+      schema: currentSite.schemaName,
+      plotID: currentPlot.plotID,
+      plotName: currentPlot.plotName,
+      plotCensusNumber,
+      formType: uploadForm,
+      sourceFormat: sourceFormat ?? SourceFormat.csv
+    };
+  };
 
   useEffect(() => {
     const calculateTotalOperations = () => {
@@ -107,18 +68,27 @@ const UploadFireAzure: React.FC<UploadFireAzureProps> = ({
 
     const uploadFiles = async () => {
       const uploadResults: string[] = [];
+      const filesNotStored: FileWithPath[] = [];
+      const scope = buildStorageScope();
 
       // Calculate the total number of operations
       calculateTotalOperations();
 
       for (const file of acceptedFiles) {
         if (!isMountedRef.current) return; // Exit early if unmounted
-        const storageResult = await uploadToStorage(file);
-        uploadResults.push(`File: ${file.name}, Storage: ${storageResult}`);
+        setCurrentlyRunning(`File ${file.name} uploading to Azure Storage...`);
+        const outcome: SourceFileStorageOutcome = scope ? await storeSourceFile(file, scope) : { stored: false, reason: MISSING_STORAGE_CONTEXT_REASON };
+        if (isMountedRef.current) {
+          setCompletedOperations(prevCompleted => prevCompleted + 1);
+        }
+        uploadResults.push(`File: ${file.name}, Storage: ${outcome.stored ? 'Storage load successful' : 'Storage load failed'}`);
+        if (!outcome.stored) filesNotStored.push(file);
       }
 
+      setSourceFilesNotStored(filesNotStored.length > 0 ? { scope, files: filesNotStored } : null);
       if (isMountedRef.current) {
         setResults(uploadResults);
+        setFilesNotStoredCount(filesNotStored.length);
         setLoading(false);
         setIsDataUnsaved(false);
       }
@@ -138,7 +108,7 @@ const UploadFireAzure: React.FC<UploadFireAzureProps> = ({
         });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [acceptedFiles, uploadToStorage, uploadForm]);
+  }, [acceptedFiles, uploadForm]);
 
   // Fallback: If upload completed during a previous mount (StrictMode), ensure we transition to COMPLETE
   useEffect(() => {
@@ -298,7 +268,9 @@ const UploadFireAzure: React.FC<UploadFireAzureProps> = ({
               Cloud Storage Upload Complete
             </Typography>
             <Typography level="body-md" color="neutral">
-              {acceptedFiles.length} {acceptedFiles.length === 1 ? 'file' : 'files'} saved successfully
+              {filesNotStoredCount === 0
+                ? `${acceptedFiles.length} ${acceptedFiles.length === 1 ? 'file' : 'files'} saved successfully`
+                : `${acceptedFiles.length - filesNotStoredCount} of ${acceptedFiles.length} files saved`}
             </Typography>
             <Typography level="body-sm" color="neutral">
               Finalizing changes...
