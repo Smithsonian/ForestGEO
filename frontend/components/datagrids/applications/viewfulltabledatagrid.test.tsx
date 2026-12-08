@@ -14,7 +14,11 @@ const STALE_TREE_TAG = 'STALE-TREE';
 const RESTORED_TREE_TAG = 'RESTORED-TREE';
 const REFRESH_FAILURE_MESSAGE = 'Reset View failed';
 
-const { setLoadingMock, loggerErrorMock } = vi.hoisted(() => ({ setLoadingMock: vi.fn(), loggerErrorMock: vi.fn() }));
+const { setLoadingMock, loggerErrorMock, selectedScope } = vi.hoisted(() => ({
+  setLoadingMock: vi.fn(),
+  loggerErrorMock: vi.fn(),
+  selectedScope: { plotID: 7 as number | undefined, censusID: 42 as number | undefined }
+}));
 
 vi.mock('@/lib/db/definitions/views', () => ({
   getAllTaxonomiesViewHCs: () => ({}),
@@ -31,8 +35,8 @@ vi.mock('@/lib/db/definitions/core', async importOriginal => ({
   getFailedMeasurementsHCs: () => ({})
 }));
 vi.mock('@/app/contexts/compat-hooks', () => ({
-  usePlotContext: () => ({ plotID: 7, plotName: 'Test Plot' }),
-  useOrgCensusContext: () => ({ plotCensusNumber: 3, dateRanges: [{ censusID: 42 }] }),
+  usePlotContext: () => ({ plotID: selectedScope.plotID, plotName: 'Test Plot' }),
+  useOrgCensusContext: () => ({ plotCensusNumber: 3, dateRanges: selectedScope.censusID === undefined ? [] : [{ censusID: selectedScope.censusID }] }),
   useQuadratContext: () => ({ quadratID: undefined }),
   useSiteContext: () => ({ schemaName: 'testschema', siteName: 'Test Site' })
 }));
@@ -122,6 +126,30 @@ describe('ViewFullTableDataGrid Reset View', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    selectedScope.plotID = TEST_PLOT_ID;
+    selectedScope.censusID = TEST_CENSUS_ID;
+  });
+
+  it.each([
+    { label: 'no census', plotID: TEST_PLOT_ID as number | undefined, censusID: undefined as number | undefined },
+    { label: 'no plot', plotID: undefined, censusID: TEST_CENSUS_ID },
+    { label: 'neither a plot nor a census', plotID: undefined, censusID: undefined }
+  ])('sends nothing and shows the failure message when $label is selected, because a bodyless request rebuilds the whole site', async scope => {
+    selectedScope.plotID = scope.plotID;
+    selectedScope.censusID = scope.censusID;
+    const { refreshCalls } = installFetch([{ kind: 'ok' }]);
+    render(
+      <SWRConfig value={{ provider: () => new Map(), revalidateOnFocus: false, dedupingInterval: 0 }}>
+        <ViewFullTableDataGrid />
+      </SWRConfig>
+    );
+    const user = userEvent.setup();
+
+    await user.click(await screen.findByRole('button', { name: RESET_VIEW_LABEL }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(REFRESH_FAILURE_MESSAGE);
+    console.log('[reset view] refresh requests with scope', JSON.stringify(scope), '->', refreshCalls.length);
+    expect(refreshCalls, 'a refresh request without a plot and census would rebuild the view for every census of the site').toEqual([]);
   });
 
   it('POSTs the plot and census scope to the viewfulltable refresh endpoint', async () => {

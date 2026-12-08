@@ -67,7 +67,6 @@ import { HTTPResponses } from '@/config/macros';
 import { useLoading } from '@/app/contexts/loadingprovider';
 import { useSession } from 'next-auth/react';
 import { useBackgroundValidationState } from '@/config/store/appstore';
-import { FormType, getTableHeaders } from '@/config/macros/formdetails';
 import { getGridTypeLabel } from '@/config/macros/siteconfigs';
 import { applyFilterToColumns } from '@/components/datagrids/filtrationsystem';
 import { InputChip } from '@/components/client/datagridcolumns';
@@ -87,7 +86,13 @@ import { EditOperationCancelledError, useEditPreviewFlow } from '@/app/hooks/use
 import PreviewDialog from '@/components/editplan/previewdialog';
 import UndoToast, { UndoRevertOutcome } from '@/components/editplan/undotoast';
 import { isFieldEditableByRole, isFieldEditableOnSurface } from '@/config/editplan/fieldpolicy';
-import { buildMeasurementsFormCsv, buildMeasurementsTableCsv, EXPORT_FAILED_SNACKBAR_MESSAGE, readExportResponse } from './measurementsexportutils';
+import {
+  buildMeasurementsFormCsv,
+  buildMeasurementsTableCsv,
+  EXPORT_FAILED_SNACKBAR_MESSAGE,
+  MEASUREMENTS_FORM_CSV_HEADERS,
+  readExportResponse
+} from './measurementsexportutils';
 import { describeValidationScopeActionProblem, requestValidationReset } from '@/lib/validations/request-validation-scope-action';
 import { VALIDATION_RESET_FAILED_MESSAGE, VALIDATION_RESET_SUCCESS_MESSAGE } from '@/config/validationscopeactions';
 import {
@@ -1507,7 +1512,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const exportCsvHeaders = isExportOpen
     ? gridColumns.filter(column => !Object.keys(apiRef.current?.state?.columns?.columnVisibilityModel ?? {}).includes(column.field)).map(column => column.field)
     : [];
-  const exportFormHeaders = getTableHeaders(FormType.measurements).map(header => header.label);
 
   if (!currentSite || !currentPlot || !currentCensus) {
     return null;
@@ -1677,7 +1681,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
             handleExport={fetchRowsForExport}
             initialVisibility={filterModel.visible}
             csvHeaders={exportCsvHeaders}
-            formHeaders={exportFormHeaders}
+            formHeaders={MEASUREMENTS_FORM_CSV_HEADERS}
             fileNameParts={{ schemaName: currentSite.schemaName, plotName: currentPlot.plotName, plotCensusNumber: currentCensus.plotCensusNumber }}
           />
         )}

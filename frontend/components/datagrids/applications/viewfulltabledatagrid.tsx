@@ -12,6 +12,7 @@ import ailogger from '@/ailogger';
 
 const RESET_VIEW_LOADING_MESSAGE = 'Refreshing Historical Data View...';
 const RESET_VIEW_FAILURE_MESSAGE = 'Reset View failed. The view was not rebuilt; please try again.';
+const RESET_VIEW_NO_SCOPE_MESSAGE = 'Reset View failed. Select a plot and a census first; nothing was rebuilt.';
 
 export default function ViewFullTableDataGrid() {
   const initialViewFullTable: ViewFullTableRDS = {
@@ -105,14 +106,19 @@ export default function ViewFullTableDataGrid() {
   const { setLoading } = useLoading();
 
   async function reloadVFT() {
+    const plotID = currentPlot?.plotID;
+    const censusID = currentCensus?.dateRanges?.[0]?.censusID;
+    if (plotID == null || censusID == null) {
+      ailogger.warn('Historical Data view refresh skipped: no plot or census is selected');
+      dataGridRef.current?.showSnackbar(RESET_VIEW_NO_SCOPE_MESSAGE, 'error');
+      return;
+    }
     try {
       setLoading(true, RESET_VIEW_LOADING_MESSAGE);
-      const censusID = currentCensus?.dateRanges?.[0]?.censusID;
-      const body = currentPlot?.plotID != null && censusID != null ? JSON.stringify({ plotID: currentPlot.plotID, censusID }) : undefined;
       const response = await fetch(`/api/refreshviews/viewfulltable/${currentSite?.schemaName ?? ''}`, {
         method: 'POST',
-        headers: body ? { 'Content-Type': 'application/json' } : undefined,
-        body
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plotID, censusID })
       });
       if (!response.ok) throw new Error(`Historical Data view refresh answered HTTP ${response.status}`);
       setRefresh(true);

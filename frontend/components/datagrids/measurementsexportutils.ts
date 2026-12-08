@@ -66,7 +66,7 @@ export function buildMeasurementsTableCsv(rows: Record<string, unknown>[], valid
   );
 }
 
-const FORM_HEADERS = [...getTableHeaders(FormType.measurements).map(header => header.label), 'stemID', 'treeID'];
+export const MEASUREMENTS_FORM_CSV_HEADERS = [...getTableHeaders(FormType.measurements).map(header => header.label), 'stemID', 'treeID'];
 const FORM_SOURCE_COLUMN: Record<string, string> = {
   measurementID: 'CoreMeasurementID',
   tag: 'TreeTag',
@@ -111,7 +111,7 @@ function formCellValue(header: string, row: Record<string, unknown>, validationE
 /** Same rows as the Table CSV, projected to the upload form's columns and written as text exactly as stored. */
 export function buildMeasurementsFormCsv(rows: Record<string, unknown>[], validationErrors: ErrorMap): string {
   return writeCsv(
-    FORM_HEADERS,
-    rows.map(row => FORM_HEADERS.map(header => formCsvCell(header, row, validationErrors)))
+    MEASUREMENTS_FORM_CSV_HEADERS,
+    rows.map(row => MEASUREMENTS_FORM_CSV_HEADERS.map(header => formCsvCell(header, row, validationErrors)))
   );
 }

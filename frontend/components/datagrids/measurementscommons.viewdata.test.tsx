@@ -284,6 +284,38 @@ describe('MeasurementsCommons View Data page controls', () => {
     expect(await screen.findByText('Reset Validation States?')).toBeInTheDocument();
   });
 
+  it('previews every one of the 18 columns the Form CSV writes, in the order it writes them', async () => {
+    const FORM_CSV_COLUMNS = [
+      'measurementID',
+      'tag',
+      'stemtag',
+      'spcode',
+      'quadrat',
+      'lx',
+      'ly',
+      'px',
+      'py',
+      'dbh',
+      'hom',
+      'date',
+      'codes',
+      'comments',
+      'publishedstemid',
+      'errors',
+      'stemID',
+      'treeID'
+    ];
+    render(<MeasurementsGridHarness initialRows={[ROW]} gridColumns={GRID_COLUMNS} renderAboveGrid={renderAboveGrid} />);
+    await waitFor(() => expect(latestControls()).toBeDefined());
+    act(() => latestControls().onOpenExport());
+    await screen.findByText('Exporting Data');
+    await userEvent.click(screen.getByRole('switch'));
+
+    const previewedHeaders = Array.from(document.querySelectorAll('#display-export-headers > *')).map(chip => chip.textContent);
+    console.log('[export preview] form headers', JSON.stringify(previewedHeaders));
+    expect(previewedHeaders).toEqual(FORM_CSV_COLUMNS);
+  });
+
   it('shows the export failure in the grid snackbar and downloads no file when the export query fails', async () => {
     const downloads: string[] = [];
     vi.stubGlobal('URL', { ...URL, createObjectURL: () => 'blob:export', revokeObjectURL: () => undefined });
