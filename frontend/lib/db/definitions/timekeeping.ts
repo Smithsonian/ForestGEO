@@ -2,7 +2,6 @@ import { ResultType } from '@/config/utils';
 import MapperFactory, { IDataMapper } from '@/config/datamapper';
 import { bitToBoolean } from '@/config/macros/bitconversion';
 import type { CensusDates } from '@/config/censuswindow';
-import { HTTPResponses } from '@/config/macros';
 
 // Types and constants
 export type CensusRDS =
@@ -23,6 +22,9 @@ export type CensusRDS =
     }
   | undefined;
 export type CensusResult = ResultType<CensusRDS>;
+
+// HTTPResponses lives in config/macros, which imports this module; using it here would add an import cycle.
+const CENSUS_REFUSED_STATUS = 400;
 
 /** The server refused the census as submitted (HTTP 400); `message` is the sentence to show the user. */
 export class CensusRequestRefusedError extends Error {
@@ -137,7 +139,7 @@ export class OrgCensusToCensusResultMapper {
 
     if (!response.ok) {
       const errorBody = await response.text();
-      const refusalSentence = response.status === HTTPResponses.INVALID_REQUEST ? refusalSentenceFrom(errorBody) : undefined;
+      const refusalSentence = response.status === CENSUS_REFUSED_STATUS ? refusalSentenceFrom(errorBody) : undefined;
       if (refusalSentence) throw new CensusRequestRefusedError(refusalSentence);
       throw new Error(`Census creation failed (HTTP ${response.status}): ${errorBody}`);
     }
