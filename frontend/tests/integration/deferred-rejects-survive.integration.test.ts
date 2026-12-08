@@ -70,6 +70,7 @@ const CHANGELOG_INSERT = 'INSERT';
 const CHANGELOG_DELETE = 'DELETE';
 const METRIC_STATUS_COMPLETED = 'completed';
 const NO_DATA_FOUND_MESSAGE = 'No data found';
+const EXISTING_CENSUS_KEPT_MESSAGE = 'existing census data was kept';
 const FIRST_SUB_BATCH_SUFFIX = `${SUB_BATCH_SEPARATOR}001`;
 const CENSUS_REPLACEMENT_SUMMARY_TABLE = 'census_replacement';
 
@@ -833,6 +834,20 @@ describe('rows rejected before staging survive when they are recorded after ever
       await ingestFile(sessionID, files[0]);
 
       expect(tagsIn(await censusRows(), 'resolved')).toEqual(['NEW1', 'NEW2']);
+    });
+
+    it('answers 422 and keeps the old census when no row of the upload could be stored', async () => {
+      const { sessionID, files, oldCensus } = await storeNewUploadOverOldCensus([
+        { fileName: 'only-rejects.csv', chunks: [[rejectedForBlankCoordinates('REJ1'), rejectedForNegativeDbh('REJ2')]] }
+      ]);
+      expect(await stagedRowTotal(), 'setup: every row of the upload was rejected, none staged').toBe(0);
+
+      const { status, payload } = await requestCensusReplacement(sessionID, declarationOf(files));
+
+      expect(status).toBe(HTTPResponses.UNPROCESSABLE_ENTITY);
+      expect(payload.error).toContain(EXISTING_CENSUS_KEPT_MESSAGE);
+      expect(await censusRows(), 'the census is exactly as it was').toEqual(oldCensus);
+      expect(await measurementsRemovedByCensusReplacement()).toEqual([]);
     });
 
     it('an upload whose only file has no valid row still replaces the census and records its rejects', async () => {

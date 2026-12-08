@@ -55,6 +55,7 @@ import {
   completeCensusReplacement,
   countStagedRows,
   MeasurementChunkResolutionError,
+  NothingStoredForReplacementError,
   replaceCensusForCleanReupload,
   stageMeasurementChunk,
   type StageChunkInput
@@ -899,12 +900,17 @@ async function replaceCensusOnceEveryFileIsStored(ctx: WorkerRunContext, stagedF
     await completeCensusReplacement(connectionManager, scope);
     return;
   }
-  await replaceCensusForCleanReupload(connectionManager, {
-    ...scope,
-    incomingBatches: stagedFiles.map(staged => ({ fileName: staged.file.fileName, batchID: staged.batchID, expectedRows: staged.insertedRows })),
-    changedBy: job.createdBy?.trim().slice(0, CHANGED_BY_MAX_LENGTH) ?? null,
-    summaryRecordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.backgroundJobFile, job.files[0].jobFileID)
-  });
+  try {
+    await replaceCensusForCleanReupload(connectionManager, {
+      ...scope,
+      incomingBatches: stagedFiles.map(staged => ({ fileName: staged.file.fileName, batchID: staged.batchID, expectedRows: staged.insertedRows })),
+      changedBy: job.createdBy?.trim().slice(0, CHANGED_BY_MAX_LENGTH) ?? null,
+      summaryRecordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.backgroundJobFile, job.files[0].jobFileID)
+    });
+  } catch (error) {
+    if (error instanceof NothingStoredForReplacementError) throw new NonRetryableJobError(error.message, { cause: error });
+    throw error;
+  }
 }
 
 /** First-census recovery during an earlier file's ingest deletes staged rows of later files that have failed or processing metrics. */

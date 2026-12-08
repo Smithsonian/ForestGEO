@@ -684,6 +684,24 @@ async function deleteWindowMeasurementsWithLinksAndAudit(
   return auditAndDeleteCoreMeasurements(connectionManager, schema, ids, changedBy, plotID, censusID, transactionID);
 }
 
+/** Whether the census holds a measurement, failed rows included, that a replacement sparing `incomingBatchIDs` would delete. */
+export async function censusHasMeasurementOutsideFamilies(
+  connectionManager: ConnectionManager,
+  schema: string,
+  censusID: number,
+  incomingBatchIDs: readonly string[],
+  transactionID: string
+): Promise<boolean> {
+  const existsSQL = safeFormatQuery(
+    schema,
+    `SELECT /*+ INDEX(coremeasurements ${CENSUS_REPLACEMENT_SCAN_INDEX}) */ 1 FROM ??.coremeasurements
+     WHERE CensusID = ? AND ${buildNotIncomingFamiliesPredicate('UploadBatchID', incomingBatchIDs.length)}
+     LIMIT 1`
+  );
+  const rows = await connectionManager.executeQuery(existsSQL, [censusID, ...incomingFamilyParams(incomingBatchIDs)], transactionID);
+  return Array.isArray(rows) && rows.length > 0;
+}
+
 export interface CensusReplacementChunkResult {
   deletedRows: number;
   /** The cursor after this window: its last id, or the incoming cursor when the window was empty. */

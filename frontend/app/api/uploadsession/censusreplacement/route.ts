@@ -13,6 +13,7 @@ import { assertCallerBatchIDAllowed, ReservedBatchIDError } from '@/lib/uploads/
 import {
   CensusReplacementBudgetSpentError,
   CensusReplacementIncompleteError,
+  NothingStoredForReplacementError,
   replaceCensusForCleanReupload,
   StagedRowsMismatchError,
   type IncomingBatch
@@ -108,6 +109,7 @@ async function handler(request: NextRequest): Promise<NextResponse> {
       const response: CensusReplacementResponse = { completed: false, deletedRows: 0 };
       return jsonResponse(response, HTTPResponses.OK);
     }
+    if (error instanceof NothingStoredForReplacementError) return jsonResponse({ error: error.message }, HTTPResponses.UNPROCESSABLE_ENTITY);
     if (error instanceof UploadSessionOwnershipError) return jsonResponse({ error: error.message }, error.status);
     if (error instanceof CensusReplacementIncompleteError || error instanceof StagedRowsMismatchError) {
       return jsonResponse({ error: error.message }, HTTPResponses.CONFLICT);

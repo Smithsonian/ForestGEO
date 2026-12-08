@@ -323,6 +323,7 @@ const UPLOADMETRICS_STATUS_COMPLETED = 'completed';
 const BULK_INGESTION_CALL = /^\s*CALL\s+\S+\.bulkingestionprocess/i;
 const STAGED_ROW_RECOUNT = /SELECT COUNT\(\*\) as count FROM\s+\S+\.temporarymeasurements/i;
 const REPLACING_CENSUS_PROGRESS_MESSAGE = 'Replacing existing census data';
+const EXISTING_CENSUS_KEPT_MESSAGE = 'existing census data was kept';
 const INGEST_FAULT_MESSAGE = 'injected fault while ingesting the second file';
 /** Fixture files are far below the sub-batch size, so each stages as one `__sub001` member. */
 const SINGLE_MEMBER_ORDINAL = 1;
@@ -1425,6 +1426,40 @@ describe('runJobIfClaimable — integration', () => {
       await runJobIfClaimable(jobID, depsForText(GUARD_FILE_NAME, text));
       await assertJobFailedWithoutDamage(jobID, GUARD_FILE_NAME);
     }, 120000);
+
+    describe('a file in which no row can be stored', () => {
+      const ALL_REJECTED_FILE_NAME = 'worker-all-rejected.csv';
+      const ALL_REJECTED_ROW_COUNT = 2;
+      const ALL_REJECTED_CSV = [
+        CSV_HEADER,
+        `W3001,1,ACERRU,,1.5,2.5,10.5,1.3,${MEASUREMENT_DATE},A`,
+        `W3002,1,QUERCO,,3.5,4.5,20.4,1.3,${MEASUREMENT_DATE},A`
+      ].join('\n');
+
+      it('fails the job permanently and keeps the census when it holds data', async () => {
+        const jobID = await createSingleGuardFileJob(ALL_REJECTED_FILE_NAME, ',');
+
+        await runJobIfClaimable(jobID, depsForText(ALL_REJECTED_FILE_NAME, ALL_REJECTED_CSV));
+
+        const job = await getBackgroundJob(catalogPool, jobID);
+        console.log(`[nothing stored, full census] status=${job?.status} lastError=${job?.lastError} census=${await countCensusRows(censusID)}`);
+        expect(job!.status).toBe('failed');
+        expect(job!.lastError).toContain(EXISTING_CENSUS_KEPT_MESSAGE);
+        expect(await countCensusRows(censusID), 'the seeded census row is still the only row').toBe(1);
+        expect(await fetchRejectIDs(ALL_REJECTED_FILE_NAME), 'no reject was recorded into the census that was kept').toHaveLength(0);
+      }, 120000);
+
+      it('continues into an empty census and records its rejects', async () => {
+        await connection.query('DELETE FROM coremeasurements WHERE CensusID = ?', [censusID]);
+        const jobID = await createSingleGuardFileJob(ALL_REJECTED_FILE_NAME, ',');
+
+        await runJobIfClaimable(jobID, depsForText(ALL_REJECTED_FILE_NAME, ALL_REJECTED_CSV));
+
+        const job = await getBackgroundJob(catalogPool, jobID);
+        console.log(`[nothing stored, empty census] status=${job?.status} lastError=${job?.lastError} census=${await countCensusRows(censusID)}`);
+        expect(await fetchRejectIDs(ALL_REJECTED_FILE_NAME), 'the rejects are recorded').toHaveLength(ALL_REJECTED_ROW_COUNT);
+      }, 120000);
+    });
 
     it('two-file job: a header-only second file fails the job before the valid first file is ingested, and the old census stays', async () => {
       const job = await createUploadBackgroundJob(

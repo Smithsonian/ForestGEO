@@ -31,6 +31,7 @@ import { resolveMeasurementChunk } from '@/lib/column-mapping/measurement-rows';
 import {
   buildDroppedMeasurementFailureReason,
   CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE,
+  censusHasMeasurementOutsideFamilies,
   cleanupStaleMeasurementBatchesForFile,
   deleteCensusReplacementChunk,
   deleteCensusReplacementLegacyFailuresWindow,
@@ -168,6 +169,14 @@ export class StagedRowsMismatchError extends Error {
   constructor(uploadSessionID: string, differences: string[]) {
     super(`Upload session ${uploadSessionID} did not store what was declared (${differences.join('; ')}). The existing census data was kept.`);
     this.name = 'StagedRowsMismatchError';
+  }
+}
+
+/** No row of the upload could be stored while the census holds data, so replacing it would only erase it. */
+export class NothingStoredForReplacementError extends Error {
+  constructor() {
+    super('No row in this upload could be stored. The existing census data was kept.');
+    this.name = 'NothingStoredForReplacementError';
   }
 }
 
@@ -905,7 +914,8 @@ function describeStagedFamilyDifferences(declared: Map<string, number>, staged: 
 /**
  * Under the session lock and before anything is deleted: the session has finished storing, and the rows staged for it
  * are exactly the rows the caller declared. A missing chunk, a second family of one file or a wrong count stops the
- * replacement with the old census whole.
+ * replacement with the old census whole. So does an upload with no stored row at all when the census has data; an empty
+ * census continues, so its rejected rows are recorded.
  */
 async function verifyStagedRowsMatchDeclaration(
   connectionManager: ConnectionManager,
@@ -933,6 +943,11 @@ async function verifyStagedRowsMatchDeclaration(
       );
       const differences = describeStagedFamilyDifferences(declared, staged);
       if (differences.length > 0) throw new StagedRowsMismatchError(scope.uploadSessionID, differences);
+      if (staged.size > 0) return;
+      const incomingBatchIDs = incomingBatches.map(batch => batch.batchID);
+      if (await censusHasMeasurementOutsideFamilies(connectionManager, scope.schema, scope.censusID, incomingBatchIDs, tx.id)) {
+        throw new NothingStoredForReplacementError();
+      }
     },
     { timeoutMs: CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS }
   );
