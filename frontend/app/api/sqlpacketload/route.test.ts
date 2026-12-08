@@ -40,6 +40,7 @@ import {
 import { insertOrUpdate } from '@/components/processors/processorhelperfunctions';
 import { CENSUS_REPLACEMENT_STATEMENT, CENSUS_REPLACEMENT_WRITE_PATTERNS } from '@/tests/setup/census-replacement-statement-patterns';
 import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
+import { UPLOAD_REFUSED_CODE } from '@/lib/uploads/upload-refused-error';
 
 /**
  * Matches the chunk LIMIT only when it terminates the whole statement — i.e. it
@@ -1663,12 +1664,27 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     await expect(res?.json()).resolves.toMatchObject({
       error: 'Species upload contains duplicate SpeciesCode values: swars1'
     });
     expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledWith('tx-fixed');
     expect(mockConnectionManager.executeQuery).not.toHaveBeenCalled();
+  });
+
+  it('answers a refused clean re-upload with one 409, a warning and no CATASTROPHIC error log, so nothing downstream retries it', async () => {
+    queueUnclaimedReferenceReplacement();
+    mockConnectionManager.executeQuery.mockResolvedValueOnce([{ SpeciesCode: 'querc1' }]);
+
+    const res = await POST(makeFixedDataRequest('species', { 'row-1': { spcode: 'querc1', species: 'alba' } }, { uploadMode: 'clean_reupload' }));
+
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
+    await expect(res?.json()).resolves.toMatchObject({ code: UPLOAD_REFUSED_CODE, error: expect.stringContaining('Clean re-upload refused') });
+    expect(mockConnectionManager.beginTransaction, 'the server must not re-run a refusal itself').toHaveBeenCalledTimes(1);
+    const errorLogs = vi.mocked(ailogger.error).mock.calls.map(call => String(call[0]));
+    expect(errorLogs.filter(message => message.includes('CATASTROPHIC'))).toEqual([]);
+    const warnLogs = vi.mocked(ailogger.warn).mock.calls.map(call => String(call[0]));
+    expect(warnLogs.some(message => message.includes('Clean re-upload refused'))).toBe(true);
   });
 
   it('refuses species clean re-upload when active species rows are already referenced', async () => {
@@ -1690,7 +1706,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     const body = await res?.json();
     expect(body.error).toContain('Clean re-upload refused');
     expect(body.error).toContain('querc1');
@@ -1806,7 +1822,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     const body = await res?.json();
     expect(body.error).toContain('Clean re-upload refused');
     expect(body.error).toContain('1011');
@@ -1844,7 +1860,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     const body = await res?.json();
     expect(body.error).toContain('Clean re-upload refused');
     expect(body.error).toContain('(unnamed QuadratID 42)');
@@ -2275,7 +2291,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     const body = await res?.json();
     expect(body.error).toContain('appears to replace the generated placeholder grid');
     expect(body.error).not.toContain('overlaps quadrat');
@@ -2517,7 +2533,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     await expect(res?.json()).resolves.toMatchObject({
       error: 'Duplicate active species rows already exist for SpeciesCode "swars1". Remove the duplicates before re-uploading.'
     });
@@ -2563,6 +2579,21 @@ describe('sqlpacketload fixed-data upload modes', () => {
       'GenusID',
       'tx-fixed'
     );
+  });
+
+  it('answers an over-long reference value with the reference-data 400 after one rollback, without retrying', async () => {
+    mockConnectionManager.executeQuery.mockRejectedValue(Object.assign(new Error("Data too long for column 'Code' at row 1"), { code: 'ER_DATA_TOO_LONG' }));
+
+    const res = await POST(
+      makeFixedDataRequest('attributes', { 'row-1': { code: 'ATTRIBUTECODETOOLONG', description: 'Alive', status: 'alive' } }, { uploadMode: 'clean_reupload' })
+    );
+
+    const body = await res?.json();
+    console.log(`[sqlpacketload data too long] ${res?.status} ${JSON.stringify(body)}`);
+    expect(res?.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body).toEqual({ error: 'The value entered for Code is too long. Shorten it and try again.', code: 'INVALID_REFERENCE_DATA' });
+    expect(mockConnectionManager.beginTransaction).toHaveBeenCalledTimes(1);
+    expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledTimes(1);
   });
 
   it('retries transient lock wait failures for species revisions uploads', async () => {

@@ -34,7 +34,7 @@ import {
   useSiteDispatch,
   useSiteListContext
 } from '@/app/contexts/compat-hooks';
-import { createAndUpdateCensusList, reconcileCurrentCensusSelection, updateCensusDates } from '@/lib/db/definitions/timekeeping';
+import { CensusRequestRefusedError, createAndUpdateCensusList, reconcileCurrentCensusSelection, updateCensusDates } from '@/lib/db/definitions/timekeeping';
 import { useDataValidityContext } from '@/app/contexts/datavalidityprovider';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { UnifiedChangelogRDS } from '@/lib/db/definitions/core';
@@ -202,6 +202,7 @@ export default function DashboardPage() {
   // Census creation state
   const isCreatingCensusRef = useRef(false);
   const [openCreateCensusModal, setOpenCreateCensusModal] = useState(false);
+  const [createCensusRefusal, setCreateCensusRefusal] = useState<string | null>(null);
   const [isCreatingCensus, setIsCreatingCensus] = useState(false);
   const nextCensusNumber = Math.max(0, ...(censusListContext ?? []).map(census => census?.plotCensusNumber ?? 0)) + 1;
 
@@ -546,6 +547,7 @@ export default function DashboardPage() {
     }
 
     setError(null);
+    setCreateCensusRefusal(null);
     setOpenCreateCensusModal(true);
   }, [currentCensus, censusListContext]);
 
@@ -556,6 +558,7 @@ export default function DashboardPage() {
       isCreatingCensusRef.current = true;
       setIsCreatingCensus(true);
       setError(null);
+      setCreateCensusRefusal(null);
       setLoading(true, 'Creating new census...', undefined, 'processing');
       const startTime = Date.now();
 
@@ -587,7 +590,8 @@ export default function DashboardPage() {
       } catch (error) {
         console.error('Error creating census:', error);
         ailogger.error('Error creating census:', error instanceof Error ? error : undefined);
-        setError('Failed to create census. Please try again.');
+        if (error instanceof CensusRequestRefusedError) setCreateCensusRefusal(error.message);
+        else setError('Failed to create census. Please try again.');
       } finally {
         setLoading(false);
         setIsCreatingCensus(false);
@@ -1102,6 +1106,7 @@ export default function DashboardPage() {
         censusNumber={nextCensusNumber}
         plotName={currentPlot?.plotName}
         isCreating={isCreatingCensus}
+        refusalMessage={createCensusRefusal}
         onClose={() => setOpenCreateCensusModal(false)}
         onCreate={handleConfirmCreateCensus}
       />

@@ -22,8 +22,8 @@ import {
 import { PlotRDS } from '@/lib/db/definitions/zones';
 import { ChangeEvent, Dispatch, SetStateAction, useEffect, useMemo, useState } from 'react';
 import { areaSelectionOptions, unitSelectionOptions } from '@/config/macros';
-import { parseEpsgForSave } from '@/components/client/modals/plot-epsg';
-import { PlotFieldErrors, validatePlot } from '@/components/client/modals/plot-validation';
+import { parseEpsgForSave } from '@/lib/plots/plot-epsg';
+import { PlotFieldErrors, validatePlot } from '@/lib/plots/plot-validation';
 import Grid from '@mui/joy/Grid';
 import { createPostPatchQuery } from '@/config/datagridhelpers';
 import { useSiteContext } from '@/app/contexts/compat-hooks';
