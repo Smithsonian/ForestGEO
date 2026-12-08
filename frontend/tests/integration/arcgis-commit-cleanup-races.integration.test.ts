@@ -356,7 +356,7 @@ describe('ArcGIS resumable commit against the cleanup paths, on the real Connect
 
         let takeoverStarted = false;
         const sweepHoldingSessionLock = harness.placeBarrier({
-          pattern: ARCGIS_COMMIT_STATEMENT.UPLOAD_SESSION_STATE_LOCK,
+          pattern: ARCGIS_COMMIT_STATEMENT.SWEEP_UPLOAD_SESSION_LOCK,
           placement: 'after',
           when: () => !takeoverStarted
         });
