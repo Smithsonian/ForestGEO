@@ -51,7 +51,8 @@ import { ReferenceReplacementInProgressError } from '@/lib/uploads/upload-sessio
 import { referenceUploadRowLimitError } from '@/lib/uploads/reference-upload-limits';
 import { TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
 import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
-import { UploadRefusedError } from '@/lib/uploads/upload-refused-error';
+import { dataTooLongMessage } from '@/lib/db/datatoolong';
+import { UPLOAD_REFUSED_CODE, UploadRefusedError } from '@/lib/uploads/upload-refused-error';
 
 const REFERENCE_REPLACEMENT_IN_PROGRESS_CODE = 'REFERENCE_REPLACEMENT_IN_PROGRESS';
 const UPLOAD_SCOPE_REQUIRED_CODE = 'UPLOAD_SCOPE_REQUIRED';
@@ -888,9 +889,19 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ error: error.message, code: 'INVALID_REFERENCE_DATA' }, { status: HTTPResponses.INVALID_REQUEST });
         }
 
+        const tooLongMessage = dataTooLongMessage(error);
+        if (tooLongMessage) {
+          return NextResponse.json({ error: tooLongMessage, code: 'INVALID_REFERENCE_DATA' }, { status: HTTPResponses.INVALID_REQUEST });
+        }
+
         if (error instanceof ReferenceReplacementInProgressError) {
           ailogger.warn(`Refused overlapping ${formType} upload request for ${fileName}: ${error.message}`, { schema, uploadMode, sessionId });
           return NextResponse.json({ error: error.message, code: REFERENCE_REPLACEMENT_IN_PROGRESS_CODE }, { status: HTTPResponses.CONFLICT });
+        }
+
+        if (error instanceof UploadRefusedError) {
+          ailogger.warn(`Refused ${formType} upload for ${fileName}: ${error.message}`, { schema, uploadMode, sessionId });
+          return NextResponse.json({ error: error.message, code: UPLOAD_REFUSED_CODE }, { status: HTTPResponses.CONFLICT });
         }
 
         retryCount++;
@@ -908,7 +919,7 @@ export async function POST(request: NextRequest) {
           return new NextResponse(
             JSON.stringify({
               responseMessage: `Error processing row in file ${fileName}`,
-              error: error instanceof UploadRefusedError ? error.message : INTERNAL_SERVER_ERROR_MESSAGE,
+              error: INTERNAL_SERVER_ERROR_MESSAGE,
               failingRows: Array.from(failingRows),
               retryCount
             }),

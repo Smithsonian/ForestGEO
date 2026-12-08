@@ -5,12 +5,15 @@ import { validateContextualValues } from '@/lib/contextvalidation';
 import { validatedSchema, type SchemaName } from '@/lib/db/sqlsecurity';
 import { auth } from '@/auth';
 import { assertSchemaAccess } from '@/lib/authz';
+import { findUnknownSchemaResponse } from '@/lib/schema-existence';
 import { buildMeasuredStemCountSql, buildMeasuredTreeCountSql } from '@/config/dashboardmetricsqueries';
 import ailogger from '@/ailogger';
 
 // Force Node.js runtime for database and Azure SDK compatibility
 // mysql2 and @azure/storage-* are not compatible with Edge Runtime
 export const runtime = 'nodejs';
+
+const ROUTE_NAME = 'dashboardmetrics/[metric]';
 
 // A "multi-stem tree" is a tree carrying more than one distinct measured stem in the
 // CURRENT census. Requires a measured_stems CTE (TreeTag, StemTag) in scope. Shared by
@@ -75,6 +78,9 @@ export async function GET(
 
       const denied = assertSchemaAccess(session, schema);
       if (denied) return denied;
+
+      const unknownSchema = await findUnknownSchemaResponse(schema, ROUTE_NAME);
+      if (unknownSchema) return unknownSchema;
 
       return await processMetrics(metric, schema, plotID, censusID, plotName);
     }

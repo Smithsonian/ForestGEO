@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { HTTPResponses } from '@/config/macros';
 // ========== Import the module under test AFTER mocks ==========
 import { GET } from './route';
+import { findUnknownSchemaResponse, unknownSchemaResponse } from '@/lib/schema-existence';
+import { validateContextualValues } from '@/lib/contextvalidation';
 import ConnectionManager from '@/lib/db/connectionmanager'; // ========== Helpers ==========
 
 // ========== Hoisted spies (used by mocks below) ==========
@@ -97,6 +99,40 @@ describe('GET /api/changelog/overview/[changelogType]/[[...options]]', () => {
     expect(res.status).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
     const body = await res.json();
     expect(body.error).toMatch(/Failed to validate context|Failed to fetch changelog/i);
+  });
+
+  it('returns 404 UNKNOWN_SCHEMA from the fallback branch, after the access check, without touching the database', async () => {
+    vi.mocked(findUnknownSchemaResponse).mockResolvedValueOnce(unknownSchemaResponse());
+    const cm = (ConnectionManager as any).getInstance();
+    const exec = vi.spyOn(cm, 'executeQuery');
+
+    const res = await GET(makeRequest('http://localhost/api?schema=forestgeo_nope'), makeProps('unifiedchangelog', ['42', '7']));
+    const body = await res.json();
+    console.log(`[changelog unknown schema] status=${res.status} body=${JSON.stringify(body)} queries=${exec.mock.calls.length}`);
+
+    expect(res.status).toBe(HTTPResponses.NOT_FOUND);
+    expect(body.code).toBe('UNKNOWN_SCHEMA');
+    expect(findUnknownSchemaResponse).toHaveBeenCalledWith('forestgeo_nope', 'changelog/overview');
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it('keeps the 404 when the context validation itself failed with 404 and the route fell through to its fallback', async () => {
+    vi.mocked(validateContextualValues).mockResolvedValueOnce({ success: false, response: unknownSchemaResponse() });
+    vi.mocked(findUnknownSchemaResponse).mockResolvedValueOnce(unknownSchemaResponse());
+
+    const res = await GET(makeRequest('http://localhost/api?schema=forestgeo_nope'), makeProps('unifiedchangelog', ['42', '7']));
+
+    expect(res.status).toBe(HTTPResponses.NOT_FOUND);
+    expect((await res.json()).code).toBe('UNKNOWN_SCHEMA');
+  });
+
+  it('returns 404 UNKNOWN_SCHEMA when the context validation succeeded for a schema that is gone by the time of the query', async () => {
+    vi.mocked(validateContextualValues).mockResolvedValueOnce({ success: true, values: { schema: 'forestgeo_nope', plotID: 42 } });
+    vi.mocked(findUnknownSchemaResponse).mockResolvedValueOnce(unknownSchemaResponse());
+
+    const res = await GET(makeRequest('http://localhost/api?schema=forestgeo_nope'), makeProps('unifiedchangelog', ['42', '7']));
+
+    expect(res.status).toBe(HTTPResponses.NOT_FOUND);
   });
 
   it('returns 400 if changelogType missing', async () => {

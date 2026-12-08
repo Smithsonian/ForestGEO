@@ -1237,6 +1237,20 @@ describe('Enhanced Dashboard Page', () => {
       await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     });
 
+    it('shows the refusal sentence, not the response JSON, inside the open modal when the server refuses the dates', async () => {
+      const OVERLAP_SENTENCE = 'These dates overlap Census 1. Census date ranges in a plot cannot overlap.';
+      routeCreateTo(
+        () => Promise.resolve(new Response(JSON.stringify({ error: OVERLAP_SENTENCE, message: OVERLAP_SENTENCE }), { status: HTTPResponses.INVALID_REQUEST })),
+        () => Promise.resolve({ ok: true, json: () => Promise.resolve([]) } as Response)
+      );
+      await submitCreateCensus();
+
+      const dialog = await screen.findByRole('dialog');
+      expect(await within(dialog).findByText(OVERLAP_SENTENCE)).toBeInTheDocument();
+      expect(screen.queryByText(CREATE_FAILURE_TEXT)).not.toBeInTheDocument();
+      expect(dialog.textContent).not.toContain('{');
+    });
+
     it('keeps the modal open with the create failure when the POST itself fails', async () => {
       routeCreateTo(
         () => Promise.resolve(new Response('boom', { status: HTTPResponses.INTERNAL_SERVER_ERROR })),

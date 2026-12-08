@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { validatePlot } from './plot-validation';
+import { validateChangedPlotColumns, validateNewPlotColumns, validatePlot } from './plot-validation';
 
 const validPlot = { plotName: 'Alpha', dimensionX: 100, dimensionY: 50, area: 5000, globalX: 10, globalY: 20, globalZ: 0, globalCoordinatesEPSG: 26916 };
 
@@ -48,5 +48,35 @@ describe('validatePlot', () => {
     expect(validatePlot({ ...validPlot, globalCoordinatesEPSG: null })).toEqual({});
     expect(validatePlot({ ...validPlot, globalCoordinatesEPSG: 0 }).globalCoordinatesEPSG).toBeDefined();
     expect(validatePlot({ ...validPlot, globalCoordinatesEPSG: 'abc' as unknown as number }).globalCoordinatesEPSG).toBeDefined();
+  });
+});
+
+describe('validateNewPlotColumns', () => {
+  it('judges database-cased columns by the same rules as the dialog', () => {
+    const errors = validateNewPlotColumns({ PlotName: '', Area: -5, DimensionX: '0.000000', GlobalX: -79.8, GlobalCoordinatesEPSG: 4326 });
+
+    console.log(`[validateNewPlotColumns] ${JSON.stringify(errors)}`);
+    expect(Object.keys(errors).sort()).toEqual(['area', 'dimensionX', 'plotName']);
+  });
+});
+
+describe('validateChangedPlotColumns', () => {
+  const STORED_LEGACY_PLOT = { PlotName: 'Legacy', Area: '-5.000000', DimensionX: '100.000000', GlobalCoordinatesEPSG: 26916 };
+
+  it.each([
+    ['an unchanged bad value sent back as a number', { Area: -5 }, []],
+    ['an unchanged bad value sent back as the DECIMAL string', { Area: '-5.000000' }, []],
+    ['an unchanged bad value sent back with trailing zeros dropped', { Area: '-5' }, []],
+    ['a changed bad value', { Area: -6 }, ['area']],
+    ['a field the request does not carry', { PlotDescription: 'only this' }, []],
+    ['a fix of the bad value', { Area: 250000 }, []],
+    ['a newly bad field next to an untouched bad one', { Area: '-5.000000', DimensionX: 0 }, ['dimensionX']],
+    ['an EPSG cleared with null', { GlobalCoordinatesEPSG: null }, []],
+    ['an EPSG changed out of range', { GlobalCoordinatesEPSG: 12 }, ['globalCoordinatesEPSG']]
+  ])('%s', (_name, requested, expectedFields) => {
+    const errors = validateChangedPlotColumns(requested, STORED_LEGACY_PLOT);
+
+    console.log(`[validateChangedPlotColumns] ${JSON.stringify(requested)} -> ${JSON.stringify(errors)}`);
+    expect(Object.keys(errors)).toEqual(expectedFields);
   });
 });

@@ -14,6 +14,7 @@
  * @see /app/api/bulkcrud/route.ts
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describeBulkcrudSubmitFailure } from '@/components/datagrids/bulkcrudsubmitfailure';
 import { POST } from './route';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { insertOrUpdate } from '@/components/processors/processorhelperfunctions';
@@ -150,6 +151,30 @@ describe('bulkcrud POST route', () => {
 
     expect(res.status).toBe(HTTPResponses.BAD_REQUEST);
     expect(await res.json()).toEqual({ error: BULKCRUD_REJECTION_MESSAGES.missingRows });
+  });
+
+  it('quadrats form: refuses a fractional Dimension X or Y before opening a transaction, and the form shows the sentence', async () => {
+    const instance = (ConnectionManager as any).getInstance();
+    const beginSpy = vi.spyOn(instance, 'beginTransaction');
+    const wholeRow = { quadrat: 'Q1', startx: 0, starty: 0, dimx: 20, dimy: 20, area: 400, quadratshape: 'square' };
+
+    const res = await POST(
+      makeRequest({
+        gridType: 'quadrats',
+        schema: 'forestgeo_testing',
+        plot: { plotID: 1 },
+        census: { dateRanges: [{ censusID: 2 }] },
+        fileRowSet: { r1: wholeRow, r2: { ...wholeRow, quadrat: 'Q2', dimy: '7.25' } }
+      })
+    );
+
+    const shown = await describeBulkcrudSubmitFailure(res.clone());
+    console.log(`[bulkcrud fractional quadrat] ${res.status} ${shown}`);
+    expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(shown).toContain('"Q2"');
+    expect(shown).toContain('Dimension Y=7.25');
+    expect(beginSpy, 'nothing may be written before the whole batch is checked').not.toHaveBeenCalled();
+    expect(insertOrUpdate).not.toHaveBeenCalled();
   });
 
   it('rejects an unknown grid type with a JSON error naming it', async () => {
@@ -508,6 +533,32 @@ describe('bulkcrud POST route', () => {
     expect(props.fullName).toBe('bulkcrud-test@forestgeo.test');
     expect(props.fullName).not.toBe('attacker@evil.test');
     expect(commitSpy).toHaveBeenCalledWith('tx-generic-forge');
+  });
+
+  it('generic path: answers an over-long value with a 400 naming the field, after rolling back', async () => {
+    const instance = (ConnectionManager as any).getInstance();
+    vi.spyOn(instance, 'beginTransaction').mockResolvedValueOnce('tx-long');
+    const rollbackSpy = vi.spyOn(instance, 'rollbackTransaction').mockResolvedValue(undefined);
+    const commitSpy = vi.spyOn(instance, 'commitTransaction').mockResolvedValue(undefined);
+    vi.spyOn(ailogger, 'error').mockImplementation(() => undefined);
+    vi.mocked(insertOrUpdate).mockRejectedValueOnce(Object.assign(new Error("Data too long for column 'Code' at row 1"), { code: 'ER_DATA_TOO_LONG' }));
+
+    const res = await POST(
+      makeRequest({
+        gridType: 'attributes',
+        schema: 'forestgeo_testing',
+        plot: { plotID: 1 },
+        census: { dateRanges: [{ censusID: 2 }] },
+        fileRowSet: { r1: { code: 'A_CODE_THAT_IS_TOO_LONG' } }
+      })
+    );
+
+    const body = await res.json();
+    console.log(`[bulkcrud data too long] ${res.status} ${JSON.stringify(body)}`);
+    expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body).toEqual({ error: 'The value entered for Code is too long. Shorten it and try again.' });
+    expect(rollbackSpy).toHaveBeenCalledWith('tx-long');
+    expect(commitSpy).not.toHaveBeenCalled();
   });
 
   /**

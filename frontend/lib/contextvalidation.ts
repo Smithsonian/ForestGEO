@@ -6,6 +6,7 @@ import { isValidSchema } from '@/lib/db/sqlsecurity';
 import { auth } from '@/auth';
 import { hasSchemaAccess, isAdminSession } from '@/lib/authz';
 import { findSchemaQuarantine, schemaGateUnavailableResponse, schemaQuarantinedResponse } from '@/lib/schema-quarantine';
+import { findUnknownSchemaResponse } from '@/lib/schema-existence';
 import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
 
 export interface ContextValues {
@@ -155,6 +156,9 @@ export async function validateContextualValues(
           )
         };
       }
+
+      const unknownSchema = await findUnknownSchemaResponse(values.schema, 'contextvalidation');
+      if (unknownSchema) return { success: false, response: unknownSchema };
 
       // Quarantine is a schema-integrity state, not a permission: checked after
       // the access check so an out-of-scope caller learns nothing, and admins are

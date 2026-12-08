@@ -405,8 +405,9 @@ describe('Fixed Data Management', () => {
     cy.get('[aria-label="close"]').click({ force: true });
     cy.contains('[role="alertdialog"]', 'Manual Input Form - Species').should('not.exist');
 
+    // Closing the form reloads the limits, and the button is disabled until they arrive.
     cy.contains('.MuiDataGrid-row', 'RUBI04').within(() => {
-      cy.contains('button', 'Modify').click({ force: true });
+      cy.contains('button', 'Modify').should('be.enabled').click({ force: true });
     });
 
     cy.contains('[role="dialog"]', 'Species Limits for berteriana').should('be.visible');
