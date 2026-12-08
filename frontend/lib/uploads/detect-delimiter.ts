@@ -49,7 +49,12 @@ export function analyzeDelimiters(content: string): DelimiterDetectionResult {
   const results: Array<DelimiterDetectionResult> = [];
 
   for (const delimiter of SUPPORTED_DELIMITERS) {
-    const sampleRecords = Papa.parse<string[]>(content, { delimiter, header: false, preview: DETECTION_SAMPLE_RECORD_COUNT }).data;
+    const sampleRecords = Papa.parse<string[]>(content, {
+      delimiter,
+      header: false,
+      skipEmptyLines: 'greedy',
+      preview: DETECTION_SAMPLE_RECORD_COUNT
+    }).data;
     results.push(analyzeDelimiter(sampleRecords, delimiter));
   }
 
@@ -65,7 +70,10 @@ function analyzeDelimiter(records: string[][], delimiter: string): DelimiterDete
   let validRows = 0;
   const columnCounts: number[] = [];
 
-  for (const columns of records) {
+  // A delimiter that does not split the header only occurs inside cells, such as the commas of a comment.
+  const header = records[0] ?? [];
+
+  for (const columns of header.length > 1 ? records : []) {
     const columnCount = columns.length;
 
     if (columnCount > 1) {

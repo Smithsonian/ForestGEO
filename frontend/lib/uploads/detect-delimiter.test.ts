@@ -28,3 +28,23 @@ describe('analyzeDelimiters with a quoted line break in a middle column', () => 
     }
   );
 });
+
+describe('analyzeDelimiters with commas only inside the comments of a tab-separated file', () => {
+  it('detects tab, because a comma does not split the header', () => {
+    const comment = "O'Brien, north, sunny, oak, fir, ash, elm, pine, birch, beech";
+    const content = `tag\tspcode\tquadrat\tdbh\tcomments\nT1\tACAL\tQ01\t12.5\t${comment}\nT2\tACAL\tQ01\t13.5\t${comment}\n`;
+    const result = analyzeDelimiters(content);
+
+    expect(result.delimiter, `detected ${JSON.stringify(result)}`).toBe('\t');
+  });
+});
+
+describe('analyzeDelimiters with a blank padding line among the records', () => {
+  it.each(SUPPORTED_DELIMITERS)('keeps detecting %j above the wizard confidence threshold', delimiter => {
+    const [header, ...dataLines] = buildFile(delimiter, '\n').split('\n');
+    const result = analyzeDelimiters([header, delimiter, ...dataLines].join('\n'));
+
+    expect(result.delimiter, `detected ${JSON.stringify(result)}`).toBe(delimiter);
+    expect(result.confidence, `confidence of ${JSON.stringify(result)}`).toBeGreaterThan(WIZARD_CONFIDENCE_THRESHOLD);
+  });
+});
