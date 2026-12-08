@@ -2605,7 +2605,7 @@ BEGIN
     INNER JOIN census c
         ON c.CensusID = t.CensusID
         AND c.PlotID = vCurrentPlotID
-        AND c.PlotCensusNumber < vCurrentPlotCensusNumber - 1
+        AND c.PlotCensusNumber < vCurrentPlotCensusNumber
         AND c.IsActive = 1
     WHERE ptl.TreeTag IS NULL;
 
@@ -2630,7 +2630,7 @@ BEGIN
         INNER JOIN census c
             ON c.CensusID = t.CensusID
             AND c.PlotID = vCurrentPlotID
-            AND c.PlotCensusNumber < vCurrentPlotCensusNumber - 1
+            AND c.PlotCensusNumber < vCurrentPlotCensusNumber
             AND c.IsActive = 1
         INNER JOIN stems s
             ON s.TreeID = t.TreeID
@@ -2861,12 +2861,14 @@ BEGIN
            ctl.TreeID,
            CASE
                WHEN psl.MatchCount = 1 AND psl.PrevStemCrossID IS NOT NULL THEN psl.PrevStemCrossID
-               ELSE esl.EarlierStemCrossID
+               ELSE NULL
            END AS PrevStemCrossID,
            CASE
                WHEN psl.MatchCount = 1 AND psl.PrevPublishedStemID IS NOT NULL THEN psl.PrevPublishedStemID
-               ELSE esl.EarlierPublishedStemID
-           END AS PrevPublishedStemID
+               ELSE NULL
+           END AS PrevPublishedStemID,
+           esl.EarlierStemCrossID,
+           esl.EarlierPublishedStemID
     FROM classified_filtered cf
     INNER JOIN current_tree_lookup ctl
         ON ctl.TreeTag = cf.TreeTag
@@ -2906,7 +2908,8 @@ BEGIN
       AND NOT EXISTS (SELECT 1 FROM coremeasurements cm WHERE cm.StemGUID = s.StemGUID)
       AND NOT EXISTS (SELECT 1 FROM specimens sp WHERE sp.StemID = s.StemGUID);
 
-    -- A previous-census match still wins; the leftover only fills what it cannot supply.
+    -- A leftover already linked to another census, or published under another ID, keeps its own identity
+    -- instead of the older census's: relinking it would cut it off from the stems that share it.
     UPDATE stem_resolution_rows srr
     INNER JOIN (
         SELECT TreeTag, StemTag, MIN(StemCrossID) AS StemCrossID, MIN(PublishedStemID) AS PublishedStemID
@@ -2915,8 +2918,14 @@ BEGIN
     ) leftover
         ON leftover.TreeTag = srr.TreeTag
         AND leftover.StemTag <=> srr.StemTag
-    SET srr.PrevStemCrossID = COALESCE(srr.PrevStemCrossID, leftover.StemCrossID),
-        srr.PrevPublishedStemID = COALESCE(srr.PrevPublishedStemID, leftover.PublishedStemID);
+    SET srr.EarlierStemCrossID = NULL,
+        srr.EarlierPublishedStemID = NULL
+    WHERE leftover.StemCrossID <> srr.EarlierStemCrossID
+      AND (leftover.PublishedStemID <> srr.EarlierPublishedStemID
+           OR EXISTS (SELECT 1
+                      FROM stems s_linked
+                      WHERE s_linked.StemCrossID = leftover.StemCrossID
+                        AND s_linked.CensusID <> vCurrentCensusID));
 
     DELETE FROM stems WHERE StemGUID IN (SELECT StemGUID FROM leftover_stems);
 
@@ -2925,6 +2934,33 @@ BEGIN
       AND TreeTag IN (SELECT TreeTag FROM leftover_stems)
       AND TreeID NOT IN (SELECT TreeID FROM stem_resolution_rows)
       AND NOT EXISTS (SELECT 1 FROM stems s WHERE s.TreeID = trees.TreeID);
+
+    -- A stem this census still holds under the same tags keeps its identity, so the older one is not handed
+    -- to a second tree, nor its PublishedStemID to a stem of another identity.
+    UPDATE stem_resolution_rows srr
+    STRAIGHT_JOIN trees t_kept
+        ON t_kept.TreeTag = srr.TreeTag
+        AND t_kept.CensusID = srr.CensusID
+    STRAIGHT_JOIN stems s_kept
+        ON s_kept.TreeID = t_kept.TreeID
+        AND s_kept.CensusID = t_kept.CensusID
+        AND s_kept.StemTag = srr.StemTag
+    SET srr.EarlierStemCrossID = NULL,
+        srr.EarlierPublishedStemID = NULL
+    WHERE srr.EarlierStemCrossID IS NOT NULL
+      AND NOT (t_kept.TreeID = srr.TreeID AND s_kept.StemCrossID <=> srr.EarlierStemCrossID);
+
+    -- A previous-census match wins, then an older census; the leftover only fills what they cannot supply.
+    UPDATE stem_resolution_rows srr
+    LEFT JOIN (
+        SELECT TreeTag, StemTag, MIN(StemCrossID) AS StemCrossID, MIN(PublishedStemID) AS PublishedStemID
+        FROM leftover_stems
+        GROUP BY TreeTag, StemTag
+    ) leftover
+        ON leftover.TreeTag = srr.TreeTag
+        AND leftover.StemTag <=> srr.StemTag
+    SET srr.PrevStemCrossID = COALESCE(srr.PrevStemCrossID, srr.EarlierStemCrossID, leftover.StemCrossID),
+        srr.PrevPublishedStemID = COALESCE(srr.PrevPublishedStemID, srr.EarlierPublishedStemID, leftover.PublishedStemID);
 
     CREATE TEMPORARY TABLE unresolved_stem_rows
     (

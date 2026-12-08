@@ -99,7 +99,7 @@ describe('stem identity looks back past a census that missed the stem', () => {
       { treeTag: 'LB_OTHER_PUBLISHED', stemTag: '1', publishedStemID: 7002 },
       { treeTag: 'LB_SEEN', stemTag: '1' },
       { treeTag: 'LB_SEEN', stemTag: '2' },
-      { treeTag: 'LB_EDITED', stemTag: '1' }
+      { treeTag: 'LB_EDITED', stemTag: '1', publishedStemID: 7004 }
     ]);
     await upload(secondCensusID, '2027-06-01', [{ treeTag: 'LB_SEEN', stemTag: '1' }]);
     await upload(thirdCensusID, '2028-06-01', [
@@ -173,7 +173,11 @@ describe('stem identity looks back past a census that missed the stem', () => {
       executeQuery: async (sql: string, params: unknown[] = []) => (await connection.query(sql, params))[0]
     } as unknown as ConnectionManager;
 
-    async function createStemByEdit(treeTag: string, stemTag: string, speciesIndex = 0, quadratIndex = 0): Promise<RowDataPacket> {
+    async function createStemByEdit(
+      treeTag: string,
+      stemTag: string,
+      { speciesIndex = 0, quadratIndex = 0, rawPublishedStemID = null as number | null } = {}
+    ): Promise<RowDataPacket> {
       const [tree] = await connection.query<ResultSetHeader>(
         'INSERT INTO trees (TreeTag, SpeciesID, CensusID, IsActive) SELECT ?, SpeciesID, ?, 1 FROM species WHERE SpeciesCode = ?',
         [treeTag, thirdCensusID, testData.species[speciesIndex].SpeciesCode]
@@ -188,9 +192,10 @@ describe('stem identity looks back past a census that missed the stem', () => {
         StemTag: stemTag,
         QuadratID: quadrats[0].QuadratID,
         StemLocalX: 1,
-        StemLocalY: 1
+        StemLocalY: 1,
+        RawPublishedStemID: rawPublishedStemID
       });
-      const [stems] = await connection.query<RowDataPacket[]>('SELECT StemGUID, StemCrossID FROM stems WHERE StemGUID = ?', [stemGUID]);
+      const [stems] = await connection.query<RowDataPacket[]>('SELECT StemGUID, StemCrossID, PublishedStemID FROM stems WHERE StemGUID = ?', [stemGUID]);
       await connection.query('DELETE FROM stems WHERE StemGUID = ?', [stemGUID]);
       await connection.query('DELETE FROM trees WHERE TreeID = ?', [tree.insertId]);
       return stems[0];
@@ -198,15 +203,26 @@ describe('stem identity looks back past a census that missed the stem', () => {
 
     it('gives it the identity of the same tags in an older census', async () => {
       const original = await readStem(firstCensusID, 'LB_EDITED', '1');
-      expect((await createStemByEdit('LB_EDITED', '1')).StemCrossID).toBe(original.StemCrossID);
+      const created = await createStemByEdit('LB_EDITED', '1');
+      expect(created.StemCrossID).toBe(original.StemCrossID);
+      expect(created.PublishedStemID).toBe(7004);
     });
 
     it('gives it its own ID when no earlier census has the tags, or when the tag was probably reused', async () => {
       const unknownTag = await createStemByEdit('LB_EDIT_NEW', '1');
       expect(unknownTag.StemCrossID).toBe(unknownTag.StemGUID);
 
-      const reusedTag = await createStemByEdit('LB_EDITED', '1', 1, 1);
+      const reusedTag = await createStemByEdit('LB_EDITED', '1', { speciesIndex: 1, quadratIndex: 1 });
       expect(reusedTag.StemCrossID).toBe(reusedTag.StemGUID);
+    });
+
+    it('gives it its own ID when the uploaded row named another PublishedStemID, or another stem of this census has the identity', async () => {
+      const otherPublished = await createStemByEdit('LB_EDITED', '1', { rawPublishedStemID: 7005 });
+      expect(otherPublished.StemCrossID).toBe(otherPublished.StemGUID);
+      expect(otherPublished.PublishedStemID).toBeNull();
+
+      const alreadyTaken = await createStemByEdit('LB_SEEN', '1', { speciesIndex: 1 });
+      expect(alreadyTaken.StemCrossID).toBe(alreadyTaken.StemGUID);
     });
 
     it.each([
