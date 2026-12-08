@@ -175,7 +175,7 @@ async function ownerRowCount(target: GridDeleteTarget, ownerID: number): Promise
 
 function expectRefusalNamingCount(result: { status: number; body: Record<string, unknown> }, measurementCount: number): void {
   expect(result.status, 'a row that still has measurements must be refused with 409').toBe(HTTPResponses.CONFLICT);
-  const countPhrase = `${measurementCount} measurement${measurementCount === 1 ? '' : 's'}`;
+  const countPhrase = `used by ${measurementCount} measurement${measurementCount === 1 ? '' : 's'},`;
   expect(result.body.message, 'the grid reads body.message on a failed delete').toEqual(expect.stringContaining(countPhrase));
   expect(result.body.error, 'existing consumers of body.error keep working').toEqual(expect.stringContaining(countPhrase));
 }
