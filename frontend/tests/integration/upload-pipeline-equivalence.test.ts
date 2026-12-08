@@ -231,6 +231,13 @@ const REJECTED_VALUES_FIXTURE: UploadFixture = {
   rejectRowCount: 3
 };
 
+const PADDED_IDENTIFIERS_SYNC_SESSION_ID = 'equivalence-padded-identifiers-sync-upload-session';
+const PADDED_IDENTIFIERS_FIXTURE: UploadFixture = {
+  csv: ['treetag,stemtag,SpeciesCode,quadrat,lx,ly,dbh,hom,date,codes', `W1001 , 1,ACERRU , Q01,1.5,2.5,10.5,1.3,${MEASUREMENT_DATE},A`].join('\n'),
+  validRowCount: 1,
+  rejectRowCount: 0
+};
+
 // ---------------------------------------------------------------------------
 // Normalized row shapes — every scope-dependent field (auto-increment IDs,
 // PlotID/CensusID, batch ids, timestamps) is excluded; SourceRowIndex is
@@ -615,6 +622,23 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
 
     // Both pipelines persist the same rejects with the same Raw* content.
     expect(syncRejects).toEqual(workerRejects);
+  }, 240000);
+
+  it('trims the spaces around tag, stem tag, species code and quadrat through both pipelines', async () => {
+    await runSyncPipeline(PADDED_IDENTIFIERS_FIXTURE, PADDED_IDENTIFIERS_SYNC_SESSION_ID);
+    await runWorkerPipeline(PADDED_IDENTIFIERS_FIXTURE);
+
+    for (const [pipeline, censusID] of [
+      ['sync', censusA],
+      ['worker', censusB]
+    ] as const) {
+      const resolved = await fetchResolvedRows(censusID);
+      console.log(`[${pipeline}] resolved=${JSON.stringify(resolved)}`);
+      expect(
+        resolved.map(row => [row.treeTag, row.stemTag, row.speciesCode, row.quadratName]),
+        pipeline
+      ).toEqual([['W1001', '1', 'ACERRU', 'Q01']]);
+    }
   }, 240000);
 
   it('records rejected rows without the date, number or tag that failed, and ingests the rest, through both pipelines', async () => {

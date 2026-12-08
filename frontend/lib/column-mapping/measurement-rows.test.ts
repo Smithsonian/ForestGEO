@@ -40,6 +40,14 @@ describe('transformMeasurementValue', () => {
     expect(transformMeasurementValue('', 'dbh', FormType.measurements)).toBeNull();
   });
 
+  it.each(['tag', 'stemtag', 'spcode', 'quadrat'])('trims the spaces around a %s but keeps those inside it', field => {
+    expect(transformMeasurementValue(' A 1\t', field, FormType.measurements)).toBe('A 1');
+  });
+
+  it.each(['comments', 'codes'])('leaves %s exactly as written', field => {
+    expect(transformMeasurementValue(' A 1 ', field, FormType.measurements)).toBe(' A 1 ');
+  });
+
   it('parses a recognized measurement date string into a Date', () => {
     const result = transformMeasurementValue('2023-05-17', 'date', FormType.measurements);
     expect(result).toBeInstanceOf(Date);
