@@ -1,5 +1,5 @@
-import moment from 'moment';
 import type { FileRow } from '@/config/macros/formdetails';
+import { toRejectedRowDate } from '@/lib/column-mapping/measurement-rows';
 
 /** The body rows POST /api/batchedupload records as failed measurements, one per row the server rejected. */
 export function toFailedMeasurementRequestRows(rejectedRows: FileRow[], plotID: number, censusID: number) {
@@ -19,7 +19,7 @@ export function toFailedMeasurementRequestRows(rejectedRows: FileRow[], plotID: 
     plotY: row.py ?? null,
     dbh: row.dbh || null,
     hom: row.hom || null,
-    date: row.date ? moment(row.date).format('YYYY-MM-DD') : null,
+    date: toRejectedRowDate(row.date),
     codes: row.codes || null,
     comments: row.comments || null,
     failureReasons: row.failureReason || undefined

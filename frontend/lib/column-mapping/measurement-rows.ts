@@ -33,6 +33,11 @@ const DATE_FORMATS = [
   'YYYY-MM-DDTHH:mm:ss.SSSZ'
 ] as const;
 
+const COMPACT_DATE_FORMAT = 'YYYYMMDD';
+const CALENDAR_DATE_FORMAT = 'YYYY-MM-DD';
+const MYSQL_DATE_FIRST_YEAR = 1000;
+const MYSQL_DATE_LAST_YEAR = 9999;
+
 const NULLISH = new Set(['NA', 'NULL', '']);
 const MAX_DECIMAL = 999999.999999;
 // papaparse parks the leftover cells of an over-wide row under this synthetic key (an array value).
@@ -47,6 +52,32 @@ const NON_NEGATIVE_MEASUREMENT_FIELDS = new Set<string>(['dbh', 'hom']);
 // All six are DECIMAL(12,6) columns in temporarymeasurements and coremeasurements.
 const STORED_DECIMAL_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(NUMERIC_MEASUREMENT_FIELDS);
 const STORED_DECIMAL_ROUNDING_FACTOR = 10 ** STORED_DECIMAL_SCALE;
+
+function isStorableDate(date: moment.Moment): boolean {
+  return date.isValid() && date.year() >= MYSQL_DATE_FIRST_YEAR && date.year() <= MYSQL_DATE_LAST_YEAR;
+}
+
+/**
+ * The date of a rejected row as the YYYY-MM-DD text its column stores, or null when the value is not a
+ * storable calendar date: a Date keeps the day it shows in its own zone, text must already be YYYY-MM-DD.
+ */
+export function toRejectedRowDate(value: unknown): string | null {
+  const date = value instanceof Date ? moment(value) : typeof value === 'string' ? moment(value.trim(), CALENDAR_DATE_FORMAT, true) : null;
+  return date && isStorableDate(date) ? date.format(CALENDAR_DATE_FORMAT) : null;
+}
+
+/**
+ * Parses an uploaded date through the format list, then flexibly. A bare number (an Excel serial, a year)
+ * is not a date to the flexible parser, only compact YYYYMMDD is. A date MySQL DATE cannot hold is refused.
+ */
+function parseMeasurementDate(text: string): Date | null {
+  for (const fmt of DATE_FORMATS) {
+    const parsed = moment(text, fmt, true);
+    if (parsed.isValid()) return isStorableDate(parsed) ? parsed.toDate() : null;
+  }
+  const flexible = BASE_10_NUMBER_PATTERN.test(text) ? moment(text, COMPACT_DATE_FORMAT, true) : moment(text);
+  return isStorableDate(flexible) ? flexible.toDate() : null;
+}
 
 /** A value that is present (non-nullish) but does not strictly parse as a finite number. */
 function isPresentNonNumeric(value: unknown): boolean {
@@ -80,12 +111,7 @@ export function transformMeasurementValue(value: string, field: string, formType
   if (NULLISH.has(trimmed)) return null;
 
   if (formType === FormType.measurements && field === 'date') {
-    for (const fmt of DATE_FORMATS) {
-      const parsed = moment(trimmed, fmt, true);
-      if (parsed.isValid()) return parsed.toDate();
-    }
-    const flexible = moment(trimmed);
-    return flexible.isValid() ? flexible.toDate() : value;
+    return parseMeasurementDate(trimmed) ?? value;
   }
 
   // Strict numeric parsing: Number() rejects partially-numeric strings like '12.5abc' that

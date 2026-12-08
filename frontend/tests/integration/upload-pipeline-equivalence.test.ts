@@ -193,6 +193,12 @@ const REJECT_ROW_COUNT = 1;
 const INGESTED_ROW_STORED_PRECISION = { dbh: 10.456789, hom: 1.345679 };
 const REJECT_ROW_STORED_PRECISION = { dbh: 11.123457, hom: 1.345679 };
 
+interface UploadFixture {
+  csv: string;
+  validRowCount: number;
+  rejectRowCount: number;
+}
+
 const FIXTURE_CSV = [
   'treetag,stemtag,SpeciesCode,quadrat,lx,ly,px,py,dbh,hom,date,codes',
   `E1001,1,ACERRU,Q01,1.4567,2.5,0,-0.271,10.4567891,1.3456789,${MEASUREMENT_DATE},A`,
@@ -202,6 +208,21 @@ const FIXTURE_CSV = [
   `E1005,1,BETUAL,Q03,9.5,0.5,123.123456,456.654321,25.8,1.3,${MEASUREMENT_DATE},A`,
   `E1006,1,ACERRU,,2.5,3.5,abc,0,11.1234567,1.3456789,${MEASUREMENT_DATE},A`
 ].join('\n');
+
+const STANDARD_FIXTURE: UploadFixture = { csv: FIXTURE_CSV, validRowCount: VALID_ROW_COUNT, rejectRowCount: REJECT_ROW_COUNT };
+
+const EXCEL_SERIAL_DATE = '45366';
+const REJECTED_VALUES_SYNC_SESSION_ID = 'equivalence-rejected-values-sync-upload-session';
+const REJECTED_VALUES_FIXTURE: UploadFixture = {
+  csv: [
+    'treetag,stemtag,SpeciesCode,quadrat,lx,ly,px,py,dbh,hom,date,codes',
+    `V1001,1,ACERRU,Q01,1.5,2.5,,,10.5,1.3,${MEASUREMENT_DATE},A`,
+    `V1002,1,QUERCO,Q01,3.5,4.5,,,20.5,1.3,${EXCEL_SERIAL_DATE},A`,
+    `V1003,1,PINUST,Q02,5.5,6.5,,,30.5,1.3,${MEASUREMENT_DATE},A`
+  ].join('\n'),
+  validRowCount: 2,
+  rejectRowCount: 1
+};
 
 // ---------------------------------------------------------------------------
 // Normalized row shapes — every scope-dependent field (auto-increment IDs,
@@ -417,17 +438,17 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
   // SYNC pipeline (scope A) — the interactive pipeline's exact calls.
   // -------------------------------------------------------------------------
 
-  async function runSyncPipeline(): Promise<{ stagedCount: number; invalidRows: FileRow[] }> {
+  async function runSyncPipeline(fixture: UploadFixture, uploadSessionID: string): Promise<{ stagedCount: number; invalidRows: FileRow[] }> {
     const connectionManager = ConnectionManager.getInstance();
     const batchID = generateShortBatchID();
 
     // Parse exactly like the worker does (and like the client's raw-rows path):
     // raw Papa parse with header row, no transforms.
-    const delimiter = detectDelimiter(FIXTURE_CSV, FILE_NAME, undefined);
-    const parsed = Papa.parse<Record<string, string>>(FIXTURE_CSV, { delimiter, header: true, skipEmptyLines: true });
+    const delimiter = detectDelimiter(fixture.csv, FILE_NAME, undefined);
+    const parsed = Papa.parse<Record<string, string>>(fixture.csv, { delimiter, header: true, skipEmptyLines: true });
     const csvHeaders = (parsed.meta.fields ?? []).map(String);
     const rawRows = parsed.data;
-    expect(rawRows).toHaveLength(VALID_ROW_COUNT + REJECT_ROW_COUNT);
+    expect(rawRows).toHaveLength(fixture.validRowCount + fixture.rejectRowCount);
 
     // stageMeasurementChunk invoked the way app/api/sqlpacketload/route.ts
     // invokes it on the server-resolution path: rawRows + csvHeaders +
@@ -446,14 +467,14 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       csvHeaders,
       delimiter,
       storedMapping: undefined,
-      uploadSessionID: SYNC_UPLOAD_SESSION_ID,
+      uploadSessionID,
       firstRowOrdinal: null,
       changedBy: TEST_USER,
       onInvalidRows: rows => {
         invalidRows = rows;
       }
     };
-    await startFreshUploadSession(connection, { schema, sessionID: SYNC_UPLOAD_SESSION_ID, plotID: plotA, censusID: censusA });
+    await startFreshUploadSession(connection, { schema, sessionID: uploadSessionID, plotID: plotA, censusID: censusA });
     const { stageResult, replacement } = await stageThenReplaceCensus(connectionManager, connection, chunk);
     console.log(`[sync] replacement outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
     console.log(
@@ -493,7 +514,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
   // WORKER pipeline (scope B) — full runJobIfClaimable with injected blob text.
   // -------------------------------------------------------------------------
 
-  async function runWorkerPipeline(): Promise<void> {
+  async function runWorkerPipeline(fixture: UploadFixture): Promise<void> {
     const job = await createUploadBackgroundJob(
       catalogPool,
       {
@@ -509,14 +530,14 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
             fileName: FILE_NAME,
             blobContainer: BLOB_CONTAINER,
             blobName: `uploads/${FILE_NAME}`,
-            expectedRows: VALID_ROW_COUNT + REJECT_ROW_COUNT
+            expectedRows: fixture.validRowCount + fixture.rejectRowCount
           }
         ]
       },
       TEST_USER
     );
 
-    const deps: WorkerDeps = { fetchFileText: async () => FIXTURE_CSV };
+    const deps: WorkerDeps = { fetchFileText: async () => fixture.csv };
     await runJobIfClaimable(job.jobID, deps);
 
     const finished = await getBackgroundJob(catalogPool, job.jobID);
@@ -524,8 +545,8 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       `[worker] job ${job.jobID}: status=${finished?.status} phase=${finished?.phase} processed=${finished?.processedRows} failed=${finished?.failedRows} lastError=${finished?.lastError}`
     );
     expect(finished!.status).toBe('completed');
-    expect(finished!.processedRows).toBe(VALID_ROW_COUNT);
-    expect(finished!.failedRows).toBe(REJECT_ROW_COUNT);
+    expect(finished!.processedRows).toBe(fixture.validRowCount);
+    expect(finished!.failedRows).toBe(fixture.rejectRowCount);
   }
 
   // -------------------------------------------------------------------------
@@ -533,8 +554,8 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
   // -------------------------------------------------------------------------
 
   it('produces field-identical resolved measurements through the sync route calls and the background worker', async () => {
-    const syncRun = await runSyncPipeline();
-    await runWorkerPipeline();
+    const syncRun = await runSyncPipeline(STANDARD_FIXTURE, SYNC_UPLOAD_SESSION_ID);
+    await runWorkerPipeline(STANDARD_FIXTURE);
 
     // --- Resolved (ingested) rows: strict field-level equality. ---
     const syncResolved = await fetchResolvedRows(censusA);
@@ -584,5 +605,29 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
 
     // Both pipelines persist the same rejects with the same Raw* content.
     expect(syncRejects).toEqual(workerRejects);
+  }, 240000);
+
+  it('records a row rejected for an Excel serial date with no date, and ingests the rest, through both pipelines', async () => {
+    const syncRun = await runSyncPipeline(REJECTED_VALUES_FIXTURE, REJECTED_VALUES_SYNC_SESSION_ID);
+    await runWorkerPipeline(REJECTED_VALUES_FIXTURE);
+
+    expect(syncRun.invalidRows.map(row => [row.tag, row.failureReason])).toEqual([['V1002', `Unparseable date value: ${EXCEL_SERIAL_DATE}`]]);
+
+    const goodTags = ['V1001', 'V1003'];
+    for (const [pipeline, censusID] of [
+      ['sync', censusA],
+      ['worker', censusB]
+    ] as const) {
+      const resolved = await fetchResolvedRows(censusID);
+      const rejects = await fetchRejectRows(censusID);
+      console.log(`[${pipeline}] resolved tags=${JSON.stringify(resolved.map(row => row.treeTag))} rejects=${JSON.stringify(rejects)}`);
+      expect(
+        resolved.map(row => row.treeTag),
+        `${pipeline}: the good rows of the file are ingested`
+      ).toEqual(goodTags);
+      expect(rejects, `${pipeline}: only the serial-date row is rejected, with no date`).toHaveLength(1);
+      expect(rejects[0], `${pipeline}: the rejected row`).toMatchObject({ rawTreeTag: 'V1002', measurementDate: null });
+    }
+    expect(await fetchRejectRows(censusA), 'sync and worker store the same rejected row').toEqual(await fetchRejectRows(censusB));
   }, 240000);
 });

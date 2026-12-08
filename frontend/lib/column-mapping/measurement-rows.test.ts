@@ -59,6 +59,63 @@ describe('transformMeasurementValue', () => {
     expect(transformMeasurementValue(garbage, 'date', FormType.measurements)).toBe(garbage);
   });
 
+  describe('measurement dates the flexible fallback must not invent', () => {
+    const transformDate = (text: string) => transformMeasurementValue(text, 'date', FormType.measurements);
+
+    it.each([
+      ['45366', 'an Excel serial date'],
+      ['45366.5', 'an Excel serial date with a time of day'],
+      ['2024', 'a bare year'],
+      ['202406', 'a year and month with no separator'],
+      ['2024166', 'a year and day of year with no separator'],
+      ['-45366', 'a negative serial'],
+      ['4.5e4', 'a number in exponent form']
+    ])('returns %s (%s) as the original text, so the row is reported as an unparseable date', (text, description) => {
+      expect(transformDate(text), `${description} must not become a date`).toBe(text);
+    });
+
+    it('still parses compact YYYYMMDD when it is a real calendar date', () => {
+      const parsed = transformDate('20240615') as Date;
+      expect(parsed, 'a Date for 20240615').toBeInstanceOf(Date);
+      expect([parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate()]).toEqual([2024, 6, 15]);
+    });
+
+    it('returns compact YYYYMMDD as text when it is not a calendar date', () => {
+      expect(transformDate('20241345')).toBe('20241345');
+    });
+
+    it.each([
+      ['0001-01-01', 'a year MySQL DATE cannot hold'],
+      ['01/01/0999', 'a three-digit year from the format list'],
+      ['10000-01-01', 'a five-digit year']
+    ])('returns %s (%s) as the original text', (text, description) => {
+      expect(transformDate(text), description).toBe(text);
+    });
+
+    it('keeps accepting the day-first and two-digit-year text the fallback parsed before', () => {
+      const parsed = transformDate('6/5/24') as Date;
+      expect(parsed, 'a Date for 6/5/24').toBeInstanceOf(Date);
+      expect(parsed.getFullYear()).toBe(2024);
+    });
+
+    it('reports a rejected serial date through the server staging resolver', () => {
+      const csvHeaders = ['tag', 'spcode', 'quadrat', 'dbh', 'date'];
+      const result = resolveMeasurementChunk(
+        [
+          { tag: 'T1', spcode: 'abc', quadrat: 'q1', dbh: '12.5', date: '45366' },
+          { tag: 'T2', spcode: 'abc', quadrat: 'q1', dbh: '12.5', date: '2024-06-15' }
+        ],
+        csvHeaders.length,
+        { formType: FormType.measurements, uploadMode: 'other', delimiter: DEFAULT_DELIMITER, requiredHeaders: MEASUREMENTS_REQUIRED, csvHeaders }
+      );
+      expect(
+        result.validRows.map(row => row.tag),
+        'only the good row is staged'
+      ).toEqual(['T2']);
+      expect(result.invalidRows.map(row => [row.tag, row.failureReason])).toEqual([['T1', 'Unparseable date value: 45366']]);
+    });
+  });
+
   it('rounds lx coordinates to six decimal places', () => {
     expect(transformMeasurementValue('12.12345678', 'lx', FormType.measurements)).toBe(12.123457);
     expect(transformMeasurementValue('12.12345678', 'ly', FormType.measurements)).toBe(12.123457);
