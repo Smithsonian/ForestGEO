@@ -8,6 +8,7 @@ import type { ColumnMapping } from '@/lib/column-mapping/types';
 import type { QuadratOverlapAcknowledgment } from '@/lib/provisioning/types';
 import type { QuadratOverlapSummary } from '@/lib/provisioning/quadrat-collection-validation';
 import type { UploadOutcome } from './uploadoutcome';
+import type { SourceFilesNotStored } from '@/components/uploadsystemhelpers/storesourcefile';
 
 // File upload constraints
 export { MAX_UPLOAD_FILE_BYTES as MAX_FILE_SIZE_BYTES, MAX_UPLOAD_FILE_MB as MAX_FILE_SIZE_MB } from '@/lib/uploads/upload-request-limits';
@@ -106,6 +107,7 @@ export interface UploadFireAzureProps {
   setUploadError: React.Dispatch<React.SetStateAction<any>>;
   setErrorComponent: React.Dispatch<React.SetStateAction<string>>;
   setReviewState: Dispatch<SetStateAction<ReviewStates>>;
+  setSourceFilesNotStored: (sourceFilesNotStored: SourceFilesNotStored | null) => void;
 }
 
 export interface UploadValidationProps {
@@ -139,6 +141,7 @@ export interface UploadCompleteProps {
   uploadForm: FormType | undefined;
   uploadOutcome?: UploadOutcome;
   validationRequested?: boolean;
+  sourceFilesNotStored?: SourceFilesNotStored | null;
   // state setters
   handleCloseUploadModal: () => void;
 }
