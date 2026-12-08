@@ -242,6 +242,17 @@ vi.mock('@/components/uploadsystem/segments/uploadparsefiles', () => ({
       >
         Replace First File With New Object
       </button>
+      <button
+        onClick={() => {
+          const fileWithSpeciesCode = new File(['tag,stemtag,quadrat,dbh,date,spcode\nT001,S1,Q1,10,2024-01-01,ACACDR\n'], 'species-fix.csv', {
+            type: 'text/csv'
+          });
+          Object.assign(fileWithSpeciesCode, { path: '/species-fix.csv' });
+          handleAddFile(fileWithSpeciesCode as any);
+        }}
+      >
+        Add File With Species Code
+      </button>
       <button onClick={() => handleInitialSubmit()}>Continue Upload</button>
     </div>
   )
@@ -893,6 +904,28 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
     // app/api/revisionupload/apply/route.ts). Apply must stay enabled or that
     // persisted trace is unreachable for an invalid-only file.
     expect(screen.getByTestId('revision-match-apply')).not.toBeDisabled();
+  });
+
+  it('warns a non-admin, before matching, that a species change blocks Apply for the whole upload and says what to do', async () => {
+    const user = userEvent.setup();
+    const matchResponse = {
+      matchedRows: [],
+      newRows: [],
+      invalidRows: [],
+      counts: { matched: 0, matchedWithChanges: 0, new: 0, invalid: 0, total: 1 }
+    };
+    mockRevisionUploadFetch({ matchResponse });
+    render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} overrideUploadMode={UploadMode.REVISIONS} />);
+
+    await user.click(screen.getByText('Add File With Species Code'));
+    await waitFor(() => expect(screen.getByTestId('file-count')).toHaveTextContent('1'));
+    await user.click(screen.getByText('Continue Upload'));
+
+    const warning = await screen.findByTestId('revision-preflight-warning', undefined, { timeout: 3000 });
+    expect(warning, 'names the file that carries the species column').toHaveTextContent('species-fix.csv');
+    expect(warning, 'says Apply is disabled for the whole upload, not only the species rows').toHaveTextContent(/Apply is disabled for the whole upload/);
+    expect(warning, 'tells the user how to get past it').toHaveTextContent(/take those rows out, or ask a global or db admin user to apply it/i);
+    expect(warning.textContent, 'must not promise that the other fields are applied').not.toMatch(/will still be applied/i);
   });
 
   it('opens on the Unchanged tab for an unchanged-only revision upload, and keeps Apply disabled', async () => {
