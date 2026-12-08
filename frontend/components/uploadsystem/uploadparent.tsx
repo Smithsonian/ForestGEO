@@ -1,6 +1,6 @@
 'use client';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ReviewStates } from '@/config/macros/uploadsystemmacros';
+import { ReviewStates, UploadCloseConsequence } from '@/config/macros/uploadsystemmacros';
 import { FileCollectionRowSet, FileRow, FormType, RequiredTableHeadersByFormType, SourceFormat } from '@/config/macros/formdetails';
 import { FileWithPath } from 'react-dropzone';
 import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
@@ -37,6 +37,7 @@ import type { ArcgisImportReference } from '@/lib/arcgis/types';
 import type { QuadratOverlapAcknowledgment } from '@/lib/provisioning/types';
 import type { QuadratOverlapSummary } from '@/lib/provisioning/quadrat-collection-validation';
 import { useAsyncUploadFeature } from '@/app/hooks/useasyncuploadfeature';
+import { deriveUploadCloseConsequence } from '@/components/uploadsystemhelpers/uploadcloseconsequence';
 
 // Revision matching can hang indefinitely on a stalled connection; this bounds how long
 // the UI waits before treating the request as failed rather than leaving the user on the
@@ -124,10 +125,12 @@ interface UploadParentProps {
   overrideSourceFormat?: SourceFormat;
   skipToProcessing?: boolean;
   onUploadComplete?: () => void;
+  /** Reports what closing the dialog would leave behind right now; null when closing loses nothing. */
+  onCloseConsequenceChange?: (consequence: UploadCloseConsequence | null) => void;
 }
 
 function UploadParentInner(props: UploadParentProps) {
-  const { onReset, overrideUploadForm, overrideUploadMode, overrideSourceFormat, skipToProcessing, onUploadComplete } = props;
+  const { onReset, overrideUploadForm, overrideUploadMode, overrideSourceFormat, skipToProcessing, onUploadComplete, onCloseConsequenceChange } = props;
 
   // Custom hooks for state management
   const fileManagement = useFileManagement();
@@ -208,6 +211,26 @@ function UploadParentInner(props: UploadParentProps) {
     schema: currentSite?.schemaName,
     formType: uploadState.state.uploadForm
   });
+
+  const [censusReplacementStarted, setCensusReplacementStarted] = useState(false);
+  const [revisionApplyRunning, setRevisionApplyRunning] = useState(false);
+  const closeConsequence = deriveUploadCloseConsequence({
+    reviewState: uploadState.state.reviewState,
+    isReingestionMode,
+    asyncUploadEnabled,
+    uploadForm: uploadState.state.uploadForm,
+    uploadMode: uploadState.state.uploadMode,
+    sourceFormat: uploadState.state.sourceFormat,
+    censusReplacementStarted,
+    revisionApplyRunning
+  });
+  const onCloseConsequenceChangeRef = useRef(onCloseConsequenceChange);
+  onCloseConsequenceChangeRef.current = onCloseConsequenceChange;
+  useEffect(() => {
+    onCloseConsequenceChangeRef.current?.(closeConsequence);
+  }, [closeConsequence]);
+  useEffect(() => () => onCloseConsequenceChangeRef.current?.(null), []);
+  const handleCensusReplacementStarting = useCallback(() => setCensusReplacementStarted(true), []);
 
   // Measurements Clean Re-Upload replacement confirmation (issue #504): a header-only
   // CSV previously reached this destructive path and silently deleted an existing
@@ -423,6 +446,7 @@ function UploadParentInner(props: UploadParentProps) {
     setArcgisImportSession(null);
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
+    setCensusReplacementStarted(false);
   }
 
   async function resetError() {
@@ -772,6 +796,7 @@ function UploadParentInner(props: UploadParentProps) {
             columnMappings={columnMappings}
             quadratOverlapAcknowledgment={quadratOverlapAcknowledgment}
             onQuadratOverlapAcknowledgmentRequired={handleQuadratOverlapAcknowledgmentRequired}
+            onCensusReplacementStarting={handleCensusReplacementStarting}
           />
         );
       case ReviewStates.REVISION_MATCH:
@@ -839,6 +864,7 @@ function UploadParentInner(props: UploadParentProps) {
             setIsDataUnsaved={uploadState.setIsDataUnsaved}
             setUploadOutcome={uploadState.setUploadOutcome}
             setValidationRequested={uploadState.setValidationRequested}
+            onApplyRunningChange={setRevisionApplyRunning}
             onPlanConflict={(freshPlan, freshInvalidRows, freshInvalidRowsIntegrityHash) => {
               setRevisionMatchResult(current =>
                 current ? mergeFreshRevisionPlan(current, freshPlan, freshInvalidRows, freshInvalidRowsIntegrityHash) : current

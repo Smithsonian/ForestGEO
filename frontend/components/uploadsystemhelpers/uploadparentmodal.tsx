@@ -8,6 +8,8 @@ import UploadParent from '../uploadsystem/uploadparent';
 import { FormType, SourceFormat, getDataGridForForm } from '@/config/macros/formdetails';
 import { UploadMode, UploadModeLabels } from '@/config/uploadmodes';
 import RenderGridFormExplanations from '@/components/client/rendergridformexplanations';
+import { UploadCloseConsequence } from '@/config/macros/uploadsystemmacros';
+import StopUploadConfirmDialog from './stopuploadconfirmdialog';
 
 interface UPMProps {
   isUploadModalOpen: boolean;
@@ -50,18 +52,34 @@ export default function UploadParentModal(props: UPMProps) {
   const revisionModeDescription = getRevisionModeDescription(formType);
   const referenceGridType = getDataGridForForm(overrideUploadForm);
   const [uploadMode, setUploadMode] = useState<UploadMode | undefined>(requiresModeSelection ? undefined : UploadMode.CLEAN_REUPLOAD);
+  const [closeConsequence, setCloseConsequence] = useState<UploadCloseConsequence | null>(null);
+  const [stopUploadQuestionRequested, setStopUploadQuestionRequested] = useState(false);
+  const isUploadRunning = closeConsequence !== null;
 
   useEffect(() => {
     if (!isUploadModalOpen) {
       setUploadMode(requiresModeSelection ? undefined : UploadMode.CLEAN_REUPLOAD);
+      setCloseConsequence(null);
     }
   }, [isUploadModalOpen, requiresModeSelection]);
+
+  useEffect(() => {
+    if (!isUploadRunning) setStopUploadQuestionRequested(false);
+  }, [isUploadRunning]);
+
+  const requestClose = () => {
+    if (isUploadRunning) {
+      setStopUploadQuestionRequested(true);
+      return;
+    }
+    handleCloseUploadModal();
+  };
 
   return (
     <>
       <Modal
         open={isUploadModalOpen}
-        onClose={handleCloseUploadModal}
+        onClose={requestClose}
         aria-labelledby="upload-dialog-title"
         aria-describedby="upload-dialog-description"
         sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
@@ -81,12 +99,12 @@ export default function UploadParentModal(props: UPMProps) {
         >
           <IconButton
             aria-label={isArcgisMode ? 'Close ArcGIS workbook upload dialog' : `Close ${formType} upload dialog`}
-            onClick={handleCloseUploadModal}
+            onClick={requestClose}
             sx={{ position: 'absolute', top: 8, right: 8 }}
             onKeyDown={event => {
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault();
-                handleCloseUploadModal();
+                requestClose();
               }
             }}
           >
@@ -117,7 +135,7 @@ export default function UploadParentModal(props: UPMProps) {
                       {UploadModeLabels[uploadMode]} selected for this {formType} upload.
                     </Typography>
                   </Stack>
-                  <Button size="sm" variant="outlined" onClick={() => setUploadMode(undefined)}>
+                  <Button size="sm" variant="outlined" disabled={isUploadRunning} onClick={() => setUploadMode(undefined)}>
                     Change
                   </Button>
                 </Box>
@@ -129,6 +147,7 @@ export default function UploadParentModal(props: UPMProps) {
                 overrideSourceFormat={sourceFormat}
                 skipToProcessing={skipToProcessing}
                 onUploadComplete={onUploadComplete}
+                onCloseConsequenceChange={setCloseConsequence}
               />
             </Box>
           ) : (
@@ -186,6 +205,11 @@ export default function UploadParentModal(props: UPMProps) {
           )}
         </ModalDialog>
       </Modal>
+      <StopUploadConfirmDialog
+        consequence={stopUploadQuestionRequested ? closeConsequence : null}
+        onKeepUploading={() => setStopUploadQuestionRequested(false)}
+        onStopUpload={handleCloseUploadModal}
+      />
     </>
   );
 }

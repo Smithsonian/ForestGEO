@@ -352,6 +352,52 @@ describe('UploadRevisionApply', () => {
     await screen.findByText('Revisions Applied');
     expect(screen.queryByTestId('revision-apply-failed-count')).not.toBeInTheDocument();
   });
+
+  describe('reporting that the apply request is running', () => {
+    const onApplyRunningChange = vi.fn();
+    const lastReport = () => onApplyRunningChange.mock.calls[onApplyRunningChange.mock.calls.length - 1]?.[0];
+
+    beforeEach(() => onApplyRunningChange.mockReset());
+
+    it('reports running while the request is in flight, and stops reporting it when the request fails', async () => {
+      let failRequest: () => void = () => undefined;
+      fetchMock.mockImplementation(
+        () =>
+          new Promise<Response>(resolve => {
+            failRequest = () => resolve(new Response(JSON.stringify({ error: 'Apply failed upstream' }), { status: 500 }));
+          })
+      );
+
+      renderComponent({ onApplyRunningChange });
+
+      await waitFor(() => expect(lastReport()).toBe(true));
+      failRequest();
+      await screen.findByText('Failed to Apply Revisions');
+      expect(lastReport(), 'its own error screen is not an apply in progress').toBe(false);
+    });
+
+    it('reports running again when Retry Apply sends the request again', async () => {
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Apply failed upstream' }), { status: 500 }));
+      fetchMock.mockImplementationOnce(() => new Promise<Response>(() => undefined));
+      renderComponent({ onApplyRunningChange });
+      await screen.findByText('Failed to Apply Revisions');
+      expect(lastReport()).toBe(false);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Retry Apply' }));
+
+      await waitFor(() => expect(lastReport()).toBe(true));
+    });
+
+    it('reports not running when the screen is left while the request is in flight', async () => {
+      fetchMock.mockImplementation(() => new Promise<Response>(() => undefined));
+      const { unmount } = renderComponent({ onApplyRunningChange });
+      await waitFor(() => expect(lastReport()).toBe(true));
+
+      unmount();
+
+      expect(lastReport()).toBe(false);
+    });
+  });
 });
 
 describe('upload outcome (#525 item 4)', () => {

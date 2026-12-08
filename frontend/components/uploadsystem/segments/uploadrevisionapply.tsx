@@ -34,6 +34,8 @@ interface UploadRevisionApplyProps {
   setIsDataUnsaved: (unsaved: boolean) => void;
   setUploadOutcome: Dispatch<SetStateAction<UploadOutcome | undefined>>;
   setValidationRequested: Dispatch<SetStateAction<boolean>>;
+  /** True while the apply request is running; false on its own error and success screens and when this screen is left. */
+  onApplyRunningChange?: (running: boolean) => void;
   /**
    * Fired on a 409 plan-hash mismatch. freshInvalidRows/freshInvalidRowsIntegrityHash
    * are the apply route's AUTHORITATIVE replacement for the whole invalidRows
@@ -105,6 +107,7 @@ export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyP
     setIsDataUnsaved,
     setUploadOutcome,
     setValidationRequested,
+    onApplyRunningChange,
     onPlanConflict
   } = props;
 
@@ -134,6 +137,13 @@ export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyP
     invalidRows,
     confirmNewRows
   };
+
+  const onApplyRunningChangeRef = useRef(onApplyRunningChange);
+  onApplyRunningChangeRef.current = onApplyRunningChange;
+  useEffect(() => {
+    onApplyRunningChangeRef.current?.(applyStatus === 'applying');
+  }, [applyStatus]);
+  useEffect(() => () => onApplyRunningChangeRef.current?.(false), []);
 
   useEffect(() => {
     return () => {

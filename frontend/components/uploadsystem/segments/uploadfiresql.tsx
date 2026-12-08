@@ -148,8 +148,11 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
   arcgisImportSession,
   columnMappings,
   quadratOverlapAcknowledgment,
-  onQuadratOverlapAcknowledgmentRequired
+  onQuadratOverlapAcknowledgmentRequired,
+  onCensusReplacementStarting
 }) => {
+  const onCensusReplacementStartingRef = useRef(onCensusReplacementStarting);
+  onCensusReplacementStartingRef.current = onCensusReplacementStarting;
   const currentPlot = usePlotContext();
   const currentCensus = useOrgCensusContext();
   const currentPlotID = currentPlot?.plotID ?? null;
@@ -1892,6 +1895,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
 
         const attemptSessionId = getRequiredUploadSessionId();
         if (uploadMode === UploadMode.CLEAN_REUPLOAD && sourceFormat !== SourceFormat.arcgis_xlsx) {
+          onCensusReplacementStartingRef.current?.();
           setIsReplacingCensus(true);
           try {
             await replaceCensusBeforeProcessing(attemptSessionId);

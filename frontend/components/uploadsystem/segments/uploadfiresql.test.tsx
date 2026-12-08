@@ -1801,6 +1801,34 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       expectUploadReportedComplete();
     });
 
+    it('tells the wizard the census is about to be replaced before the first replacement request is sent, and not before the files are stored', async () => {
+      const onCensusReplacementStarting = vi.fn();
+      fetchMock.mockImplementation(standInServer());
+      render(<UploadFireSQL {...wizardProps(oneValidFileAndOneAllRejectedFile(), { onCensusReplacementStarting })} />);
+
+      await waitForUploadToEnd('census replacement announced');
+
+      expect(onCensusReplacementStarting).toHaveBeenCalledTimes(1);
+      const announcedAt = onCensusReplacementStarting.mock.invocationCallOrder[0];
+      const firstReplacementRequestAt =
+        fetchMock.mock.invocationCallOrder[fetchMock.mock.calls.findIndex(([input]) => String(input) === CENSUS_REPLACEMENT_PATH)];
+      const lastStagingRequestAt = Math.max(
+        ...fetchMock.mock.calls.flatMap(([input], index) => (String(input) === SQL_PACKET_LOAD_PATH ? [fetchMock.mock.invocationCallOrder[index]] : []))
+      );
+      expect(announcedAt, 'announced before the replacement request is sent').toBeLessThan(firstReplacementRequestAt);
+      expect(announcedAt, 'not announced while files are still being stored').toBeGreaterThan(lastStagingRequestAt);
+    });
+
+    it('never tells the wizard about a replacement in a revisions upload', async () => {
+      const onCensusReplacementStarting = vi.fn();
+      fetchMock.mockImplementation(standInServer());
+      render(<UploadFireSQL {...wizardProps(oneValidFileAndOneAllRejectedFile(), { uploadMode: UploadMode.REVISIONS, onCensusReplacementStarting })} />);
+
+      await waitForUploadToEnd('revisions upload announces nothing');
+
+      expect(onCensusReplacementStarting).not.toHaveBeenCalled();
+    });
+
     it('is never sent by a revisions upload', async () => {
       fetchMock.mockImplementation(standInServer());
       render(<UploadFireSQL {...wizardProps(oneValidFileAndOneAllRejectedFile(), { uploadMode: UploadMode.REVISIONS })} />);
