@@ -7,6 +7,7 @@
 
 import Papa, { ParseResult } from 'papaparse';
 import { analyzeDelimiters, calculateVariance, DelimiterDetectionResult } from '@/lib/uploads/detect-delimiter';
+import { findUnclosedQuote, unclosedQuoteMessage } from './unclosedquote';
 
 export type { DelimiterDetectionResult } from '@/lib/uploads/detect-delimiter';
 
@@ -19,7 +20,8 @@ export enum DelimiterIssueCode {
   MISSING_REQUIRED_COLUMNS = 'MISSING_REQUIRED_COLUMNS',
   TOO_FEW_COLUMNS = 'TOO_FEW_COLUMNS',
   ROW_COLUMN_COUNT_MISMATCH = 'ROW_COLUMN_COUNT_MISMATCH',
-  INCONSISTENT_COLUMNS = 'INCONSISTENT_COLUMNS'
+  INCONSISTENT_COLUMNS = 'INCONSISTENT_COLUMNS',
+  UNCLOSED_QUOTE = 'UNCLOSED_QUOTE'
 }
 
 export interface DelimiterIssue {
@@ -46,7 +48,7 @@ const CACHE_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_CACHE_SIZE = 100;
 const VALIDATION_SAMPLE_BYTES = 5 * 1024;
 const VALIDATED_RECORD_COUNT = 5; // header plus four data records
-const LINE_BREAK = '\n';
+const LINE_BREAK = /\r\n|\r|\n/;
 
 // Session-scoped caches with timestamps
 const delimiterCache = new Map<string, CacheEntry<DelimiterDetectionResult>>();
@@ -215,7 +217,11 @@ export async function validateDelimiter(file: File, delimiter: string, expectedH
   // shows no data row.
   const hasDataRowBeyondHeader = hasAtLeastOneDataRow(content, delimiter) || (await fileHasDataRowBeyondHeader(file, delimiter));
 
-  const result = validateDelimiterContent(content, delimiter, expectedHeaders, hasDataRowBeyondHeader, sampleEndsBeforeFileEnd);
+  const sampleErrors = Papa.parse<string[]>(content, { delimiter, header: false }).errors;
+  const sampleEndsInsideQuotes = unclosedQuoteMessage(sampleErrors, null) !== null;
+  const unclosedQuote = sampleEndsInsideQuotes ? await findUnclosedQuote(file, delimiter) : null;
+
+  const result = validateDelimiterContent(content, delimiter, expectedHeaders, hasDataRowBeyondHeader, sampleEndsBeforeFileEnd, unclosedQuote);
 
   // Cache the result with timestamp
   validationCache.set(cacheKey, {
@@ -340,8 +346,10 @@ function parseSampleRecords(content: string, delimiter: string): SampleRecord[] 
   return records;
 }
 
-function isBlankRecord(record: SampleRecord): boolean {
-  return record.cells.length === 1 && record.cells[0] === '';
+/** A line of nothing but whitespace, which includes the tabs of a tab-separated file. */
+function isBlankRecord(record: SampleRecord, delimiter: string): boolean {
+  const delimiterIsWhitespace = delimiter.trim() === '';
+  return (record.cells.length === 1 || delimiterIsWhitespace) && record.cells.every(cell => cell === '');
 }
 
 /**
@@ -350,23 +358,30 @@ function isBlankRecord(record: SampleRecord): boolean {
  * file, beyond the header (already resolved by the caller, including the whole-file
  * fallback scan when the sampled `content` alone did not show one).
  * @param sampleEndsBeforeFileEnd - The sample is a prefix of a longer file, so its last
- * record may be cut off (possibly inside a quoted cell) and is not judged.
+ * record may be cut off (possibly inside a quoted cell) and is judged only if it is already too wide.
+ * @param unclosedQuote - What to report about a quote the file never closes, or null.
  */
 function validateDelimiterContent(
   content: string,
   delimiter: string,
   expectedHeaders: string[] | undefined,
   hasDataRowBeyondHeader: boolean,
-  sampleEndsBeforeFileEnd: boolean
+  sampleEndsBeforeFileEnd: boolean,
+  unclosedQuote: string | null
 ): DelimiterValidationResult {
   const parsedRecords = parseSampleRecords(content, delimiter);
-  const mayBeCutOff = sampleEndsBeforeFileEnd && parsedRecords.length > 1;
+  const lastRecordIsTooWide = parsedRecords.length > 1 && parsedRecords[parsedRecords.length - 1].cells.length > parsedRecords[0].cells.length;
+  const mayBeCutOff = sampleEndsBeforeFileEnd && parsedRecords.length > 1 && !lastRecordIsTooWide;
   const records = (mayBeCutOff ? parsedRecords.slice(0, -1) : parsedRecords).slice(0, VALIDATED_RECORD_COUNT);
   const issues: DelimiterIssue[] = [];
   const preview: string[][] = [];
 
+  if (unclosedQuote) {
+    issues.push({ code: DelimiterIssueCode.UNCLOSED_QUOTE, message: unclosedQuote });
+  }
+
   const headerRecord = records[0] ?? { cells: [''], sourceLine: 1 };
-  if (isBlankRecord(headerRecord)) {
+  if (isBlankRecord(headerRecord, delimiter)) {
     issues.push({ code: DelimiterIssueCode.EMPTY_FIRST_ROW, message: 'First row is empty or contains only whitespace' });
   }
 
@@ -430,7 +445,7 @@ function validateDelimiterContent(
   const columnCounts: number[] = [];
 
   for (const record of records.slice(1)) {
-    if (isBlankRecord(record)) continue;
+    if (isBlankRecord(record, delimiter)) continue;
     const columns = record.cells;
     preview.push(columns);
     columnCounts.push(columns.length);

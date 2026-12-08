@@ -133,4 +133,46 @@ describe('validateDelimiter quoted line breaks and apostrophes', () => {
     expect(result.issues.some(i => i.code === DelimiterIssueCode.MISSING_REQUIRED_COLUMNS)).toBe(false);
     expect(result.isValid).toBe(true);
   });
+
+  const unclosedQuoteMessages = (result: Awaited<ReturnType<typeof validateDelimiter>>) =>
+    result.issues.filter(i => i.code === DelimiterIssueCode.UNCLOSED_QUOTE).map(i => i.message);
+
+  it.each([
+    ['shorter than the sample', 1],
+    ['longer than the sample', SAMPLE_BYTES]
+  ])('blocks a file %s whose last column opens a quote that swallows every later row', async (_label, swallowedRowCount) => {
+    const content = `Spcode,Species,Family\nACAL,full,"Euph\n${'ACBE,full,Fam\n'.repeat(swallowedRowCount)}`;
+    const result = await validateDelimiter(fileOf(content, 'unclosed-last-column.csv'), ',', REQUIRED_HEADERS);
+
+    expect(result.isValid).toBe(false);
+    expect(unclosedQuoteMessages(result)).toEqual([expect.stringContaining('"ACAL, full"')]);
+  });
+
+  it('reports no unclosed quote when the sample ends inside a cell that closes later', async () => {
+    const content = `Spcode,Species,Family\nACAL,full,"${'a line\n'.repeat(SAMPLE_BYTES)}"\nACBE,full,Fam\n`;
+    const result = await validateDelimiter(fileOf(content, 'closes-later.csv'), ',', REQUIRED_HEADERS);
+
+    expect(result.issues).toEqual([]);
+  });
+
+  it('blocks a row that already has too many cells where the sample cuts it off', async () => {
+    const content = `Spcode,Species,Family\nACAL,full,Euph,${'x'.repeat(SAMPLE_BYTES)}\n`;
+    const result = await validateDelimiter(fileOf(content, 'overwide-cut-off.csv'), ',', REQUIRED_HEADERS);
+
+    expect(mismatchMessages(result)).toEqual(['Line 2 has 4 columns, expected 3']);
+  });
+
+  it('skips a tabs-only padding line between tab-separated records', async () => {
+    const content = 'Spcode\tSpecies\tFamily\nACAL\tfull\tEuph\n\t\nACBE\tfull\tFam\n';
+    const result = await validateDelimiter(fileOf(content, 'padded.tsv'), '\t', REQUIRED_HEADERS);
+
+    expect(result.issues).toEqual([]);
+    expect(result.preview).toHaveLength(3);
+  });
+
+  it('counts lines of a file that ends its lines with CR alone', async () => {
+    const result = await validateDelimiter(fileOf('Spcode,Species,Family\rACAL,full,Euph\rACBE,short\r', 'cr-only.csv'), ',', REQUIRED_HEADERS);
+
+    expect(mismatchMessages(result)).toEqual(['Line 3 has 2 columns, expected 3']);
+  });
 });

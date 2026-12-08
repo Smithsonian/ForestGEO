@@ -201,4 +201,18 @@ describe('UploadFireSQL — firstRowOrdinal on /api/sqlpacketload', () => {
       expect('firstRowOrdinal' in body).toBe(false);
     }
   });
+
+  it('fails the upload, naming the row, when a quote past the previewed rows is never closed', async () => {
+    const rows = ['1,ABAL,Q0001,1.5,2.5,2020-01-01,fine', '2,ABAL,Q0001,1.5,2.5,2020-01-01,"never closed', '3,ABAL,Q0001,1.5,2.5,2020-01-01,fine'];
+    const content = ['tag,spcode,quadrat,lx,ly,date,comments', ...rows].join('\n');
+    renderUpload(
+      FormType.measurements,
+      UploadMode.CLEAN_REUPLOAD,
+      new FileWithStream(new File([content], MEASUREMENTS_FILE_NAME, { type: 'text/csv' }), false)
+    );
+
+    await waitFor(() => expect(setUploadError).toHaveBeenCalled(), { timeout: UPLOAD_TIMEOUT_MS });
+    expect(String(setUploadError.mock.calls[0][0])).toContain('"2, ABAL"');
+    expect(recordedRequests(), 'the chunk with the swallowed row is never sent').toHaveLength(0);
+  });
 });

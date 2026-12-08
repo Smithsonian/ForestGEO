@@ -24,6 +24,7 @@ import ailogger from '@/ailogger';
 import { detectDelimiter, validateDelimiter } from '@/components/uploadsystemhelpers/delimiterdetection';
 import { useUploadSession } from '@/app/hooks/useuploadsession';
 import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
+import { unclosedQuoteMessage } from '@/components/uploadsystemhelpers/unclosedquote';
 import { ETACalculator, formatTimeRemaining, createTransactionAwareQueue } from '@/components/uploadsystemhelpers/uploadprocessingutils';
 import {
   buildUploadSessionRestartRequiredError,
@@ -1178,6 +1179,13 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
               if (!chunkProcessingError) {
                 chunkProcessingError = divergence;
               }
+              parser.abort();
+              return;
+            }
+            const unclosedQuote = unclosedQuoteMessage(results.errors, results.data[results.data.length - 1]);
+            if (unclosedQuote) {
+              chunkProcessingError = new Error(`${file.name}: ${unclosedQuote}`);
+              markFatalUploadError(chunkProcessingError);
               parser.abort();
               return;
             }
