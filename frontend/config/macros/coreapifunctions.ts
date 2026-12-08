@@ -85,10 +85,11 @@ const POST_DATA_TYPES = new Set([...MUTABLE_METADATA_DATA_TYPES, 'failedmeasurem
 const DELETE_DATA_TYPES = new Set([...MUTABLE_METADATA_DATA_TYPES, 'failedmeasurements', 'measurementssummary']);
 const MYSQL_SIGNED_INT_MAX = 2_147_483_647;
 
-// Rows whose delete cascades through trees and stems into coremeasurements.
+// Rows whose delete would remove, or leave dangling, the measurements that use them.
 const MEASUREMENT_OWNER_KIND_BY_DATA_TYPE: Record<string, MeasurementOwnerKind> = {
   species: MeasurementOwnerKind.Species,
-  quadrats: MeasurementOwnerKind.Quadrat
+  quadrats: MeasurementOwnerKind.Quadrat,
+  attributes: MeasurementOwnerKind.StemCode
 };
 
 // demapData runs the grid's boolean `censusActive` through booleanToBit, so the

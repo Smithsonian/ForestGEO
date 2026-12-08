@@ -1390,7 +1390,8 @@ describe('CoreAPIFunctions', () => {
     describe.each([
       { dataType: 'alltaxonomiesview', gridID: 'speciesID', demapped: { SpeciesID: 99 }, removed: { SpeciesID: 99 }, owner: 'species' },
       { dataType: 'species', gridID: 'speciesID', demapped: { SpeciesID: 99 }, removed: { SpeciesID: 99 }, owner: 'species' },
-      { dataType: 'quadrats', gridID: 'quadratID', demapped: { QuadratID: 7 }, removed: { QuadratID: 7 }, owner: 'quadrat' }
+      { dataType: 'quadrats', gridID: 'quadratID', demapped: { QuadratID: 7 }, removed: { QuadratID: 7 }, owner: 'quadrat' },
+      { dataType: 'attributes', gridID: 'code', demapped: { Code: 'ZQ' }, removed: { Code: 'ZQ' }, owner: 'stem code' }
     ])('measurements linked to a $dataType row', ({ dataType, gridID, demapped, removed, owner }) => {
       const LINKED_MEASUREMENTS = 4;
 

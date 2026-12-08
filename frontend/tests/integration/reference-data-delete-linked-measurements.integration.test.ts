@@ -346,3 +346,87 @@ describe.each([GRID_DELETE_TARGETS.species, GRID_DELETE_TARGETS.quadrats])(
     });
   }
 );
+
+const STEM_CODE_GRID_TARGET = { dataType: 'attributes', gridID: 'code', kind: 'stem code' } as const;
+
+async function createStemCode(code: string): Promise<void> {
+  await setupConnection!.query(`INSERT INTO \`${schema}\`.attributes (Code, Description, Status, IsActive) VALUES (?, 'delete probe', 'alive', 1)`, [code]);
+}
+
+async function attachCode(measurementID: number, code: string): Promise<void> {
+  await setupConnection!.query(`INSERT INTO \`${schema}\`.cmattributes (CoreMeasurementID, Code) VALUES (?, ?)`, [measurementID, code]);
+}
+
+async function createFailedMeasurement(): Promise<number> {
+  return insertAndReturnID(
+    `INSERT INTO \`${schema}\`.coremeasurements (StemGUID, CensusID, MeasurementDate, IsValidated, IsActive, RawTreeTag)
+     VALUES (NULL, ?, '2024-06-02', 0, 1, 'FAILED-ROW')`,
+    [firstCensusID]
+  );
+}
+
+async function createMeasurement(seed: StemSeed = {}): Promise<number> {
+  const stem = await createTreeWithStem(await createSpecies(), await createQuadrat(), seed);
+  return stem.measurementID!;
+}
+
+async function deleteStemCode(code: string) {
+  const slugs = [schema, STEM_CODE_GRID_TARGET.gridID, '0'];
+  const request = new NextRequest(`http://localhost/api/fixeddata/${STEM_CODE_GRID_TARGET.dataType}/${slugs.join('/')}`, {
+    method: 'DELETE',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ newRow: { id: 1, code } })
+  });
+  const response = await DELETE(request, { params: Promise.resolve({ dataType: STEM_CODE_GRID_TARGET.dataType, slugs }) });
+  const body = (await response.json()) as Record<string, unknown>;
+  console.log(`${LOG_PREFIX} DELETE attributes ${code} -> ${response.status}`, body);
+  return { status: response.status, body };
+}
+
+async function countStemCodeRows(table: 'attributes' | 'cmattributes', code: string): Promise<number> {
+  const [rows] = await setupConnection!.query<RowDataPacket[]>(`SELECT COUNT(*) AS total FROM \`${schema}\`.${table} WHERE Code = ?`, [code]);
+  return Number(rows[0].total);
+}
+
+describe('DELETE attributes refuses to orphan the measurements that use the code', () => {
+  it('refuses with 409 and counts every measurement using the code: active, inactive and failed', async () => {
+    const code = nextLabel('ZQ');
+    await createStemCode(code);
+    const activeMeasurement = await createMeasurement();
+    const inactiveMeasurement = await createMeasurement({ measurementActive: INACTIVE });
+    const failedMeasurement = await createFailedMeasurement();
+    for (const measurementID of [activeMeasurement, inactiveMeasurement, failedMeasurement]) await attachCode(measurementID, code);
+
+    const result = await deleteStemCode(code);
+
+    expectRefusalNamingCount(result, 3);
+    expect(result.body.message).toEqual(expect.stringContaining('stem code'));
+    expect(await countStemCodeRows('attributes', code), 'the code must survive').toBe(1);
+    expect(await countStemCodeRows('cmattributes', code), 'the links must survive').toBe(3);
+  });
+
+  it('matches the code the way MySQL compares it, ignoring case', async () => {
+    const code = nextLabel('ZQ');
+    await createStemCode(code);
+    await attachCode(await createMeasurement(), code.toLowerCase());
+
+    const result = await deleteStemCode(code);
+
+    expectRefusalNamingCount(result, 1);
+    expect(await countStemCodeRows('attributes', code)).toBe(1);
+  });
+
+  it('deletes a code no measurement uses, even while other codes are in use', async () => {
+    const unusedCode = nextLabel('ZQ');
+    const usedCode = nextLabel('ZQ');
+    await createStemCode(unusedCode);
+    await createStemCode(usedCode);
+    await attachCode(await createMeasurement(), usedCode);
+
+    const result = await deleteStemCode(unusedCode);
+
+    expect(result.status).toBe(HTTPResponses.OK);
+    expect(await countStemCodeRows('attributes', unusedCode)).toBe(0);
+    expect(await countStemCodeRows('attributes', usedCode), 'the code in use is untouched').toBe(1);
+  });
+});

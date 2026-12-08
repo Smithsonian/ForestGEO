@@ -297,8 +297,9 @@ describe('Unified Changelog Tracking System', () => {
       const exec = vi
         .spyOn(cm, 'executeQuery')
         // DELETE reads the row it is about to remove so the changelog can record
-        // its real prior state, then issues the DELETE.
+        // its real prior state, counts the measurements using it, then issues the DELETE.
         .mockResolvedValueOnce([{ Code: 'B', Description: 'To Delete', Status: 'dead' }])
+        .mockResolvedValueOnce([{ MeasurementCount: 0 }])
         .mockResolvedValueOnce({ affectedRows: 1 });
 
       const rowToDelete = { code: 'B', description: 'To Delete', status: 'dead' };
