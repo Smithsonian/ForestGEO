@@ -30,6 +30,8 @@ import { auth } from '@/auth';
 import { GET as getSpeciesLimits } from '@/app/api/specieslimits/[plotID]/[plotCensusNumber]/route';
 import { GET as getDashboardMetrics } from '@/app/api/dashboardmetrics/all/[schema]/[plotID]/[censusID]/route';
 import { GET as getChangelogOverview } from '@/app/api/changelog/overview/[changelogType]/[[...options]]/route';
+import { GET as getDashboardMetric } from '@/app/api/dashboardmetrics/[metric]/[schema]/[plotIDParam]/[censusIDParam]/route';
+import { GET as getStructure } from '@/app/api/structure/[schema]/route';
 import { NextRequest } from 'next/server';
 
 const LOCAL_HOSTS = ['127.0.0.1', 'localhost'] as const;
@@ -53,6 +55,17 @@ async function requestSpeciesLimits(schemaName: string): Promise<Response> {
 async function requestDashboardMetrics(schemaName: string): Promise<Response> {
   const request = new NextRequest(`http://localhost/api/dashboardmetrics/all/${schemaName}/${plotID}/${SEEDED_PLOT_CENSUS_NUMBER}`);
   return getDashboardMetrics(request, { params: Promise.resolve({ schema: schemaName, plotID: String(plotID), censusID: String(SEEDED_PLOT_CENSUS_NUMBER) }) });
+}
+
+async function requestDashboardMetric(schemaName: string): Promise<Response> {
+  const request = new NextRequest(`http://localhost/api/dashboardmetrics/CountTrees/${schemaName}/${plotID}/${SEEDED_PLOT_CENSUS_NUMBER}?plot=test`);
+  return getDashboardMetric(request, {
+    params: Promise.resolve({ metric: 'CountTrees', schema: schemaName, plotIDParam: String(plotID), censusIDParam: String(SEEDED_PLOT_CENSUS_NUMBER) })
+  });
+}
+
+async function requestStructure(schemaName: string): Promise<Response> {
+  return getStructure(new NextRequest(`http://localhost/api/structure/${schemaName}`), { params: Promise.resolve({ schema: schemaName }) });
 }
 
 async function requestChangelogOverview(schemaName: string): Promise<Response> {
@@ -101,8 +114,10 @@ describe('Unknown schema behind a real wrapped route (#617)', () => {
 
   it.each([
     ['dashboardmetrics/all', requestDashboardMetrics],
-    ['changelog/overview', requestChangelogOverview]
-  ])('answers 404 UNKNOWN_SCHEMA on %s, which is not behind withRouteAuthz', async (_route, request) => {
+    ['changelog/overview', requestChangelogOverview],
+    ['dashboardmetrics/[metric]', requestDashboardMetric],
+    ['structure/[schema]', requestStructure]
+  ])('answers 404 UNKNOWN_SCHEMA on %s, whose schema check lives outside the site-scoped wrapper', async (_route, request) => {
     const response = await request(MISSING_SCHEMA);
     const body = await response.json();
     console.log(`[unknown-schema] ${_route} ${MISSING_SCHEMA} -> ${response.status} ${JSON.stringify(body)}`);
