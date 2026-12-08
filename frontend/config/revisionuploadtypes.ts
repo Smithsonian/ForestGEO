@@ -72,12 +72,25 @@ export interface RevisionCollapsedRow {
   collapsedIntoCsvIndex: number;
 }
 
+/**
+ * A row with a blank stem ID that equals, field for field, a failed measurement
+ * (coremeasurements.StemGUID NULL) of this census: the unchanged export of a failed
+ * row. Accounting only: it is neither matched, new nor invalid, and apply never
+ * receives it.
+ */
+export interface RevisionUnchangedFailedRow {
+  csvRow: FileRow;
+  csvIndex: number;
+  coreMeasurementID: number;
+}
+
 export interface RevisionMatchCounts {
   matched: number;
   matchedWithChanges: number;
   new: number;
   invalid: number;
   collapsed: number;
+  unchangedFailed: number;
   total: number;
 }
 
@@ -87,6 +100,8 @@ export interface RevisionUploadResponse {
   invalidRows: RevisionInvalidRow[];
   /** Rows collapsed into an earlier same-key occurrence; see RevisionCollapsedRow. */
   collapsedRows: RevisionCollapsedRow[];
+  /** Failed rows re-uploaded unchanged; see RevisionUnchangedFailedRow. */
+  unchangedFailedRows: RevisionUnchangedFailedRow[];
   counts: RevisionMatchCounts;
   /**
    * Bulk edit plan for this revision match, surfacing downstream effects
@@ -162,5 +177,6 @@ export const EMPTY_REVISION_MATCH_COUNTS: RevisionMatchCounts = {
   new: 0,
   invalid: 0,
   collapsed: 0,
+  unchangedFailed: 0,
   total: 0
 };

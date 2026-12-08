@@ -3,7 +3,14 @@
 import React, { useState } from 'react';
 import { Alert, Button, Chip, Sheet, Stack, Tab, TabList, TabPanel, Table, Tabs, Typography } from '@mui/joy';
 import { ReviewStates } from '@/config/macros/uploadsystemmacros';
-import { RevisionCollapsedRow, RevisionInvalidRow, RevisionMatchCounts, RevisionMatchedRow, RevisionNewRowCandidate } from '@/config/revisionuploadtypes';
+import {
+  RevisionCollapsedRow,
+  RevisionInvalidRow,
+  RevisionMatchCounts,
+  RevisionMatchedRow,
+  RevisionNewRowCandidate,
+  RevisionUnchangedFailedRow
+} from '@/config/revisionuploadtypes';
 import { BulkEditPlan } from '@/config/editplan/types';
 import ImpactSummary from '@/components/editplan/impactsummary';
 
@@ -13,6 +20,7 @@ interface UploadRevisionMatchProps {
   invalidRows: RevisionInvalidRow[];
   /** Rows collapsed into an earlier same-key row that differed only beyond stored DECIMAL(12,6) precision. See RevisionCollapsedRow. */
   collapsedRows?: RevisionCollapsedRow[];
+  unchangedFailedRows?: RevisionUnchangedFailedRow[];
   counts: RevisionMatchCounts;
   bulkPlan?: BulkEditPlan;
   schema: string;
@@ -113,7 +121,19 @@ export const NEW_ROWS_TAB_EXPLANATION =
   'These rows did not match an existing measurement in the active census and will be inserted as new measurements if you include them when applying.';
 
 export default function UploadRevisionMatch(props: Readonly<UploadRevisionMatchProps>) {
-  const { matchedRows, newRows, invalidRows, collapsedRows = [], counts, bulkPlan, preflightWarning, onApply, handleReturnToStart, onRefreshMatch } = props;
+  const {
+    matchedRows,
+    newRows,
+    invalidRows,
+    collapsedRows = [],
+    unchangedFailedRows = [],
+    counts,
+    bulkPlan,
+    preflightWarning,
+    onApply,
+    handleReturnToStart,
+    onRefreshMatch
+  } = props;
 
   const [includeNewRows, setIncludeNewRows] = useState(false);
   const [impactSummaryOpen, setImpactSummaryOpen] = useState(false);
@@ -200,6 +220,11 @@ export default function UploadRevisionMatch(props: Readonly<UploadRevisionMatchP
         {collapsedRows.length > 0 && (
           <Chip color="neutral" variant="soft" size="lg" data-testid="revision-collapsed-chip">
             {collapsedRows.length} {collapsedRows.length === 1 ? 'row' : 'rows'} collapsed (precision-only duplicate)
+          </Chip>
+        )}
+        {unchangedFailedRows.length > 0 && (
+          <Chip color="neutral" variant="soft" size="lg" data-testid="revision-unchanged-failed-chip">
+            {unchangedFailedRows.length} failed {unchangedFailedRows.length === 1 ? 'row' : 'rows'} unchanged
           </Chip>
         )}
         {rowsWithIdentityChanges.length > 0 && (

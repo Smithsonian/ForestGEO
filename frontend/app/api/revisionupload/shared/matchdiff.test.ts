@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { compareSourceRows, computeDiff, ExistingMeasurementRow, readExplicitSpeciesCode } from './matchdiff';
+import {
+  compareSourceRows,
+  computeDiff,
+  ExistingFailedMeasurementRow,
+  ExistingMeasurementRow,
+  FIELD_DESCRIPTORS,
+  fieldValuesAreEquivalent,
+  partitionUnchangedFailedRows,
+  readExplicitSpeciesCode,
+  type UpdatableField
+} from './matchdiff';
 import type { FileRow } from '@/config/macros/formdetails';
 import { InvalidFieldValueError } from '@/config/editplan/fieldpolicy';
 
@@ -319,5 +329,123 @@ describe('compareSourceRows numeric precision classification', () => {
 
     expect(() => compareSourceRows(a, b)).not.toThrow();
     expect(compareSourceRows(a, b)).toBe('different');
+  });
+});
+
+describe('partitionUnchangedFailedRows', () => {
+  const ALL_HEADERS = new Set(['stemid', 'tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes', 'comments']);
+
+  function makeFailedRow(overrides: Partial<ExistingFailedMeasurementRow> = {}): ExistingFailedMeasurementRow {
+    return {
+      CoreMeasurementID: 1,
+      MeasuredDBH: null,
+      MeasuredHOM: null,
+      MeasurementDate: null,
+      Description: null,
+      RawTreeTag: null,
+      RawStemTag: null,
+      RawSpCode: null,
+      RawQuadrat: null,
+      RawX: null,
+      RawY: null,
+      RawPlotX: null,
+      RawPlotY: null,
+      RawCodes: null,
+      ...overrides
+    };
+  }
+
+  const isCandidate = () => true;
+  const fileRow = (csvRow: FileRow, csvIndex = 0) => ({ csvRow, csvIndex });
+
+  const FIELD_CASES: Array<{ field: UpdatableField; dbProperty: keyof ExistingFailedMeasurementRow; csv: string; db: string | number | Date }> = [
+    { field: 'tag', dbProperty: 'RawTreeTag', csv: '7', db: '007' },
+    { field: 'tag', dbProperty: 'RawTreeTag', csv: 'ab12', db: 'AB12' },
+    { field: 'tag', dbProperty: 'RawTreeTag', csv: '8', db: '007' },
+    { field: 'stemtag', dbProperty: 'RawStemTag', csv: '01', db: '1' },
+    { field: 'spcode', dbProperty: 'RawSpCode', csv: 'acerru', db: 'ACERRU' },
+    { field: 'spcode', dbProperty: 'RawSpCode', csv: 'ACERRX', db: 'ACERRU' },
+    { field: 'quadrat', dbProperty: 'RawQuadrat', csv: '01', db: '1' },
+    { field: 'lx', dbProperty: 'RawX', csv: '1.5', db: '1.500000' },
+    { field: 'lx', dbProperty: 'RawX', csv: '1.5000001', db: '1.500000' },
+    { field: 'dbh', dbProperty: 'MeasuredDBH', csv: '13.5', db: '13.500000' },
+    { field: 'dbh', dbProperty: 'MeasuredDBH', csv: '13.501', db: '13.500000' },
+    { field: 'dbh', dbProperty: 'MeasuredDBH', csv: '13.504', db: 13.5 },
+    { field: 'hom', dbProperty: 'MeasuredHOM', csv: '1.3', db: 1.3 },
+    { field: 'codes', dbProperty: 'RawCodes', csv: 'A; B', db: 'A; B' },
+    { field: 'codes', dbProperty: 'RawCodes', csv: 'A;B', db: 'A; B' },
+    { field: 'comments', dbProperty: 'Description', csv: '  spaced  ', db: 'spaced' },
+    { field: 'comments', dbProperty: 'Description', csv: 'Comment', db: 'comment' }
+  ];
+
+  it.each(FIELD_CASES)('treats $field "$csv" against stored "$db" exactly as fieldValuesAreEquivalent does', ({ field, dbProperty, csv, db }) => {
+    const expectedEquivalent = fieldValuesAreEquivalent(FIELD_DESCRIPTORS[field].compareKind, csv, db);
+    const failedRow = makeFailedRow({ [dbProperty]: db });
+
+    const { unchanged } = partitionUnchangedFailedRows([fileRow({ stemid: null, [field]: csv })], isCandidate, [failedRow], ALL_HEADERS);
+
+    console.log('[failed row key]', JSON.stringify({ field, csv, db, expectedEquivalent, unchanged: unchanged.length }));
+    expect(unchanged.length === 1).toBe(expectedEquivalent);
+  });
+
+  it('compares a stored calendar date with the file text', () => {
+    const failedRow = makeFailedRow({ MeasurementDate: new Date('2024-02-01T00:00:00.000Z') });
+
+    expect(partitionUnchangedFailedRows([fileRow({ date: '2024-02-01' })], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(1);
+    expect(partitionUnchangedFailedRows([fileRow({ date: '2024-02-02' })], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(0);
+  });
+
+  it('counts a missing column as blank, so a partial file never matches a failed row that has a species', () => {
+    const failedRow = makeFailedRow({ RawTreeTag: 'F1', RawStemTag: '1', RawSpCode: 'ACERRU' });
+    const partialRow = fileRow({ stemid: null, tag: 'F1', stemtag: '1' });
+
+    const { unchanged, remaining } = partitionUnchangedFailedRows([partialRow], isCandidate, [failedRow], new Set(['stemid', 'tag', 'stemtag']));
+
+    expect(unchanged).toEqual([]);
+    expect(remaining).toEqual([partialRow]);
+  });
+
+  it('lets a blank cell equal only a NULL value, never a stored value', () => {
+    const failedRow = makeFailedRow({ RawTreeTag: 'F1', RawStemTag: '1', Description: 'kept' });
+
+    const { unchanged } = partitionUnchangedFailedRows([fileRow({ tag: 'F1', stemtag: '1', comments: null })], isCandidate, [failedRow], ALL_HEADERS);
+
+    expect(unchanged).toEqual([]);
+  });
+
+  it('compares plot coordinates only when the file supplies them', () => {
+    const failedRow = makeFailedRow({ RawTreeTag: 'F1', RawStemTag: '1', RawPlotX: '10.000000', RawPlotY: '20.000000' });
+    const withoutPlotCoordinates = fileRow({ tag: 'F1', stemtag: '1' });
+    const withMatchingPlotCoordinates = fileRow({ tag: 'F1', stemtag: '1', px: '10', py: '20' });
+    const withDifferentPlotCoordinates = fileRow({ tag: 'F1', stemtag: '1', px: '10', py: '21' });
+
+    expect(partitionUnchangedFailedRows([withoutPlotCoordinates], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(1);
+    expect(partitionUnchangedFailedRows([withMatchingPlotCoordinates], isCandidate, [failedRow], new Set([...ALL_HEADERS, 'px', 'py'])).unchanged).toHaveLength(
+      1
+    );
+    expect(
+      partitionUnchangedFailedRows([withDifferentPlotCoordinates], isCandidate, [failedRow], new Set([...ALL_HEADERS, 'px', 'py'])).unchanged
+    ).toHaveLength(0);
+  });
+
+  it('lets each failed row account for one file row and reports which failed row it was', () => {
+    const twin = { RawTreeTag: 'F1', RawStemTag: '1' };
+    const failedRows = [makeFailedRow({ CoreMeasurementID: 5, ...twin }), makeFailedRow({ CoreMeasurementID: 6, ...twin })];
+    const rows = [0, 1, 2].map(csvIndex => fileRow({ tag: 'F1', stemtag: '1' }, csvIndex));
+
+    const { unchanged, remaining } = partitionUnchangedFailedRows(rows, isCandidate, failedRows, ALL_HEADERS);
+
+    expect(unchanged.map(row => [row.csvIndex, row.coreMeasurementID])).toEqual([
+      [0, 5],
+      [1, 6]
+    ]);
+    expect(remaining.map(row => row.csvIndex)).toEqual([2]);
+  });
+
+  it('never takes a row the caller did not mark as a candidate', () => {
+    const failedRow = makeFailedRow({ RawTreeTag: 'F1', RawStemTag: '1' });
+    const linkedRow = fileRow({ stemid: '55', tag: 'F1', stemtag: '1' });
+
+    expect(partitionUnchangedFailedRows([linkedRow], () => false, [failedRow], ALL_HEADERS).unchanged).toEqual([]);
   });
 });

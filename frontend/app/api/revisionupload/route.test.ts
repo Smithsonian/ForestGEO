@@ -238,12 +238,14 @@ describe('POST /api/revisionupload', () => {
       newRows: [],
       invalidRows: [],
       collapsedRows: [],
+      unchangedFailedRows: [],
       counts: {
         matched: 1,
         matchedWithChanges: 1,
         new: 0,
         invalid: 0,
         collapsed: 0,
+        unchangedFailed: 0,
         total: 1
       },
       bulkPlan: EMPTY_BULK_PLAN,

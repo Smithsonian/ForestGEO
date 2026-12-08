@@ -1296,7 +1296,8 @@ describe('mergeFreshRevisionPlan', () => {
     newRows: [],
     invalidRows: [],
     collapsedRows: [],
-    counts: { matched: 0, matchedWithChanges: 0, new: 0, invalid: 0, collapsed: 0, total: 0 },
+    unchangedFailedRows: [],
+    counts: { matched: 0, matchedWithChanges: 0, new: 0, invalid: 0, collapsed: 0, unchangedFailed: 0, total: 0 },
     bulkPlan: {
       dataType: 'measurementssummary',
       rowCount: 0,
@@ -1344,7 +1345,7 @@ describe('mergeFreshRevisionPlan', () => {
           existingValues: { measuredDBH: 20, measuredHOM: null, measurementDate: null, rawCodes: null, description: null }
         }
       ],
-      counts: { matched: 2, matchedWithChanges: 2, new: 0, invalid: 0, collapsed: 0, total: 2 }
+      counts: { matched: 2, matchedWithChanges: 2, new: 0, invalid: 0, collapsed: 0, unchangedFailed: 0, total: 2 }
     };
 
     const freshInvalidRows = [{ csvRow: { tag: 'T1' }, csvIndex: 0, reason: 'Quadrat 999 was not found in this plot/census' }];
@@ -1356,7 +1357,7 @@ describe('mergeFreshRevisionPlan', () => {
     expect(merged.invalidRowsIntegrityHash).toBe('b'.repeat(64));
     expect(merged.matchedRows.map(row => row.coreMeasurementID)).toEqual([202]);
     expect(merged.bulkPlan).toBe(freshPlan);
-    expect(merged.counts).toEqual({ matched: 1, matchedWithChanges: 1, new: 0, invalid: 1, collapsed: 0, total: 2 });
+    expect(merged.counts).toEqual({ matched: 1, matchedWithChanges: 1, new: 0, invalid: 1, collapsed: 0, unchangedFailed: 0, total: 2 });
     // uploadAttemptID must survive the merge untouched -- a re-applied attempt
     // after a conflict is still the same attempt, not a new upload.
     expect(merged.uploadAttemptID).toBe(baseResult.uploadAttemptID);
@@ -1376,7 +1377,7 @@ describe('mergeFreshRevisionPlan', () => {
           existingValues: { measuredDBH: 10, measuredHOM: null, measurementDate: null, rawCodes: null, description: null }
         }
       ],
-      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, collapsed: 0, total: 1 }
+      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, collapsed: 0, unchangedFailed: 0, total: 1 }
     };
     const freshInvalidRows = [{ csvRow: { tag: 'T1' }, csvIndex: 10, reason: 'Quadrat 999 was not found in this plot/census' }];
 
@@ -1398,7 +1399,7 @@ describe('mergeFreshRevisionPlan', () => {
           existingValues: { measuredDBH: 10, measuredHOM: null, measurementDate: null, rawCodes: null, description: null }
         }
       ],
-      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, collapsed: 0, total: 1 }
+      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, collapsed: 0, unchangedFailed: 0, total: 1 }
     };
     const freshPlan = buildFreshPlan({
       rowPlans: [
@@ -1422,6 +1423,19 @@ describe('mergeFreshRevisionPlan', () => {
     const merged = mergeFreshRevisionPlan(result, freshPlan, [], 'd'.repeat(64));
 
     expect(merged.matchedRows[0].changes).toEqual({ dbh: { from: '10', to: '13.0' } });
+  });
+
+  it('keeps unchanged failed rows in the total so the accounting still adds up after a plan conflict', () => {
+    const result: RevisionUploadResponse = {
+      ...baseResult,
+      unchangedFailedRows: [{ csvRow: { stemid: null, tag: 'F1' }, csvIndex: 0, coreMeasurementID: 77 }],
+      counts: { ...baseResult.counts, unchangedFailed: 1, total: 1 }
+    };
+
+    const merged = mergeFreshRevisionPlan(result, buildFreshPlan(), [], 'e'.repeat(64));
+
+    expect(merged.counts).toMatchObject({ unchangedFailed: 1, total: 1 });
+    expect(merged.unchangedFailedRows).toHaveLength(1);
   });
 });
 

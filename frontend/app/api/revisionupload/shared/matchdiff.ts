@@ -83,6 +83,23 @@ export interface ExistingMeasurementRow {
   StemPlotY: number | string | null;
 }
 
+export interface ExistingFailedMeasurementRow {
+  CoreMeasurementID: number;
+  MeasuredDBH: number | string | null;
+  MeasuredHOM: number | string | null;
+  MeasurementDate: Date | string | null;
+  Description: string | null;
+  RawTreeTag: string | null;
+  RawStemTag: string | null;
+  RawSpCode: string | null;
+  RawQuadrat: string | null;
+  RawX: number | string | null;
+  RawY: number | string | null;
+  RawPlotX: number | string | null;
+  RawPlotY: number | string | null;
+  RawCodes: string | null;
+}
+
 export const LOOKUP_CHUNK_SIZE = 1000;
 export const TAG_STEMTAG_LOOKUP_CHUNK_SIZE = 250;
 
@@ -449,4 +466,114 @@ export async function loadMeasurementsByCoreID(
   }
 
   return result;
+}
+
+const FAILED_ROW_DB_PROPERTY: Record<UpdatableField, keyof ExistingFailedMeasurementRow> = {
+  tag: 'RawTreeTag',
+  stemtag: 'RawStemTag',
+  spcode: 'RawSpCode',
+  quadrat: 'RawQuadrat',
+  lx: 'RawX',
+  ly: 'RawY',
+  px: 'RawPlotX',
+  py: 'RawPlotY',
+  codes: 'RawCodes',
+  dbh: 'MeasuredDBH',
+  hom: 'MeasuredHOM',
+  date: 'MeasurementDate',
+  comments: 'Description'
+};
+
+/** The Table CSV headers StemPlotX/StemPlotY are not aliased to px/py, so those two are compared only when the file has them. */
+const OPTIONAL_FAILED_ROW_FIELDS: readonly UpdatableField[] = ['px', 'py'];
+
+/** Same rows `measurementssummary` shows for the census: no IsActive filter, failed means StemGUID NULL. */
+export async function loadFailedMeasurements(
+  connectionManager: ConnectionManager,
+  schema: string,
+  censusID: number,
+  plotID: number,
+  transactionID?: string
+): Promise<ExistingFailedMeasurementRow[]> {
+  const query = safeFormatQuery(
+    schema,
+    `SELECT cm.CoreMeasurementID, cm.MeasuredDBH, cm.MeasuredHOM, cm.MeasurementDate, cm.Description,
+            cm.RawTreeTag, cm.RawStemTag, cm.RawSpCode, cm.RawQuadrat, cm.RawX, cm.RawY, cm.RawPlotX, cm.RawPlotY, cm.RawCodes
+     FROM ??.coremeasurements cm
+       JOIN ??.census c ON c.CensusID = cm.CensusID
+     WHERE cm.CensusID = ?
+       AND c.PlotID = ?
+       AND cm.StemGUID IS NULL
+     ORDER BY cm.CoreMeasurementID`
+  );
+  return (await connectionManager.executeQuery(query, [censusID, plotID], transactionID)) as ExistingFailedMeasurementRow[];
+}
+
+/**
+ * Text that is equal for two values exactly when `fieldValuesAreEquivalent` calls them equivalent, so a
+ * failed row can be found through a Map instead of by comparing every pair. Numbers are NOT rounded to the
+ * edit precision: 13.501 and 13.500000 stay different. A blank and a literal NULL are the same thing.
+ */
+function failedRowComparisonText(compareKind: FieldCompareKind, value: unknown): string {
+  if (isBlankOrNullPlaceholder(value)) return '';
+  const text = String(value).trim();
+  switch (compareKind) {
+    case 'numeric': {
+      const parsed = parseFiniteBase10Number(value);
+      return parsed === null ? `text:${text}` : `number:${parsed}`;
+    }
+    case 'string-ci':
+      return text.toLowerCase();
+    case 'numeric-or-string-ci':
+      return normalizeDigitString(text) ?? text.toLowerCase();
+    case 'date':
+    case 'string-exact':
+      return text;
+  }
+}
+
+function failedRowKey(fields: readonly UpdatableField[], readValue: (field: UpdatableField) => unknown): string {
+  return JSON.stringify(fields.map(field => failedRowComparisonText(FIELD_DESCRIPTORS[field].compareKind, readValue(field))));
+}
+
+function failedRowFieldsToCompare(suppliedHeaders: ReadonlySet<string>): UpdatableField[] {
+  return UPDATABLE_FIELDS.filter(field => !OPTIONAL_FAILED_ROW_FIELDS.includes(field) || suppliedHeaders.has(field));
+}
+
+function readFailedRowValue(failedRow: ExistingFailedMeasurementRow, field: UpdatableField): unknown {
+  return field === 'date' ? toCalendarDayString(failedRow.MeasurementDate) : failedRow[FAILED_ROW_DB_PROPERTY[field]];
+}
+
+/**
+ * Splits off the rows that are the unchanged export of a failed measurement. A row equals a failed row only
+ * when EVERY compared field is equivalent; a column the file does not have counts as blank, and blank equals
+ * only NULL or blank. Each failed row accounts for one file row, so two identical failed rows need two
+ * identical file rows. The caller decides which rows are candidates.
+ */
+export function partitionUnchangedFailedRows<Row extends { csvRow: FileRow }>(
+  rows: Row[],
+  isCandidate: (row: Row) => boolean,
+  failedRows: ExistingFailedMeasurementRow[],
+  suppliedHeaders: ReadonlySet<string>
+): { unchanged: Array<Row & { coreMeasurementID: number }>; remaining: Row[] } {
+  const fields = failedRowFieldsToCompare(suppliedHeaders);
+  const failedRowIDsByKey = new Map<string, number[]>();
+  for (const failedRow of failedRows) {
+    const key = failedRowKey(fields, field => readFailedRowValue(failedRow, field));
+    const ids = failedRowIDsByKey.get(key) ?? [];
+    ids.push(failedRow.CoreMeasurementID);
+    failedRowIDsByKey.set(key, ids);
+  }
+
+  const unchanged: Array<Row & { coreMeasurementID: number }> = [];
+  const remaining: Row[] = [];
+  for (const row of rows) {
+    const failedRowID = isCandidate(row) ? failedRowIDsByKey.get(failedRowKey(fields, field => row.csvRow[field]))?.shift() : undefined;
+    if (failedRowID === undefined) {
+      remaining.push(row);
+    } else {
+      unchanged.push({ ...row, coreMeasurementID: failedRowID });
+    }
+  }
+  return { unchanged, remaining };
 }

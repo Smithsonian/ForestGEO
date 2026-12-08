@@ -95,6 +95,14 @@ describe('buildMeasurementsTableCsv', () => {
     expect(row[headerRow.indexOf('MeasurementDate')]).toBe('2024-03-05');
   });
 
+  it('writes NULL, not 0, for the stem and tree ids of a failed row that has none', () => {
+    const failedCsv = buildMeasurementsTableCsv([{ ...buildRow(0, 'failed'), StemGUID: null, TreeID: null }], {});
+    const [failedHeaders, failedRow] = parseCsv(failedCsv).data;
+
+    expect(failedRow[failedHeaders.indexOf('StemGUID')]).toBe('NULL');
+    expect(failedRow[failedHeaders.indexOf('TreeID')]).toBe('NULL');
+  });
+
   it('ends with exactly one trailing newline and separates rows with a bare line feed', () => {
     expect(csv.endsWith('\n')).toBe(true);
     expect(csv.endsWith('\n\n')).toBe(false);
