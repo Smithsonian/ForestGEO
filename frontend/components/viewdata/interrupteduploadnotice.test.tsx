@@ -298,11 +298,24 @@ describe('InterruptedUploadNotice', () => {
       expect(vi.mocked(ailogger.error)).toHaveBeenCalled();
     });
 
-    it('logs a network failure and shows nothing', async () => {
-      fetchMock.mockRejectedValue(new TypeError('Failed to fetch'));
+    it('asks again after a lost connection, because the drop that ended the upload may still be there', async () => {
+      answerEveryRequestWith(interrupted(SESSION_ID, false));
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
       await renderNotice();
       expect(screen.queryByRole('status')).toBeNull();
       expect(vi.mocked(ailogger.error)).toHaveBeenCalled();
+
+      await advance(POLL_INTERVAL_MS);
+      expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusUntouched);
+    });
+
+    it('keeps the notice on screen when a later poll loses the connection', async () => {
+      answerEveryRequestWith(interrupted(SESSION_ID, true));
+      await renderNotice();
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      await advance(POLL_INTERVAL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete);
     });
 
     it('logs an answer of an unknown shape and shows nothing', async () => {

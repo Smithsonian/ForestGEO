@@ -50,8 +50,11 @@ describe('useUploadSession', () => {
     );
 
     await act(async () => {
-      await result.current.createSession('census2.csv', 1, 'attempt-hash');
+      await result.current.createSession('census2.csv', 1, 'attempt-hash', 'clean_reupload', 'measurements');
     });
+
+    const createBody = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(createBody, 'the server marks measurement sessions by formType').toMatchObject({ mode: 'clean_reupload', formType: 'measurements' });
 
     const getCurrentSessionId = result.current.getCurrentSessionId;
     expect(getCurrentSessionId()).toBe('session-1');

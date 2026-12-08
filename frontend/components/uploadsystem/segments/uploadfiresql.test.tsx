@@ -1808,6 +1808,13 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
 
       await waitForUploadToEnd('census replacement announced');
 
+      expect(createSession, 'the session is created as a measurements upload').toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Number),
+        expect.any(String),
+        UploadMode.CLEAN_REUPLOAD,
+        FormType.measurements
+      );
       expect(onCensusReplacementStarting).toHaveBeenCalledTimes(1);
       const announcedAt = onCensusReplacementStarting.mock.invocationCallOrder[0];
       const firstReplacementRequestAt =

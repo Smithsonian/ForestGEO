@@ -47,7 +47,7 @@ export interface UseUploadSessionReturn {
   isSessionActive: boolean;
   getCurrentSessionId: () => string | null;
   /** Resolves null on a general failure; rejects with ConcurrentUploadError when the census already has an upload or measurement change in progress. */
-  createSession: (fileId: string, totalChunks?: number, fileHash?: string, mode?: string) => Promise<string | null>;
+  createSession: (fileId: string, totalChunks?: number, fileHash?: string, mode?: string, formType?: string) => Promise<string | null>;
   updateProgress: (updates: { uploadedChunks?: number; processedBatches?: number; totalBatches?: number; state?: string }) => Promise<void>;
   updateState: (state: string, errorMessage?: string) => Promise<void>;
   completeSession: () => Promise<void>;
@@ -164,7 +164,7 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
    * Create a new upload session
    */
   const createSession = useCallback(
-    async (fileId: string, totalChunks: number = 0, fileHash?: string, mode?: string): Promise<string | null> => {
+    async (fileId: string, totalChunks: number = 0, fileHash?: string, mode?: string, formType?: string): Promise<string | null> => {
       try {
         const response = await fetch('/api/uploadsession', {
           method: 'POST',
@@ -177,7 +177,8 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
             fileId,
             totalChunks,
             fileHash,
-            mode
+            mode,
+            formType
           })
         });
 

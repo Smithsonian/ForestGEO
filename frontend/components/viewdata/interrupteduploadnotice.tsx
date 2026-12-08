@@ -45,6 +45,12 @@ function parseInterruptedUploadAnswer(body: unknown): InterruptedUploadResult {
   throw new UnrecognizedInterruptedUploadAnswerError(body);
 }
 
+/** The connection that interrupted the upload may still be down: keep a notice already shown, and keep asking either way. */
+function answerWhileDisconnected(previous: ScopedAnswer | null, scope: string): ScopedAnswer {
+  if (previous?.scope === scope && previous.result.status === INTERRUPTED_UPLOAD_STATUS.interrupted) return { ...previous };
+  return { scope, result: { status: INTERRUPTED_UPLOAD_STATUS.inProgress } };
+}
+
 function isDismissedInThisBrowser(sessionID: string): boolean {
   try {
     return window.localStorage.getItem(`${DISMISSED_SESSION_STORAGE_KEY_PREFIX}${sessionID}`) === DISMISSED_MARKER;
@@ -92,7 +98,10 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
       } catch (error: unknown) {
         if (controller.signal.aborted) return;
         ailogger.error(`Failed to read the interrupted-upload state for ${requestScope}:`, error instanceof Error ? error : new Error(String(error)));
-        setAnswer({ scope: requestScope, result: { status: INTERRUPTED_UPLOAD_STATUS.none } });
+        const connectionLost = error instanceof TypeError;
+        setAnswer(previous =>
+          connectionLost ? answerWhileDisconnected(previous, requestScope) : { scope: requestScope, result: { status: INTERRUPTED_UPLOAD_STATUS.none } }
+        );
       }
     }
     void readAnswer();
