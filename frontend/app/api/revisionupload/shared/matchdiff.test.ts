@@ -356,6 +356,12 @@ describe('partitionUnchangedFailedRows', () => {
   }
 
   const isCandidate = () => true;
+  const partitionWithFreshClaims = <Row extends { csvRow: FileRow }>(
+    rows: Row[],
+    isRowCandidate: (row: Row) => boolean,
+    failedRows: ExistingFailedMeasurementRow[],
+    suppliedHeaders: ReadonlySet<string>
+  ) => partitionUnchangedFailedRows(rows, isRowCandidate, failedRows, suppliedHeaders, new Set<number>());
   const fileRow = (csvRow: FileRow, csvIndex = 0) => ({ csvRow, csvIndex });
 
   const FIELD_CASES: Array<{ field: UpdatableField; dbProperty: keyof ExistingFailedMeasurementRow; csv: string; db: string | number | Date }> = [
@@ -382,7 +388,7 @@ describe('partitionUnchangedFailedRows', () => {
     const expectedEquivalent = fieldValuesAreEquivalent(FIELD_DESCRIPTORS[field].compareKind, csv, db);
     const failedRow = makeFailedRow({ [dbProperty]: db });
 
-    const { unchanged } = partitionUnchangedFailedRows([fileRow({ stemid: null, [field]: csv })], isCandidate, [failedRow], ALL_HEADERS);
+    const { unchanged } = partitionWithFreshClaims([fileRow({ stemid: null, [field]: csv })], isCandidate, [failedRow], ALL_HEADERS);
 
     console.log('[failed row key]', JSON.stringify({ field, csv, db, expectedEquivalent, unchanged: unchanged.length }));
     expect(unchanged.length === 1).toBe(expectedEquivalent);
@@ -391,15 +397,15 @@ describe('partitionUnchangedFailedRows', () => {
   it('compares a stored calendar date with the file text', () => {
     const failedRow = makeFailedRow({ MeasurementDate: new Date('2024-02-01T00:00:00.000Z') });
 
-    expect(partitionUnchangedFailedRows([fileRow({ date: '2024-02-01' })], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(1);
-    expect(partitionUnchangedFailedRows([fileRow({ date: '2024-02-02' })], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(0);
+    expect(partitionWithFreshClaims([fileRow({ date: '2024-02-01' })], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(1);
+    expect(partitionWithFreshClaims([fileRow({ date: '2024-02-02' })], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(0);
   });
 
   it('counts a missing column as blank, so a partial file never matches a failed row that has a species', () => {
     const failedRow = makeFailedRow({ RawTreeTag: 'F1', RawStemTag: '1', RawSpCode: 'ACERRU' });
     const partialRow = fileRow({ stemid: null, tag: 'F1', stemtag: '1' });
 
-    const { unchanged, remaining } = partitionUnchangedFailedRows([partialRow], isCandidate, [failedRow], new Set(['stemid', 'tag', 'stemtag']));
+    const { unchanged, remaining } = partitionWithFreshClaims([partialRow], isCandidate, [failedRow], new Set(['stemid', 'tag', 'stemtag']));
 
     expect(unchanged).toEqual([]);
     expect(remaining).toEqual([partialRow]);
@@ -408,7 +414,7 @@ describe('partitionUnchangedFailedRows', () => {
   it('lets a blank cell equal only a NULL value, never a stored value', () => {
     const failedRow = makeFailedRow({ RawTreeTag: 'F1', RawStemTag: '1', Description: 'kept' });
 
-    const { unchanged } = partitionUnchangedFailedRows([fileRow({ tag: 'F1', stemtag: '1', comments: null })], isCandidate, [failedRow], ALL_HEADERS);
+    const { unchanged } = partitionWithFreshClaims([fileRow({ tag: 'F1', stemtag: '1', comments: null })], isCandidate, [failedRow], ALL_HEADERS);
 
     expect(unchanged).toEqual([]);
   });
@@ -419,13 +425,60 @@ describe('partitionUnchangedFailedRows', () => {
     const withMatchingPlotCoordinates = fileRow({ tag: 'F1', stemtag: '1', px: '10', py: '20' });
     const withDifferentPlotCoordinates = fileRow({ tag: 'F1', stemtag: '1', px: '10', py: '21' });
 
-    expect(partitionUnchangedFailedRows([withoutPlotCoordinates], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(1);
-    expect(partitionUnchangedFailedRows([withMatchingPlotCoordinates], isCandidate, [failedRow], new Set([...ALL_HEADERS, 'px', 'py'])).unchanged).toHaveLength(
-      1
-    );
-    expect(
-      partitionUnchangedFailedRows([withDifferentPlotCoordinates], isCandidate, [failedRow], new Set([...ALL_HEADERS, 'px', 'py'])).unchanged
-    ).toHaveLength(0);
+    expect(partitionWithFreshClaims([withoutPlotCoordinates], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(1);
+    expect(partitionWithFreshClaims([withMatchingPlotCoordinates], isCandidate, [failedRow], new Set([...ALL_HEADERS, 'px', 'py'])).unchanged).toHaveLength(1);
+    expect(partitionWithFreshClaims([withDifferentPlotCoordinates], isCandidate, [failedRow], new Set([...ALL_HEADERS, 'px', 'py'])).unchanged).toHaveLength(0);
+  });
+
+  it('reads the Table CSV spelling StemPlotX/StemPlotY of the plot coordinates, and compares it only when the file has the column', () => {
+    const failedRow = makeFailedRow({ RawTreeTag: 'F1', RawStemTag: '1', RawPlotX: '10.000000', RawPlotY: '20.000000' });
+    const tableHeaders = new Set([...ALL_HEADERS, 'stemplotx', 'stemploty']);
+    const unedited = fileRow({ tag: 'F1', stemtag: '1', stemplotx: '10.000000', stemploty: '20.000000' });
+    const editedPlotY = fileRow({ tag: 'F1', stemtag: '1', stemplotx: '10.000000', stemploty: '21' });
+
+    expect(partitionWithFreshClaims([unedited], isCandidate, [failedRow], tableHeaders).unchanged).toHaveLength(1);
+    expect(partitionWithFreshClaims([editedPlotY], isCandidate, [failedRow], tableHeaders).unchanged).toHaveLength(0);
+    expect(partitionWithFreshClaims([editedPlotY], isCandidate, [failedRow], ALL_HEADERS).unchanged).toHaveLength(1);
+  });
+
+  it('lets a row that names a measurement ID match only the failed row with that ID', () => {
+    const twin = { RawTreeTag: 'F1', RawStemTag: '1' };
+    const failedRows = [makeFailedRow({ CoreMeasurementID: 5, ...twin }), makeFailedRow({ CoreMeasurementID: 6, ...twin })];
+    const namesSix = fileRow({ measurementid: '6', tag: 'F1', stemtag: '1' });
+    const namesMissingRow = fileRow({ measurementid: '99', tag: 'F1', stemtag: '1' });
+    const namesNonNumber = fileRow({ measurementid: 'six', tag: 'F1', stemtag: '1' });
+    const headers = new Set([...ALL_HEADERS, 'measurementid']);
+
+    expect(partitionWithFreshClaims([namesSix], isCandidate, failedRows, headers).unchanged.map(row => row.coreMeasurementID)).toEqual([6]);
+    expect(partitionWithFreshClaims([namesMissingRow], isCandidate, failedRows, headers).unchanged).toEqual([]);
+    expect(partitionWithFreshClaims([namesNonNumber], isCandidate, failedRows, headers).unchanged).toEqual([]);
+  });
+
+  it('keeps a row that names a measurement ID from losing its failed row to an earlier unnamed twin', () => {
+    const twin = { RawTreeTag: 'F1', RawStemTag: '1' };
+    const failedRows = [makeFailedRow({ CoreMeasurementID: 5, ...twin }), makeFailedRow({ CoreMeasurementID: 6, ...twin })];
+    const unnamed = fileRow({ tag: 'F1', stemtag: '1' }, 0);
+    const namesFive = fileRow({ measurementid: '5', tag: 'F1', stemtag: '1' }, 1);
+
+    const { unchanged } = partitionWithFreshClaims([unnamed, namesFive], isCandidate, failedRows, new Set([...ALL_HEADERS, 'measurementid']));
+
+    expect(unchanged.map(row => [row.csvIndex, row.coreMeasurementID])).toEqual([
+      [0, 6],
+      [1, 5]
+    ]);
+  });
+
+  it('spends a failed row once across calls that share the claimed IDs', () => {
+    const failedRow = makeFailedRow({ CoreMeasurementID: 5, RawTreeTag: 'F1', RawStemTag: '1' });
+    const claimedFailedRowIDs = new Set<number>();
+    const copy = () => [fileRow({ tag: 'F1', stemtag: '1' })];
+
+    const first = partitionUnchangedFailedRows(copy(), isCandidate, [failedRow], ALL_HEADERS, claimedFailedRowIDs);
+    const second = partitionUnchangedFailedRows(copy(), isCandidate, [failedRow], new Set([...ALL_HEADERS, 'px', 'py']), claimedFailedRowIDs);
+
+    expect(first.unchanged).toHaveLength(1);
+    expect(second.unchanged).toEqual([]);
+    expect(second.remaining).toHaveLength(1);
   });
 
   it('lets each failed row account for one file row and reports which failed row it was', () => {
@@ -433,7 +486,7 @@ describe('partitionUnchangedFailedRows', () => {
     const failedRows = [makeFailedRow({ CoreMeasurementID: 5, ...twin }), makeFailedRow({ CoreMeasurementID: 6, ...twin })];
     const rows = [0, 1, 2].map(csvIndex => fileRow({ tag: 'F1', stemtag: '1' }, csvIndex));
 
-    const { unchanged, remaining } = partitionUnchangedFailedRows(rows, isCandidate, failedRows, ALL_HEADERS);
+    const { unchanged, remaining } = partitionWithFreshClaims(rows, isCandidate, failedRows, ALL_HEADERS);
 
     expect(unchanged.map(row => [row.csvIndex, row.coreMeasurementID])).toEqual([
       [0, 5],
@@ -446,6 +499,6 @@ describe('partitionUnchangedFailedRows', () => {
     const failedRow = makeFailedRow({ RawTreeTag: 'F1', RawStemTag: '1' });
     const linkedRow = fileRow({ stemid: '55', tag: 'F1', stemtag: '1' });
 
-    expect(partitionUnchangedFailedRows([linkedRow], () => false, [failedRow], ALL_HEADERS).unchanged).toEqual([]);
+    expect(partitionWithFreshClaims([linkedRow], () => false, [failedRow], ALL_HEADERS).unchanged).toEqual([]);
   });
 });

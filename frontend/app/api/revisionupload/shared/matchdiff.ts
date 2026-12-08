@@ -484,8 +484,15 @@ const FAILED_ROW_DB_PROPERTY: Record<UpdatableField, keyof ExistingFailedMeasure
   comments: 'Description'
 };
 
-/** The Table CSV headers StemPlotX/StemPlotY are not aliased to px/py, so those two are compared only when the file has them. */
+/**
+ * px and py are compared only when the file has a column for them. The Table CSV names those columns
+ * StemPlotX/StemPlotY, which the upload parser leaves as `stemplotx`/`stemploty` instead of aliasing to
+ * px/py, so the failed-row comparison reads either spelling and does not rename them for anything else.
+ */
 const OPTIONAL_FAILED_ROW_FIELDS: readonly UpdatableField[] = ['px', 'py'];
+const FAILED_ROW_FILE_HEADER_FALLBACK: Partial<Record<UpdatableField, string>> = { px: 'stemplotx', py: 'stemploty' };
+const MEASUREMENT_ID_FIELD = 'measurementid';
+const UNMATCHABLE_MEASUREMENT_ID = -1;
 
 /** Same rows `measurementssummary` shows for the census: no IsActive filter, failed means StemGUID NULL. */
 export async function loadFailedMeasurements(
@@ -536,8 +543,27 @@ function failedRowKey(fields: readonly UpdatableField[], readValue: (field: Upda
   return JSON.stringify(fields.map(field => failedRowComparisonText(FIELD_DESCRIPTORS[field].compareKind, readValue(field))));
 }
 
+function fileHasColumnFor(field: UpdatableField, suppliedHeaders: ReadonlySet<string>): boolean {
+  const fallbackHeader = FAILED_ROW_FILE_HEADER_FALLBACK[field];
+  return suppliedHeaders.has(field) || (fallbackHeader !== undefined && suppliedHeaders.has(fallbackHeader));
+}
+
 function failedRowFieldsToCompare(suppliedHeaders: ReadonlySet<string>): UpdatableField[] {
-  return UPDATABLE_FIELDS.filter(field => !OPTIONAL_FAILED_ROW_FIELDS.includes(field) || suppliedHeaders.has(field));
+  return UPDATABLE_FIELDS.filter(field => !OPTIONAL_FAILED_ROW_FIELDS.includes(field) || fileHasColumnFor(field, suppliedHeaders));
+}
+
+function readFileRowValue(csvRow: FileRow, field: UpdatableField): unknown {
+  const fallbackHeader = FAILED_ROW_FILE_HEADER_FALLBACK[field];
+  const value = csvRow[field];
+  return value === undefined && fallbackHeader !== undefined ? csvRow[fallbackHeader] : value;
+}
+
+/** The measurement ID a file row names, or null when it names none; a name that is not a whole number matches no failed row. */
+function namedMeasurementID(csvRow: FileRow): number | null {
+  const named = csvRow[MEASUREMENT_ID_FIELD];
+  if (isBlankOrNullPlaceholder(named)) return null;
+  const text = String(named).trim();
+  return /^\d+$/.test(text) ? Number(text) : UNMATCHABLE_MEASUREMENT_ID;
 }
 
 function readFailedRowValue(failedRow: ExistingFailedMeasurementRow, field: UpdatableField): unknown {
@@ -547,33 +573,71 @@ function readFailedRowValue(failedRow: ExistingFailedMeasurementRow, field: Upda
 /**
  * Splits off the rows that are the unchanged export of a failed measurement. A row equals a failed row only
  * when EVERY compared field is equivalent; a column the file does not have counts as blank, and blank equals
- * only NULL or blank. Each failed row accounts for one file row, so two identical failed rows need two
- * identical file rows. The caller decides which rows are candidates.
+ * only NULL or blank. A row that names a measurement ID (the Form CSV does) can only be that failed row.
+ * Each failed row accounts for one file row across the whole request: `claimedFailedRowIDs` is shared by every
+ * file, so two identical failed rows need two identical file rows and one failed row cannot vouch for a copy
+ * in each of two files. The caller decides which rows are candidates.
  */
 export function partitionUnchangedFailedRows<Row extends { csvRow: FileRow }>(
   rows: Row[],
   isCandidate: (row: Row) => boolean,
   failedRows: ExistingFailedMeasurementRow[],
-  suppliedHeaders: ReadonlySet<string>
+  suppliedHeaders: ReadonlySet<string>,
+  claimedFailedRowIDs: Set<number>
 ): { unchanged: Array<Row & { coreMeasurementID: number }>; remaining: Row[] } {
   const fields = failedRowFieldsToCompare(suppliedHeaders);
+  const failedRowKeyByID = new Map<number, string>();
   const failedRowIDsByKey = new Map<string, number[]>();
   for (const failedRow of failedRows) {
     const key = failedRowKey(fields, field => readFailedRowValue(failedRow, field));
+    failedRowKeyByID.set(failedRow.CoreMeasurementID, key);
     const ids = failedRowIDsByKey.get(key) ?? [];
     ids.push(failedRow.CoreMeasurementID);
     failedRowIDsByKey.set(key, ids);
   }
 
+  const claimNamedFailedRow = (namedID: number, rowKey: string): number | undefined => {
+    if (claimedFailedRowIDs.has(namedID) || failedRowKeyByID.get(namedID) !== rowKey) return undefined;
+    claimedFailedRowIDs.add(namedID);
+    return namedID;
+  };
+  const claimUnclaimedFailedRowWithKey = (rowKey: string): number | undefined => {
+    const ids = failedRowIDsByKey.get(rowKey);
+    while (ids && ids.length > 0) {
+      const id = ids.shift() as number;
+      if (!claimedFailedRowIDs.has(id)) {
+        claimedFailedRowIDs.add(id);
+        return id;
+      }
+    }
+    return undefined;
+  };
+
+  const candidateIndexes = rows.flatMap((row, index) => (isCandidate(row) ? [index] : []));
+  const rowKeys = new Map(candidateIndexes.map(index => [index, failedRowKey(fields, field => readFileRowValue(rows[index].csvRow, field))]));
+  const namedIDs = new Map(candidateIndexes.map(index => [index, namedMeasurementID(rows[index].csvRow)]));
+  const failedRowIDByRowIndex = new Map<number, number>();
+  for (const index of candidateIndexes) {
+    const namedID = namedIDs.get(index);
+    if (namedID === null || namedID === undefined) continue;
+    const claimedID = claimNamedFailedRow(namedID, rowKeys.get(index) as string);
+    if (claimedID !== undefined) failedRowIDByRowIndex.set(index, claimedID);
+  }
+  for (const index of candidateIndexes) {
+    if (namedIDs.get(index) !== null) continue;
+    const claimedID = claimUnclaimedFailedRowWithKey(rowKeys.get(index) as string);
+    if (claimedID !== undefined) failedRowIDByRowIndex.set(index, claimedID);
+  }
+
   const unchanged: Array<Row & { coreMeasurementID: number }> = [];
   const remaining: Row[] = [];
-  for (const row of rows) {
-    const failedRowID = isCandidate(row) ? failedRowIDsByKey.get(failedRowKey(fields, field => row.csvRow[field]))?.shift() : undefined;
+  rows.forEach((row, index) => {
+    const failedRowID = failedRowIDByRowIndex.get(index);
     if (failedRowID === undefined) {
       remaining.push(row);
     } else {
       unchanged.push({ ...row, coreMeasurementID: failedRowID });
     }
-  }
+  });
   return { unchanged, remaining };
 }

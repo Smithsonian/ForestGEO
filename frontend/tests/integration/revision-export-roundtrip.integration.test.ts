@@ -153,6 +153,8 @@ interface FailedRowSeed {
   hom: number | null;
   date: string | null;
   description: string | null;
+  plotX?: number | null;
+  plotY?: number | null;
 }
 
 const FAILED_WITH_EVERYTHING: FailedRowSeed = {
@@ -169,6 +171,7 @@ const FAILED_WITH_EVERYTHING: FailedRowSeed = {
 };
 const FAILED_WITHOUT_TAG: FailedRowSeed = { ...FAILED_WITH_EVERYTHING, tag: null, stemTag: '2', description: null };
 const FAILED_SHARING_LINKED_TAG: FailedRowSeed = { ...FAILED_WITH_EVERYTHING, tag: 'LNK1', stemTag: '1', dbh: 99, description: null };
+const FAILED_WITH_PLOT_COORDINATES: FailedRowSeed = { ...FAILED_WITH_EVERYTHING, plotX: 10, plotY: 20 };
 const FAILED_TAG_STEM_DBH_ONLY: FailedRowSeed = {
   tag: 'PART1',
   stemTag: '1',
@@ -227,9 +230,23 @@ describe('Table CSV round trip through Revisions (integration, real routes)', ()
     const [result] = await connection.query<ResultSetHeader>(
       `INSERT INTO coremeasurements
          (StemGUID, CensusID, MeasuredDBH, MeasuredHOM, MeasurementDate, Description,
-          RawTreeTag, RawStemTag, RawSpCode, RawQuadrat, RawX, RawY, IsActive)
-       VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-      [censusID(), seed.dbh, seed.hom, seed.date, seed.description, seed.tag, seed.stemTag, seed.speciesCode, seed.quadrat, seed.x, seed.y]
+          RawTreeTag, RawStemTag, RawSpCode, RawQuadrat, RawX, RawY, RawPlotX, RawPlotY, IsActive)
+       VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      [
+        censusID(),
+        seed.dbh,
+        seed.hom,
+        seed.date,
+        seed.description,
+        seed.tag,
+        seed.stemTag,
+        seed.speciesCode,
+        seed.quadrat,
+        seed.x,
+        seed.y,
+        seed.plotX ?? null,
+        seed.plotY ?? null
+      ]
     );
     return result.insertId;
   }
@@ -256,17 +273,19 @@ describe('Table CSV round trip through Revisions (integration, real routes)', ()
     return parsed.data.map(canonicalizeRevisionRow);
   }
 
-  async function matchRows(rows: FileRow[]): Promise<RevisionUploadResponse> {
+  async function matchFiles(files: { fileName: string; rows: FileRow[] }[]): Promise<RevisionUploadResponse> {
     const response = await matchPOST(
       new Request('http://localhost/api/revisionupload', {
         method: 'POST',
-        body: JSON.stringify({ rows, plotID: plotID(), censusID: censusID(), schema: config.database })
+        body: JSON.stringify({ files, plotID: plotID(), censusID: censusID(), schema: config.database })
       }) as never
     );
     const body = await response.json();
     expect(response.status, `match route answered ${JSON.stringify(body).slice(0, 400)}`).toBe(HTTPResponses.OK);
     return body as RevisionUploadResponse;
   }
+
+  const matchRows = (rows: FileRow[]) => matchFiles([{ fileName: 'revision-upload.csv', rows }]);
 
   type ExportFormat = 'table' | 'form';
   const buildCsv = (format: ExportFormat, rows: Record<string, unknown>[]) =>
@@ -324,6 +343,56 @@ describe('Table CSV round trip through Revisions (integration, real routes)', ()
     expect(body.unchangedFailedRows).toEqual([]);
     expect(body.invalidRows.map(row => row.reason)).toEqual([BLANK_STEM_ID_REASON]);
     expect(body.counts).toMatchObject({ matched: LINKED_ROWS.length, invalid: 1, unchangedFailed: 0 });
+  });
+
+  it('keeps a failed row whose StemPlotY was corrected out of the unchanged list, and still counts it unchanged when it was not', async () => {
+    const CORRECTED_PLOT_Y = 21;
+    await seedLinkedRows();
+    const failedID = await seedFailedRow(FAILED_WITH_PLOT_COORDINATES);
+    const exported = await exportedSummaryRows();
+    const failedExport = exported.find(row => row.StemGUID === null);
+    expect(Number(failedExport?.StemPlotY), 'the export must carry the stored plot Y for this test to mean anything').toBe(FAILED_WITH_PLOT_COORDINATES.plotY);
+
+    const untouched = await matchRows(parseLikeRevisionsUpload(buildMeasurementsTableCsv(exported, {})));
+    expect(untouched.unchangedFailedRows.map(row => row.coreMeasurementID)).toEqual([failedID]);
+
+    const corrected = exported.map(row => (row.StemGUID === null ? { ...row, StemPlotY: CORRECTED_PLOT_Y } : row));
+    const body = await matchRows(parseLikeRevisionsUpload(buildMeasurementsTableCsv(corrected, {})));
+    expect(body.unchangedFailedRows).toEqual([]);
+    expect(body.invalidRows.map(row => row.reason)).toEqual([BLANK_STEM_ID_REASON]);
+  });
+
+  it('lets a Form CSV row that names a measurementID be accounted for only by that failed row', async () => {
+    const DBH_OF_OTHER_FAILED_ROW = 14.5;
+    await seedLinkedRows();
+    const firstID = await seedFailedRow(FAILED_WITH_EVERYTHING);
+    const otherID = await seedFailedRow({ ...FAILED_WITH_EVERYTHING, dbh: DBH_OF_OTHER_FAILED_ROW });
+    const exported = await exportedSummaryRows();
+    const onlyFirst = exported.filter(row => row.CoreMeasurementID === firstID).map(row => ({ ...row, MeasuredDBH: DBH_OF_OTHER_FAILED_ROW }));
+    expect(onlyFirst).toHaveLength(1);
+
+    const body = await matchRows(parseLikeRevisionsUpload(buildMeasurementsFormCsv(onlyFirst, {})));
+    console.log('[measurementid scope]', JSON.stringify({ firstID, otherID, unchanged: body.unchangedFailedRows.map(row => row.coreMeasurementID) }));
+    expect(body.unchangedFailedRows).toEqual([]);
+    expect(body.invalidRows.map(row => row.reason)).toEqual([ONLY_FAILED_MEASUREMENTS_REASON]);
+  });
+
+  it('lets one stored failed row account for only one copy even when the two files carry different coordinate headers', async () => {
+    await seedLinkedRows();
+    const failedID = await seedFailedRow(FAILED_WITH_PLOT_COORDINATES);
+    const failedOnly = (await exportedSummaryRows()).filter(row => row.StemGUID === null);
+    const tableCopy = parseLikeRevisionsUpload(buildMeasurementsTableCsv(failedOnly, {}));
+    const formCopy = parseLikeRevisionsUpload(buildMeasurementsFormCsv(failedOnly, {}));
+    expect(Object.keys(tableCopy[0])).toContain('stemplotx');
+    expect(Object.keys(formCopy[0])).toContain('px');
+
+    const body = await matchFiles([
+      { fileName: 'table.csv', rows: tableCopy },
+      { fileName: 'form.csv', rows: formCopy }
+    ]);
+    expect(body.unchangedFailedRows.map(row => row.coreMeasurementID)).toEqual([failedID]);
+    expect(body.invalidRows.map(row => row.reason)).toEqual([ONLY_FAILED_MEASUREMENTS_REASON]);
+    expect(body.counts).toMatchObject({ unchangedFailed: 1, invalid: 1 });
   });
 
   it('still rejects a genuinely new row that has a blank stem id', async () => {

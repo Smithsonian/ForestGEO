@@ -360,14 +360,15 @@ function normalizeRequestFiles(body: RevisionUploadRequest): NormalizedRequestFi
  */
 async function separateUnchangedFailedRows(
   rows: IndexedFileRow[],
-  loadFailedRows: () => Promise<ExistingFailedMeasurementRow[]>
+  loadFailedRows: () => Promise<ExistingFailedMeasurementRow[]>,
+  claimedFailedRowIDs: Set<number>
 ): Promise<{ unchanged: RevisionUnchangedFailedRow[]; remaining: IndexedFileRow[] }> {
   const suppliedHeaders = new Set(rows.flatMap(row => Object.keys(row.csvRow)));
   const hasBlankStemID = (row: IndexedFileRow) => isBlankOrNullPlaceholder(row.csvRow[STEM_ID_FIELD]);
   if (!suppliedHeaders.has(STEM_ID_FIELD) || !rows.some(hasBlankStemID)) {
     return { unchanged: [], remaining: rows };
   }
-  return partitionUnchangedFailedRows(rows, hasBlankStemID, await loadFailedRows(), suppliedHeaders);
+  return partitionUnchangedFailedRows(rows, hasBlankStemID, await loadFailedRows(), suppliedHeaders, claimedFailedRowIDs);
 }
 
 async function classifyFileRows(
@@ -377,7 +378,8 @@ async function classifyFileRows(
   plotID: number,
   fileName: string,
   rows: IndexedFileRow[],
-  loadFailedRows: () => Promise<ExistingFailedMeasurementRow[]>
+  loadFailedRows: () => Promise<ExistingFailedMeasurementRow[]>,
+  claimedFailedRowIDs: Set<number>
 ): Promise<{
   matchedRows: RevisionMatchedRow[];
   newRows: RevisionNewRowCandidate[];
@@ -386,7 +388,7 @@ async function classifyFileRows(
   unchangedFailedRows: RevisionUnchangedFailedRow[];
 }> {
   const strategy = detectMatchStrategy(rows, fileName);
-  const { unchanged: unchangedFailedRows, remaining } = await separateUnchangedFailedRows(rows, loadFailedRows);
+  const { unchanged: unchangedFailedRows, remaining } = await separateUnchangedFailedRows(rows, loadFailedRows, claimedFailedRowIDs);
   const { candidates, invalidRows, collapsedRows } = buildResolutionCandidates(remaining, strategy);
 
   let lookup = new Map<string, ExistingMeasurementRow[]>();
@@ -556,6 +558,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const collapsedRows: RevisionCollapsedRow[] = [];
   const unchangedFailedRows: RevisionUnchangedFailedRow[] = [];
   let failedRowsLoad: Promise<ExistingFailedMeasurementRow[]> | null = null;
+  const claimedFailedRowIDs = new Set<number>();
   const loadFailedRows = () => (failedRowsLoad ??= loadFailedMeasurements(connectionManager, schema, normalizedCensusID, normalizedPlotID));
 
   try {
@@ -580,7 +583,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         normalizedPlotID,
         file.fileName,
         indexedRows,
-        loadFailedRows
+        loadFailedRows,
+        claimedFailedRowIDs
       );
       matchedRows.push(...classifiedRows.matchedRows);
       newRows.push(...classifiedRows.newRows);
