@@ -169,6 +169,28 @@ function refuseFractionalQuadratDimensions(quadrat: Record<string, unknown>): vo
   if (message) throw new MutationRequestError(message);
 }
 
+const DATA_TOO_LONG_ERROR_CODE = 'ER_DATA_TOO_LONG';
+const DATA_TOO_LONG_COLUMN_PATTERN = /Data too long for column '(\w+)'/;
+// Generated from several user-entered columns, so it overflows when those add up; users never see or fill it.
+const GENERATED_SIGNATURE_COLUMN = 'unique_sig';
+const VALUES_TOO_LONG_TOGETHER_MESSAGE = 'These values are too long together. Shorten the longer text fields and try again.';
+
+function humanizedColumnName(column: string): string {
+  return column.replace(/([a-z])([A-Z])/g, '$1 $2');
+}
+
+/** Turns MySQL's over-long-value error into a refusal naming the field. Only the column name is taken from it; no SQL text is passed on. */
+function dataTooLongRefusal(error: unknown): MutationRequestError | undefined {
+  if ((error as { code?: unknown } | null)?.code !== DATA_TOO_LONG_ERROR_CODE) return undefined;
+  const column = DATA_TOO_LONG_COLUMN_PATTERN.exec((error as Error).message)?.[1];
+  if (!column || column === GENERATED_SIGNATURE_COLUMN) return new MutationRequestError(VALUES_TOO_LONG_TOGETHER_MESSAGE);
+  return new MutationRequestError(`The value entered for ${humanizedColumnName(column)} is too long. Shorten it and try again.`);
+}
+
+function mutationRefusalFrom(error: unknown): MutationRequestError | undefined {
+  return error instanceof MutationRequestError ? error : dataTooLongRefusal(error);
+}
+
 function refuseInvalidPlot(fieldErrors: PlotFieldErrors): void {
   const messages = Object.values(fieldErrors);
   if (messages.length > 0) throw new MutationRequestError(messages.join(' '));
@@ -622,7 +644,8 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
     // client no way to tell that apart from a real edit).
     return NextResponse.json({ message: 'Update successful', updatedIDs: updateIDs, changed }, { status: HTTPResponses.OK });
   } catch (error: any) {
-    if (error instanceof MutationRequestError) return mutationErrorResponse(error);
+    const refusal = mutationRefusalFrom(error);
+    if (refusal) return mutationErrorResponse(refusal);
     // A zero-row UPDATE must not report success: surface the NOT_FOUND status the
     // error carries instead of the generic 500 handleError would produce. Use the
     // `message` key so the grid consumer (isolateddatagridcommons reads
@@ -842,7 +865,8 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
 
     return NextResponse.json({ message: 'Insert successful', createdIDs: insertIDs }, { status: HTTPResponses.OK });
   } catch (error: any) {
-    if (error instanceof MutationRequestError) return mutationErrorResponse(error);
+    const refusal = mutationRefusalFrom(error);
+    if (refusal) return mutationErrorResponse(refusal);
     // withTransaction has already rolled back on throw; pass no transactionID so
     // handleError only formats the response and does not attempt a second
     // rollback (same change Task 5 made for PATCH).

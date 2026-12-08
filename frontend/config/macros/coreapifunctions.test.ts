@@ -1050,6 +1050,26 @@ describe('CoreAPIFunctions', () => {
       expect(response.status).toBe(200);
     });
 
+    it.each([
+      { column: 'Code', expected: 'The value entered for Code is too long. Shorten it and try again.' },
+      { column: 'SpeciesName', expected: 'The value entered for Species Name is too long. Shorten it and try again.' },
+      { column: 'unique_sig', expected: 'These values are too long together. Shorten the longer text fields and try again.' }
+    ])('answers MySQL data-too-long on $column with a 400 that carries no SQL text', async ({ column, expected }) => {
+      const mockRequest = new NextRequest('http://localhost/api/test', {
+        method: 'POST',
+        body: JSON.stringify({ newRow: { PlotName: 'Too Long Plot' } })
+      });
+      const mysqlError = Object.assign(new Error(`Data too long for column '${column}' at row 1`), { code: 'ER_DATA_TOO_LONG' });
+      mockConnectionManager.executeQuery.mockRejectedValue(mysqlError);
+
+      const response = await POST(mockRequest, { params: Promise.resolve({ dataType: 'plots', slugs: [TEST_SCHEMA, 'plotID', '1', '1'] }) });
+      const body = await response.json();
+
+      console.log(`[data too long] ${column} -> ${response.status} ${JSON.stringify(body)}`);
+      expect(response.status).toBe(HTTPResponses.INVALID_REQUEST);
+      expect(body).toEqual({ error: expected, message: expected });
+    });
+
     it('rolls back via withTransaction when a write fails in POST', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
