@@ -1000,14 +1000,14 @@ describe('CoreAPIFunctions', () => {
       expect(mockConnectionManager.commitTransaction).not.toHaveBeenCalled();
     });
 
-    it('does not trim text for a non-attributes dataType', async () => {
-      mockInsertReadback(5, { SpeciesID: 5, SpeciesCode: ' ACA ', Description: ' padded  text ', IsActive: 1 });
+    it('trims a species code, which uploads look up, but not a species description', async () => {
+      mockInsertReadback(5, { SpeciesID: 5, SpeciesCode: 'ACA', Description: ' padded  text ', IsActive: 1 });
 
       const response = await postRow('species', 'speciesID', { SpeciesCode: ' ACA ', Description: ' padded  text ' });
 
       expect(response.status).toBe(HTTPResponses.OK);
       const [insert] = sqlStartingWith('INSERT');
-      expect(insert).toContain("`SpeciesCode` = ' ACA '");
+      expect(insert).toContain("`SpeciesCode` = 'ACA'");
       expect(insert).toContain("`Description` = ' padded  text '");
     });
   });

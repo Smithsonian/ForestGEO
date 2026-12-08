@@ -251,10 +251,10 @@ describe('bulkcrud POST route', () => {
 
     const rows = {
       r1: {
-        tag: 'A-1',
-        stemtag: 'S1',
-        spcode: 'ABCD',
-        quadrat: 'Q1',
+        tag: ' A-1',
+        stemtag: 'S1 ',
+        spcode: ' ABCD ',
+        quadrat: 'Q1\t',
         lx: 1.23,
         ly: 4.56,
         dbh: 12.3,
@@ -303,6 +303,8 @@ describe('bulkcrud POST route', () => {
     const values = (firstParams as unknown as any)[0];
     expect(Array.isArray(values)).toBe(true);
     expect(values).toHaveLength(2);
+    expect(values[0].slice(4, 8), 'tag, stem tag, species code and quadrat are staged without outer spaces').toEqual(['A-1', 'S1', 'ABCD', 'Q1']);
+    expect(values[1][5], 'a missing stem tag stays null').toBeNull();
 
     const [setFlagSQL, , setFlagTransactionID] = execSpy.mock.calls[1];
     expect(setFlagSQL).toBe(CALLER_OWNS_TRANSACTION_SQL);

@@ -24,7 +24,15 @@ describe('trimReferenceTextFields', () => {
   });
 
   it('leaves other data types untouched', () => {
-    const row = { Quadrat: ' Q1 ', Description: ' keep ' };
-    expect(trimReferenceTextFields('quadrats', row)).toBe(row);
+    const row = { FirstName: ' Ana ', Description: ' keep ' };
+    expect(trimReferenceTextFields('personnel', row)).toBe(row);
+  });
+
+  it.each([
+    ['species', 'SpeciesCode'],
+    ['alltaxonomiesview', 'SpeciesCode'],
+    ['quadrats', 'QuadratName']
+  ])('trims only the code measurement uploads look up: %s.%s', (dataType, field) => {
+    expect(trimReferenceTextFields(dataType, { [field]: ' A 1 ', Description: ' keep ' })).toEqual({ [field]: 'A 1', Description: ' keep ' });
   });
 });
