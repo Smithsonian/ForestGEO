@@ -89,6 +89,8 @@ export interface UploadFireProps {
   setErrorComponent: React.Dispatch<React.SetStateAction<string>>;
   setReviewState: Dispatch<SetStateAction<ReviewStates>>;
   setAllRowToCMID: Dispatch<SetStateAction<DetailedCMIDRow[]>>;
+  /** Called before the first request that replaces the census, so the wizard knows closing would now leave the census incomplete. */
+  onCensusReplacementStarting?: () => void;
 }
 
 export interface UploadFireAzureProps {
@@ -175,6 +177,13 @@ export enum ReviewStates {
   COMPLETE = 'complete',
   ERRORS = 'errors',
   FILE_MISMATCH_ERROR = 'file_mismatch_error'
+}
+
+/** What closing the upload dialog now would leave behind; the dialog asks before closing only while there is one. */
+export enum UploadCloseConsequence {
+  EXISTING_DATA_UNCHANGED = 'existing_data_unchanged',
+  CENSUS_MAY_BE_INCOMPLETE = 'census_may_be_incomplete',
+  CHANGES_MAY_BE_PARTLY_SAVED = 'changes_may_be_partly_saved'
 }
 
 export enum ReviewProgress {

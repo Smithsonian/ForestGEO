@@ -44,7 +44,12 @@ import {
   nextCensusReplacementCursor,
   type DroppedMeasurementRow
 } from '@/lib/ingestion/temporary-measurements';
-import { buildFileUploadChangelogRecordID, measurementFileIDValidationError, mergeFileUploadChunkIntoMetadata } from '@/lib/uploads/file-names';
+import {
+  buildFileUploadChangelogRecordID,
+  measurementFileIDValidationError,
+  mergeFileUploadChunkIntoMetadata,
+  type FileUploadChunkSummary
+} from '@/lib/uploads/file-names';
 import { recordAuditedIngestionFailureRows } from '@/lib/changelog/ingestion-failure-audit';
 import {
   buildCensusReplacementSummaryRecordID,
@@ -245,6 +250,13 @@ export interface StageMeasurementChunkParams {
    * callers that stage one chunk per batchID.
    */
   chunkIdentity?: string;
+  /**
+   * Set only by a caller whose client resends a chunk when it did not see the answer (the upload route, with the
+   * client's own chunk position and batch). A chunk whose identity the upload's file_upload row already records was
+   * stored by an earlier commit: nothing is written and the recorded counts are returned. A caller that clears a
+   * batch and stages the same identity again (the background worker) must not set it.
+   */
+  skipChunkAlreadyStored?: boolean;
 }
 
 export interface StageMeasurementChunkResult {
@@ -394,6 +406,42 @@ async function requireSessionAcceptingChunks(connectionManager: ConnectionManage
   }
 }
 
+async function selectFileUploadLedgerEntry(
+  connectionManager: ConnectionManager,
+  schema: string,
+  fileUploadRecordID: string,
+  censusID: number,
+  transactionID: string
+): Promise<{ ChangeID: number; NewRowState: unknown }[]> {
+  const selectSQL = safeFormatQuery(
+    schema,
+    `SELECT ChangeID, NewRowState FROM ??.unifiedchangelog
+     WHERE TableName = '${CHANGELOG_TABLE_NAME}' AND RecordID = ? AND CensusID = ?
+     ORDER BY ChangeID DESC LIMIT 1
+     FOR UPDATE`
+  );
+  return connectionManager.executeQuery(selectSQL, [fileUploadRecordID, censusID], transactionID);
+}
+
+/** The MySQL driver returns a JSON column as a string or as an already-parsed object. */
+function parseFileUploadLedgerState(newRowState: unknown): Record<string, any> {
+  return typeof newRowState === 'string' ? JSON.parse(newRowState) : (newRowState as Record<string, any>);
+}
+
+async function findStoredChunkSummary(
+  connectionManager: ConnectionManager,
+  schema: string,
+  fileUploadRecordID: string,
+  censusID: number,
+  chunkIdentity: string,
+  transactionID: string
+): Promise<FileUploadChunkSummary | null> {
+  const ledgerEntry = await selectFileUploadLedgerEntry(connectionManager, schema, fileUploadRecordID, censusID, transactionID);
+  if (ledgerEntry.length === 0) return null;
+  const chunksByIdentity = parseFileUploadLedgerState(ledgerEntry[0].NewRowState).chunksByIdentity;
+  return chunksByIdentity?.[chunkIdentity] ?? null;
+}
+
 export async function stageMeasurementChunk(connectionManager: ConnectionManager, params: StageMeasurementChunkParams): Promise<StageMeasurementChunkResult> {
   const { firstRowOrdinal, chunkRows, chunkRowOffsets, rowBatchIDs, invalidRows, diagnostics } = prepareMeasurementChunkForStaging(params);
   params.onInvalidRows?.(invalidRows);
@@ -423,6 +471,21 @@ export async function stageMeasurementChunk(connectionManager: ConnectionManager
   }
 
   const expectedRowCount = chunkRows.length;
+
+  if (params.skipChunkAlreadyStored) {
+    const storedChunk = await findStoredChunkSummary(connectionManager, schema, fileUploadRecordID, censusID, chunkIdentity, transactionID);
+    if (storedChunk) {
+      ailogger.info(`Chunk ${chunkIdentity} of ${fileName} was already stored; returning its recorded counts without staging it again.`);
+      return {
+        insertedCount: storedChunk.rowCount,
+        invalidRows,
+        droppedCount: storedChunk.droppedCount,
+        expectedCount: expectedRowCount,
+        stagedRows: chunkRows,
+        diagnostics
+      };
+    }
+  }
 
   // Batch IDs are fresh per upload attempt and the worker clears the family before
   // a retry, so only the first chunk to land cleans stale batches of this file.
@@ -622,14 +685,7 @@ export async function stageMeasurementChunk(connectionManager: ConnectionManager
   // exists; batchID (the incoming batch family) is the fallback when it does
   // not, which still separates distinct ingestion attempts for the same file.
   try {
-    const existingEntrySQL = safeFormatQuery(
-      schema,
-      `SELECT ChangeID, NewRowState FROM ??.unifiedchangelog
-       WHERE TableName = '${CHANGELOG_TABLE_NAME}' AND RecordID = ? AND CensusID = ?
-       ORDER BY ChangeID DESC LIMIT 1
-       FOR UPDATE`
-    );
-    const existingEntry = await connectionManager.executeQuery(existingEntrySQL, [fileUploadRecordID, censusID], transactionID);
+    const existingEntry = await selectFileUploadLedgerEntry(connectionManager, schema, fileUploadRecordID, censusID, transactionID);
 
     if (existingEntry.length === 0) {
       // First chunk for this attempt - insert new entry
@@ -655,8 +711,7 @@ export async function stageMeasurementChunk(connectionManager: ConnectionManager
     } else {
       // Subsequent chunk - merge this chunk's counts into the accumulated
       // total, keyed by chunkIdentity (#507) — see mergeFileUploadChunkIntoMetadata.
-      // Handle both string and already-parsed object (MySQL driver may auto-parse JSON columns)
-      const metadata = typeof existingEntry[0].NewRowState === 'string' ? JSON.parse(existingEntry[0].NewRowState) : existingEntry[0].NewRowState;
+      const metadata = parseFileUploadLedgerState(existingEntry[0].NewRowState);
       metadata.sourceFormat = sourceFormat;
       metadata.uploadMode = uploadMode;
       mergeFileUploadChunkIntoMetadata(metadata, chunkIdentity, { rowCount: actualInsertedCount, droppedCount: droppedRowCount });

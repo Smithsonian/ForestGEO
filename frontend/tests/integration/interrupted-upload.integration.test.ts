@@ -1,0 +1,475 @@
+/**
+ * "Did the last browser upload on this census not finish?" (View Data notice) on the real ConnectionManager and local MySQL.
+ *
+ * Sessions are aged in SQL (DATE_SUB(NOW(), ...)), never with a JavaScript clock, because liveness and the 30-day window are decided
+ * by the database clock. Every case prints the upload_sessions rows it seeded and the answer it got.
+ *
+ * Prerequisites: docker compose up -d mysql. Run only through the relay's integration lock script.
+ */
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Connection, RowDataPacket } from 'mysql2/promise';
+import { setupTestDatabase, teardownTestDatabase, type TestData } from '../setup/local-db-setup';
+
+vi.mock('@/ailogger', () => ({
+  default: {
+    info: (message: string) => console.log(`[ailogger.info] ${message}`),
+    warn: (message: string) => console.log(`[ailogger.warn] ${message}`),
+    error: (message: string, ...rest: unknown[]) => console.log(`[ailogger.error] ${message}`, ...rest)
+  }
+}));
+
+import ConnectionManager from '@/lib/db/connectionmanager';
+import { ensureUploadSessionsTable, generateUploadSessionIdempotencyKey, UploadSessionState } from '@/config/uploadsessiontracker';
+import { ensureArcgisImportTables } from '@/lib/arcgis/import-session';
+import { findInterruptedUpload } from '@/lib/uploads/interrupted-upload';
+import { INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
+import { BACKGROUND_JOB_FILE_ID_PREFIX } from '@/lib/background-jobs/worker';
+import { addToCensusReplacementSummary, buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
+import { FormType } from '@/config/macros/formdetails';
+
+const LOCAL_SQL_HOSTS = ['localhost', '127.0.0.1'];
+const TEST_USER = 'interrupted-upload@forestgeo.test';
+const ONE_DAY_SECONDS = 24 * 60 * 60;
+const FRESH_HEARTBEAT_SECONDS = 10;
+const JUST_INSIDE_TIMEOUT_SECONDS = 85;
+const JUST_PAST_TIMEOUT_SECONDS = 95;
+const STALE_HEARTBEAT_SECONDS = 600;
+const THIRTY_ONE_DAYS_SECONDS = 31 * ONE_DAY_SECONDS;
+const TWENTY_NINE_DAYS_SECONDS = 29 * ONE_DAY_SECONDS;
+const OTHER_PLOT_OFFSET = 9_000;
+const OTHER_CENSUS_OFFSET = 9_000;
+const DELETED_MEASUREMENTS = 12;
+const ARCGIS_SESSIONS_HIDDEN_TABLE = 'arcgis_import_sessions_hidden';
+
+type KeyFormat = 'measurements' | 'old' | 'none';
+
+interface SeedSession {
+  label: string;
+  state: UploadSessionState;
+  createdSecondsAgo: number;
+  keyFormat?: KeyFormat;
+  fileID?: string;
+  heartbeatSecondsAgo?: number;
+  replacementMarker?: boolean;
+  plotID?: number;
+  censusID?: number;
+  sessionIDSuffix?: string;
+}
+
+describe('findInterruptedUpload', () => {
+  let connection: Connection;
+  let testData: TestData;
+  let config: { database: string };
+  let schema: string;
+  let plotID: number;
+  let censusID: number;
+  const connectionManager = ConnectionManager.getInstance();
+
+  beforeAll(async () => {
+    if (!LOCAL_SQL_HOSTS.includes(process.env.AZURE_SQL_SERVER ?? '')) throw new Error('Real ConnectionManager requires a local database');
+    const setup = await setupTestDatabase();
+    connection = setup.connection;
+    testData = setup.testData;
+    config = setup.config;
+    schema = config.database;
+    plotID = testData.plots[0].plotID;
+    censusID = testData.census[0].censusID;
+    await ensureUploadSessionsTable(schema);
+    await ensureArcgisImportTables(schema);
+    console.log(`[setup] schema=${schema} plot=${plotID} census=${censusID}`);
+  }, 120_000);
+
+  afterAll(async () => {
+    await connectionManager.closeConnection();
+    await teardownTestDatabase(connection, config);
+  });
+
+  beforeEach(async () => {
+    await ensureUploadSessionsTable(schema);
+    await ensureArcgisImportTables(schema);
+    await connection.query('DELETE FROM upload_sessions');
+    await connection.query('DELETE FROM arcgis_import_rows');
+    await connection.query('DELETE FROM arcgis_import_sessions');
+    await connection.query('DELETE FROM unifiedchangelog');
+  });
+
+  function idempotencyKeyFor(label: string, keyFormat: KeyFormat): string | null {
+    if (keyFormat === 'none') return null;
+    const formType = keyFormat === 'measurements' ? FormType.measurements : FormType.species;
+    return generateUploadSessionIdempotencyKey(schema, plotID, censusID, TEST_USER, `hash-${label}`, undefined, formType);
+  }
+
+  async function seed(session: SeedSession): Promise<string> {
+    const keyFormat = session.keyFormat ?? 'measurements';
+    const createdAtMillis = Date.now() - session.createdSecondsAgo * 1000;
+    const sessionID = `upload_${createdAtMillis.toString(36)}_${session.sessionIDSuffix ?? session.label}`;
+    await connection.query(
+      `INSERT INTO upload_sessions
+         (session_id, schema_name, plot_id, census_id, user_id, state, file_id, idempotency_key, created_at, last_heartbeat, census_replacement_completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, DATE_SUB(NOW(), INTERVAL ? SECOND), DATE_SUB(NOW(), INTERVAL ? SECOND), IF(?, DATE_SUB(NOW(), INTERVAL ? SECOND), NULL))`,
+      [
+        sessionID,
+        schema,
+        session.plotID ?? plotID,
+        session.censusID ?? censusID,
+        TEST_USER,
+        session.state,
+        session.fileID ?? `${session.label}.csv`,
+        idempotencyKeyFor(session.label, keyFormat),
+        session.createdSecondsAgo,
+        session.heartbeatSecondsAgo ?? session.createdSecondsAgo,
+        session.replacementMarker ? 1 : 0,
+        session.createdSecondsAgo
+      ]
+    );
+    return sessionID;
+  }
+
+  async function snapshotSessions(): Promise<RowDataPacket[]> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT session_id, state, file_id, idempotency_key, TIMESTAMPDIFF(SECOND, created_at, NOW()) AS createdSecondsAgo,
+              TIMESTAMPDIFF(SECOND, last_heartbeat, NOW()) AS heartbeatSecondsAgo, census_replacement_completed_at IS NOT NULL AS marker
+       FROM upload_sessions ORDER BY created_at, session_id`
+    );
+    return rows;
+  }
+
+  async function ask(scope: { plot?: number; census?: number } = {}): Promise<InterruptedUploadResult> {
+    const sessions = await snapshotSessions();
+    const result = await findInterruptedUpload(connectionManager, schema, scope.plot ?? plotID, scope.census ?? censusID);
+    console.log(
+      '[sessions]',
+      JSON.stringify(
+        sessions.map(({ session_id, state, createdSecondsAgo, heartbeatSecondsAgo, marker, idempotency_key }) => ({
+          session_id,
+          state,
+          createdSecondsAgo,
+          heartbeatSecondsAgo,
+          marker,
+          key: idempotency_key?.slice(0, 22) ?? null
+        }))
+      )
+    );
+    console.log('[answer]', JSON.stringify(result));
+    return result;
+  }
+
+  async function recordCensusReplacementSummary(recordID: string): Promise<void> {
+    await connectionManager.withTransaction(tx =>
+      addToCensusReplacementSummary({
+        tx,
+        schema,
+        identity: { recordID, fileName: 'census.csv', batchID: 'batch-1', changedBy: TEST_USER },
+        deletedMeasurements: DELETED_MEASUREMENTS,
+        plotID,
+        censusID
+      })
+    );
+  }
+
+  async function seedArcgisImport(importSessionID: string, committedUploadSessionID: string, options: { replacementMarker?: boolean } = {}): Promise<void> {
+    await connection.query(
+      `INSERT INTO arcgis_import_sessions
+         (import_session_id, plot_id, census_id, user_id, file_id, row_count, warning_count, summary_json, warnings_json, state,
+          committed_upload_session_id, census_replacement_completed_at)
+       VALUES (?, ?, ?, ?, 'arcgis.xlsx', 1, 0, JSON_OBJECT(), JSON_ARRAY(), 'committing', ?, IF(?, NOW(), NULL))`,
+      [importSessionID, plotID, censusID, TEST_USER, committedUploadSessionID, options.replacementMarker ? 1 : 0]
+    );
+  }
+
+  it('answers none when the census has never had an upload session', async () => {
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+  });
+
+  it.each([UploadSessionState.ABANDONED, UploadSessionState.CLEANED_UP])(
+    'reports a %s browser measurement session as interrupted with the census untouched',
+    async state => {
+      const sessionID = await seed({ label: 'closed-tab', state, createdSecondsAgo: 3600 });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+    }
+  );
+
+  it('reports an active session whose heartbeat has expired as interrupted', async () => {
+    const sessionID = await seed({
+      label: 'stale',
+      state: UploadSessionState.UPLOADING,
+      createdSecondsAgo: 3600,
+      heartbeatSecondsAgo: STALE_HEARTBEAT_SECONDS
+    });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+  });
+
+  it('reports an active session with a fresh heartbeat as in progress, even when an older upload was interrupted', async () => {
+    await seed({ label: 'older-interrupted', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+    await seed({ label: 'other-tab', state: UploadSessionState.PROCESSING, createdSecondsAgo: 600, heartbeatSecondsAgo: FRESH_HEARTBEAT_SECONDS });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.inProgress });
+  });
+
+  it('judges the heartbeat by the 90 second timeout on the database clock', async () => {
+    await seed({ label: 'boundary', state: UploadSessionState.UPLOADING, createdSecondsAgo: 600, heartbeatSecondsAgo: JUST_INSIDE_TIMEOUT_SECONDS });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.inProgress });
+
+    await connection.query(`UPDATE upload_sessions SET last_heartbeat = DATE_SUB(NOW(), INTERVAL ? SECOND)`, [JUST_PAST_TIMEOUT_SECONDS]);
+    const afterTimeout = await ask();
+    expect(afterTimeout.status).toBe(INTERRUPTED_UPLOAD_STATUS.interrupted);
+  });
+
+  it('never shows a notice for sessions written with the pre-release key format', async () => {
+    await seed({ label: 'before-release', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, keyFormat: 'old' });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+  });
+
+  it('never shows a notice for a reference-table upload, which is not keyed as a measurement upload', async () => {
+    await seed({ label: 'species-list', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, keyFormat: 'old' });
+    await seed({
+      label: 'species-list-active',
+      state: UploadSessionState.UPLOADING,
+      createdSecondsAgo: 60,
+      keyFormat: 'old',
+      heartbeatSecondsAgo: STALE_HEARTBEAT_SECONDS
+    });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+  });
+
+  it('keeps the notice when a reference upload was interrupted after the interrupted measurement upload', async () => {
+    const measurementSessionID = await seed({ label: 'measurements-first', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+    await seed({ label: 'species-after', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, keyFormat: 'old' });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: measurementSessionID, censusMayBeIncomplete: false });
+  });
+
+  it('settles on a measurement upload completed after the interrupted one', async () => {
+    await seed({ label: 'interrupted-first', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+    await seed({ label: 'finished-later', state: UploadSessionState.COMPLETED, createdSecondsAgo: 3600 });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+  });
+
+  it('reports an upload interrupted after a completed one, and ignores what the completed one settled', async () => {
+    await seed({ label: 'interrupted-before', state: UploadSessionState.ABANDONED, createdSecondsAgo: 9000, replacementMarker: true });
+    await seed({ label: 'finished', state: UploadSessionState.COMPLETED, createdSecondsAgo: 7200 });
+    const sessionID = await seed({ label: 'interrupted-after', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+  });
+
+  it('settles on a pre-release session that completed a census replacement, because the live site writes old keys on the same database', async () => {
+    await seed({ label: 'interrupted-first', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+    await seed({ label: 'old-code-replacement', state: UploadSessionState.COMPLETED, createdSecondsAgo: 3600, keyFormat: 'old', replacementMarker: true });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+  });
+
+  it('does not let a pre-release completed session without a replacement hide an interrupted measurement upload', async () => {
+    const sessionID = await seed({ label: 'interrupted-first', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+    await seed({ label: 'old-code-revisions', state: UploadSessionState.COMPLETED, createdSecondsAgo: 3600, keyFormat: 'old' });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+  });
+
+  describe('background-job sessions', () => {
+    const jobFileID = `${BACKGROUND_JOB_FILE_ID_PREFIX}41`;
+
+    it('gives no notice for an interrupted background job, which has its own display', async () => {
+      await seed({ label: 'job-abandoned', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, keyFormat: 'none', fileID: jobFileID });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+
+    it('settles on a background job completed after the interrupted browser upload', async () => {
+      await seed({ label: 'browser-interrupted', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+      await seed({ label: 'job-completed', state: UploadSessionState.COMPLETED, createdSecondsAgo: 3600, keyFormat: 'none', fileID: jobFileID });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+
+    it('reports a running background job as in progress', async () => {
+      await seed({
+        label: 'job-running',
+        state: UploadSessionState.UPLOADING,
+        createdSecondsAgo: 600,
+        keyFormat: 'none',
+        fileID: jobFileID,
+        heartbeatSecondsAgo: FRESH_HEARTBEAT_SECONDS
+      });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.inProgress });
+    });
+
+    it('skips an abandoned background job and still reports the interrupted browser upload before it', async () => {
+      const sessionID = await seed({ label: 'browser-interrupted', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+      await seed({ label: 'job-abandoned', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, keyFormat: 'none', fileID: jobFileID });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+    });
+
+    it('ignores a session with no key that is not a background job', async () => {
+      await seed({ label: 'keyless', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, keyFormat: 'none', fileID: 'manual.csv' });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+  });
+
+  it('skips a session an ArcGIS takeover marked failed and reports its successor', async () => {
+    await seed({ label: 'taken-over', state: UploadSessionState.FAILED, createdSecondsAgo: 7200 });
+    const successorID = await seed({ label: 'successor', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: successorID, censusMayBeIncomplete: false });
+  });
+
+  it('answers none when the only session failed', async () => {
+    await seed({ label: 'failed-only', state: UploadSessionState.FAILED, createdSecondsAgo: 3600 });
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+  });
+
+  describe('whether the census may be incomplete', () => {
+    it('is true when the interrupted session finished its replacement marker', async () => {
+      const sessionID = await seed({ label: 'marker', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, replacementMarker: true });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
+    it('stays true when a second try was interrupted before replacing anything, because it does not repair what the first broke', async () => {
+      await seed({ label: 'first-try', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200, replacementMarker: true });
+      const secondTryID = await seed({ label: 'second-try', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: secondTryID, censusMayBeIncomplete: true });
+    });
+
+    it('is true when deletes started but the marker, which is only set at the end of the deletes, is unset', async () => {
+      const sessionID = await seed({ label: 'mid-delete', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, sessionID));
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
+    it('ignores a replacement recorded before the interrupted upload began', async () => {
+      const sessionID = await seed({ label: 'untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, 'upload_earlier'));
+      await connection.query(`UPDATE unifiedchangelog SET ChangeTimestamp = DATE_SUB(NOW(), INTERVAL 2 HOUR) WHERE TableName = 'census_replacement'`);
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+    });
+
+    it("ignores a replacement the session made on a different census's changelog", async () => {
+      const sessionID = await seed({ label: 'untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      const recordID = buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, sessionID);
+      await connection.query(
+        `INSERT INTO unifiedchangelog (TableName, RecordID, Operation, OldRowState, NewRowState, ChangeTimestamp, ChangedBy, PlotID, CensusID)
+         VALUES ('census_replacement', ?, 'DELETE', CONVERT('{}' USING utf8mb4), NULL, NOW(), ?, ?, ?)`,
+        [recordID, TEST_USER, plotID, censusID + OTHER_CENSUS_OFFSET]
+      );
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+    });
+
+    it('is true for an interrupted ArcGIS import whose own replacement marker is set', async () => {
+      const sessionID = await seed({ label: 'arcgis-marker', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await seedArcgisImport('import-marker', sessionID, { replacementMarker: true });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
+    it('is true for an interrupted ArcGIS import whose replacement summary row, keyed by the import session, exists without a marker', async () => {
+      const sessionID = await seed({ label: 'arcgis-summary', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await seedArcgisImport('import-summary', sessionID);
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, 'import-summary'));
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
+    it('is still true after the ArcGIS import row has been deleted by its own cleanup', async () => {
+      const sessionID = await seed({ label: 'arcgis-expired', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await seedArcgisImport('import-expired', sessionID, { replacementMarker: true });
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, 'import-expired'));
+      await connection.query(`DELETE FROM arcgis_import_sessions WHERE import_session_id = 'import-expired'`);
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
+    it('is false for an interrupted ArcGIS import that never started deleting', async () => {
+      const sessionID = await seed({ label: 'arcgis-untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await seedArcgisImport('import-untouched', sessionID);
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+    });
+
+    it('ignores an ArcGIS import committed by a different upload session', async () => {
+      const sessionID = await seed({ label: 'plain-interrupted', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await seedArcgisImport('import-elsewhere', 'upload_unrelated_session', { replacementMarker: true });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+    });
+
+    it('ignores replacement evidence of sessions older than the last completed upload', async () => {
+      await seed({ label: 'broken-long-ago', state: UploadSessionState.ABANDONED, createdSecondsAgo: 9000, replacementMarker: true });
+      await seed({ label: 'finished', state: UploadSessionState.COMPLETED, createdSecondsAgo: 7200 });
+      const sessionID = await seed({ label: 'later-interrupted', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+    });
+  });
+
+  describe('the 30 day window', () => {
+    it('ignores an abandoned session created more than 30 days ago, which purgeOldSessions can leave behind after a later upload completed', async () => {
+      await seed({ label: 'ancient', state: UploadSessionState.ABANDONED, createdSecondsAgo: THIRTY_ONE_DAYS_SECONDS });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+
+    it('still reports an abandoned session created 29 days ago', async () => {
+      const sessionID = await seed({ label: 'recent-enough', state: UploadSessionState.ABANDONED, createdSecondsAgo: TWENTY_NINE_DAYS_SECONDS });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
+    });
+  });
+
+  describe('scope', () => {
+    it('does not report sessions of another census of the same plot', async () => {
+      await seed({ label: 'other-census', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, censusID: censusID + OTHER_CENSUS_OFFSET });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+
+    it('does not report sessions of another plot with the same census id', async () => {
+      await seed({ label: 'other-plot', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, plotID: plotID + OTHER_PLOT_OFFSET });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+
+    it('answers for the asked scope when several scopes have sessions', async () => {
+      const mine = await seed({ label: 'mine', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await seed({ label: 'theirs', state: UploadSessionState.ABANDONED, createdSecondsAgo: 1800, censusID: censusID + OTHER_CENSUS_OFFSET });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: mine, censusMayBeIncomplete: false });
+    });
+  });
+
+  it('orders sessions created in the same second by their session id, which starts with a millisecond timestamp', async () => {
+    const earlierID = `upload_${(Date.now() - 5000).toString(36)}_tie-early`;
+    const laterID = `upload_${(Date.now() - 1000).toString(36)}_tie-late`;
+    await connection.query(
+      `INSERT INTO upload_sessions (session_id, schema_name, plot_id, census_id, user_id, state, file_id, idempotency_key, created_at, last_heartbeat)
+       VALUES (?, ?, ?, ?, ?, 'completed', 'a.csv', ?, DATE_SUB(NOW(), INTERVAL 3600 SECOND), DATE_SUB(NOW(), INTERVAL 3600 SECOND)),
+              (?, ?, ?, ?, ?, 'abandoned', 'b.csv', ?, DATE_SUB(NOW(), INTERVAL 3600 SECOND), DATE_SUB(NOW(), INTERVAL 3600 SECOND))`,
+      [
+        earlierID,
+        schema,
+        plotID,
+        censusID,
+        TEST_USER,
+        idempotencyKeyFor('tie-early', 'measurements'),
+        laterID,
+        schema,
+        plotID,
+        censusID,
+        TEST_USER,
+        idempotencyKeyFor('tie-late', 'measurements')
+      ]
+    );
+    expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: laterID, censusMayBeIncomplete: false });
+  });
+
+  it('reads only: it changes no upload session row', async () => {
+    await seed({ label: 'read-only-stale', state: UploadSessionState.UPLOADING, createdSecondsAgo: 3600, heartbeatSecondsAgo: STALE_HEARTBEAT_SECONDS });
+    await seed({ label: 'read-only-abandoned', state: UploadSessionState.ABANDONED, createdSecondsAgo: 1800 });
+    const [before] = await connection.query<RowDataPacket[]>(`SELECT session_id, state, updated_at, last_heartbeat FROM upload_sessions ORDER BY session_id`);
+    await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+    const [after] = await connection.query<RowDataPacket[]>(`SELECT session_id, state, updated_at, last_heartbeat FROM upload_sessions ORDER BY session_id`);
+    expect(after).toEqual(before);
+  });
+
+  describe('tables created on demand', () => {
+    it('answers none when upload_sessions does not exist yet', async () => {
+      await connection.query('DROP TABLE upload_sessions');
+      expect(await findInterruptedUpload(connectionManager, schema, plotID, censusID)).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+
+    it('still reports an interrupted upload when arcgis_import_sessions does not exist yet', async () => {
+      const sessionID = await seed({ label: 'no-arcgis-table', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+      await connection.query(`RENAME TABLE arcgis_import_sessions TO ${ARCGIS_SESSIONS_HIDDEN_TABLE}`);
+      try {
+        expect(await findInterruptedUpload(connectionManager, schema, plotID, censusID)).toEqual({
+          status: INTERRUPTED_UPLOAD_STATUS.interrupted,
+          sessionID,
+          censusMayBeIncomplete: false
+        });
+      } finally {
+        await connection.query(`RENAME TABLE ${ARCGIS_SESSIONS_HIDDEN_TABLE} TO arcgis_import_sessions`);
+      }
+    });
+  });
+});

@@ -1,6 +1,6 @@
 'use client';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ReviewStates } from '@/config/macros/uploadsystemmacros';
+import { ReviewStates, UploadCloseConsequence } from '@/config/macros/uploadsystemmacros';
 import { FileCollectionRowSet, FileRow, FormType, RequiredTableHeadersByFormType, SourceFormat } from '@/config/macros/formdetails';
 import { FileWithPath } from 'react-dropzone';
 import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
@@ -124,10 +124,42 @@ interface UploadParentProps {
   overrideSourceFormat?: SourceFormat;
   skipToProcessing?: boolean;
   onUploadComplete?: () => void;
+  /** Reports what closing the dialog would leave behind right now; null when closing loses nothing. */
+  onCloseConsequenceChange?: (consequence: UploadCloseConsequence | null) => void;
+}
+
+interface UploadCloseConsequenceInputs {
+  reviewState: ReviewStates;
+  isReingestionMode: boolean;
+  asyncUploadEnabled: boolean;
+  uploadForm: FormType | undefined;
+  uploadMode: UploadMode | undefined;
+  sourceFormat: SourceFormat | undefined;
+  censusReplacementStarted: boolean;
+  revisionApplyRunning: boolean;
+}
+
+/**
+ * What closing the upload dialog right now would leave behind, or null when closing loses nothing.
+ * Only the screens that are storing or processing rows have one; the background-job step does not,
+ * because its submission carries on after the dialog closes.
+ */
+function deriveUploadCloseConsequence(inputs: UploadCloseConsequenceInputs): UploadCloseConsequence | null {
+  if (inputs.reviewState === ReviewStates.REVISION_APPLY) {
+    return inputs.revisionApplyRunning ? UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED : null;
+  }
+  if (inputs.reviewState !== ReviewStates.UPLOAD_SQL) return null;
+  if (inputs.isReingestionMode) return UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED;
+  if (inputs.asyncUploadEnabled) return null;
+  if (inputs.sourceFormat === SourceFormat.arcgis_xlsx) return UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE;
+
+  const replacesCensus = inputs.uploadForm === FormType.measurements && inputs.uploadMode === UploadMode.CLEAN_REUPLOAD;
+  if (!replacesCensus) return UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED;
+  return inputs.censusReplacementStarted ? UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE : UploadCloseConsequence.EXISTING_DATA_UNCHANGED;
 }
 
 function UploadParentInner(props: UploadParentProps) {
-  const { onReset, overrideUploadForm, overrideUploadMode, overrideSourceFormat, skipToProcessing, onUploadComplete } = props;
+  const { onReset, overrideUploadForm, overrideUploadMode, overrideSourceFormat, skipToProcessing, onUploadComplete, onCloseConsequenceChange } = props;
 
   // Custom hooks for state management
   const fileManagement = useFileManagement();
@@ -208,6 +240,29 @@ function UploadParentInner(props: UploadParentProps) {
     schema: currentSite?.schemaName,
     formType: uploadState.state.uploadForm
   });
+
+  const [censusReplacementStarted, setCensusReplacementStarted] = useState(false);
+  const [revisionApplyRunning, setRevisionApplyRunning] = useState(false);
+  const closeConsequence = deriveUploadCloseConsequence({
+    reviewState: uploadState.state.reviewState,
+    isReingestionMode,
+    asyncUploadEnabled,
+    uploadForm: uploadState.state.uploadForm,
+    uploadMode: uploadState.state.uploadMode,
+    sourceFormat: uploadState.state.sourceFormat,
+    censusReplacementStarted,
+    revisionApplyRunning
+  });
+  const onCloseConsequenceChangeRef = useRef(onCloseConsequenceChange);
+  onCloseConsequenceChangeRef.current = onCloseConsequenceChange;
+  useEffect(() => {
+    onCloseConsequenceChangeRef.current?.(closeConsequence);
+  }, [closeConsequence]);
+  useEffect(() => () => onCloseConsequenceChangeRef.current?.(null), []);
+  const { setError } = errorHandling;
+  // UploadFireSQL stops confirming a lost ingestion answer when this callback changes, so a re-render must not change it.
+  const reportUploadError = useCallback((error: any) => setError(error), [setError]);
+  const handleCensusReplacementStarting = useCallback(() => setCensusReplacementStarted(true), []);
 
   // Measurements Clean Re-Upload replacement confirmation (issue #504): a header-only
   // CSV previously reached this destructive path and silently deleted an existing
@@ -423,6 +478,7 @@ function UploadParentInner(props: UploadParentProps) {
     setArcgisImportSession(null);
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
+    setCensusReplacementStarted(false);
   }
 
   async function resetError() {
@@ -765,13 +821,14 @@ function UploadParentInner(props: UploadParentProps) {
             schema={currentSite?.schemaName || ''}
             setUploadOutcome={uploadState.setUploadOutcome}
             setValidationRequested={uploadState.setValidationRequested}
-            setUploadError={(error: any) => errorHandling.setError(error)}
+            setUploadError={reportUploadError}
             setErrorComponent={errorHandling.setErrorComponent}
             setAllRowToCMID={setAllRowToCMID}
             selectedDelimiters={selectedDelimiters}
             columnMappings={columnMappings}
             quadratOverlapAcknowledgment={quadratOverlapAcknowledgment}
             onQuadratOverlapAcknowledgmentRequired={handleQuadratOverlapAcknowledgmentRequired}
+            onCensusReplacementStarting={handleCensusReplacementStarting}
           />
         );
       case ReviewStates.REVISION_MATCH:
@@ -839,6 +896,7 @@ function UploadParentInner(props: UploadParentProps) {
             setIsDataUnsaved={uploadState.setIsDataUnsaved}
             setUploadOutcome={uploadState.setUploadOutcome}
             setValidationRequested={uploadState.setValidationRequested}
+            onApplyRunningChange={setRevisionApplyRunning}
             onPlanConflict={(freshPlan, freshInvalidRows, freshInvalidRowsIntegrityHash) => {
               setRevisionMatchResult(current =>
                 current ? mergeFreshRevisionPlan(current, freshPlan, freshInvalidRows, freshInvalidRowsIntegrityHash) : current

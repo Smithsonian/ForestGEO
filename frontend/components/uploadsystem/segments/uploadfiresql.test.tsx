@@ -9,6 +9,7 @@ import { ConcurrentUploadError } from '@/app/hooks/useuploadsession';
 import { CONCURRENT_UPLOAD_MESSAGE } from '@/lib/errorhelpers';
 import { isUploadSessionRestartRequiredError } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
 import { HTTPResponses } from '@/config/macros';
+import { findRetryClassifierSubstrings } from '@/tests/setup/retry-classifier-substrings';
 
 const startValidation = vi.fn();
 const selectedCensus = vi.hoisted(() => ({ censusID: 3 }));
@@ -1800,6 +1801,41 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       expectUploadReportedComplete();
     });
 
+    it('tells the wizard the census is about to be replaced before the first replacement request is sent, and not before the files are stored', async () => {
+      const onCensusReplacementStarting = vi.fn();
+      fetchMock.mockImplementation(standInServer());
+      render(<UploadFireSQL {...wizardProps(oneValidFileAndOneAllRejectedFile(), { onCensusReplacementStarting })} />);
+
+      await waitForUploadToEnd('census replacement announced');
+
+      expect(createSession, 'the session is created as a measurements upload').toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Number),
+        expect.any(String),
+        UploadMode.CLEAN_REUPLOAD,
+        FormType.measurements
+      );
+      expect(onCensusReplacementStarting).toHaveBeenCalledTimes(1);
+      const announcedAt = onCensusReplacementStarting.mock.invocationCallOrder[0];
+      const firstReplacementRequestAt =
+        fetchMock.mock.invocationCallOrder[fetchMock.mock.calls.findIndex(([input]) => String(input) === CENSUS_REPLACEMENT_PATH)];
+      const lastStagingRequestAt = Math.max(
+        ...fetchMock.mock.calls.flatMap(([input], index) => (String(input) === SQL_PACKET_LOAD_PATH ? [fetchMock.mock.invocationCallOrder[index]] : []))
+      );
+      expect(announcedAt, 'announced before the replacement request is sent').toBeLessThan(firstReplacementRequestAt);
+      expect(announcedAt, 'not announced while files are still being stored').toBeGreaterThan(lastStagingRequestAt);
+    });
+
+    it('never tells the wizard about a replacement in a revisions upload', async () => {
+      const onCensusReplacementStarting = vi.fn();
+      fetchMock.mockImplementation(standInServer());
+      render(<UploadFireSQL {...wizardProps(oneValidFileAndOneAllRejectedFile(), { uploadMode: UploadMode.REVISIONS, onCensusReplacementStarting })} />);
+
+      await waitForUploadToEnd('revisions upload announces nothing');
+
+      expect(onCensusReplacementStarting).not.toHaveBeenCalled();
+    });
+
     it('is never sent by a revisions upload', async () => {
       fetchMock.mockImplementation(standInServer());
       render(<UploadFireSQL {...wizardProps(oneValidFileAndOneAllRejectedFile(), { uploadMode: UploadMode.REVISIONS })} />);
@@ -1807,6 +1843,204 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       await waitForUploadToEnd('revisions upload');
 
       expect(censusReplacementCalls()).toEqual([]);
+    });
+  });
+
+  describe('a dropped connection', () => {
+    const SECOND_CHUNK_SEQUENCE = 2;
+    const REQUESTS_FOR_ONE_CHUNK_WHEN_ATTEMPTS_RUN_OUT = 4;
+    const FETCH_FAILURE_MESSAGE = 'Failed to fetch';
+    const LOST_CONNECTION_SENTENCE = (fileName: string) =>
+      `The connection to the server was lost while uploading ${fileName}; check the connection and start the upload again.`;
+    // Shorter than the shortest backoff (1000 ms), so the wizard is still waiting to resend.
+    const PART_OF_THE_BACKOFF_MS = 400;
+    const WIZARD_CLOCK_SMALL_STEP_MS = 25;
+    const LONG_AFTER_ANY_BACKOFF_MS = 30_000;
+
+    type LostConnection = 'request-never-arrives' | 'answer-never-arrives' | 'answer-cut-off-midway' | 'aborted';
+
+    interface SqlPacketLoadRequest {
+      chunkSequence: number;
+      batchID: string;
+      body: string;
+    }
+
+    const sqlPacketLoadRequests = (): SqlPacketLoadRequest[] =>
+      fetchMock.mock.calls
+        .filter(([input]) => new URL(String(input), 'http://localhost').pathname === SQL_PACKET_LOAD_PATH)
+        .map(([, init]) => {
+          const body = String((init as RequestInit).body);
+          const { chunkSequence, batchID } = JSON.parse(body);
+          return { chunkSequence, batchID, body };
+        });
+
+    const requestsOfChunk = (chunkSequence: number) => sqlPacketLoadRequests().filter(request => request.chunkSequence === chunkSequence);
+
+    /**
+     * The stand-in server, with the connection lost for the listed requests of a chunk in order. A chunk whose answer
+     * was lost has been stored; when it is sent again the server answers what it answered the first time and stores
+     * nothing, as /api/sqlpacketload does (tests/integration/sqlpacketload-resend.integration.test.ts).
+     */
+    function standInServerLosingConnections(lossesByChunk: Record<number, LostConnection[]>) {
+      const server = standInServer();
+      const remainingLosses = new Map(Object.entries(lossesByChunk).map(([chunkSequence, losses]) => [Number(chunkSequence), [...losses]]));
+      const storedAnswers = new Map<string, unknown>();
+      return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        if (new URL(String(input), 'http://localhost').pathname !== SQL_PACKET_LOAD_PATH) return server(input, init);
+        const { chunkSequence, batchID } = JSON.parse(String(init?.body));
+        const chunk = `${batchID}:${chunkSequence}`;
+        const loss = remainingLosses.get(chunkSequence)?.shift();
+        if (loss === 'request-never-arrives') throw new TypeError(FETCH_FAILURE_MESSAGE);
+        if (loss === 'aborted') throw Object.assign(new Error('The user aborted a request.'), { name: 'AbortError' });
+        if (storedAnswers.has(chunk)) return jsonResponse(storedAnswers.get(chunk));
+        const answer = await server(input, init);
+        storedAnswers.set(chunk, await answer.clone().json());
+        if (loss === 'answer-never-arrives') throw new TypeError(FETCH_FAILURE_MESSAGE);
+        if (loss === 'answer-cut-off-midway') {
+          return new Response(new ReadableStream({ start: body => body.error(new TypeError('network error')) }), { status: answer.status });
+        }
+        return answer;
+      };
+    }
+
+    const twoChunkFile = (fileName: string) => {
+      const rows = Array.from({ length: MULTI_CHUNK_ROW_COUNT }, (_, index) => acceptedRow(`D${String(index + 1).padStart(5, '0')}`));
+      const file = buildMeasurementFile(fileName, rows);
+      expect(file.size, 'the file must be sent in more than one chunk').toBeGreaterThan(UPLOAD_CHUNK_SIZE_BYTES);
+      return file;
+    };
+
+    /** Advances the wizard's clock in small steps until the condition holds, so no step overshoots a backoff. */
+    async function runWizardClockUntil(condition: () => boolean, label: string): Promise<void> {
+      for (let elapsedMs = 0; !condition() && elapsedMs < WIZARD_CLOCK_LIMIT_MS; elapsedMs += WIZARD_CLOCK_SMALL_STEP_MS) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(WIZARD_CLOCK_SMALL_STEP_MS);
+          await new Promise(resolve => setImmediate(resolve));
+        });
+      }
+      expect(condition(), `${label}\n${describeRequestLog()}`).toBe(true);
+    }
+
+    const waitUntilChunkTwoWasSent = () => runWizardClockUntil(() => requestsOfChunk(SECOND_CHUNK_SEQUENCE).length >= 1, 'chunk 2 was never sent');
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+
+    it.each([
+      ['its request never arrives', 'request-never-arrives' as LostConnection],
+      ['its answer never arrives, though the server stored the chunk', 'answer-never-arrives' as LostConnection],
+      ['its answer is cut off while being read, though the server stored the chunk', 'answer-cut-off-midway' as LostConnection]
+    ])('is repeated once and the upload completes when chunk 2: %s', async (_label, loss) => {
+      fetchMock.mockImplementation(standInServerLosingConnections({ [SECOND_CHUNK_SEQUENCE]: [loss] }));
+      renderMeasurementUpload([twoChunkFile('large.csv')]);
+
+      await runWizardClockUntilUploadEnds();
+      logRun(`chunk 2 ${loss}`);
+
+      const chunkTwoRequests = requestsOfChunk(SECOND_CHUNK_SEQUENCE);
+      expect(chunkTwoRequests, 'chunk 2 is sent, lost once, and sent again').toHaveLength(2);
+      expect(chunkTwoRequests[1].body, 'the second request repeats the first exactly').toBe(chunkTwoRequests[0].body);
+      expect(requestsOfChunk(1), 'chunk 1 was not repeated').toHaveLength(1);
+      expectUploadReportedComplete();
+      expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: MULTI_CHUNK_ROW_COUNT, insertedRows: MULTI_CHUNK_ROW_COUNT, failedRows: 0 }]);
+    });
+
+    it('is repeated with the upload backoff: not before the shortest wait, and the third attempt later than the second', async () => {
+      fetchMock.mockImplementation(standInServerLosingConnections({ [SECOND_CHUNK_SEQUENCE]: ['request-never-arrives', 'request-never-arrives'] }));
+      renderMeasurementUpload([twoChunkFile('large.csv')]);
+      await waitUntilChunkTwoWasSent();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PART_OF_THE_BACKOFF_MS);
+      });
+      expect(requestsOfChunk(SECOND_CHUNK_SEQUENCE), 'still waiting after 400 ms').toHaveLength(1);
+
+      await runWizardClockUntilUploadEnds();
+      expect(requestsOfChunk(SECOND_CHUNK_SEQUENCE)).toHaveLength(3);
+      expectUploadReportedComplete();
+    });
+
+    it('gives up after the same number of attempts as a 502 and says in a plain sentence that the connection was lost', async () => {
+      const fileName = 'large.csv';
+      fetchMock.mockImplementation(
+        standInServerLosingConnections({ [SECOND_CHUNK_SEQUENCE]: Array(REQUESTS_FOR_ONE_CHUNK_WHEN_ATTEMPTS_RUN_OUT).fill('request-never-arrives') })
+      );
+      renderMeasurementUpload([twoChunkFile(fileName)]);
+
+      await runWizardClockUntilUploadEnds();
+      logRun('attempts run out');
+
+      expect(requestsOfChunk(SECOND_CHUNK_SEQUENCE)).toHaveLength(REQUESTS_FOR_ONE_CHUNK_WHEN_ATTEMPTS_RUN_OUT);
+      expectUploadReportedFailed();
+      expect(uploadErrorMessage()).toBe(LOST_CONNECTION_SENTENCE(fileName));
+      expect(uploadErrorMessage()).not.toContain(FETCH_FAILURE_MESSAGE);
+      expect(findRetryClassifierSubstrings(uploadErrorMessage()), 'the sentence must not be mistaken for a retryable or session-conflict message').toEqual([]);
+    });
+
+    it('is never repeated when the request was aborted', async () => {
+      fetchMock.mockImplementation(standInServerLosingConnections({ [SECOND_CHUNK_SEQUENCE]: ['aborted'] }));
+      renderMeasurementUpload([twoChunkFile('large.csv')]);
+      await waitUntilChunkTwoWasSent();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(LONG_AFTER_ANY_BACKOFF_MS);
+      });
+
+      expect(requestsOfChunk(SECOND_CHUNK_SEQUENCE)).toHaveLength(1);
+    });
+
+    it('is not repeated when the wizard was closed while it waited to repeat it', async () => {
+      fetchMock.mockImplementation(standInServerLosingConnections({ [SECOND_CHUNK_SEQUENCE]: ['request-never-arrives'] }));
+      const { unmount } = renderMeasurementUpload([twoChunkFile('large.csv')]);
+      await waitUntilChunkTwoWasSent();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PART_OF_THE_BACKOFF_MS);
+      });
+
+      unmount();
+      await vi.advanceTimersByTimeAsync(LONG_AFTER_ANY_BACKOFF_MS);
+
+      expect(requestsOfChunk(SECOND_CHUNK_SEQUENCE), describeRequestLog()).toHaveLength(1);
+    });
+
+    it('is repeated for the check that every stored row arrived, and the upload completes', async () => {
+      const server = standInServerLosingConnections({});
+      let verificationsSeen = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (new URL(String(input), 'http://localhost').pathname === VERIFY_UPLOAD_PATH && (verificationsSeen += 1) === 1)
+          throw new TypeError(FETCH_FAILURE_MESSAGE);
+        return server(input, init);
+      });
+      renderMeasurementUpload([buildMeasurementFile('small.csv', [acceptedRow('V0001'), acceptedRow('V0002')])]);
+
+      await runWizardClockUntilUploadEnds();
+
+      expect(verificationsSeen, 'the check is sent, lost once, and sent again').toBe(2);
+      expectUploadReportedComplete();
+    });
+
+    it('lets the same file be uploaded again after Return to Start, under a new batch ID', async () => {
+      const fileName = 'again.csv';
+      fetchMock.mockImplementation(
+        standInServerLosingConnections({ [SECOND_CHUNK_SEQUENCE]: Array(REQUESTS_FOR_ONE_CHUNK_WHEN_ATTEMPTS_RUN_OUT).fill('request-never-arrives') })
+      );
+      const failedAttempt = renderMeasurementUpload([twoChunkFile(fileName)]);
+      await runWizardClockUntilUploadEnds();
+      const batchOfFailedAttempt = sqlPacketLoadRequests()[0].batchID;
+      failedAttempt.unmount();
+      setReviewState.mockClear();
+      setUploadError.mockClear();
+      fetchMock.mockClear();
+      fetchMock.mockImplementation(standInServer());
+
+      renderMeasurementUpload([twoChunkFile(fileName)]);
+      await runWizardClockUntilUploadEnds();
+
+      const batchesOfSecondAttempt = new Set(sqlPacketLoadRequests().map(request => request.batchID));
+      expect([...batchesOfSecondAttempt]).toHaveLength(1);
+      expect(batchesOfSecondAttempt.has(batchOfFailedAttempt), 'the second attempt must not reuse the failed attempt batch').toBe(false);
+      expectUploadReportedComplete();
     });
   });
 

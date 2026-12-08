@@ -22,6 +22,7 @@ import { getPersistedGridPageSize } from '@/components/datagrids/customgridpagin
 import { useSession } from 'next-auth/react';
 import ViewDataHeader, { AddMeasurementsMenu } from '@/components/viewdata/viewdataheader';
 import ViewDataFilterBar from '@/components/viewdata/viewdatafilterbar';
+import InterruptedUploadNotice from '@/components/viewdata/interrupteduploadnotice';
 import type { ViewDataAboveGridControls } from '@/components/viewdata/viewdatacontrols';
 import HeaderReferenceDialog from '@/components/client/modals/headerreferencedialog';
 import { canEditMeasurementRows, formatViewDataScopeLine } from '@/config/viewdata';
@@ -273,6 +274,12 @@ export default function MeasurementsSummaryViewDataGrid({
         onRefreshView={reloadMSV}
         onOpenHeaderReference={() => setIsHeaderReferenceOpen(true)}
         {...addMeasurementsHandlers}
+      />
+      <InterruptedUploadNotice
+        schema={isReadOnly ? undefined : currentSite?.schemaName}
+        plotID={currentPlot?.plotID}
+        censusID={currentCensus?.dateRanges?.[0]?.censusID}
+        isUploadDialogOpen={isUploadModalOpen || isArcgisUploadOpen}
       />
       <ViewDataFilterBar
         stateCounts={controls.stateCounts}

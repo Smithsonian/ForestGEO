@@ -181,7 +181,10 @@ export const ROUTE_POLICIES = {
   'uploads/replacement-preview': 'site-scoped',
   // Clean Re-Upload census replacement: withRouteAuthz + fromBody('schema'), plus the handler's own
   // upload-session owner check (the session's userId must be the caller).
-  'uploadsession/censusreplacement': 'site-scoped'
+  'uploadsession/censusreplacement': 'site-scoped',
+  // Read-only "did the last browser upload on this census not finish" notice for View Data: withRouteAuthz +
+  // fromQuery('schema'); like the failed-row count, any signed-in member of the site may read it.
+  'uploadsession/interrupted': 'site-scoped'
 } satisfies Record<string, RoutePolicy>;
 
 /** Compile-time union of every declared route key. Adoption sites use this so a

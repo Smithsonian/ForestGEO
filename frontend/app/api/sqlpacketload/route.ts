@@ -563,6 +563,7 @@ export async function POST(request: NextRequest) {
       preKeyedRows: useServerResolution ? undefined : Object.values(fileRowSet ?? {}),
       changedBy,
       chunkIdentity,
+      skipChunkAlreadyStored: chunkSequence !== undefined && Boolean(body.batchID) && sessionId !== null,
       onInvalidRows: invalidRows => {
         resolutionInvalidRows = invalidRows;
       }

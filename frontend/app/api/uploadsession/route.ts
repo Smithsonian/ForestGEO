@@ -73,7 +73,9 @@ async function requireOwnedUploadSession(schema: string, sessionId: string, sess
  *   userId: string, // ignored server-side; authenticated session identity is used
  *   fileId: string,
  *   totalChunks: number,
- *   fileHash?: string  // Optional, for idempotency
+ *   fileHash?: string,  // Optional, for idempotency
+ *   mode?: string,
+ *   formType?: string  // 'measurements' marks the session as a measurement upload
  * }
  */
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -111,7 +113,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       });
     }
 
-    const { plotId, censusId, fileId, totalChunks, fileHash, mode } = body;
+    const { plotId, censusId, fileId, totalChunks, fileHash, mode, formType } = body;
     const parsedPlotId = parsePositiveInteger(plotId);
     const parsedCensusId = parsePositiveInteger(censusId);
 
@@ -132,7 +134,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     await ensureUploadSessionsTable(schema);
 
     // Generate idempotency key if file hash provided
-    const idempotencyKey = fileHash ? generateUploadSessionIdempotencyKey(schema, parsedPlotId, parsedCensusId, userId, fileHash, mode) : undefined;
+    const idempotencyKey = fileHash ? generateUploadSessionIdempotencyKey(schema, parsedPlotId, parsedCensusId, userId, fileHash, mode, formType) : undefined;
 
     const uploadSession = await connectionManager.withTransaction(async tx => {
       const scopeLockAcquired = await connectionManager.acquireApplicationLock(
