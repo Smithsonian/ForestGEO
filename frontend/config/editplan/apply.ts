@@ -23,6 +23,9 @@ import { assertNoActiveMeasurementScopeConflict } from './scopeguard';
 
 export { SessionExpiredError } from './authorization';
 
+// A Revisions row is written at the stored DECIMAL(12,6) scale; every other edit keeps the 2-decimal grid precision.
+const REVISION_ROW_OPERATION_TYPE: EditOperationType = 'bulk-revision-row';
+
 export class ScopeLockHeldError extends Error {
   name = 'ScopeLockHeldError';
 }
@@ -66,6 +69,9 @@ export interface ApplyInput {
 
 export interface ApplyInTransactionInput extends ApplyInput {
   transactionID: string;
+  // Set only by a revert: the exact cmattributes codes to store when the edit changes Attributes,
+  // used instead of parsing the Attributes text.
+  restoredAttributeCodes?: readonly string[];
 }
 
 export async function applyEdit(cm: ConnectionManager, input: ApplyInput): Promise<ApplyResult> {
@@ -109,7 +115,9 @@ export async function applyEditInTransaction(cm: ConnectionManager, input: Apply
   }
 
   const freshPlan = await analyzeEdit(cm, input.schema, input.dataType, input.plotID, input.censusID, input.targetID, input.newRow, input.transactionID, {
-    role: input.role
+    role: input.role,
+    decimalPrecision: input.operationType === REVISION_ROW_OPERATION_TYPE ? 'stored' : 'grid',
+    restoredAttributeCodes: input.restoredAttributeCodes
   });
 
   assertEditPlanCanApply(freshPlan);

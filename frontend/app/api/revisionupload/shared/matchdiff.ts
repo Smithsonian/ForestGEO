@@ -178,13 +178,18 @@ export function fieldValuesAreEquivalent(compareKind: FieldCompareKind, csvValue
  *  - `'identical'` / `'different'` rows are genuine duplicates — the later
  *    row is rejected as invalid (and, at apply time, parked as a failed
  *    measurement) while the first occurrence proceeds to matching.
- *  - `'precision-equivalent'` rows differ only beyond the 7th decimal place
- *    of a numeric field — noise introduced by export-tool float rounding,
- *    not a real second entry. The later row collapses into the first
- *    occurrence instead of being treated as either a duplicate or a change.
+ *    `'identical'` covers an exact copy and rows that differ only in a
+ *    tolerated way (letter case, a tag's leading zeros).
+ *  - `'precision-equivalent'` rows hold the same stored values: every
+ *    numeric field is either the same number written differently
+ *    (`11.50` and `11.5`) or differs only beyond the 6th decimal, and no other
+ *    field differs. The later row collapses into the first occurrence
+ *    instead of being treated as either a duplicate or a change. An exact
+ *    text copy never collapses, so a pair needs at least one numeric field
+ *    whose text differs.
  */
 export function compareSourceRows(a: FileRow, b: FileRow): SourceRowComparison {
-  let sawPrecisionOnlyDifference = false;
+  let sawCollapsibleNumericDifference = false;
 
   for (const field of UPDATABLE_FIELDS) {
     const rawA = a[field];
@@ -209,15 +214,18 @@ export function compareSourceRows(a: FileRow, b: FileRow): SourceRowComparison {
       // Exact-text equality (not double-parse equality: two decimal texts
       // differing only past a double's precision can parse equal yet round
       // to DIFFERENT stored values — see normalizeExactDecimalText) means
-      // the same value, not a precision difference.
+      // the same number written two ways ('11.50' and '11.5').
       const exactA = normalizeExactDecimalText(trimmedA);
       const exactB = normalizeExactDecimalText(trimmedB);
-      if (exactA !== null && exactB !== null && exactA === exactB) continue;
+      if (exactA !== null && exactB !== null && exactA === exactB) {
+        sawCollapsibleNumericDifference = true;
+        continue;
+      }
 
       const roundedA = roundDecimalTextToStoredScale(trimmedA);
       const roundedB = roundDecimalTextToStoredScale(trimmedB);
       if (roundedA !== null && roundedB !== null && roundedA === roundedB) {
-        sawPrecisionOnlyDifference = true;
+        sawCollapsibleNumericDifference = true;
         continue;
       }
       return 'different';
@@ -228,7 +236,7 @@ export function compareSourceRows(a: FileRow, b: FileRow): SourceRowComparison {
     }
   }
 
-  return sawPrecisionOnlyDifference ? 'precision-equivalent' : 'identical';
+  return sawCollapsibleNumericDifference ? 'precision-equivalent' : 'identical';
 }
 
 export function readDbValueForDisplay(field: UpdatableField, dbRow: ExistingMeasurementRow): unknown {
@@ -260,7 +268,7 @@ export function computeDiff(csvRow: FileRow, dbRow: ExistingMeasurementRow): Rec
 
     const descriptor = FIELD_DESCRIPTORS[field];
     const dbValue = readDbValueForDisplay(field, dbRow);
-    // Canonicalize BOTH sides at the field's declared precision. Rounding only
+    // Canonicalize BOTH sides at the stored DECIMAL(12,6) scale. Rounding only
     // the CSV value and comparing it against the raw DECIMAL(12,6) column made
     // a stored 12.345 differ from a CSV 12.345, surfacing a change whose `from`
     // and `to` render identically and whose apply silently truncated the row.

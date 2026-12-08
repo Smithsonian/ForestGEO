@@ -786,9 +786,9 @@ export async function writeMeasurementsSummary(
   // --- Attributes change — rebuild cmattributes rows (DELETE + re-INSERT)
   if (changedFields.has('Attributes')) {
     changesFound = true;
-    const parsedCodes = parseAttributeCodes(newValues.Attributes);
+    const attributeCodesToStore = input.restoredAttributeCodes ?? parseAttributeCodes(newValues.Attributes);
     await cm.executeQuery(safeFormatQuery(schema, `DELETE FROM ??.cmattributes WHERE CoreMeasurementID = ?`), [coreMeasurementID], txID);
-    for (const code of parsedCodes) {
+    for (const code of attributeCodesToStore) {
       await handleUpsert<CMAttributesResult>(
         cm,
         schema,

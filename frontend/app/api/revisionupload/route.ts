@@ -178,18 +178,19 @@ function detectMatchStrategy(rows: IndexedFileRow[], fileName: string): MatchStr
  * always kept as the real resolution candidate — it is never itself
  * invalidated just because a later row repeats its key. A later row with the
  * same key is then either:
- *  - collapsed into the first occurrence when the two rows are identical
- *    except for a difference beyond coremeasurements' stored decimal
- *    precision (float-rounding noise, not a second entry), or
- *  - rejected as invalid (genuine duplicate — same key, same or conflicting
- *    content) so the apply step can park it as a failed DUPLICATE_ENTRY
- *    measurement instead of silently discarding it.
+ *  - collapsed into the first occurrence when the two rows store the same
+ *    values and differ only in how a number is written (`11.50` and `11.5`)
+ *    or beyond coremeasurements' stored decimal precision (float-rounding
+ *    noise), not a second entry, or
+ *  - rejected as invalid (genuine duplicate — same key, an exact copy or
+ *    conflicting content) so the apply step can park it as a failed
+ *    DUPLICATE_ENTRY measurement instead of silently discarding it.
  *
  * This fixes two source-row-accounting bugs: an exact duplicate used to
  * invalidate BOTH copies (losing the legitimate first occurrence), and a
- * pair differing only beyond stored precision used to invalidate both
- * copies as "different" duplicates even though they represent one
- * measurement.
+ * pair differing only in number spelling or beyond stored precision used to
+ * invalidate both copies as "different" duplicates even though they
+ * represent one measurement.
  */
 function buildResolutionCandidates(
   rows: IndexedFileRow[],

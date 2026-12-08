@@ -222,14 +222,67 @@ describe('readExplicitSpeciesCode', () => {
 });
 
 describe('compareSourceRows numeric precision classification', () => {
-  it('classifies equal parsed numbers with different text as identical, never precision-equivalent', () => {
-    // '1' and '1.0' parse to the exact same number — the same stored value
-    // written two different ways, not export-tool noise beyond DECIMAL(12,6)
-    // precision. A later identical row is a genuine duplicate, not a collapse.
-    const a = { dbh: '1' } as unknown as FileRow;
-    const b = { dbh: '1.0' } as unknown as FileRow;
+  it.each([
+    ['1', '1.0', 'trailing zero after the point'],
+    ['11.50', '11.5', 'trailing zero on a two-decimal value'],
+    ['11.5', '11.500000', 'six-decimal export of the same value'],
+    ['+5', '5', 'explicit plus sign'],
+    ['007.25', '7.25', 'zero-padded integer part'],
+    ['1e1', '10', 'exponent notation']
+  ])('collapses numerically equal DBH written differently (%s vs %s: %s)', (textA, textB) => {
+    const a = { dbh: textA } as unknown as FileRow;
+    const b = { dbh: textB } as unknown as FileRow;
+
+    expect(compareSourceRows(a, b)).toBe('precision-equivalent');
+    expect(compareSourceRows(b, a)).toBe('precision-equivalent');
+  });
+
+  it('collapses equal-number differences on every numeric field, not only dbh', () => {
+    const a = { dbh: '11.50', hom: '1.30', lx: '2.0', ly: '3.10', px: '4.0', py: '5.0' } as unknown as FileRow;
+    const b = { dbh: '11.5', hom: '1.3', lx: '2', ly: '3.1', px: '4', py: '5' } as unknown as FileRow;
+
+    expect(compareSourceRows(a, b)).toBe('precision-equivalent');
+  });
+
+  it('keeps an exact copy of a row identical, so the later copy is still rejected as a duplicate', () => {
+    const a = { dbh: '11.50', tag: 'T1', spcode: 'quas', date: '2026-04-01' } as unknown as FileRow;
+    const b = { ...a } as unknown as FileRow;
 
     expect(compareSourceRows(a, b)).toBe('identical');
+  });
+
+  it('keeps a real DBH conflict different even when it is written with trailing zeros', () => {
+    const a = { dbh: '40.0' } as unknown as FileRow;
+    const b = { dbh: '41.0' } as unknown as FileRow;
+
+    expect(compareSourceRows(a, b)).toBe('different');
+  });
+
+  it('keeps a pair identical when only a tag differs by leading zeros', () => {
+    const a = { tag: '0101', dbh: '11.5' } as unknown as FileRow;
+    const b = { tag: '101', dbh: '11.5' } as unknown as FileRow;
+
+    expect(compareSourceRows(a, b)).toBe('identical');
+  });
+
+  it('keeps a pair identical when only the species code differs by letter case', () => {
+    const a = { spcode: 'QUAS', dbh: '11.5' } as unknown as FileRow;
+    const b = { spcode: 'quas', dbh: '11.5' } as unknown as FileRow;
+
+    expect(compareSourceRows(a, b)).toBe('identical');
+  });
+
+  it.each([
+    ['comments', { comments: 'first' }, { comments: 'second' }],
+    ['date', { date: '2026-04-01' }, { date: '2026-04-02' }],
+    ['spcode', { spcode: 'quas' }, { spcode: 'pinu' }],
+    ['hom', { hom: '1.3' }, { hom: '1.4' }]
+  ])('stays different when an equal-number DBH difference is paired with a real %s difference', (_field, extraA, extraB) => {
+    const a = { dbh: '11.50', ...extraA } as unknown as FileRow;
+    const b = { dbh: '11.5', ...extraB } as unknown as FileRow;
+
+    expect(compareSourceRows(a, b)).toBe('different');
+    expect(compareSourceRows(b, a)).toBe('different');
   });
 
   it('does NOT collapse a pair that rounds to different stored DECIMAL(12,6) values at the 7th decimal (MySQL half-up proof pair)', () => {

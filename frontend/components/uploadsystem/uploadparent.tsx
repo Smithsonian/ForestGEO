@@ -603,7 +603,8 @@ function UploadParentInner(props: UploadParentProps) {
           if (filesWithSpCode.length > 0) {
             setRevisionRolePreflightWarning(
               `Heads up: ${filesWithSpCode.length === 1 ? `${filesWithSpCode[0]} contains` : `${filesWithSpCode.length} files contain`} a "spcode" column. ` +
-                `Species-code changes require global or db admin role and will be blocked at Apply. Other fields will still be applied.`
+                `If any row changes a species code or adds a new measurement with one, Apply is disabled for the whole upload. ` +
+                `Take those rows out, or ask a global or db admin user to apply it.`
             );
           } else {
             setRevisionRolePreflightWarning(null);

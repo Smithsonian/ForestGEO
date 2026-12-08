@@ -514,7 +514,7 @@ describe('UploadRevisionMatch', () => {
       />
     );
 
-    expect(screen.getByTestId('revision-collapsed-chip')).toHaveTextContent('1 row collapsed (precision-only duplicate)');
+    expect(screen.getByTestId('revision-collapsed-chip')).toHaveTextContent('1 row collapsed (same values as an earlier row)');
 
     const user = userEvent.setup();
     await user.click(screen.getByRole('tab', { name: 'Collapsed (1)' }));

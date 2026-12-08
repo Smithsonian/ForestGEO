@@ -662,4 +662,154 @@ describe('revertEdit (integration)', () => {
       expect(original!.revertedByEditOperationID).toBe(revertResult.editOperationID);
     });
   });
+  describe('attribute links and code text are restored as two separate facts', () => {
+    const COMMA_SEPARATED_CODES = 'A,D';
+    const SEMICOLON_SEPARATED_CODES = 'A;D';
+    const SPACED_CODES = 'A; D';
+    const SINGLE_CODE_TEXT = 'A';
+    const ATTR_CODE_DEAD = 'D';
+
+    async function setCodeState(rawCodes: string | null, linkCodes: string[]): Promise<void> {
+      await connection.query('UPDATE coremeasurements SET RawCodes = ? WHERE CoreMeasurementID = ?', [rawCodes, fixture.coreMeasurementID]);
+      await connection.query('DELETE FROM cmattributes WHERE CoreMeasurementID = ?', [fixture.coreMeasurementID]);
+      for (const code of linkCodes) {
+        await connection.query('INSERT INTO cmattributes (CoreMeasurementID, Code) VALUES (?, ?)', [fixture.coreMeasurementID, code]);
+      }
+    }
+
+    async function readCodeState(): Promise<{ rawCodes: string | null; linkCodes: string[] }> {
+      const [links] = await connection.query<RowDataPacket[]>('SELECT Code FROM cmattributes WHERE CoreMeasurementID = ? ORDER BY CMAID', [
+        fixture.coreMeasurementID
+      ]);
+      const core = await loadCoreMeasurement(connection, fixture.coreMeasurementID);
+      return { rawCodes: core.RawCodes as string | null, linkCodes: links.map(row => row.Code as string) };
+    }
+
+    async function applyForRevert(newRow: Record<string, unknown>): Promise<number> {
+      const result = await applyEdit(cm, {
+        dataType: 'measurementssummary',
+        schema: config.database,
+        plotID: fixture.plotID,
+        censusID: fixture.censusID,
+        targetID: fixture.coreMeasurementID,
+        newRow,
+        expectedPlanHash: null,
+        createdBy: CREATED_BY_APPLY
+      });
+      return result.editOperationID!;
+    }
+
+    async function revertConfirmingPlan(editOperationID: number): Promise<number> {
+      const revertInput = { schema: config.database, editOperationID, createdBy: CREATED_BY_REVERT };
+      const firstAttempt = await revertEdit(cm, revertInput).catch(err => err);
+      const result =
+        firstAttempt instanceof RevertDriftError ? await revertEdit(cm, { ...revertInput, confirmedPlanHash: firstAttempt.freshPlan.planHash }) : firstAttempt;
+      if (result instanceof Error) throw result;
+      return result.editOperationID!;
+    }
+
+    async function ledgerAfterStateLinkCodes(editOperationID: number): Promise<string[]> {
+      const record = await readEditOperation(cm, config.database, editOperationID);
+      return record!.afterState.filter(state => state.table === 'cmattributes' && state.row !== null).map(state => String(state.row!.Code));
+    }
+
+    it('walk X1b: codes "A,D" that never had links come back as that text with no links, not as one link named "A,D"', async () => {
+      await setCodeState(COMMA_SEPARATED_CODES, []);
+      const editID = await applyForRevert({ Attributes: SEMICOLON_SEPARATED_CODES });
+      expect(await readCodeState()).toEqual({ rawCodes: SEMICOLON_SEPARATED_CODES, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+
+      const revertID = await revertConfirmingPlan(editID);
+
+      expect(await readCodeState()).toEqual({ rawCodes: COMMA_SEPARATED_CODES, linkCodes: [] });
+      expect(await ledgerAfterStateLinkCodes(revertID)).toEqual([]);
+    });
+
+    it('codes "A; D" changed to "A": undo brings back both links in order and the original text, and the revert ledger records them', async () => {
+      await setCodeState(SPACED_CODES, [ATTR_CODE_ALIVE, ATTR_CODE_DEAD]);
+      const editID = await applyForRevert({ Attributes: SINGLE_CODE_TEXT });
+      expect(await readCodeState()).toEqual({ rawCodes: SINGLE_CODE_TEXT, linkCodes: [ATTR_CODE_ALIVE] });
+
+      const revertID = await revertConfirmingPlan(editID);
+
+      const stored = await readCodeState();
+      expect(stored).toEqual({ rawCodes: SPACED_CODES, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+      expect(await ledgerAfterStateLinkCodes(revertID)).toEqual(stored.linkCodes);
+    });
+
+    it('codes cleared and then undone: text and both links return', async () => {
+      await setCodeState(SPACED_CODES, [ATTR_CODE_ALIVE, ATTR_CODE_DEAD]);
+      const editID = await applyForRevert({ Attributes: null });
+      expect(await readCodeState()).toEqual({ rawCodes: null, linkCodes: [] });
+
+      await revertConfirmingPlan(editID);
+
+      expect(await readCodeState()).toEqual({ rawCodes: SPACED_CODES, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+    });
+
+    it('codes added where there were none and RawCodes was NULL: undo leaves NULL text and no links', async () => {
+      await setCodeState(null, []);
+      const editID = await applyForRevert({ Attributes: SPACED_CODES });
+      expect(await readCodeState()).toEqual({ rawCodes: SPACED_CODES, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+
+      const revertID = await revertConfirmingPlan(editID);
+
+      expect(await readCodeState()).toEqual({ rawCodes: null, linkCodes: [] });
+      expect(await ledgerAfterStateLinkCodes(revertID)).toEqual([]);
+    });
+
+    it('undo restores the links even when a later edit already brought the text back', async () => {
+      await setCodeState(SPACED_CODES, [ATTR_CODE_ALIVE]);
+      const editID = await applyForRevert({ Attributes: ATTR_CODE_DEAD });
+      await applyForRevert({ Attributes: SPACED_CODES });
+      expect(await readCodeState()).toEqual({ rawCodes: SPACED_CODES, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+
+      const revertID = await revertConfirmingPlan(editID);
+
+      expect(await readCodeState()).toEqual({ rawCodes: SPACED_CODES, linkCodes: [ATTR_CODE_ALIVE] });
+      expect(await ledgerAfterStateLinkCodes(revertID)).toEqual([ATTR_CODE_ALIVE]);
+    });
+
+    it('undo asks for confirmation when it removes a live link, even if the restored text still names that code', async () => {
+      await setCodeState(SPACED_CODES, []);
+      const editID = await applyForRevert({ Attributes: SINGLE_CODE_TEXT });
+
+      const refusal = await revertEdit(cm, { schema: config.database, editOperationID: editID, createdBy: CREATED_BY_REVERT }).catch(err => err);
+
+      expect(refusal).toBeInstanceOf(RevertDriftError);
+      expect((refusal as RevertDriftError).freshPlan.effects.map(effect => effect.title)).toEqual(['Attribute codes A will be removed']);
+      expect(await readCodeState(), 'an unconfirmed undo writes nothing').toEqual({ rawCodes: SINGLE_CODE_TEXT, linkCodes: [ATTR_CODE_ALIVE] });
+
+      await revertConfirmingPlan(editID);
+      expect(await readCodeState()).toEqual({ rawCodes: SPACED_CODES, linkCodes: [] });
+    });
+
+    it('undo that brings links back under NULL text removes no code, so the preview does not claim one is removed', async () => {
+      await setCodeState(null, [ATTR_CODE_ALIVE, ATTR_CODE_DEAD]);
+      const editID = await applyForRevert({ Attributes: SINGLE_CODE_TEXT });
+
+      const result = await revertEdit(cm, { schema: config.database, editOperationID: editID, createdBy: CREATED_BY_REVERT });
+
+      expect(result.editOperationID).not.toBeNull();
+      expect(await readCodeState()).toEqual({ rawCodes: null, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+    });
+
+    it('undoing a DBH-only edit changes neither text nor links when the text lists more codes than the links', async () => {
+      await setCodeState(SEMICOLON_SEPARATED_CODES, [ATTR_CODE_ALIVE]);
+      const editID = await applyForRevert({ MeasuredDBH: EDITED_DBH });
+
+      await revertConfirmingPlan(editID);
+
+      expect(await readCodeState()).toEqual({ rawCodes: SEMICOLON_SEPARATED_CODES, linkCodes: [ATTR_CODE_ALIVE] });
+      expect(Number((await loadCoreMeasurement(connection, fixture.coreMeasurementID)).MeasuredDBH)).toBeCloseTo(INITIAL_DBH, 2);
+    });
+
+    it('undoing a DBH-only edit clears nothing when RawCodes is NULL but links exist', async () => {
+      await setCodeState(null, [ATTR_CODE_ALIVE, ATTR_CODE_DEAD]);
+      const editID = await applyForRevert({ MeasuredDBH: EDITED_DBH });
+
+      await revertConfirmingPlan(editID);
+
+      expect(await readCodeState()).toEqual({ rawCodes: null, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+    });
+  });
 });

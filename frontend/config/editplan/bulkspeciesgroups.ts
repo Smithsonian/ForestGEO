@@ -253,8 +253,9 @@ export function isSpeciesCorrectionEffect(effect: Effect, correction: SpeciesCor
 // --- Batch-level integrity checks: compare against every row touching a group's membership
 // (any status) and against duplicateDeletions, not just the requesting rows' own corrections.
 
+// Revisions write the stored scale, so two requests that differ below 0.01 are different values, not one.
 function buildRequestedValue(rowIndex: number, field: string, to: unknown): RequestedValue {
-  return { rowIndex, raw: to, normalized: normalizeFieldValueForComparison(field, to) };
+  return { rowIndex, raw: to, normalized: normalizeFieldValueForComparison(field, to, 'stored') };
 }
 
 interface RequestedValue {
