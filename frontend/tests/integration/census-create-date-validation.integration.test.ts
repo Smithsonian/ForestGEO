@@ -14,7 +14,12 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { setupTestDatabase, teardownTestDatabase, DEFAULT_TEST_CONFIG, type TestDatabaseConfig } from '../setup/local-db-setup';
 import { HTTPResponses } from '@/config/macros';
-import { CENSUS_END_BEFORE_START_MESSAGE, CENSUS_INVALID_DATE_MESSAGE, formatCensusOverlapMessage } from '@/config/censuswindow';
+import {
+  CENSUS_END_BEFORE_START_MESSAGE,
+  CENSUS_INVALID_DATE_MESSAGE,
+  CENSUS_START_DATE_REQUIRED_MESSAGE,
+  formatCensusOverlapMessage
+} from '@/config/censuswindow';
 import type { Connection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 
 vi.mock('@/auth', () => ({ auth: vi.fn() }));
@@ -191,6 +196,14 @@ describe('creating a census refuses dates that PATCH would refuse', () => {
 
     expect(status).toBe(HTTPResponses.INVALID_REQUEST);
     expect(body.message).toBe(CENSUS_INVALID_DATE_MESSAGE);
+    expect(await countCensuses()).toBe(0);
+  });
+
+  it('refuses an end date sent without a start date', async () => {
+    const { status, body } = await postNewCensus(FIRST_CENSUS, { endDate: '2026-06-30' });
+
+    expect(status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body.message).toBe(CENSUS_START_DATE_REQUIRED_MESSAGE);
     expect(await countCensuses()).toBe(0);
   });
 

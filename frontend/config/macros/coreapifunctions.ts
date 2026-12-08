@@ -181,7 +181,8 @@ function refuseInvalidPlot(fieldErrors: PlotFieldErrors): void {
 
 async function refuseInvalidNewCensusWindow(tx: TxExecutor, schema: string, censusRow: Record<string, unknown>): Promise<void> {
   const { StartDate, EndDate } = censusRow;
-  if (StartDate === undefined || StartDate === null) return;
+  const isAbsent = (date: unknown) => date === undefined || date === null;
+  if (isAbsent(StartDate) && isAbsent(EndDate)) return;
   const dateError = getCensusDatesError(StartDate, EndDate);
   if (dateError) throw new MutationRequestError(dateError);
   const neighbours = await loadNeighbourCensusWindows(tx, schema, {
