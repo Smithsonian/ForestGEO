@@ -407,7 +407,7 @@ export const INGESTION_ERROR_FIELD_MAP: Record<string, string[]> = {
   // range) — the reason text doesn't say which pair, so route to both local and plot fields rather
   // than falsely pinning it on lx/ly alone.
   INVALID_COORDINATE: ['stemLocalX', 'stemLocalY', 'stemPlotX', 'stemPlotY'],
-  FIELD_TOO_LONG: [],
+  FIELD_TOO_LONG: ['treeTag', 'stemTag'],
   MISSING_MEASUREMENT_DATA: ['measuredDBH', 'measuredHOM'],
   // No field is at fault — the upload was cut off before the row was judged.
   INTERRUPTED_UPLOAD: [],

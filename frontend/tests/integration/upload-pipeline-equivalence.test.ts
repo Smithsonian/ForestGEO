@@ -213,6 +213,9 @@ const STANDARD_FIXTURE: UploadFixture = { csv: FIXTURE_CSV, validRowCount: VALID
 
 const EXCEL_SERIAL_DATE = '45366';
 const HEXADECIMAL_DBH = '0x1A';
+const TOO_LONG_TREE_TAG = 'L'.repeat(25);
+const LONGEST_STORABLE_TREE_TAG = 'M'.repeat(20);
+const LONGEST_STORABLE_STEM_TAG = 'S'.repeat(10);
 const REJECTED_VALUES_SYNC_SESSION_ID = 'equivalence-rejected-values-sync-upload-session';
 const REJECTED_VALUES_FIXTURE: UploadFixture = {
   csv: [
@@ -220,10 +223,12 @@ const REJECTED_VALUES_FIXTURE: UploadFixture = {
     `V1001,1,ACERRU,Q01,1.5,2.5,,,10.5,1.3,${MEASUREMENT_DATE},A`,
     `V1002,1,QUERCO,Q01,3.5,4.5,,,20.5,1.3,${EXCEL_SERIAL_DATE},A`,
     `V1003,1,PINUST,Q02,5.5,6.5,,,30.5,1.3,${MEASUREMENT_DATE},A`,
-    `V1004,1,FAGUGR,Q02,7.5,8.5,,,${HEXADECIMAL_DBH},1.3,${MEASUREMENT_DATE},A`
+    `V1004,1,FAGUGR,Q02,7.5,8.5,,,${HEXADECIMAL_DBH},1.3,${MEASUREMENT_DATE},A`,
+    `${TOO_LONG_TREE_TAG},1,BETUAL,Q03,9.5,0.5,,,40.5,1.3,${MEASUREMENT_DATE},A`,
+    `${LONGEST_STORABLE_TREE_TAG},${LONGEST_STORABLE_STEM_TAG},ACERRU,Q03,9.5,1.5,,,50.5,1.3,${MEASUREMENT_DATE},A`
   ].join('\n'),
-  validRowCount: 2,
-  rejectRowCount: 2
+  validRowCount: 3,
+  rejectRowCount: 3
 };
 
 // ---------------------------------------------------------------------------
@@ -264,6 +269,7 @@ interface RejectRowSnapshot {
   measurementDate: string | null;
   rawCodes: string | null;
   rawComments: string | null;
+  description: string | null;
   sourceRowIndexMagnitude: number | null;
 }
 
@@ -409,7 +415,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       `SELECT RawTreeTag, RawStemTag, RawSpCode, RawQuadrat, RawX, RawY, RawPlotX, RawPlotY,
               MeasuredDBH, MeasuredHOM,
               DATE_FORMAT(MeasurementDate, '%Y-%m-%d') AS MeasurementDate,
-              RawCodes, RawComments, SourceRowIndex
+              RawCodes, RawComments, Description, SourceRowIndex
        FROM coremeasurements
        WHERE CensusID = ? AND StemGUID IS NULL
        ORDER BY RawTreeTag, RawStemTag, RawSpCode, RawQuadrat, MeasuredDBH`,
@@ -429,6 +435,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       measurementDate: toStringOrNull(row.MeasurementDate),
       rawCodes: toStringOrNull(row.RawCodes),
       rawComments: toStringOrNull(row.RawComments),
+      description: toStringOrNull(row.Description),
       // The worker records parse rejects with NEGATIVE indices (collision-free
       // namespace under UNIQUE (UploadBatchID, SourceRowIndex)); the sync
       // batchedupload route records them positive. Compare by magnitude.
@@ -610,35 +617,46 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
     expect(syncRejects).toEqual(workerRejects);
   }, 240000);
 
-  it('records rows rejected for an Excel serial date and a hexadecimal dbh without those values, and ingests the rest, through both pipelines', async () => {
+  it('records rejected rows without the date, number or tag that failed, and ingests the rest, through both pipelines', async () => {
     const syncRun = await runSyncPipeline(REJECTED_VALUES_FIXTURE, REJECTED_VALUES_SYNC_SESSION_ID);
     await runWorkerPipeline(REJECTED_VALUES_FIXTURE);
 
+    const tooLongTreeTagReason = `TreeTag exceeds maximum length of 20 characters: "${TOO_LONG_TREE_TAG}"`;
     expect(syncRun.invalidRows.map(row => [row.tag, row.failureReason])).toEqual([
       ['V1002', `Unparseable date value: ${EXCEL_SERIAL_DATE}`],
-      ['V1004', `Non-numeric value for dbh: ${HEXADECIMAL_DBH}`]
+      ['V1004', `Non-numeric value for dbh: ${HEXADECIMAL_DBH}`],
+      [TOO_LONG_TREE_TAG, tooLongTreeTagReason]
     ]);
 
-    const goodTags = ['V1001', 'V1003'];
     for (const [pipeline, censusID] of [
       ['sync', censusA],
       ['worker', censusB]
     ] as const) {
       const resolved = await fetchResolvedRows(censusID);
       const rejects = await fetchRejectRows(censusID);
-      console.log(`[${pipeline}] resolved tags=${JSON.stringify(resolved.map(row => row.treeTag))} rejects=${JSON.stringify(rejects)}`);
+      console.log(`[${pipeline}] resolved=${JSON.stringify(resolved.map(row => [row.treeTag, row.stemTag]))} rejects=${JSON.stringify(rejects)}`);
       expect(
-        resolved.map(row => row.treeTag),
-        `${pipeline}: the good rows of the file are ingested`
-      ).toEqual(goodTags);
-      expect(
-        rejects.map(row => [row.rawTreeTag, row.measurementDate, row.dbh]),
-        `${pipeline}: only the serial-date row and the hexadecimal-dbh row are rejected, each without the value that failed`
+        resolved.map(row => [row.treeTag, row.stemTag]),
+        `${pipeline}: the good rows are ingested, the longest tag and stem tag the columns hold whole`
       ).toEqual([
-        ['V1002', null, 20.5],
-        ['V1004', MEASUREMENT_DATE, null]
+        [LONGEST_STORABLE_TREE_TAG, LONGEST_STORABLE_STEM_TAG],
+        ['V1001', '1'],
+        ['V1003', '1']
       ]);
+
+      const rejectBySpeciesCode = (spCode: string) => rejects.find(row => row.rawSpCode === spCode);
+      expect(rejects, `${pipeline}: exactly the three bad rows are rejected`).toHaveLength(3);
+      expect(rejectBySpeciesCode('QUERCO'), `${pipeline}: the Excel serial date row`).toMatchObject({ rawTreeTag: 'V1002', measurementDate: null, dbh: 20.5 });
+      expect(rejectBySpeciesCode('FAGUGR'), `${pipeline}: the hexadecimal dbh row`).toMatchObject({
+        rawTreeTag: 'V1004',
+        measurementDate: MEASUREMENT_DATE,
+        dbh: null
+      });
+      const tooLongTagRow = rejectBySpeciesCode('BETUAL');
+      expect(tooLongTagRow?.rawTreeTag, `${pipeline}: RawTreeTag of the 25-character tag, never cut to 20`).toBeNull();
+      expect(tooLongTagRow?.description, `${pipeline}: the reason keeps the full tag`).toBe(tooLongTreeTagReason);
     }
+
     const withoutRowIndex = ({ sourceRowIndexMagnitude, ...stored }: RejectRowSnapshot) => stored;
     expect((await fetchRejectRows(censusA)).map(withoutRowIndex), 'sync and worker store the same rejected rows').toEqual(
       (await fetchRejectRows(censusB)).map(withoutRowIndex)

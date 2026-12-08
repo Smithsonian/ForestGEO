@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { FileRow, FormType, RequiredTableHeadersByFormType, SourceFormat } from '@/config/macros/formdetails';
 import { ColumnMapping } from './types';
 import { headerSignature } from './mapping';
+import { inferAllIngestionErrorCodes } from '@/config/measurementerrors';
 import { resolveMeasurementChunk, transformMeasurementValue, validateMeasurementRow } from './measurement-rows';
 
 const MEASUREMENTS_REQUIRED = [{ label: 'tag' }, { label: 'spcode' }, { label: 'quadrat' }];
@@ -191,7 +192,7 @@ describe('validateMeasurementRow', () => {
     expect(result.failureReason ?? '').not.toContain('out of range');
   });
 
-  it('does NOT flag a long tag unless BOTH tag and stemtag are present', () => {
+  it('does NOT call a long tag mis-parsed (concatenated fields) unless BOTH tag and stemtag are present', () => {
     const longTag = 'X'.repeat(80);
     const onlyTag = { tag: longTag, spcode: 'abc', quadrat: 'q1' };
     const result = validateMeasurementRow(onlyTag, MEASUREMENTS_REQUIRED, DEFAULT_DELIMITER, FormType.measurements);
@@ -200,12 +201,72 @@ describe('validateMeasurementRow', () => {
     expect(result.failureReason ?? '').not.toContain('Unusually long');
   });
 
-  it('flags long values only when both tag AND stemtag are present', () => {
+  it('calls a tag over 50 characters mis-parsed only when both tag AND stemtag are present', () => {
     const longTag = 'X'.repeat(80);
     const row = { tag: longTag, stemtag: 'S1', spcode: 'abc', quadrat: 'q1' };
     const result = validateMeasurementRow(row, MEASUREMENTS_REQUIRED, DEFAULT_DELIMITER, FormType.measurements);
     expect(result.valid).toBe(false);
     expect(result.failureReason).toContain('Unusually long tag values');
+  });
+
+  describe('tags longer than the temporarymeasurements columns (TreeTag 20, StemTag 10)', () => {
+    const TREE_TAG_LIMIT = 20;
+    const STEM_TAG_LIMIT = 10;
+    const validateTags = (tags: { tag?: string; stemtag?: string }) =>
+      validateMeasurementRow(
+        { spcode: 'abc', quadrat: 'q1', ...tags },
+        MEASUREMENTS_REQUIRED.filter(h => h.label !== 'tag'),
+        DEFAULT_DELIMITER,
+        FormType.measurements
+      );
+
+    it('rejects a 25-character tag on its own, naming the full value', () => {
+      const tag = 'T'.repeat(25);
+      const result = validateTags({ tag });
+      expect(result.valid, result.failureReason).toBe(false);
+      expect(result.failureReason).toBe(`TreeTag exceeds maximum length of ${TREE_TAG_LIMIT} characters: "${tag}"`);
+    });
+
+    it('rejects an 11-character stem tag on its own, naming the full value', () => {
+      const stemtag = 'S'.repeat(11);
+      const result = validateTags({ tag: 'T1', stemtag });
+      expect(result.valid, result.failureReason).toBe(false);
+      expect(result.failureReason).toBe(`StemTag exceeds maximum length of ${STEM_TAG_LIMIT} characters: "${stemtag}"`);
+    });
+
+    it('rejects a long tag and a long stem tag in the same row, each with its own reason', () => {
+      const result = validateTags({ tag: 'T'.repeat(21), stemtag: 'S'.repeat(11) });
+      expect(result.failureReason).toBe(
+        `TreeTag exceeds maximum length of ${TREE_TAG_LIMIT} characters: "${'T'.repeat(21)}"|StemTag exceeds maximum length of ${STEM_TAG_LIMIT} characters: "${'S'.repeat(11)}"`
+      );
+    });
+
+    it('accepts a 20-character tag and a 10-character stem tag whole', () => {
+      const result = validateTags({ tag: 'T'.repeat(TREE_TAG_LIMIT), stemtag: 'S'.repeat(STEM_TAG_LIMIT) });
+      expect(result.valid, result.failureReason).toBe(true);
+    });
+
+    it('ignores trailing spaces, which MySQL drops without losing data (fixed-width exports pad their cells)', () => {
+      const result = validateTags({ tag: `${'T'.repeat(TREE_TAG_LIMIT)}     `, stemtag: `${'S'.repeat(STEM_TAG_LIMIT)}   ` });
+      expect(result.valid, result.failureReason).toBe(true);
+    });
+
+    it('counts characters the way MySQL does, so 20 supplementary-plane characters fit and 21 do not', () => {
+      const emoji = '\u{1F333}';
+      expect(validateTags({ tag: emoji.repeat(TREE_TAG_LIMIT) }).valid, '20 emoji are 40 UTF-16 units but 20 characters').toBe(true);
+      expect(validateTags({ tag: emoji.repeat(TREE_TAG_LIMIT + 1) }).valid, '21 emoji').toBe(false);
+    });
+
+    it('reports a pair over 50 characters only as the mis-parsed row it is, without the length message on top', () => {
+      const result = validateTags({ tag: 'T'.repeat(80), stemtag: 'S1' });
+      expect(result.failureReason).toContain('Unusually long tag values');
+      expect(result.failureReason).not.toContain('exceeds maximum length');
+    });
+
+    it('classifies the reason as FIELD_TOO_LONG', () => {
+      const result = validateTags({ tag: 'T'.repeat(25) });
+      expect(inferAllIngestionErrorCodes(result.failureReason)).toEqual(['FIELD_TOO_LONG']);
+    });
   });
 
   it('flags delimiter contamination only when both tag and stemtag are present', () => {

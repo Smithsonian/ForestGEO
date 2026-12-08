@@ -185,6 +185,78 @@ describe('measurementerrors helpers', () => {
     expect(params).toContain(267.5);
   });
 
+  describe('a tag the RawTreeTag (20) and RawStemTag (10) columns cannot hold', () => {
+    const FAILURE_ROW_PARAM_INDEX = { description: 4, rawTreeTag: 7, rawStemTag: 8 };
+    const BULK_PATH = { batchID: 'batch-1' };
+    const SEQUENTIAL_PATH = { batchID: null };
+
+    async function storedFailureRow(tag: string, stemTag: string, path: { batchID: string | null }) {
+      const failureReason = `TreeTag exceeds maximum length of 20 characters: "${tag}"`;
+      const executeQuery = vi.fn(async (sql: string, _params?: unknown[]) => {
+        if (sql.includes('SELECT CoreMeasurementID, SourceRowIndex')) return [{ CoreMeasurementID: 1001, SourceRowIndex: 1 }];
+        return sql.trimStart().startsWith('SELECT') ? [] : { insertId: 1001, affectedRows: 1 };
+      });
+      await insertIngestionFailureRows(
+        { executeQuery } as any,
+        'forestgeo_testing',
+        [
+          {
+            plotID: 1,
+            censusID: 2,
+            tag,
+            stemTag,
+            spCode: 'ULMALA',
+            quadrat: 'A01',
+            failureReason,
+            fileID: 'tags.csv',
+            batchID: path.batchID,
+            sourceRowIndex: 1
+          }
+        ],
+        'tx-1'
+      );
+      const [, params = []] = executeQuery.mock.calls.find(([sql]) => sql.includes('INSERT INTO `forestgeo_testing`.coremeasurements'))!;
+      return {
+        rawTreeTag: params[FAILURE_ROW_PARAM_INDEX.rawTreeTag],
+        rawStemTag: params[FAILURE_ROW_PARAM_INDEX.rawStemTag],
+        description: params[FAILURE_ROW_PARAM_INDEX.description],
+        failureReason
+      };
+    }
+
+    it.each([
+      ['bulk', BULK_PATH],
+      ['sequential', SEQUENTIAL_PATH]
+    ])('is stored as no tag by the %s insert, never as a cut one, and the reason keeps the full value', async (_name, path) => {
+      const longTag = 'T'.repeat(25);
+      const stored = await storedFailureRow(longTag, '1', path);
+      console.log(`[${_name}] stored: ${JSON.stringify(stored)}`);
+      expect(stored.rawTreeTag, 'RawTreeTag').toBeNull();
+      expect(stored.rawStemTag, 'RawStemTag').toBe('1');
+      expect(stored.description, 'Description').toContain(longTag);
+    });
+
+    it.each([
+      ['bulk', BULK_PATH],
+      ['sequential', SEQUENTIAL_PATH]
+    ])('stores no stem tag by the %s insert when the stem tag is the one that is too long', async (_name, path) => {
+      const stored = await storedFailureRow('T1', 'S'.repeat(11), path);
+      expect(stored.rawTreeTag, 'RawTreeTag').toBe('T1');
+      expect(stored.rawStemTag, 'RawStemTag').toBeNull();
+    });
+
+    it('stores a 20-character tag and a 10-character stem tag whole, and one padded with trailing spaces', async () => {
+      const whole = await storedFailureRow('T'.repeat(20), 'S'.repeat(10), BULK_PATH);
+      expect([whole.rawTreeTag, whole.rawStemTag]).toEqual(['T'.repeat(20), 'S'.repeat(10)]);
+
+      const padded = await storedFailureRow(`${'T'.repeat(20)}  `, `${'S'.repeat(10)}  `, BULK_PATH);
+      expect([padded.rawTreeTag, padded.rawStemTag], 'MySQL drops excess trailing spaces without losing data').toEqual([
+        `${'T'.repeat(20)}  `,
+        `${'S'.repeat(10)}  `
+      ]);
+    });
+  });
+
   it('falls back to sequential inserts when batch metadata is missing', async () => {
     const executeQuery = vi.fn().mockResolvedValueOnce({ insertId: 1001 }).mockResolvedValueOnce({ insertId: 88 }).mockResolvedValueOnce(undefined);
 

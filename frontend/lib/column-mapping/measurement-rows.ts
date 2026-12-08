@@ -38,6 +38,11 @@ const CALENDAR_DATE_FORMAT = 'YYYY-MM-DD';
 const MYSQL_DATE_FIRST_YEAR = 1000;
 const MYSQL_DATE_LAST_YEAR = 9999;
 
+export const TREE_TAG_MAX_LENGTH = 20;
+export const STEM_TAG_MAX_LENGTH = 10;
+const LONGEST_PLAUSIBLE_TAG_LENGTH = 50;
+const TRAILING_SPACES = / +$/;
+
 const NULLISH = new Set(['NA', 'NULL', '']);
 const MAX_DECIMAL = 999999.999999;
 // papaparse parks the leftover cells of an over-wide row under this synthetic key (an array value).
@@ -52,6 +57,11 @@ const NON_NEGATIVE_MEASUREMENT_FIELDS = new Set<string>(['dbh', 'hom']);
 // All six are DECIMAL(12,6) columns in temporarymeasurements and coremeasurements.
 const STORED_DECIMAL_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(NUMERIC_MEASUREMENT_FIELDS);
 const STORED_DECIMAL_ROUNDING_FACTOR = 10 ** STORED_DECIMAL_SCALE;
+
+/** Whether MySQL would have to cut `text` to fit a varchar(maxLength): it counts code points and drops excess trailing spaces without loss. */
+export function exceedsColumnLength(text: string, maxLength: number): boolean {
+  return Array.from(text.replace(TRAILING_SPACES, '')).length > maxLength;
+}
 
 function isStorableDate(date: moment.Moment): boolean {
   return date.isValid() && date.year() >= MYSQL_DATE_FIRST_YEAR && date.year() <= MYSQL_DATE_LAST_YEAR;
@@ -160,19 +170,25 @@ export function validateMeasurementRow(row: FileRow, requiredHeaders: { label: s
   const hasExtraColumns = row['__parsed_extra'] !== undefined;
 
   if (formType === FormType.measurements) {
-    const tag = row.tag;
-    const stemtag = row.stemtag;
-    if (tag && stemtag) {
-      const tagText = String(tag);
-      const stemTagText = String(stemtag);
+    const tagText = row.tag ? String(row.tag) : '';
+    const stemTagText = row.stemtag ? String(row.stemtag) : '';
+    let tagsLookConcatenated = false;
+    if (tagText && stemTagText) {
       if (tagText.includes(delimiter) || stemTagText.includes(delimiter)) {
         errors.push(`Tag values contain delimiter character "${delimiter}": tag="${tagText}", stemtag="${stemTagText}". This suggests parsing error.`);
       }
-      if (tagText.length > 50 || stemTagText.length > 50) {
+      tagsLookConcatenated = tagText.length > LONGEST_PLAUSIBLE_TAG_LENGTH || stemTagText.length > LONGEST_PLAUSIBLE_TAG_LENGTH;
+      if (tagsLookConcatenated) {
         errors.push(
           `Unusually long tag values detected: tag="${tagText.slice(0, 30)}...", stemtag="${stemTagText.slice(0, 30)}...". This may indicate concatenated fields due to parsing error.`
         );
       }
+    }
+    if (!tagsLookConcatenated && exceedsColumnLength(tagText, TREE_TAG_MAX_LENGTH)) {
+      errors.push(`TreeTag exceeds maximum length of ${TREE_TAG_MAX_LENGTH} characters: "${tagText}"`);
+    }
+    if (!tagsLookConcatenated && exceedsColumnLength(stemTagText, STEM_TAG_MAX_LENGTH)) {
+      errors.push(`StemTag exceeds maximum length of ${STEM_TAG_MAX_LENGTH} characters: "${stemTagText}"`);
     }
 
     // A numeric measurement field that is present but not strictly numeric must reject the row.

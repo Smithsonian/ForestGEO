@@ -4,6 +4,7 @@ import ailogger from '@/ailogger';
 import { MAX_STORED_DECIMAL, parseFiniteBase10Number } from '@/config/editplan/fieldpolicy';
 import { INGESTION_STAGE_ERROR_CODES } from '@/config/errorsexplorer';
 import { toTxExecutor } from '@/config/utils';
+import { exceedsColumnLength, STEM_TAG_MAX_LENGTH, TREE_TAG_MAX_LENGTH } from '@/lib/column-mapping/measurement-rows';
 import { ChangelogOperation, recordMutation } from '@/lib/changelog/record-mutation';
 
 export const INGESTION_ERROR_SOURCE = 'ingestion' as const;
@@ -450,10 +451,20 @@ export function ingestionFailureRowKey(row: IngestionFailureRowInput, index: num
   };
 }
 
+/**
+ * RawTreeTag and RawStemTag are narrower than what an upload can carry. A tag that does not fit is stored
+ * as NULL: its full value is in the failure reason, and a cut tag would let a later re-ingestion of this
+ * failed row create a tree under the wrong tag.
+ */
+function tagThatFitsColumn(tag: string | null | undefined, maxLength: number): string | null {
+  if (tag == null) return null;
+  return exceedsColumnLength(tag, maxLength) ? null : tag;
+}
+
 function prepareIngestionFailureRows(rows: IngestionFailureRowInput[]): PreparedIngestionFailureRow[] {
   return rows.map((row, index) => ({
     resultIndex: index,
-    row,
+    row: { ...row, tag: tagThatFitsColumn(row.tag, TREE_TAG_MAX_LENGTH), stemTag: tagThatFitsColumn(row.stemTag, STEM_TAG_MAX_LENGTH) },
     normalizedDate: normalizeDate(row.date),
     description: normalizeFailureDescription(row.failureReason),
     // The canonical default — see ingestionFailureRowKey's doc comment. Reads
@@ -779,8 +790,8 @@ interface FailedRowFields {
 }
 
 const FIELD_LENGTH_LIMITS = {
-  TreeTag: 20,
-  StemTag: 10,
+  TreeTag: TREE_TAG_MAX_LENGTH,
+  StemTag: STEM_TAG_MAX_LENGTH,
   SpeciesCode: 25,
   Comments: 255,
   Codes: 255
