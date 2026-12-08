@@ -54,8 +54,10 @@ Mode** screen. You cannot skip it, and the choice determines whether existing da
 
 Marked **Destructive** in the application, and shown with a red warning for good reason.
 
-The uploaded file becomes the new source of truth for whatever you are uploading. Before
-inserting your rows, the system **deletes the data already there**:
+The uploaded file becomes the new source of truth for whatever you are uploading. For
+measurements, the system first stores and checks every file of the upload; an upload that stops
+before that keeps the old census exactly as it was. Once every file is stored it **deletes the
+data already there**, then loads your rows:
 
 - For **measurements**, every prior measurement in the selected census is removed — both
   successfully ingested rows and unresolved failed rows — along with their recorded errors and
@@ -66,8 +68,8 @@ inserting your rows, the system **deletes the data already there**:
 **Recent Changes** records a measurements Clean Re-Upload's deletions as one entry per upload,
 naming the file and how many measurements it removed, not as one entry per removed measurement.
 
-If a measurements Clean Re-Upload is interrupted, part of the old census may already have been
-removed. Running the same upload again finishes the replacement.
+If a measurements Clean Re-Upload is interrupted after the replacement has started, part of the
+old census may already have been removed. Running the same upload again finishes the replacement.
 
 Use this when you are loading a census for the first time, or when you genuinely intend to
 replace a census wholesale and have confirmed nothing else depends on the current rows.

@@ -10,6 +10,7 @@ export const ARCGIS_COMMIT_STATEMENT = {
   COMMITTING_IMPORT_PROBE:
     /^\s*SELECT import_session_id FROM\s+\S+\.arcgis_import_sessions\s+WHERE state = \? AND committed_upload_session_id = \? AND import_session_id <> \? LIMIT 1/,
   UPLOAD_SESSION_STATE_LOCK: /^\s*SELECT state FROM\s+\S+\.upload_sessions\s+WHERE session_id = \? FOR UPDATE/,
+  SWEEP_UPLOAD_SESSION_LOCK: /^\s*SELECT state, mode, census_replacement_completed_at FROM\s+\S+\.upload_sessions\s+WHERE session_id = \? FOR UPDATE/,
   PREDECESSOR_FAIL: /^\s*UPDATE\s+\S+\.upload_sessions\s+SET state = \?, error_message = \?\s+WHERE session_id = \? AND state = \?/,
   CLAIM_UPDATE: /^\s*UPDATE\s+\S+\.arcgis_import_sessions\s+SET state = \?, committed_file_id = file_id/,
   ROW_WINDOW_SELECT:

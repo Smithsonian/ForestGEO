@@ -5,6 +5,7 @@ import { insertIngestionFailureRows } from '@/config/measurementerrors';
 import { resetTemporaryMeasurementsSourceFormatColumnCacheForTests, TEMPORARY_MEASUREMENT_INSERT_COLUMNS } from '@/lib/ingestion/temporary-measurements';
 import { resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
 import { HTTPResponses } from '@/config/macros';
+import { UploadMode } from '@/config/uploadmodes';
 import { CENSUS_REPLACEMENT_STATEMENT } from '@/tests/setup/census-replacement-statement-patterns';
 import { TRANSACTION_COMMIT_OUTCOME_UNKNOWN_CODE, TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
 import { parseUploadSessionConflict } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
@@ -342,7 +343,7 @@ describe('sqlpacketload after an unknown COMMIT outcome (#563 §5.2, C2)', () =>
     handleUpsertMock.mockResolvedValue({ id: 1, operation: 'inserted' });
     authMock.mockResolvedValue({ user: { id: 'user-1', userStatus: 'global', sites: [] } });
     getCookieMock.mockResolvedValue(undefined);
-    requireUploadSessionOwnershipMock.mockResolvedValue(undefined);
+    requireUploadSessionOwnershipMock.mockResolvedValue({ mode: UploadMode.CLEAN_REUPLOAD });
     resetTemporaryMeasurementsSourceFormatColumnCacheForTests();
     resetUploadSessionReplacementMarkerCacheForTests();
     mockConnectionManager.commitTransaction.mockResolvedValue(undefined);

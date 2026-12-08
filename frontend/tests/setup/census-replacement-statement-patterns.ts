@@ -7,6 +7,7 @@ export const CENSUS_REPLACEMENT_STATEMENT = {
   MARKER_PROBE: /^\s*SELECT census_replacement_completed_at FROM\s+\S+\.upload_sessions/,
   MARKER_UPDATE: /^\s*UPDATE\s+\S+\.upload_sessions\s+SET census_replacement_completed_at/,
   FAMILY_PROBE: /SELECT 1 AS staged FROM/,
+  STAGED_ROW_COUNT: /SELECT FileID, BatchID, COUNT\(\*\) AS stagedRows FROM\s+\S+\.temporarymeasurements/,
   MEASUREMENT_ID_SELECT: new RegExp(`^\\s*SELECT /\\*\\+ INDEX\\(coremeasurements ${CENSUS_REPLACEMENT_SCAN_INDEX}\\) \\*/ CoreMeasurementID FROM`),
   ERROR_LINK_DELETE: /^\s*DELETE FROM\s+\S+\.(measurement_error_log|cmverrors)\b/,
   DELETE_AUDIT: /^\s*INSERT INTO\s+\S+\.unifiedchangelog[\s\S]*FROM\s+\S+\.coremeasurements cm\b/,

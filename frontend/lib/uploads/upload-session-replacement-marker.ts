@@ -114,6 +114,32 @@ export async function uploadSessionHasCompletedReplacement(
   }
 }
 
+/**
+ * True when the session is a Clean Re-Upload whose census replacement has not completed: nothing of the upload may be
+ * ingested yet. A session with no recorded mode is never treated as clean, so a session from before the mode was
+ * stored keeps working.
+ */
+export async function isUnreplacedCleanReuploadSession(connectionManager: ConnectionManager, schema: string, uploadSessionID: string): Promise<boolean> {
+  await ensureUploadSessionReplacementMarkerColumn(connectionManager, schema, CENSUS_REPLACEMENT_MARKER_COLUMN);
+  const sessionSQL = safeFormatQuery(schema, `SELECT mode, ${CENSUS_REPLACEMENT_MARKER_COLUMN} FROM ??.upload_sessions WHERE session_id = ? LIMIT 1`);
+  const rows = await connectionManager.executeQuery(sessionSQL, [uploadSessionID]);
+  const session = Array.isArray(rows) ? rows[0] : undefined;
+  return session?.mode === UploadMode.CLEAN_REUPLOAD && session[CENSUS_REPLACEMENT_MARKER_COLUMN] === null;
+}
+
+/**
+ * The 409 body for ingestion that arrives before the census replacement. The message and `stale_session` are what a tab
+ * still running the old JavaScript reads as "restart the upload"; any other 409 would make it poll and then run the collapser.
+ */
+export function buildCensusNotReplacedConflictBody(uploadSessionID: string, fileID: string, batchID: string) {
+  return {
+    error: `Upload session ${uploadSessionID} has not replaced the census yet, so ${fileID} was not ingested. The existing census data was kept; restart the upload.`,
+    details: { reason: 'stale_session' },
+    fileID,
+    batchID
+  };
+}
+
 /** Every unit commits on its own, so a refusal part-way through leaves the earlier units' deletes and staged rows in place. */
 const COMMITTED_UNITS_REMAIN_NOTE = 'Units this attempt already committed remain; nothing further was changed.';
 

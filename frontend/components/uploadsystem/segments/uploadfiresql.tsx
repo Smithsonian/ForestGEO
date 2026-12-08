@@ -44,6 +44,7 @@ import { CSV_RESOLVE_OPTIONS, collapseRowWithPlan, resolveHeaders, transformHead
 import { aliasesFor, makeLegacyCsvHeaderKey } from '@/lib/column-mapping/fields';
 import { transformMeasurementValue, validateMeasurementRow } from '@/lib/column-mapping/measurement-rows';
 import { UploadMode } from '@/config/uploadmodes';
+import { toError } from '@/lib/errorhelpers';
 import { referenceUploadRowLimitError } from '@/lib/uploads/reference-upload-limits';
 import { evaluateUploadReconciliation, type UploadReconciliationVerdict } from '@/lib/ingestion/reconciliation';
 import type { QuadratOverlapSummary } from '@/lib/provisioning/quadrat-collection-validation';
@@ -70,6 +71,12 @@ class QuadratOverlapAcknowledgmentRequiredClientError extends Error {
     this.name = 'QuadratOverlapAcknowledgmentRequiredClientError';
   }
 }
+
+const CENSUS_REPLACEMENT_ENDPOINT = '/api/uploadsession/censusreplacement';
+// Longer than Azure's ~230 s cutoff, so Azure's own 5xx answer arrives first and is retried; this only bounds a request Azure never cuts.
+const CENSUS_REPLACEMENT_REQUEST_TIMEOUT_MS = 240_000;
+const CENSUS_REPLACEMENT_MAX_CONSECUTIVE_FAILURES = 5;
+const CENSUS_REPLACEMENT_RETRY_DELAY_MS = 3_000;
 
 function createAbortError(message: string): Error {
   const error = new Error(message);
@@ -182,6 +189,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
   // Per-file notices shown when upload-time mapping resolution differs from what the user reviewed.
   const [mappingWarnings, setMappingWarnings] = useState<string[]>([]);
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
+  const [isReplacingCensus, setIsReplacingCensus] = useState<boolean>(false);
   const [verificationStep, setVerificationStep] = useState<number>(0);
   const [totalVerificationSteps, setTotalVerificationSteps] = useState<number>(0);
   const { data: session } = useSession();
@@ -277,7 +285,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
     );
   }, []);
 
-  const fetchWithTimeout = useCallback(async (url: string | URL | Request, options: RequestInit | undefined, timeout = 60000) => {
+  const fetchWithTimeout = useCallback(async (url: string | URL | Request, options: RequestInit | undefined, timeout = 60000, includeBody = false) => {
     const upstreamSignal = options?.signal;
     const controller = new AbortController();
     let timedOut = false;
@@ -315,6 +323,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         throw new Error(`Server error ${response.status}: ${serverMessage}`);
       }
 
+      if (includeBody) await response.clone().arrayBuffer();
       return response;
     } catch (error: unknown) {
       if (error instanceof Error && error.name === 'AbortError') {
@@ -471,6 +480,61 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       return persistedCount;
     },
     [currentPlot?.plotID, currentCensus?.dateRanges, schema, fetchWithTimeout]
+  );
+
+  const replaceCensusBeforeProcessing = useCallback(
+    async (attemptSessionId: string) => {
+      const stopIfAttemptIsOver = () => {
+        if (!isMountedRef.current || getRequiredUploadSessionId() !== attemptSessionId) {
+          throw createAbortError('Stopped replacing the census: the upload was left or another attempt now owns this wizard');
+        }
+      };
+      const declaredFiles = acceptedFiles.map(file => ({
+        fileName: file.name,
+        batchID: measurementBatchIDs.current.get(file.name),
+        expectedRows: expectedTemporaryRowCounts.current.get(file.name) ?? 0
+      }));
+
+      let consecutiveFailures = 0;
+      for (;;) {
+        let response: Response;
+        let completed: boolean | undefined;
+        try {
+          response = await fetchWithTimeout(
+            CENSUS_REPLACEMENT_ENDPOINT,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-upload-session-id': attemptSessionId },
+              body: JSON.stringify({ schema, files: declaredFiles })
+            },
+            CENSUS_REPLACEMENT_REQUEST_TIMEOUT_MS,
+            true
+          );
+          if (response.ok) {
+            completed = ((await response.json()) as { completed?: boolean }).completed;
+            if (typeof completed !== 'boolean') throw new Error('The census replacement answered without saying whether it completed.');
+          }
+        } catch (error: unknown) {
+          if (error instanceof Error && error.name === 'AbortError') throw error;
+          stopIfAttemptIsOver();
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= CENSUS_REPLACEMENT_MAX_CONSECUTIVE_FAILURES) throw error;
+          ailogger.warn(`Census replacement request failed (${consecutiveFailures} in a row); repeating it`, toError(error));
+          await new Promise<void>(resolve => setTimeout(resolve, CENSUS_REPLACEMENT_RETRY_DELAY_MS));
+          stopIfAttemptIsOver();
+          continue;
+        }
+        stopIfAttemptIsOver();
+        if (!response.ok) {
+          const refusal = await buildClientResponseError(response, 'replacing the existing census data');
+          stopIfAttemptIsOver();
+          throw refusal;
+        }
+        if (completed) return;
+        consecutiveFailures = 0;
+      }
+    },
+    [acceptedFiles, schema, fetchWithTimeout, buildClientResponseError, getRequiredUploadSessionId, isMountedRef]
   );
 
   const persistHeldRejectedRows = useCallback(
@@ -1807,6 +1871,14 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         setProcessedChunks(0);
 
         const attemptSessionId = getRequiredUploadSessionId();
+        if (uploadMode === UploadMode.CLEAN_REUPLOAD && sourceFormat !== SourceFormat.arcgis_xlsx) {
+          setIsReplacingCensus(true);
+          try {
+            await replaceCensusBeforeProcessing(attemptSessionId);
+          } finally {
+            setIsReplacingCensus(false);
+          }
+        }
         // Update session state to processing
         await updateState('processing');
 
@@ -2370,6 +2442,9 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
     updateState,
     verifyBatchOutcomeAfterRequestFailure,
     persistHeldRejectedRows,
+    replaceCensusBeforeProcessing,
+    uploadMode,
+    sourceFormat,
     isApplicationInsightsError
   ]);
 
@@ -2597,11 +2672,13 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
               <Typography level="body-sm" color="neutral">
                 {processed
                   ? 'Processing complete!'
-                  : isVerifying
-                    ? 'Verifying data integrity...'
-                    : uploaded
-                      ? 'Processing data batches...'
-                      : 'Uploading to cloud storage...'}
+                  : isReplacingCensus
+                    ? 'Replacing existing census data...'
+                    : isVerifying
+                      ? 'Verifying data integrity...'
+                      : uploaded
+                        ? 'Processing data batches...'
+                        : 'Uploading to cloud storage...'}
               </Typography>
               <Typography level="body-xs" color="neutral" sx={{ mt: 1, opacity: 0.7 }}>
                 Please do not close this window

@@ -20,6 +20,8 @@ import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { moveTemporaryBatchToFailedMeasurements } from '@/lib/batchfailuretransfer';
 import { deleteStagedBatchFamilyOfSessionWindow, SESSION_STAGED_ROW_DELETE_WINDOW_ROWS } from '@/lib/ingestion/temporary-measurements';
 import { familyRootOf, isArcgisCommitBatchShape } from '@/lib/uploads/batch-family';
+import { UploadMode } from '@/config/uploadmodes';
+import { buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_TABLE_NAME, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
 
 /**
  * Upload session states
@@ -81,6 +83,7 @@ export const ACTIVE_UPLOAD_SESSION_STATES = [
   UploadSessionState.COLLAPSING
 ] as const;
 
+const CLEAN_REUPLOAD_JOINABLE_STATES: readonly UploadSessionState[] = [UploadSessionState.INITIALIZED, UploadSessionState.UPLOADING];
 const ACTIVE_UPLOAD_SESSION_STATE_LIST = ACTIVE_UPLOAD_SESSION_STATES.map(state => `'${state}'`).join(', ');
 const ACTIVE_SCOPE_KEY_INDEX_NAME = 'uq_upload_sessions_active_scope';
 const ACTIVE_SCOPE_KEY_COLUMN_NAME = 'active_scope_key';
@@ -328,6 +331,11 @@ export async function ensureUploadSessionsTable(schema: string): Promise<void> {
   }
 }
 
+/** A second tab may join a Clean Re-Upload only while it is still storing files; once it replaces or ingests, joining would append to it. */
+function canJoinExistingSession(existing: UploadSession): boolean {
+  return existing.mode !== UploadMode.CLEAN_REUPLOAD || CLEAN_REUPLOAD_JOINABLE_STATES.includes(existing.state);
+}
+
 /**
  * Create a new upload session
  */
@@ -351,13 +359,7 @@ export async function createUploadSession(
       // session it gets, and a finished session already carries its replacement markers, so a
       // repeated clean re-upload of unchanged files would silently skip the reset and append.
       // If session is in progress, return it to allow resume
-      if (
-        existing.state === UploadSessionState.INITIALIZED ||
-        existing.state === UploadSessionState.UPLOADING ||
-        existing.state === UploadSessionState.UPLOADED ||
-        existing.state === UploadSessionState.PROCESSING ||
-        existing.state === UploadSessionState.COLLAPSING
-      ) {
+      if ((ACTIVE_UPLOAD_SESSION_STATES as readonly string[]).includes(existing.state) && canJoinExistingSession(existing)) {
         ailogger.info(`[UploadSessionTracker] Returning existing in-progress session for idempotency key: ${idempotencyKey}`);
         return existing;
       }
@@ -411,7 +413,7 @@ export async function createUploadSession(
       const activeSession = activeSessions[0];
 
       if (activeSession) {
-        if (idempotencyKey && activeSession.idempotencyKey === idempotencyKey) {
+        if (idempotencyKey && activeSession.idempotencyKey === idempotencyKey && canJoinExistingSession(activeSession)) {
           ailogger.info(`[UploadSessionTracker] Returning existing active session ${activeSession.sessionId} for idempotency key: ${idempotencyKey}`);
           return activeSession;
         }
@@ -695,7 +697,7 @@ export async function findAbandonedSessionsNeedingCleanup(schema: string): Promi
   }
 }
 
-async function deleteArcgisFamilyInWindows(
+async function deleteStagedFamilyInWindows(
   connectionManager: ConnectionManager,
   schema: string,
   sessionId: string,
@@ -723,6 +725,18 @@ export interface OrphanedDataCleanupResult {
   skipped: boolean;
 }
 
+const CENSUS_REPLACEMENT_MARKER_COLUMN_NAME = 'census_replacement_completed_at';
+
+/** The replacement's first delete writes the upload's summary row in its own transaction, so the row exists exactly when deleting started. */
+async function censusReplacementStarted(connectionManager: ConnectionManager, schema: string, session: UploadSession, transactionID: string): Promise<boolean> {
+  const summaryRows = await connectionManager.executeQuery(
+    safeFormatQuery(schema, `SELECT 1 FROM ??.unifiedchangelog WHERE TableName = '${CENSUS_REPLACEMENT_TABLE_NAME}' AND RecordID = ? AND CensusID = ? LIMIT 1`),
+    [buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, session.sessionId), session.censusId],
+    transactionID
+  );
+  return Array.isArray(summaryRows) && summaryRows.length > 0;
+}
+
 export async function cleanupOrphanedData(schema: string, session: UploadSession): Promise<OrphanedDataCleanupResult> {
   const connectionManager = ConnectionManager.getInstance();
   let transactionID: string | null = null;
@@ -737,11 +751,12 @@ export async function cleanupOrphanedData(schema: string, session: UploadSession
     // session outside the transaction, and since then a takeover may have flipped it to failed (#561) or another
     // sweep may have cleaned it. Lock order — session row, then data rows — matches the ArcGIS commit units.
     const lockedSessionRows = await connectionManager.executeQuery(
-      safeFormatQuery(schema, 'SELECT state FROM ??.upload_sessions WHERE session_id = ? FOR UPDATE'),
+      safeFormatQuery(schema, `SELECT state, mode, ${CENSUS_REPLACEMENT_MARKER_COLUMN_NAME} FROM ??.upload_sessions WHERE session_id = ? FOR UPDATE`),
       [session.sessionId],
       transactionID
     );
-    const lockedState = Array.isArray(lockedSessionRows) && lockedSessionRows.length === 1 ? String(lockedSessionRows[0].state) : null;
+    const lockedSession = Array.isArray(lockedSessionRows) && lockedSessionRows.length === 1 ? lockedSessionRows[0] : null;
+    const lockedState = lockedSession ? String(lockedSession.state) : null;
     if (lockedState !== UploadSessionState.ABANDONED) {
       const lockingTransactionID = transactionID;
       // Cleared before the rollback, so a rollback failure reaching the catch below is not rolled back twice.
@@ -752,6 +767,14 @@ export async function cleanupOrphanedData(schema: string, session: UploadSession
       );
       return { temporaryDeleted: 0, failedDeleted: 0, skipped: true };
     }
+
+    // A Clean Re-Upload that never started deleting has changed nothing in the census, so its staged rows are deleted:
+    // moving them would add an abandoned upload's rows to the census it was meant to replace. Once the replacement has
+    // written its summary row the old census is partly gone and the staged rows may be the only copy, so they are kept.
+    const deletesStagedRows =
+      lockedSession?.mode === UploadMode.CLEAN_REUPLOAD &&
+      lockedSession[CENSUS_REPLACEMENT_MARKER_COLUMN_NAME] === null &&
+      !(await censusReplacementStarted(connectionManager, schema, session, transactionID));
 
     // Move orphaned temporarymeasurements that belong to THIS session.
     // Scoping by SessionID (rather than PlotID/CensusID) avoids a TOCTOU race
@@ -773,18 +796,19 @@ export async function cleanupOrphanedData(schema: string, session: UploadSession
             .filter((row): row is { fileId: string; batchId: string } => Boolean(row.fileId) && Boolean(row.batchId))
         : [];
 
-      const arcgisFamilies = new Map<string, { fileId: string; rootBatchId: string }>();
+      const familiesToDelete = new Map<string, { fileId: string; rootBatchId: string }>();
       const csvBatches: typeof sessionBatches = [];
       for (const batch of sessionBatches) {
         const rootBatchId = familyRootOf(batch.batchId);
-        if (isArcgisCommitBatchShape(rootBatchId)) arcgisFamilies.set(`${batch.fileId}\u0000${rootBatchId}`, { fileId: batch.fileId, rootBatchId });
+        if (deletesStagedRows || isArcgisCommitBatchShape(rootBatchId))
+          familiesToDelete.set(`${batch.fileId}\u0000${rootBatchId}`, { fileId: batch.fileId, rootBatchId });
         else csvBatches.push(batch);
       }
 
       // An ArcGIS import keeps its durable source in arcgis_import_rows and the next commit restages from it, so moving
       // these rows into the census would only leave failure rows no later commit removes.
-      for (const { fileId, rootBatchId } of arcgisFamilies.values()) {
-        temporaryDeleted += await deleteArcgisFamilyInWindows(connectionManager, schema, session.sessionId, fileId, rootBatchId);
+      for (const { fileId, rootBatchId } of familiesToDelete.values()) {
+        temporaryDeleted += await deleteStagedFamilyInWindows(connectionManager, schema, session.sessionId, fileId, rootBatchId);
       }
 
       for (const { fileId, batchId } of csvBatches) {
@@ -811,7 +835,9 @@ export async function cleanupOrphanedData(schema: string, session: UploadSession
           AND CensusID = ?
         ORDER BY FileID, BatchID
       `;
-      const nullSessionRows = await connectionManager.executeQuery(nullSessionBatchSQL, [session.plotId, session.censusId], transactionID ?? undefined);
+      const nullSessionRows = deletesStagedRows
+        ? []
+        : await connectionManager.executeQuery(nullSessionBatchSQL, [session.plotId, session.censusId], transactionID ?? undefined);
       const nullSessionBatches = Array.isArray(nullSessionRows)
         ? nullSessionRows
             .map((row: any) => ({ fileId: row.FileID as string | null, batchId: row.BatchID as string | null }))

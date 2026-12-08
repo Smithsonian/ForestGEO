@@ -396,6 +396,16 @@ function buildNotIncomingFamilyPredicate(column: string): string {
   return `NOT (${column} <=> ?) AND (${column} IS NULL OR ${column} NOT LIKE ? ${LIKE_ESCAPE_CLAUSE})`;
 }
 
+/** One exclusion per incoming family, so an upload of several files spares every one of them. */
+function buildNotIncomingFamiliesPredicate(column: string, familyCount: number): string {
+  if (familyCount === 0) return '1 = 1';
+  return Array.from({ length: familyCount }, () => buildNotIncomingFamilyPredicate(column)).join(' AND ');
+}
+
+function incomingFamilyParams(incomingBatchIDs: readonly string[]): string[] {
+  return incomingBatchIDs.flatMap(batchID => [batchID, buildSubBatchPattern(batchID)]);
+}
+
 /**
  * The loop below terminates ONLY on the row count the server reports, so an
  * unreadable count is not a value to paper over with a default. Coercing a
@@ -674,6 +684,24 @@ async function deleteWindowMeasurementsWithLinksAndAudit(
   return auditAndDeleteCoreMeasurements(connectionManager, schema, ids, changedBy, plotID, censusID, transactionID);
 }
 
+/** Whether the census holds a measurement, failed rows included, that a replacement sparing `incomingBatchIDs` would delete. */
+export async function censusHasMeasurementOutsideFamilies(
+  connectionManager: ConnectionManager,
+  schema: string,
+  censusID: number,
+  incomingBatchIDs: readonly string[],
+  transactionID: string
+): Promise<boolean> {
+  const existsSQL = safeFormatQuery(
+    schema,
+    `SELECT /*+ INDEX(coremeasurements ${CENSUS_REPLACEMENT_SCAN_INDEX}) */ 1 FROM ??.coremeasurements
+     WHERE CensusID = ? AND ${buildNotIncomingFamiliesPredicate('UploadBatchID', incomingBatchIDs.length)}
+     LIMIT 1`
+  );
+  const rows = await connectionManager.executeQuery(existsSQL, [censusID, ...incomingFamilyParams(incomingBatchIDs)], transactionID);
+  return Array.isArray(rows) && rows.length > 0;
+}
+
 export interface CensusReplacementChunkResult {
   deletedRows: number;
   /** The cursor after this window: its last id, or the incoming cursor when the window was empty. */
@@ -689,7 +717,7 @@ export interface CensusReplacementChunkResult {
 export async function deleteCensusReplacementChunk(
   connectionManager: ConnectionManager,
   schema: string,
-  currentBatchID: string,
+  incomingBatchIDs: readonly string[],
   plotID: number,
   censusID: number,
   afterCoreMeasurementID: number,
@@ -699,7 +727,7 @@ export async function deleteCensusReplacementChunk(
   const selectIdsSQL = safeFormatQuery(
     schema,
     `SELECT /*+ INDEX(coremeasurements ${CENSUS_REPLACEMENT_SCAN_INDEX}) */ CoreMeasurementID FROM ??.coremeasurements
-     WHERE CensusID = ? AND ${buildNotIncomingFamilyPredicate('UploadBatchID')} AND CoreMeasurementID > ?
+     WHERE CensusID = ? AND ${buildNotIncomingFamiliesPredicate('UploadBatchID', incomingBatchIDs.length)} AND CoreMeasurementID > ?
      ORDER BY CoreMeasurementID
      LIMIT ${CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE}
      FOR UPDATE`
@@ -707,7 +735,7 @@ export async function deleteCensusReplacementChunk(
   const ids = await selectCoreMeasurementWindowIDs(
     connectionManager,
     selectIdsSQL,
-    [censusID, currentBatchID, buildSubBatchPattern(currentBatchID), afterCoreMeasurementID],
+    [censusID, ...incomingFamilyParams(incomingBatchIDs), afterCoreMeasurementID],
     transactionID
   );
   if (ids.length === 0) return { deletedRows: 0, lastCoreMeasurementID: afterCoreMeasurementID };
@@ -744,18 +772,18 @@ export interface CensusReplacementLegacyPassResult {
 export async function deleteCensusReplacementLegacyFailuresWindow(
   connectionManager: ConnectionManager,
   schema: string,
-  currentBatchID: string,
+  incomingBatchIDs: readonly string[],
   censusID: number,
   transactionID: string
 ): Promise<CensusReplacementLegacyPassResult> {
   const deleteFailedSQL = safeFormatQuery(
     schema,
     `DELETE FROM ??.failedmeasurements
-     WHERE CensusID = ? AND ${buildNotIncomingFamilyPredicate('BatchID')}
+     WHERE CensusID = ? AND ${buildNotIncomingFamiliesPredicate('BatchID', incomingBatchIDs.length)}
      LIMIT ${CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE}`
   );
   try {
-    const result = await connectionManager.executeQuery(deleteFailedSQL, [censusID, currentBatchID, buildSubBatchPattern(currentBatchID)], transactionID);
+    const result = await connectionManager.executeQuery(deleteFailedSQL, [censusID, ...incomingFamilyParams(incomingBatchIDs)], transactionID);
     return { deletedRows: requireAffectedRows(result, deleteFailedSQL), legacyTableMissing: false };
   } catch (error: unknown) {
     if (!isMissingTableError(error, 'failedmeasurements')) throw error;
@@ -767,7 +795,7 @@ export async function deleteCensusReplacementLegacyFailuresWindow(
 export async function deleteCensusReplacementMetricsWindow(
   connectionManager: ConnectionManager,
   schema: string,
-  currentBatchID: string,
+  incomingBatchIDs: readonly string[],
   plotID: number,
   censusID: number,
   transactionID: string
@@ -775,14 +803,10 @@ export async function deleteCensusReplacementMetricsWindow(
   const deleteMetricsSQL = safeFormatQuery(
     schema,
     `DELETE FROM ??.uploadmetrics
-     WHERE plotID = ? AND censusID = ? AND ${buildNotIncomingFamilyPredicate('batchID')}
+     WHERE plotID = ? AND censusID = ? AND ${buildNotIncomingFamiliesPredicate('batchID', incomingBatchIDs.length)}
      LIMIT ${CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE}`
   );
-  const result = await connectionManager.executeQuery(
-    deleteMetricsSQL,
-    [plotID, censusID, currentBatchID, buildSubBatchPattern(currentBatchID)],
-    transactionID
-  );
+  const result = await connectionManager.executeQuery(deleteMetricsSQL, [plotID, censusID, ...incomingFamilyParams(incomingBatchIDs)], transactionID);
   return requireAffectedRows(result, deleteMetricsSQL);
 }
 
@@ -881,7 +905,7 @@ export async function cleanupPreviousFileUploads(
     const window: CensusReplacementChunkResult = await deleteCensusReplacementChunk(
       connectionManager,
       schema,
-      currentBatchID,
+      [currentBatchID],
       plotID,
       censusID,
       cursor,
@@ -893,7 +917,7 @@ export async function cleanupPreviousFileUploads(
   }
 
   for (;;) {
-    const pass = await deleteCensusReplacementLegacyFailuresWindow(connectionManager, schema, currentBatchID, censusID, transactionID);
+    const pass = await deleteCensusReplacementLegacyFailuresWindow(connectionManager, schema, [currentBatchID], censusID, transactionID);
     if (pass.legacyTableMissing) {
       ailogger.info(`Skipping failedmeasurements cleanup for ${fileName}: legacy table does not exist in ${schema}`);
       break;
@@ -902,7 +926,7 @@ export async function cleanupPreviousFileUploads(
   }
 
   for (;;) {
-    const deletedMetricRows = await deleteCensusReplacementMetricsWindow(connectionManager, schema, currentBatchID, plotID, censusID, transactionID);
+    const deletedMetricRows = await deleteCensusReplacementMetricsWindow(connectionManager, schema, [currentBatchID], plotID, censusID, transactionID);
     if (deletedMetricRows < CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE) break;
   }
 

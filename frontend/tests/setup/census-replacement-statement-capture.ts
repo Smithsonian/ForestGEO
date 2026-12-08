@@ -62,7 +62,7 @@ export async function captureCensusReplacementWindowStatements(
   await deleteCensusReplacementChunk(
     recorder,
     scope.schema,
-    scope.incomingBatchID,
+    [scope.incomingBatchID],
     scope.plotID,
     scope.censusID,
     scope.afterCoreMeasurementID,

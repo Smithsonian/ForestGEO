@@ -119,8 +119,9 @@ Then drop a CSV/TSV/TXT file or browse to it.
 <Screenshot src={uploadHeaders} alt="Header guide accordion expanded" caption="Click 'Show Header Guide' to see required vs. optional columns and example values before you upload." />
 
 :::danger
-**Clean Re-Upload deletes the census's existing measurements before inserting yours.** It does
-not merge, and it cannot be undone from the interface. If you only mean to correct some rows,
+**Clean Re-Upload deletes the census's existing measurements once every file of your upload is
+stored and checked, then inserts yours.** It does not merge, and it cannot be undone from the
+interface. An upload that fails before then leaves the existing measurements untouched. If you only mean to correct some rows,
 go back and choose **Revisions Upload** instead.
 :::
 

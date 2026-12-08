@@ -7,6 +7,8 @@ import {
   CoreMeasurementWindowTooLargeError,
   CENSUS_REPLACEMENT_SCAN_INDEX,
   deleteCensusReplacementChunk,
+  deleteCensusReplacementLegacyFailuresWindow,
+  deleteCensusReplacementMetricsWindow,
   deleteCoreMeasurementsInBoundedChunksWithAudit,
   familyHasStagedRows,
   findDroppedMeasurementCandidates,
@@ -18,7 +20,7 @@ import {
 import { SourceFormat } from '@/config/macros/formdetails';
 import type ConnectionManager from '@/lib/db/connectionmanager';
 import type { FileRow } from '@/config/macros/formdetails';
-import { buildSubBatchPattern } from '@/lib/uploads/batch-family';
+import { buildSubBatchPattern, LIKE_ESCAPE_CLAUSE } from '@/lib/uploads/batch-family';
 import {
   buildCensusReplacementSummaryRecordID,
   CENSUS_REPLACEMENT_TABLE_NAME,
@@ -504,7 +506,7 @@ describe('deleteCensusReplacementChunk — one measurement window (#555)', () =>
     const ids = windowIDs(CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE);
     const { connectionManager, calls } = makeRecorder(ids);
 
-    const result = await deleteCensusReplacementChunk(connectionManager, SCHEMA, BATCH_ID, PLOT_ID, CENSUS_ID, CURSOR, SUMMARY, TRANSACTION_ID);
+    const result = await deleteCensusReplacementChunk(connectionManager, SCHEMA, [BATCH_ID], PLOT_ID, CENSUS_ID, CURSOR, SUMMARY, TRANSACTION_ID);
 
     console.log(
       '[U1] statements:',
@@ -531,7 +533,7 @@ describe('deleteCensusReplacementChunk — one measurement window (#555)', () =>
 
   it('issues only the SELECT for an empty window and hands the cursor back unchanged', async () => {
     const { connectionManager, calls } = makeRecorder([]);
-    const result = await deleteCensusReplacementChunk(connectionManager, SCHEMA, BATCH_ID, PLOT_ID, CENSUS_ID, CURSOR, SUMMARY, TRANSACTION_ID);
+    const result = await deleteCensusReplacementChunk(connectionManager, SCHEMA, [BATCH_ID], PLOT_ID, CENSUS_ID, CURSOR, SUMMARY, TRANSACTION_ID);
     console.log(
       '[U1-empty] statements:',
       calls.map(call => call.sql.trim().slice(0, 80))
@@ -543,7 +545,7 @@ describe('deleteCensusReplacementChunk — one measurement window (#555)', () =>
   it('falls back to a per-id cmverrors delete when measurement_error_log is missing (legacy schema)', async () => {
     const ids = windowIDs(LEGACY_FALLBACK_WINDOW_SIZE);
     const { connectionManager, calls } = makeRecorder(ids, { linkTableMissing: true });
-    await deleteCensusReplacementChunk(connectionManager, SCHEMA, BATCH_ID, PLOT_ID, CENSUS_ID, CURSOR, SUMMARY, TRANSACTION_ID);
+    await deleteCensusReplacementChunk(connectionManager, SCHEMA, [BATCH_ID], PLOT_ID, CENSUS_ID, CURSOR, SUMMARY, TRANSACTION_ID);
     const legacy = calls.find(call => call.sql.includes('.cmverrors'));
     console.log(
       '[U1-legacy] statements:',
@@ -551,6 +553,80 @@ describe('deleteCensusReplacementChunk — one measurement window (#555)', () =>
     );
     expect(legacy?.sql).toMatch(/^\s*DELETE FROM `forestgeo_testing`\.cmverrors WHERE CoreMeasurementID IN \(/);
     expect(legacy?.params).toEqual(ids);
+  });
+});
+
+describe('census replacement spares every incoming family', () => {
+  const SCHEMA = 'forestgeo_testing';
+  const FIRST_BATCH_ID = 'first-file-batch';
+  const SECOND_BATCH_ID = 'second-file-batch';
+  const PLOT_ID = 22;
+  const CENSUS_ID = 32;
+  const TRANSACTION_ID = 'tx-families';
+  const CURSOR = 0;
+  const SUMMARY: CensusReplacementSummaryIdentity = {
+    recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, 'families-session'),
+    fileName: 'first.csv',
+    batchID: FIRST_BATCH_ID,
+    changedBy: 'families-test-user'
+  };
+  const SINGLE_FAMILY_EXCLUSION = (column: string) => `NOT (${column} <=> ?) AND (${column} IS NULL OR ${column} NOT LIKE ? ${LIKE_ESCAPE_CLAUSE})`;
+
+  function recordFirstStatement() {
+    const calls: Array<{ sql: string; params: unknown[] }> = [];
+    const executeQuery = vi.fn(async (sql: string, params: unknown[] = []) => {
+      calls.push({ sql: String(sql).replace(/\s+/g, ' ').trim(), params });
+      return String(sql).trimStart().startsWith('SELECT') ? [] : { affectedRows: 0 };
+    });
+    return { connectionManager: { executeQuery } as unknown as ConnectionManager, calls };
+  }
+
+  const windowStatements: Array<{
+    name: string;
+    column: string;
+    run: (connectionManager: ConnectionManager, batchIDs: string[]) => Promise<unknown>;
+    paramsAround: (familyParams: string[]) => unknown[];
+  }> = [
+    {
+      name: 'measurement window',
+      column: 'UploadBatchID',
+      run: (connectionManager, batchIDs) =>
+        deleteCensusReplacementChunk(connectionManager, SCHEMA, batchIDs, PLOT_ID, CENSUS_ID, CURSOR, SUMMARY, TRANSACTION_ID),
+      paramsAround: familyParams => [CENSUS_ID, ...familyParams, CURSOR]
+    },
+    {
+      name: 'legacy failure window',
+      column: 'BatchID',
+      run: (connectionManager, batchIDs) => deleteCensusReplacementLegacyFailuresWindow(connectionManager, SCHEMA, batchIDs, CENSUS_ID, TRANSACTION_ID),
+      paramsAround: familyParams => [CENSUS_ID, ...familyParams]
+    },
+    {
+      name: 'metrics window',
+      column: 'batchID',
+      run: (connectionManager, batchIDs) => deleteCensusReplacementMetricsWindow(connectionManager, SCHEMA, batchIDs, PLOT_ID, CENSUS_ID, TRANSACTION_ID),
+      paramsAround: familyParams => [PLOT_ID, CENSUS_ID, ...familyParams]
+    }
+  ];
+
+  describe.each(windowStatements)('$name', ({ column, run, paramsAround }) => {
+    it('one family produces the statement text and parameters the single-batch form always produced', async () => {
+      const { connectionManager, calls } = recordFirstStatement();
+      await run(connectionManager, [FIRST_BATCH_ID]);
+      console.log('[families:one]', calls[0].sql, calls[0].params);
+      expect(calls[0].sql).toContain(SINGLE_FAMILY_EXCLUSION(column));
+      expect(calls[0].sql.match(/<=> \?/g), 'exactly one family exclusion').toHaveLength(1);
+      expect(calls[0].params).toEqual(paramsAround([FIRST_BATCH_ID, buildSubBatchPattern(FIRST_BATCH_ID)]));
+    });
+
+    it('two families each get their own exclusion, ANDed, with both families as parameters', async () => {
+      const { connectionManager, calls } = recordFirstStatement();
+      await run(connectionManager, [FIRST_BATCH_ID, SECOND_BATCH_ID]);
+      console.log('[families:two]', calls[0].sql, calls[0].params);
+      expect(calls[0].sql).toContain(`${SINGLE_FAMILY_EXCLUSION(column)} AND ${SINGLE_FAMILY_EXCLUSION(column)}`);
+      expect(calls[0].params).toEqual(
+        paramsAround([FIRST_BATCH_ID, buildSubBatchPattern(FIRST_BATCH_ID), SECOND_BATCH_ID, buildSubBatchPattern(SECOND_BATCH_ID)])
+      );
+    });
   });
 });
 

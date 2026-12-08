@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   fetch: vi.fn(),
   stage: vi.fn(),
   replace: vi.fn(),
+  completeReplacement: vi.fn(),
   countStaged: vi.fn(),
   ingest: vi.fn(),
   collapse: vi.fn(),
@@ -59,7 +60,7 @@ vi.mock('@/lib/background-jobs/repository', () => ({
   markBackgroundJobCompleted: mocks.complete,
   markBackgroundJobFailed: mocks.fail,
   markBackgroundJobWaitingRetryAsWorker: mocks.retry,
-  heartbeatBackgroundJob: vi.fn().mockResolvedValue(true),
+  heartbeatBackgroundJob: async () => true,
   recordSetupDiagnostic: mocks.recordDiagnostic
 }));
 vi.mock('@/config/uploadsessiontracker', () => ({
@@ -82,6 +83,7 @@ vi.mock('@/config/uploadsessiontracker', () => ({
 vi.mock('@/lib/uploads/stage-measurements', () => ({
   stageMeasurementChunk: mocks.stage,
   replaceCensusForCleanReupload: mocks.replace,
+  completeCensusReplacement: mocks.completeReplacement,
   countStagedRows: mocks.countStaged,
   MeasurementChunkResolutionError: mocks.MeasurementChunkResolutionError
 }));
@@ -141,12 +143,14 @@ beforeEach(() => {
   mocks.commit.mockResolvedValue(undefined);
   mocks.rollback.mockResolvedValue(undefined);
   mocks.execute.mockImplementation(async (sql: string) => {
+    if (sql.includes('SELECT 1 FROM') && sql.includes('uploadmetrics')) return [];
     if (sql.includes('uploadmetrics')) return [{ completedCount: 0, unfinishedCount: 0, failedTotal: 0 }];
     if (sql.includes('temporarymeasurements')) return [];
     return [];
   });
   mocks.assignBatch.mockResolvedValue('batch-8');
-  mocks.replace.mockResolvedValue({ outcome: 'not_applicable', deletedRows: 0, windowCount: 0 });
+  mocks.replace.mockResolvedValue({ outcome: 'replaced', deletedRows: 0, windowCount: 0 });
+  mocks.completeReplacement.mockResolvedValue(undefined);
   mocks.stage.mockResolvedValue({ insertedCount: 1, expectedCount: 1, droppedCount: 0, invalidRows: [] });
   mocks.countStaged.mockResolvedValue(1);
   mocks.ingest.mockImplementation(async (_cm: unknown, params: { onSetupProgress: (d: typeof diagnostic) => void }) => {
@@ -252,28 +256,25 @@ describe('optional setup diagnostic persistence', () => {
 });
 
 describe('a header-plan misalignment fails the job without spending the retry budget', () => {
-  const failFromReplacement = () => mocks.replace.mockRejectedValue(misalignment());
-  const failFromStaging = () => mocks.stage.mockRejectedValue(misalignment());
   const misalignment = () => new mocks.MeasurementChunkResolutionError(file.fileName, 'batch-8');
 
-  it.each([
-    ['the census replacement', failFromReplacement, 0],
-    ['staging', failFromStaging, 1]
-  ])('%s raising MeasurementChunkResolutionError fails the job and is not retried', async (stageName, injectFailure, expectedStageCalls) => {
-    injectFailure();
+  it('staging raising MeasurementChunkResolutionError fails the job, replaces nothing and is not retried', async () => {
+    mocks.stage.mockRejectedValue(misalignment());
 
     await runJobIfClaimable(72, { fetchFileText: mocks.fetch });
 
     const failureCause = mocks.fail.mock.calls[0]?.[3];
     console.log(
-      `[chunk-resolution:${stageName}] retry calls=${mocks.retry.mock.calls.length} fail calls=${mocks.fail.mock.calls.length} ` +
-        `failed with=${String(failureCause)} replace calls=${mocks.replace.mock.calls.length} stage calls=${mocks.stage.mock.calls.length}`
+      `[chunk-resolution] retry calls=${mocks.retry.mock.calls.length} fail calls=${mocks.fail.mock.calls.length} failed with=${String(failureCause)} ` +
+        `replace calls=${mocks.replace.mock.calls.length} stage calls=${mocks.stage.mock.calls.length}`
     );
     expect(mocks.retry, 'a deterministic misalignment must not be retried').not.toHaveBeenCalled();
     expect(mocks.fail).toHaveBeenCalledOnce();
     expect(failureCause).toBeInstanceOf(NonRetryableJobError);
     expect(failureCause.cause).toBeInstanceOf(mocks.MeasurementChunkResolutionError);
-    expect(mocks.stage, 'staging runs only if the census replacement did not refuse').toHaveBeenCalledTimes(expectedStageCalls);
+    expect(mocks.stage).toHaveBeenCalledTimes(1);
+    expect(mocks.replace, 'the old census is kept when a file cannot be stored').not.toHaveBeenCalled();
+    expect(mocks.ingest).not.toHaveBeenCalled();
     expect(mocks.complete).not.toHaveBeenCalled();
   });
 });

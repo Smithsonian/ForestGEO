@@ -356,7 +356,7 @@ describe('ArcGIS resumable commit against the cleanup paths, on the real Connect
 
         let takeoverStarted = false;
         const sweepHoldingSessionLock = harness.placeBarrier({
-          pattern: ARCGIS_COMMIT_STATEMENT.UPLOAD_SESSION_STATE_LOCK,
+          pattern: ARCGIS_COMMIT_STATEMENT.SWEEP_UPLOAD_SESSION_LOCK,
           placement: 'after',
           when: () => !takeoverStarted
         });
@@ -594,9 +594,10 @@ describe('ArcGIS resumable commit against the cleanup paths, on the real Connect
   );
 
   it(
-    'M1 control: the same sweep still moves a CSV session’s staged rows into interrupted_upload failures',
+    'M1 control: the same sweep still moves a revisions CSV session’s staged rows into interrupted_upload failures',
     async () => {
       await startSessionWithFileId(M1_CSV.SESSION, M1_CSV.FILE);
+      await connection.query(`UPDATE upload_sessions SET mode = ? WHERE session_id = ?`, [UploadMode.REVISIONS, M1_CSV.SESSION]);
       await seedStagedRows(scope, M1_CSV.FILE, CSV_BATCH_ID, M1_CSV.SESSION, CSV_ROW_COUNT);
 
       const { sweep } = await sweepAsTheDeleteRouteDoes(M1_CSV.SESSION);

@@ -90,8 +90,7 @@ import { CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE, cleanupPreviousFileUploads } from
 import { completeCensusReplacement, replaceCensusForCleanReupload, type CensusReplacementParams } from '@/lib/uploads/stage-measurements';
 import { commitArcgisImport } from '@/lib/uploads/arcgis-commit';
 import { CENSUS_REPLACEMENT_MARKER_COLUMN, resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
-import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
-import { SourceFormat } from '@/config/macros/formdetails';
+import { ensureUploadSessionsTable, UploadSessionState } from '@/config/uploadsessiontracker';
 import { UploadMode } from '@/config/uploadmodes';
 import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
 import {
@@ -114,6 +113,7 @@ import { BULK_CRUD_FILE_ID } from '@/lib/uploads/file-names';
 /** The file the replacement upload arrives as. */
 const INCOMING_FILE = 'replacement.csv';
 const INCOMING_BATCH = 'incoming-batch-0001';
+const INCOMING_STAGED_ROWS = 1;
 
 /** Prior upload in the target census that DID record an uploadmetrics row. */
 const PRIOR_FILE_WITH_METRICS = 'prior-with-metrics.csv';
@@ -173,21 +173,6 @@ const ARCGIS_IMPORT_ROW_COUNT = 3;
 const ARCGIS_IMPORT_TAG_PREFIX = 'arcgis-incoming-';
 const CSV_FAMILY_ONLY_SKIP_REASON = '[CSV family only: the ArcGIS family is derived from its import session; see AI5/AI17(b)]';
 
-const REPLACEMENT_CSV_HEADERS = ['treetag', 'stemtag', 'speciescode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes'];
-const REPLACEMENT_RAW_ROW = {
-  treetag: 'I2T1',
-  stemtag: '1',
-  speciescode: 'ACERRU',
-  quadrat: 'Q01',
-  lx: '1',
-  ly: '1',
-  dbh: '10',
-  hom: '1.3',
-  date: '2021-06-01',
-  codes: ''
-};
-const CSV_DELIMITER = ',';
-
 const SURVIVING_WINDOW_REMAINDER = 137;
 const I4_EXTRA_PRIOR_ROWS = 10;
 const I5B_EXTRA_PRIOR_ROWS = 50;
@@ -197,7 +182,9 @@ const I8_FAMILY_METRIC_COUNT = 2;
 const SECOND_FILE_FAILURE = { fileID: 'second-file.csv', batchID: 'second-file-batch' } as const;
 const SECOND_WINDOW = 2;
 const BULK_PRIOR_BATCH = 'bulk-prior-batch';
-const FIRST_WINDOW = 1;
+const VERIFICATION_LOCK_COUNT = 1;
+const FIRST_WINDOW_LOCK = VERIFICATION_LOCK_COUNT + 1;
+const SECOND_WINDOW_LOCK = VERIFICATION_LOCK_COUNT + 2;
 const REPLACEMENT_OUTCOME = { REPLACED: 'replaced', COMPLETED_BY_PEER: 'completed_by_peer', ALREADY_COMPLETED: 'already_completed' } as const;
 
 class InjectedWindowFailure extends Error {
@@ -622,27 +609,31 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
   function buildReplacementParams(uploadSessionID: string): CensusReplacementParams {
     return {
       schema,
-      fileName: INCOMING_FILE,
-      batchID: INCOMING_BATCH,
       plotID,
       censusID: targetCensusID,
-      uploadMode: UploadMode.CLEAN_REUPLOAD,
-      sourceFormat: SourceFormat.csv,
-      rawRows: [REPLACEMENT_RAW_ROW],
-      csvHeaders: REPLACEMENT_CSV_HEADERS,
-      delimiter: CSV_DELIMITER,
       uploadSessionID,
-      firstRowOrdinal: 0,
+      incomingBatches: [{ fileName: INCOMING_FILE, batchID: INCOMING_BATCH, expectedRows: INCOMING_STAGED_ROWS }],
       changedBy: TEST_CHANGED_BY
     };
   }
 
   function startSession(sessionID: string): Promise<void> {
-    return startFreshUploadSession(connection, { schema, sessionID, plotID, censusID: targetCensusID });
+    return startFreshUploadSession(connection, { schema, sessionID, plotID, censusID: targetCensusID, state: UploadSessionState.UPLOADED });
+  }
+
+  /** An upload that stored one row, so the census it replaces is not kept for lack of anything to put in its place. */
+  async function startSessionWithStagedRow(sessionID: string): Promise<void> {
+    await startSession(sessionID);
+    await connection.query(
+      `INSERT INTO temporarymeasurements
+         (FileID, BatchID, SessionID, PlotID, CensusID, TreeTag, StemTag, SpeciesCode, QuadratName, LocalX, LocalY, DBH, HOM, MeasurementDate, Codes)
+       VALUES (?, ?, ?, ?, ?, 'INCOMING-1', '1', 'ACERRU', 'Q01', 1.5, 2.5, 10.5, 1.3, '2024-03-15', 'A')`,
+      [INCOMING_FILE, INCOMING_BATCH, sessionID, plotID, targetCensusID]
+    );
   }
 
   async function runBoundedReplacement(): Promise<ExpectedReplacementSummary> {
-    await startSession(SESSION_ID.I2);
+    await startSessionWithStagedRow(SESSION_ID.I2);
     const result = await replaceCensusForCleanReupload(connectionManager, buildReplacementParams(SESSION_ID.I2));
     console.log(`[bounded replacement] outcome=${result.outcome} deletedRows=${result.deletedRows} windows=${result.windowCount}`);
     expect(result.outcome).toBe(REPLACEMENT_OUTCOME.REPLACED);
@@ -1255,7 +1246,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       await seedMetric(PRIOR_FILE_WITH_METRICS, PRIOR_BATCH_WITH_METRICS, plotID, targetCensusID);
       const seededIDs = await targetCensusMeasurementIDs();
       expect(seededIDs).toHaveLength(seededRowCount);
-      await startSession(SESSION_ID.I3);
+      await startSessionWithStagedRow(SESSION_ID.I3);
       const params = buildReplacementParams(SESSION_ID.I3);
 
       const injection = failOnOccurrenceOfStatement(CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE, SECOND_WINDOW);
@@ -1297,7 +1288,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       const seededRowCount = WINDOW_SIZE + SURVIVING_WINDOW_REMAINDER;
       await seedBulkPriorRows(seededRowCount, 'I3S');
       const seededIDs = await targetCensusMeasurementIDs();
-      await startSession(SESSION_ID.I3S);
+      await startSessionWithStagedRow(SESSION_ID.I3S);
       const params = buildReplacementParams(SESSION_ID.I3S);
 
       const injection = failOnOccurrenceOfStatement(CENSUS_REPLACEMENT_STATEMENT.REPLACEMENT_SUMMARY_WRITE, SECOND_WINDOW);
@@ -1337,7 +1328,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       await seedMetric(INCOMING_FILE, INCOMING_BATCH, plotID, targetCensusID, 'processing');
       await seedMetric(INCOMING_FILE, INCOMING_OWN_SUB_BATCH, plotID, targetCensusID, 'processing');
       expect(await countPriorMetrics()).toBe(priorMetricCount);
-      await startSession(SESSION_ID.I8);
+      await startSessionWithStagedRow(SESSION_ID.I8);
       const params = buildReplacementParams(SESSION_ID.I8);
 
       const injection = failOnOccurrenceOfStatement(CENSUS_REPLACEMENT_STATEMENT.METRICS_DELETE, SECOND_WINDOW);
@@ -1417,11 +1408,11 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       async () => {
         const seededRowCount = WINDOW_SIZE + I4_EXTRA_PRIOR_ROWS;
         await seedBulkPriorRows(seededRowCount, 'I4T');
-        await startSession(SESSION_ID.I4);
+        await startSessionWithStagedRow(SESSION_ID.I4);
         const harness = createSessionLockHarness(realManager);
 
         await runBarrierScenario(harness, async () => {
-          const beforeFirstLock = harness.placeBarrier(FIRST_WINDOW, 'before');
+          const beforeFirstLock = harness.placeBarrier(FIRST_WINDOW_LOCK, 'before');
           const runner = harness.track(replaceCensusForCleanReupload(realManager, buildReplacementParams(SESSION_ID.I4)));
           await withinDeadline(beforeFirstLock.reached, 'runner reaching its first session lock', harness.renderStatementLog);
 
@@ -1454,12 +1445,12 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       async () => {
         const seededRowCount = WINDOW_SIZE + I4_EXTRA_PRIOR_ROWS;
         await seedBulkPriorRows(seededRowCount, 'I5T');
-        await startSession(SESSION_ID.I5);
+        await startSessionWithStagedRow(SESSION_ID.I5);
         const scope = { schema, plotID, censusID: targetCensusID, uploadSessionID: SESSION_ID.I5 };
         const harness = createSessionLockHarness(realManager);
 
         await runBarrierScenario(harness, async () => {
-          const afterFirstLock = harness.placeBarrier(FIRST_WINDOW, 'after');
+          const afterFirstLock = harness.placeBarrier(FIRST_WINDOW_LOCK, 'after');
           const runner = harness.track(replaceCensusForCleanReupload(realManager, buildReplacementParams(SESSION_ID.I5)));
           await withinDeadline(afterFirstLock.reached, 'runner holding its first session lock', harness.renderStatementLog);
 
@@ -1470,7 +1461,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
           expect(await sessionMarker(SESSION_ID.I5), 'the peer is blocked, so the marker is still unset').toBeNull();
           expect(peerSettled, 'the peer is blocked behind the runner').toBe(false);
 
-          const beforeSecondLock = harness.placeBarrier(SECOND_WINDOW, 'before');
+          const beforeSecondLock = harness.placeBarrier(SECOND_WINDOW_LOCK, 'before');
           afterFirstLock.release();
           const peerOutcome = await settle(peer, 'peer to set the marker', harness);
           const runnerFirstTransaction = harness.runnerTransactionIDs[0];
@@ -1515,7 +1506,7 @@ describe('CLEAN_REUPLOAD census replacement — integration', () => {
       async () => {
         const seededRowCount = 2 * WINDOW_SIZE + I5B_EXTRA_PRIOR_ROWS;
         await seedBulkPriorRows(seededRowCount, 'I5BT');
-        await startSession(SESSION_ID.I5B);
+        await startSessionWithStagedRow(SESSION_ID.I5B);
         const params = buildReplacementParams(SESSION_ID.I5B);
 
         const settled = await Promise.allSettled([replaceCensusForCleanReupload(realManager, params), replaceCensusForCleanReupload(realManager, params)]);

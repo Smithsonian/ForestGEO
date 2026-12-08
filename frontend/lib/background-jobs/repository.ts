@@ -938,6 +938,8 @@ export async function markBackgroundJobFailed(
  * Unlike the fenced writes, this does NOT require the caller to own the lease.
  * It guards its WHERE with Status = 'running' to prevent stomping terminal
  * states (completed/failed/cancelled/waiting_retry are all left untouched).
+ * With staleSeconds it also re-reads the heartbeat under the row lock, so a
+ * lease renewed since the stale scan stays with its worker.
  *
  * Returns true when the job was moved, false when the guard prevented the
  * update (job is not in 'running' state or does not exist).
@@ -947,14 +949,19 @@ export async function finalizeJobAsSystem(
   jobID: number,
   status: 'failed' | 'waiting_retry',
   reason: string,
-  nextAttemptAt?: Date
+  nextAttemptAt?: Date,
+  staleSeconds?: number
 ): Promise<boolean> {
   await ensureBackgroundJobCatalogTables(catalogPool);
   let transitioned = false;
   await withCatalogTransition(catalogPool, async conn => {
-    const [claimRows] = await conn.query<RowDataPacket[]>(`SELECT WorkerID FROM catalog.background_jobs WHERE JobID = ? AND Status = 'running' FOR UPDATE`, [
-      jobID
-    ]);
+    const [claimRows] = await conn.query<RowDataPacket[]>(
+      `SELECT WorkerID FROM catalog.background_jobs
+     WHERE JobID = ? AND Status = 'running'
+       AND (? IS NULL OR WorkerHeartbeatAt IS NULL OR WorkerHeartbeatAt < NOW() - INTERVAL ? SECOND)
+     FOR UPDATE`,
+      [jobID, staleSeconds ?? null, staleSeconds ?? null]
+    );
     if (!claimRows.length) return false;
     const displacedWorkerID = typeof claimRows[0].WorkerID === 'string' ? claimRows[0].WorkerID : undefined;
     const phase = status === 'failed' ? 'failed' : 'staging';

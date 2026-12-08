@@ -38,6 +38,7 @@ import {
   type ArcgisImportScope,
   type SeededArcgisImport
 } from '../setup/arcgis-commit-fixtures';
+import { stageThenReplaceCensus } from '../setup/upload-session-fixtures';
 
 const LOCAL_HOSTS = ['127.0.0.1', 'localhost', '::1'];
 const RESOLVED_HOSTS = [process.env.AZURE_SQL_SERVER, process.env.TEST_DB_HOST || 'localhost'];
@@ -69,7 +70,7 @@ vi.mock('@/ailogger', () => ({ default: { info: () => undefined, warn: () => und
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { ARCGIS_STAGING_WINDOW_ROWS, ArcgisCommitVerificationError, commitArcgisImport } from '@/lib/uploads/arcgis-commit';
 import { ARCGIS_IMPORT_SESSION_STATE, ArcgisImportSessionError } from '@/lib/arcgis/import-session';
-import { replaceCensusForCleanReupload, stageMeasurementChunk, type CensusReplacementParams } from '@/lib/uploads/stage-measurements';
+import type { StageChunkInput } from '@/lib/uploads/stage-measurements';
 import { CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE } from '@/lib/ingestion/temporary-measurements';
 import { UploadMode } from '@/config/uploadmodes';
 import { UploadSessionState } from '@/config/uploadsessiontracker';
@@ -249,7 +250,7 @@ async function readFamilyFailureRowIDs(seeded: SeededArcgisImport): Promise<numb
   return rows.map(row => Number(row.CoreMeasurementID));
 }
 
-function buildInterveningParams(uploadSessionID: string, fileName: string): CensusReplacementParams {
+function buildInterveningParams(uploadSessionID: string, fileName: string): StageChunkInput {
   return {
     schema: scope.schema,
     fileName,
@@ -285,12 +286,9 @@ function buildInterveningParams(uploadSessionID: string, fileName: string): Cens
 async function runInterveningCleanUpload(uploadSessionID: string, fileName: string): Promise<number[]> {
   await startActiveUploadSession(connection, scope, uploadSessionID);
   const params = buildInterveningParams(uploadSessionID, fileName);
-  const replacement = await replaceCensusForCleanReupload(ConnectionManager.getInstance(), params);
-  console.log(`[intervening ${fileName}] replacement outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windows=${replacement.windowCount}`);
-  const staged = await ConnectionManager.getInstance().withTransaction(tx =>
-    stageMeasurementChunk(ConnectionManager.getInstance(), { ...params, transactionID: tx.id })
-  );
+  const { stageResult: staged, replacement } = await stageThenReplaceCensus(ConnectionManager.getInstance(), connection, params);
   console.log(`[intervening ${fileName}] staged inserted=${staged.insertedCount} dropped=${staged.droppedCount}`);
+  console.log(`[intervening ${fileName}] replacement outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windows=${replacement.windowCount}`);
   const ingestedCensusRowIDs = await seedCensusRowsUnderBatch(INTERVENING_BATCH, fileName, INTERVENING_CENSUS_ROWS);
   await setUploadSessionState(connection, uploadSessionID, UploadSessionState.COMPLETED);
   return ingestedCensusRowIDs;
