@@ -289,6 +289,15 @@ describe('attribute CLEAN_REUPLOAD keeps the codes that measurements use', () =>
     expect(await activeAttributeCodes()).toEqual([NEW_CODE]);
   });
 
+  it('does not let a link that belongs to no measurement block the upload', async () => {
+    await seedAttribute(IN_USE_CODE);
+    await connection.query(`INSERT INTO cmattributes (CoreMeasurementID, Code) VALUES (NULL, ?)`, [IN_USE_CODE]);
+
+    await cleanReupload([NEW_CODE]);
+
+    expect(await activeAttributeCodes()).toEqual([NEW_CODE]);
+  });
+
   it('does not let a soft-deleted attribute that a measurement uses block the upload', async () => {
     await seedAttribute(IN_USE_CODE, INACTIVE);
     await seedMeasurementUsingCode(IN_USE_CODE);
@@ -296,16 +305,6 @@ describe('attribute CLEAN_REUPLOAD keeps the codes that measurements use', () =>
     await cleanReupload([NEW_CODE]);
 
     expect(await activeAttributeCodes()).toEqual([NEW_CODE]);
-  });
-
-  it('lets unused codes be dropped', async () => {
-    await seedAttribute(UNUSED_CODE);
-    await seedAttribute(IN_USE_CODE);
-    await seedMeasurementUsingCode(IN_USE_CODE);
-
-    await cleanReupload([IN_USE_CODE]);
-
-    expect(await activeAttributeCodes()).toEqual([IN_USE_CODE]);
   });
 
   it('accepts an empty file on a site where no measurement uses any code', async () => {

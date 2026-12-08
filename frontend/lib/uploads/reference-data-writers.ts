@@ -137,7 +137,7 @@ async function findInUseAttributeCodesMissingFromFile(
     `SELECT DISTINCT a.Code
      FROM ??.attributes a
      WHERE a.IsActive = 1
-       AND EXISTS (SELECT 1 FROM ??.cmattributes cma WHERE cma.Code = a.Code)
+       AND EXISTS (SELECT 1 FROM ??.cmattributes cma WHERE cma.Code = a.Code AND cma.CoreMeasurementID IS NOT NULL)
        ${notInFileClause}
      ORDER BY a.Code`,
     [schema, schema]

@@ -35,6 +35,7 @@ import {
 } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
 import { abortChunkProcessingAfterPermanentUploadFailure, shouldTimeoutPausedParser } from '@/components/uploadsystemhelpers/uploadqueueguards';
 import { generateShortBatchID } from '@/config/utils';
+import { UploadRefusedError } from '@/lib/uploads/upload-refused-error';
 import { useBackgroundValidation } from '@/app/hooks/usebackgroundvalidation';
 import { chooseEffectiveCsvMapping, headerBasisMatches, type CsvMappingRejectionCode } from '@/lib/column-mapping/mapping';
 import type { ColumnMapping } from '@/lib/column-mapping/types';
@@ -339,7 +340,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
         return new QuadratOverlapAcknowledgmentRequiredClientError(getApiErrorMessage(payload) ?? 'Quadrat overlaps require acknowledgment.', overlapSummaries);
       }
       if (response.status === 409 && isUploadRefusal(payload)) {
-        return new Error(getApiErrorMessage(payload) ?? response.statusText);
+        return new UploadRefusedError(getApiErrorMessage(payload) ?? response.statusText);
       }
 
       const uploadSessionConflict = parseUploadSessionConflict(payload);
@@ -760,6 +761,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
           // Determine if we should retry based on error type
           const shouldRetry =
             retryCount < maxRetries &&
+            !(errorObj instanceof UploadRefusedError) &&
             (isRetriableServerError ||
               errorMessage.includes('Rate limit exceeded') ||
               errorMessage.includes('timeout') ||

@@ -106,6 +106,25 @@ describe('UploadFireSQL: a reference Clean Re-Upload the server refuses', () => 
     expect(shownError.message).toBe(REFUSAL_SENTENCE);
   });
 
+  it('does not retry a refusal whose sentence contains a word the retry loop looks for', async () => {
+    const sentenceNamingTimeout = REFUSAL_SENTENCE.replace('querc1', 'timeout');
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ error: sentenceNamingTimeout, code: UPLOAD_REFUSED_CODE }), {
+          status: HTTPResponses.CONFLICT,
+          headers: { 'Content-Type': 'application/json' }
+        })
+    );
+    renderSpeciesCleanReupload();
+
+    await waitFor(() => expect(setUploadError).toHaveBeenCalled(), { timeout: 20_000 });
+
+    const sqlPacketLoadRequests = fetchMock.mock.calls.filter(call => String(call[0]).includes(SQL_PACKET_LOAD_PATH));
+    console.log(`[uploadfiresql refusal] requests=${sqlPacketLoadRequests.length} shown="${(setUploadError.mock.calls[0][0] as Error).message}"`);
+    expect(sqlPacketLoadRequests).toHaveLength(1);
+    expect((setUploadError.mock.calls[0][0] as Error).message).toBe(sentenceNamingTimeout);
+  }, 30_000);
+
   it('shows the refusal in the error segment as the sentence alone, with no JSON and no status prefix', async () => {
     renderSpeciesCleanReupload();
     await waitFor(() => expect(setUploadError).toHaveBeenCalled(), { timeout: 10_000 });
