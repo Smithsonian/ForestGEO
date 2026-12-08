@@ -969,7 +969,7 @@ describe('CoreAPIFunctions', () => {
     it('should begin and commit transaction for valid insert', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: { name: 'New Item' } })
+        body: JSON.stringify({ newRow: { PlotName: 'New Item' } })
       });
 
       mockInsertReadback(456, { PlotID: 456, PlotName: 'New Item', IsActive: 1 });
@@ -993,7 +993,7 @@ describe('CoreAPIFunctions', () => {
     it('should remove isNew field from newRow if present', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: { name: 'Test', isNew: true } })
+        body: JSON.stringify({ newRow: { PlotName: 'Test', isNew: true } })
       });
 
       mockInsertReadback(789, { PlotID: 789, Name: 'Test', IsActive: 1 });
@@ -1053,7 +1053,7 @@ describe('CoreAPIFunctions', () => {
     it('rolls back via withTransaction when a write fails in POST', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: {} })
+        body: JSON.stringify({ newRow: { PlotName: 'Rollback Plot' } })
       });
 
       mockConnectionManager.executeQuery.mockRejectedValue(new Error('DB Error'));

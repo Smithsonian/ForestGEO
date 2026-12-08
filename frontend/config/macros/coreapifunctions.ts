@@ -19,6 +19,7 @@ import { trimReferenceTextFields } from '@/lib/reference-text';
 import type { TxExecutor } from '@/lib/db/connectionmanager';
 import { getCensusDatesError, getCensusOverlapError, getNewCensusOverlapError } from '@/config/censuswindow';
 import { loadNeighbourCensusWindows, reopenValidationOutsideCensusWindow } from '@/lib/census/censusdateedit';
+import { validateChangedPlotColumns, validateNewPlotColumns, type PlotFieldErrors } from '@/lib/plots/plot-validation';
 import { copyActivePersonnelFromPreviousCensus } from '@/lib/census/censuspersonnelrollover';
 import { countMeasurementsLinkedTo, describeLinkedMeasurements, MeasurementOwnerKind } from '@/lib/census/linkedmeasurements';
 import { toCalendarDayString, type CalendarDayInput } from '@/config/dateformats';
@@ -154,6 +155,11 @@ function parseOptionalPositiveInt(value: string | undefined, label: string): num
 // The grids read `message` on a failed delete and `error` elsewhere, so a refusal carries both.
 function mutationErrorResponse(error: MutationRequestError): NextResponse {
   return NextResponse.json({ error: error.message, message: error.message }, { status: error.status });
+}
+
+function refuseInvalidPlot(fieldErrors: PlotFieldErrors): void {
+  const messages = Object.values(fieldErrors);
+  if (messages.length > 0) throw new MutationRequestError(messages.join(' '));
 }
 
 async function refuseInvalidNewCensusWindow(tx: TxExecutor, schema: string, censusRow: Record<string, unknown>): Promise<void> {
@@ -476,6 +482,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
       const censusID = parseOptionalPositiveInt(censusCookie?.trim() || undefined, 'Census context');
 
       if (dataType === 'plots') {
+        refuseInvalidPlot(validateChangedPlotColumns(requestedChanges, persistedBefore));
         const { NumQuadrats, ...plotTrimmed } = newRowData;
         dataToUpdate = plotTrimmed;
       } else if (dataType === 'attributes') {
@@ -735,7 +742,10 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
         }
       } else {
         delete newRowData[demappedGridID];
-        if (params.dataType === 'plots') delete newRowData.NumQuadrats;
+        if (params.dataType === 'plots') {
+          refuseInvalidPlot(validateNewPlotColumns(newRowData));
+          delete newRowData.NumQuadrats;
+        }
         if (params.dataType === 'personnel') delete newRowData.CensusActive;
 
         if (params.dataType === 'failedmeasurements') {
