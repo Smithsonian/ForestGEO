@@ -452,21 +452,40 @@ export function ingestionFailureRowKey(row: IngestionFailureRowInput, index: num
 }
 
 /**
- * RawTreeTag and RawStemTag are narrower than what an upload can carry. A tag that does not fit is stored
- * as NULL: its full value is in the failure reason, and a cut tag would let a later re-ingestion of this
- * failed row create a tree under the wrong tag.
+ * Raw columns are narrower than what an upload can carry, and one value that does not fit would fail the
+ * whole batch of rejected rows. A comment is cut, as it is for an accepted row. Any other value is stored as
+ * NULL, because re-ingesting a cut tag would create a tree under the wrong tag, and the description keeps it.
  */
-function tagThatFitsColumn(tag: string | null | undefined, maxLength: number): string | null {
-  if (tag == null) return null;
-  return exceedsColumnLength(String(tag), maxLength) ? null : tag;
+function fitRowToRawColumns(row: IngestionFailureRowInput): { row: IngestionFailureRowInput; description: string } {
+  const reason = normalizeFailureDescription(row.failureReason);
+  const notes: string[] = [];
+  const valueThatFits = (value: string | null | undefined, label: string, maxLength: number): string | null => {
+    if (value == null) return null;
+    const text = String(value);
+    if (!exceedsColumnLength(text, maxLength)) return value;
+    if (!reason.includes(text)) notes.push(`Full ${label}: "${text}"`);
+    return null;
+  };
+  const fittedRow = {
+    ...row,
+    tag: valueThatFits(row.tag, 'TreeTag', FIELD_LENGTH_LIMITS.TreeTag),
+    stemTag: valueThatFits(row.stemTag, 'StemTag', FIELD_LENGTH_LIMITS.StemTag),
+    spCode: valueThatFits(row.spCode, 'SpeciesCode', FIELD_LENGTH_LIMITS.SpeciesCode),
+    quadrat: valueThatFits(row.quadrat, 'Quadrat', FIELD_LENGTH_LIMITS.Quadrat),
+    codes: valueThatFits(row.codes, 'Codes', FIELD_LENGTH_LIMITS.Codes)
+  };
+  if (row.comments != null && exceedsColumnLength(String(row.comments), FIELD_LENGTH_LIMITS.Comments)) {
+    fittedRow.comments = Array.from(String(row.comments)).slice(0, FIELD_LENGTH_LIMITS.Comments).join('');
+    notes.push(`Comment cut to ${FIELD_LENGTH_LIMITS.Comments} characters`);
+  }
+  return { row: fittedRow, description: normalizeFailureDescription([reason, ...notes].join('|')) };
 }
 
 function prepareIngestionFailureRows(rows: IngestionFailureRowInput[]): PreparedIngestionFailureRow[] {
   return rows.map((row, index) => ({
     resultIndex: index,
-    row: { ...row, tag: tagThatFitsColumn(row.tag, TREE_TAG_MAX_LENGTH), stemTag: tagThatFitsColumn(row.stemTag, STEM_TAG_MAX_LENGTH) },
+    ...fitRowToRawColumns(row),
     normalizedDate: normalizeDate(row.date),
-    description: normalizeFailureDescription(row.failureReason),
     // The canonical default — see ingestionFailureRowKey's doc comment. Reads
     // only .sourceRowIndex from the shared helper (not fileID/batchID) since
     // this is the one place that still needs fileID/batchID exactly as given
@@ -793,6 +812,7 @@ const FIELD_LENGTH_LIMITS = {
   TreeTag: TREE_TAG_MAX_LENGTH,
   StemTag: STEM_TAG_MAX_LENGTH,
   SpeciesCode: 25,
+  Quadrat: 255,
   Comments: 255,
   Codes: 255
 } as const;

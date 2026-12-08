@@ -10,15 +10,15 @@ export function toFailedMeasurementRequestRows(rejectedRows: FileRow[], plotID: 
     stemTag: row.stemtag || null,
     spCode: row.spcode || null,
     quadrat: row.quadrat || null,
-    x: row.lx || null,
-    y: row.ly || null,
-    // Preserve numeric zero. The server boundary performs the authoritative
+    // Preserve numeric zero here and below. The server boundary performs the authoritative
     // finite-number normalization so malformed rejected values become NULL
     // consistently with the background-worker path.
+    x: row.lx ?? null,
+    y: row.ly ?? null,
     plotX: row.px ?? null,
     plotY: row.py ?? null,
-    dbh: row.dbh || null,
-    hom: row.hom || null,
+    dbh: row.dbh ?? null,
+    hom: row.hom ?? null,
     date: toRejectedRowDate(row.date),
     codes: row.codes || null,
     comments: row.comments || null,

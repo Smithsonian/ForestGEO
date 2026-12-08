@@ -33,4 +33,9 @@ describe('toFailedMeasurementRequestRows dates', () => {
   it('sends a row without a date as no date', () => {
     expect(requestDateOf(undefined)).toBeNull();
   });
+
+  it('keeps a zero coordinate, DBH and HOM instead of sending them as blank', () => {
+    const rejectedRow = { tag: 'T1', lx: 0, ly: 0, dbh: 0, hom: 0 } as unknown as FileRow;
+    expect(toFailedMeasurementRequestRows([rejectedRow], PLOT_ID, CENSUS_ID)[0]).toMatchObject({ x: 0, y: 0, dbh: 0, hom: 0 });
+  });
 });
