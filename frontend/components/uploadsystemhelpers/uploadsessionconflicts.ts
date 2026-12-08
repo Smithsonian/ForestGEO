@@ -1,3 +1,5 @@
+import { UPLOAD_REFUSED_CODE } from '@/lib/uploads/upload-refused-error';
+
 export interface UploadSessionConflictInfo {
   message: string;
   reason: string | null;
@@ -36,6 +38,10 @@ function extractErrorMessage(payload: unknown): string {
 export function getApiErrorMessage(payload: unknown): string | null {
   const message = extractErrorMessage(payload);
   return message.length > 0 ? message : null;
+}
+
+export function isUploadRefusal(payload: unknown): boolean {
+  return getObjectProperty<string>(payload, 'code') === UPLOAD_REFUSED_CODE;
 }
 
 export function parseUploadSessionConflict(payload: unknown): UploadSessionConflictInfo | null {

@@ -174,10 +174,18 @@ describe('CoreAPIFunctions', () => {
    * their real prior state. Model both statement shapes: a SELECT yields rows, a
    * DELETE yields a ResultSetHeader.
    */
-  function mockDeleteCapture(rowsToRemove: Record<string, unknown>[]) {
-    mockConnectionManager.executeQuery.mockImplementation(async (sql: string) =>
-      typeof sql === 'string' && sql.trimStart().toUpperCase().startsWith('SELECT') ? rowsToRemove : { affectedRows: rowsToRemove.length }
-    );
+  function mockDeleteCapture(rowsToRemove: Record<string, unknown>[], linkedMeasurementCount = 0) {
+    mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
+      if (typeof sql !== 'string') return { affectedRows: rowsToRemove.length };
+      if (sql.includes('MeasurementCount')) return [{ MeasurementCount: linkedMeasurementCount }];
+      return sql.trimStart().toUpperCase().startsWith('SELECT') ? rowsToRemove : { affectedRows: rowsToRemove.length };
+    });
+  }
+
+  function deletedStatements(): string[] {
+    return mockConnectionManager.executeQuery.mock.calls
+      .map(([sql]: [unknown]) => String(sql))
+      .filter((sql: string) => sql.trimStart().toUpperCase().startsWith('DELETE'));
   }
 
   function mockPatchSnapshots(before: Record<string, unknown>, after: Record<string, unknown>, affectedRows = 1) {
@@ -961,7 +969,7 @@ describe('CoreAPIFunctions', () => {
     it('should begin and commit transaction for valid insert', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: { name: 'New Item' } })
+        body: JSON.stringify({ newRow: { PlotName: 'New Item' } })
       });
 
       mockInsertReadback(456, { PlotID: 456, PlotName: 'New Item', IsActive: 1 });
@@ -985,7 +993,7 @@ describe('CoreAPIFunctions', () => {
     it('should remove isNew field from newRow if present', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: { name: 'Test', isNew: true } })
+        body: JSON.stringify({ newRow: { PlotName: 'Test', isNew: true } })
       });
 
       mockInsertReadback(789, { PlotID: 789, Name: 'Test', IsActive: 1 });
@@ -1042,10 +1050,30 @@ describe('CoreAPIFunctions', () => {
       expect(response.status).toBe(200);
     });
 
+    it.each([
+      { column: 'Code', expected: 'The value entered for Code is too long. Shorten it and try again.' },
+      { column: 'SpeciesName', expected: 'The value entered for Species Name is too long. Shorten it and try again.' },
+      { column: 'unique_sig', expected: 'These values are too long together. Shorten the longer text fields and try again.' }
+    ])('answers MySQL data-too-long on $column with a 400 that carries no SQL text', async ({ column, expected }) => {
+      const mockRequest = new NextRequest('http://localhost/api/test', {
+        method: 'POST',
+        body: JSON.stringify({ newRow: { PlotName: 'Too Long Plot' } })
+      });
+      const mysqlError = Object.assign(new Error(`Data too long for column '${column}' at row 1`), { code: 'ER_DATA_TOO_LONG' });
+      mockConnectionManager.executeQuery.mockRejectedValue(mysqlError);
+
+      const response = await POST(mockRequest, { params: Promise.resolve({ dataType: 'plots', slugs: [TEST_SCHEMA, 'plotID', '1', '1'] }) });
+      const body = await response.json();
+
+      console.log(`[data too long] ${column} -> ${response.status} ${JSON.stringify(body)}`);
+      expect(response.status).toBe(HTTPResponses.INVALID_REQUEST);
+      expect(body).toEqual({ error: expected, message: expected });
+    });
+
     it('rolls back via withTransaction when a write fails in POST', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: {} })
+        body: JSON.stringify({ newRow: { PlotName: 'Rollback Plot' } })
       });
 
       mockConnectionManager.executeQuery.mockRejectedValue(new Error('DB Error'));
@@ -1377,6 +1405,44 @@ describe('CoreAPIFunctions', () => {
       // so the assertion includes the threaded transaction id as the trailing arg.
       expect(mockConnectionManager.executeQuery).toHaveBeenCalledWith(`DELETE FROM \`${TEST_SCHEMA}\`.species WHERE SpeciesID = ?`, [99], 'transaction-123');
       expect(response.status).toBe(200);
+    });
+
+    describe.each([
+      { dataType: 'alltaxonomiesview', gridID: 'speciesID', demapped: { SpeciesID: 99 }, removed: { SpeciesID: 99 }, owner: 'species' },
+      { dataType: 'species', gridID: 'speciesID', demapped: { SpeciesID: 99 }, removed: { SpeciesID: 99 }, owner: 'species' },
+      { dataType: 'quadrats', gridID: 'quadratID', demapped: { QuadratID: 7 }, removed: { QuadratID: 7 }, owner: 'quadrat' },
+      { dataType: 'attributes', gridID: 'code', demapped: { Code: 'ZQ' }, removed: { Code: 'ZQ' }, owner: 'stem code' }
+    ])('measurements linked to a $dataType row', ({ dataType, gridID, demapped, removed, owner }) => {
+      const LINKED_MEASUREMENTS = 4;
+
+      async function deleteRow() {
+        const request = new NextRequest('http://localhost/api/test', { method: 'DELETE', body: JSON.stringify({ newRow: demapped }) });
+        mockMapper.demapData.mockReturnValue([demapped]);
+        return DELETE(request, { params: Promise.resolve({ dataType, slugs: [TEST_SCHEMA, gridID, '1'] }) });
+      }
+
+      it('refuses with a conflict naming the count and issues no DELETE', async () => {
+        mockDeleteCapture([removed], LINKED_MEASUREMENTS);
+
+        const response = await deleteRow();
+        const body = await response.json();
+
+        expect(response.status).toBe(HTTPResponses.CONFLICT);
+        expect(body.message).toContain(`${LINKED_MEASUREMENTS} measurements`);
+        expect(body.message).toContain(owner);
+        expect(body.error).toBe(body.message);
+        expect(deletedStatements()).toEqual([]);
+        expect(changelogRows(mockConnectionManager)).toHaveLength(0);
+      });
+
+      it('deletes when no measurement is linked', async () => {
+        mockDeleteCapture([removed]);
+
+        const response = await deleteRow();
+
+        expect(response.status).toBe(HTTPResponses.OK);
+        expect(deletedStatements()).toHaveLength(1);
+      });
     });
 
     it('answers a foreign-key refusal with fixed guidance instead of a table name parsed from the MySQL message', async () => {
