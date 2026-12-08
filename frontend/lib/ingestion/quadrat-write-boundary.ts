@@ -3,6 +3,7 @@ import type ConnectionManager from '@/lib/db/connectionmanager';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import type { FileRow } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
+import { fractionalQuadratDimensionError } from './quadrat-dimension-validation';
 import { buildDivergentQuadratUploadError, quadratRevisionAppendsDivergentSet } from './quadrat-upload-guards';
 import {
   acknowledgmentCoversLayout,
@@ -121,6 +122,12 @@ export async function writeQuadratUpload(
         return;
       }
       rowConversionFailures.push(`Quadrat upload row ${index + 1} has a missing or blank QuadratName.`);
+      return;
+    }
+
+    const fractionalDimensionError = fractionalQuadratDimensionError(quadratName, { dimx: row.dimx, dimy: row.dimy });
+    if (fractionalDimensionError) {
+      rowConversionFailures.push(`Quadrat upload row ${index + 1}: ${fractionalDimensionError}`);
       return;
     }
 

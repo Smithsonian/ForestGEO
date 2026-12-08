@@ -20,6 +20,7 @@ import type { TxExecutor } from '@/lib/db/connectionmanager';
 import { getCensusDatesError, getCensusOverlapError, getNewCensusOverlapError } from '@/config/censuswindow';
 import { loadNeighbourCensusWindows, reopenValidationOutsideCensusWindow } from '@/lib/census/censusdateedit';
 import { validateChangedPlotColumns, validateNewPlotColumns, type PlotFieldErrors } from '@/lib/plots/plot-validation';
+import { fractionalQuadratDimensionError, type QuadratDimensionLabels } from '@/lib/ingestion/quadrat-dimension-validation';
 import { copyActivePersonnelFromPreviousCensus } from '@/lib/census/censuspersonnelrollover';
 import { countMeasurementsLinkedTo, describeLinkedMeasurements, MeasurementOwnerKind } from '@/lib/census/linkedmeasurements';
 import { toCalendarDayString, type CalendarDayInput } from '@/config/dateformats';
@@ -96,6 +97,8 @@ const MEASUREMENT_OWNER_KIND_BY_DATA_TYPE: Record<string, MeasurementOwnerKind> 
 // A census being created has no CensusID yet, so no existing census is excluded from its neighbours.
 const NO_CENSUS_ID = 0;
 
+const GRID_QUADRAT_DIMENSION_LABELS: QuadratDimensionLabels = { dimx: 'Dimension X', dimy: 'Dimension Y' };
+
 // demapData runs the grid's boolean `censusActive` through booleanToBit, so the
 // demapped flag is 1/0 rather than true/false.
 const CENSUS_ACTIVE_ENABLED = 1;
@@ -155,6 +158,15 @@ function parseOptionalPositiveInt(value: string | undefined, label: string): num
 // The grids read `message` on a failed delete and `error` elsewhere, so a refusal carries both.
 function mutationErrorResponse(error: MutationRequestError): NextResponse {
   return NextResponse.json({ error: error.message, message: error.message }, { status: error.status });
+}
+
+function refuseFractionalQuadratDimensions(quadrat: Record<string, unknown>): void {
+  const message = fractionalQuadratDimensionError(
+    String(quadrat.QuadratName ?? ''),
+    { dimx: quadrat.DimensionX, dimy: quadrat.DimensionY },
+    GRID_QUADRAT_DIMENSION_LABELS
+  );
+  if (message) throw new MutationRequestError(message);
 }
 
 function refuseInvalidPlot(fieldErrors: PlotFieldErrors): void {
@@ -466,6 +478,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         const overlapError = getCensusOverlapError({ startDate: newRowData.StartDate as string, endDate: newRowData.EndDate as string | null }, neighbours);
         if (overlapError) throw new MutationRequestError(overlapError);
       }
+      if (dataType === 'quadrats') refuseFractionalQuadratDimensions(newRowData);
       const { [demappedGridID]: updatedGridIDKey, ...remainingProperties } = newRowData;
 
       let dataToUpdate;
@@ -730,6 +743,7 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
             });
           }
         } else {
+          if (params.dataType === 'quadrats') refuseFractionalQuadratDimensions(newRowData);
           const { [demappedGridID]: _demappedIDValue, ...remaining } = newRowData;
           const insertQuery = format(`INSERT INTO ?? SET ?`, [`${schema}.${params.dataType}`, remaining]);
           const results = await tx.query(insertQuery);
