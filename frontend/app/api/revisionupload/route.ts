@@ -6,7 +6,14 @@ import { isValidSchema } from '@/lib/db/sqlsecurity';
 import { HTTPResponses } from '@/config/macros';
 import ailogger from '@/ailogger';
 import { FileRow } from '@/config/macros/formdetails';
-import { RevisionCollapsedRow, RevisionInvalidRow, RevisionMatchedRow, RevisionNewRowCandidate, RevisionUploadResponse } from '@/config/revisionuploadtypes';
+import {
+  RevisionCollapsedRow,
+  RevisionInvalidRow,
+  RevisionMatchedRow,
+  RevisionNewRowCandidate,
+  RevisionUnchangedFailedRow,
+  RevisionUploadResponse
+} from '@/config/revisionuploadtypes';
 import { analyzeBulk, BulkInput, isGroupBlockingPreviewError } from '@/config/editplan/bulkanalyzer';
 import { assertCanEditMeasurementScope, ScopeAccessError, ScopeBusyError } from '@/config/editplan/scopeguard';
 import { assertSessionMayEdit, PendingUserEditForbiddenError } from '@/config/editplan/authorization';
@@ -19,12 +26,15 @@ import {
   buildAnalyzerRowFromChanges,
   compareSourceRows,
   computeDiff,
+  ExistingFailedMeasurementRow,
   ExistingMeasurementRow,
   isBlankOrNullPlaceholder,
   isResolvableMeasurement,
+  loadFailedMeasurements,
   loadMeasurementsByStemID,
   loadMeasurementsByTagStemTag,
   MatchStrategy,
+  partitionUnchangedFailedRows,
   readExplicitSpeciesCode
 } from './shared/matchdiff';
 import { computeInvalidRowsIntegrityHash, isValidUploadAttemptID, REVISION_UPLOAD_FILE_ID } from './shared/invalidrowintegrity';
@@ -33,6 +43,7 @@ import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
 
 export const runtime = 'nodejs';
 
+const STEM_ID_FIELD = 'stemid';
 const REQUIRED_INSERT_FIELDS = ['tag', 'spcode', 'quadrat', 'lx', 'ly', 'date'] as const;
 
 class RevisionUploadRequestError extends Error {
@@ -342,21 +353,43 @@ function normalizeRequestFiles(body: RevisionUploadRequest): NormalizedRequestFi
   throw new RevisionUploadRequestError('Missing required parameters: files (array) or rows (array), plotID, censusID, schema');
 }
 
+/**
+ * A failed measurement has no stem, so its export row carries a blank stem ID. When the file has a stem ID
+ * column, a blank-stem row that equals a failed row of this census on every field is that failed row exported
+ * unchanged and must not be matched, inserted or rejected. Files without the column are left alone.
+ */
+async function separateUnchangedFailedRows(
+  rows: IndexedFileRow[],
+  loadFailedRows: () => Promise<ExistingFailedMeasurementRow[]>,
+  claimedFailedRowIDs: Set<number>
+): Promise<{ unchanged: RevisionUnchangedFailedRow[]; remaining: IndexedFileRow[] }> {
+  const suppliedHeaders = new Set(rows.flatMap(row => Object.keys(row.csvRow)));
+  const hasBlankStemID = (row: IndexedFileRow) => isBlankOrNullPlaceholder(row.csvRow[STEM_ID_FIELD]);
+  if (!suppliedHeaders.has(STEM_ID_FIELD) || !rows.some(hasBlankStemID)) {
+    return { unchanged: [], remaining: rows };
+  }
+  return partitionUnchangedFailedRows(rows, hasBlankStemID, await loadFailedRows(), suppliedHeaders, claimedFailedRowIDs);
+}
+
 async function classifyFileRows(
   connectionManager: ConnectionManager,
   schema: string,
   censusID: number,
   plotID: number,
   fileName: string,
-  rows: IndexedFileRow[]
+  rows: IndexedFileRow[],
+  loadFailedRows: () => Promise<ExistingFailedMeasurementRow[]>,
+  claimedFailedRowIDs: Set<number>
 ): Promise<{
   matchedRows: RevisionMatchedRow[];
   newRows: RevisionNewRowCandidate[];
   invalidRows: RevisionInvalidRow[];
   collapsedRows: RevisionCollapsedRow[];
+  unchangedFailedRows: RevisionUnchangedFailedRow[];
 }> {
   const strategy = detectMatchStrategy(rows, fileName);
-  const { candidates, invalidRows, collapsedRows } = buildResolutionCandidates(rows, strategy);
+  const { unchanged: unchangedFailedRows, remaining } = await separateUnchangedFailedRows(rows, loadFailedRows, claimedFailedRowIDs);
+  const { candidates, invalidRows, collapsedRows } = buildResolutionCandidates(remaining, strategy);
 
   let lookup = new Map<string, ExistingMeasurementRow[]>();
   if (strategy === 'stemid') {
@@ -456,7 +489,7 @@ async function classifyFileRows(
   // row's explicitSpeciesCode into #427 batch grouping. Stripping it out
   // per-file here, before grouping ever sees it, would hide a sibling row's
   // contradicting correction request (#427).
-  return { matchedRows, newRows, invalidRows, collapsedRows };
+  return { matchedRows, newRows, invalidRows, collapsedRows, unchangedFailedRows };
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -523,6 +556,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   const newRows: RevisionNewRowCandidate[] = [];
   const invalidRows: RevisionInvalidRow[] = [];
   const collapsedRows: RevisionCollapsedRow[] = [];
+  const unchangedFailedRows: RevisionUnchangedFailedRow[] = [];
+  let failedRowsLoad: Promise<ExistingFailedMeasurementRow[]> | null = null;
+  const claimedFailedRowIDs = new Set<number>();
+  const loadFailedRows = () => (failedRowsLoad ??= loadFailedMeasurements(connectionManager, schema, normalizedCensusID, normalizedPlotID));
 
   try {
     await assertCanEditMeasurementScope(connectionManager, session!, {
@@ -539,11 +576,21 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         csvIndex: csvIndexOffset + index
       }));
 
-      const classifiedRows = await classifyFileRows(connectionManager, schema, normalizedCensusID, normalizedPlotID, file.fileName, indexedRows);
+      const classifiedRows = await classifyFileRows(
+        connectionManager,
+        schema,
+        normalizedCensusID,
+        normalizedPlotID,
+        file.fileName,
+        indexedRows,
+        loadFailedRows,
+        claimedFailedRowIDs
+      );
       matchedRows.push(...classifiedRows.matchedRows);
       newRows.push(...classifiedRows.newRows);
       invalidRows.push(...classifiedRows.invalidRows);
       collapsedRows.push(...classifiedRows.collapsedRows);
+      unchangedFailedRows.push(...classifiedRows.unchangedFailedRows);
       csvIndexOffset += file.rows.length;
     }
 
@@ -640,16 +687,18 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       newRows,
       invalidRows,
       collapsedRows,
+      unchangedFailedRows,
       counts: {
         matched: matchedRows.length,
         matchedWithChanges: matchedRows.filter(row => Object.keys(row.changes).length > 0 || (row.duplicateMeasurementIDsToDelete?.length ?? 0) > 0).length,
         new: newRows.length,
         invalid: invalidRows.length,
         collapsed: collapsedRows.length,
+        unchangedFailed: unchangedFailedRows.length,
         // Every source row across every uploaded file ends up in exactly one
-        // of matched/new/invalid/collapsed — this total is the accounting
+        // of matched/new/invalid/collapsed/unchanged-failed — this total is the accounting
         // check the review UI uses to confirm no row vanished silently.
-        total: matchedRows.length + newRows.length + invalidRows.length + collapsedRows.length
+        total: matchedRows.length + newRows.length + invalidRows.length + collapsedRows.length + unchangedFailedRows.length
       },
       bulkPlan,
       uploadAttemptID,

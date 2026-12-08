@@ -250,8 +250,8 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
     };
     if (preconditionWarnings.length > 0) {
       // JSON-encoded so the modal can render a non-blocking warning panel
-      // without a second request. Exact totals are intentionally NOT reported —
-      // checkFinishedCensus returns capped CoreMeasurementID samples only.
+      // without a second request. The ID lists are capped samples; a kind that
+      // needs an exact total (missing-link) carries it in its message.
       responseHeaders['X-CTFS-Precondition-Warnings'] = JSON.stringify(
         preconditionWarnings.map(w => ({ kind: w.kind, message: w.message, coreMeasurementIds: w.coreMeasurementIds }))
       );

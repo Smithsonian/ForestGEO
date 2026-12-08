@@ -109,7 +109,8 @@ export function mergeFreshRevisionPlan(
       matched: matchedRows.length,
       matchedWithChanges,
       invalid: freshInvalidRows.length,
-      total: matchedRows.length + result.newRows.length + freshInvalidRows.length + (result.collapsedRows?.length ?? 0)
+      total:
+        matchedRows.length + result.newRows.length + freshInvalidRows.length + (result.collapsedRows?.length ?? 0) + (result.unchangedFailedRows?.length ?? 0)
     },
     bulkPlan: freshPlan,
     invalidRowsIntegrityHash: freshInvalidRowsIntegrityHash
@@ -802,6 +803,7 @@ function UploadParentInner(props: UploadParentProps) {
             newRows={revisionMatchResult.newRows}
             invalidRows={revisionMatchResult.invalidRows}
             collapsedRows={revisionMatchResult.collapsedRows}
+            unchangedFailedRows={revisionMatchResult.unchangedFailedRows}
             counts={revisionMatchResult.counts}
             bulkPlan={revisionMatchResult.bulkPlan}
             schema={currentSite?.schemaName || ''}

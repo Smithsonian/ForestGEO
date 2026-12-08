@@ -274,6 +274,36 @@ describe('export preview on a known-totals census', () => {
     }
   });
 
+  describe.each(Object.entries(MISSING_LINK_ROW_IDS))('a validated row whose %s link is missing', (linkName, rowId) => {
+    it('is warned about by the gate, named in the count, and absent from the real export', async () => {
+      const gate = await checkFinishedCensus(conn, publishInput);
+      const missingLink = gate.ok ? undefined : gate.reasons.find(reason => reason.kind === 'missing-link');
+      const { measurementRows } = await selectMeasurements(conn, publishInput);
+      console.log(`[missing-link ${linkName}] row ${rowId}; gate says: ${JSON.stringify(missingLink)}`);
+
+      expect(missingLink?.coreMeasurementIds, `${linkName}: the gate must list row ${rowId}`).toContain(rowId);
+      expect(missingLink?.message).toContain(
+        `${MISSING_LINK_ROWS} measurements are left out because their tree, quadrat, species, genus or family link is missing`
+      );
+      expect(
+        measurementRows.map(row => row.CoreMeasurementID),
+        `${linkName}: the real export really leaves row ${rowId} out`
+      ).not.toContain(rowId);
+    });
+  });
+
+  it('flags exactly the rows the overview reports as skipped for a missing link, never the control rows', async () => {
+    const gate = await checkFinishedCensus(conn, publishInput);
+    const missingLink = gate.ok ? undefined : gate.reasons.find(reason => reason.kind === 'missing-link');
+    const { skipReasons } = await countPublishPreconditions(conn, publishInput, isBlockingPreconditionKind);
+
+    expect([...(missingLink?.coreMeasurementIds ?? [])].sort()).toEqual(Object.values(MISSING_LINK_ROW_IDS).sort());
+    expect(skipReasons.find(reason => reason.kind === 'missing-link')?.count, 'overview and gate count the same rows').toBe(
+      missingLink?.coreMeasurementIds.length
+    );
+    expect(isBlockingPreconditionKind('missing-link'), 'a missing link warns, it never blocks').toBe(false);
+  });
+
   it('counts exported rows with an unresolved error once each, ignoring resolved logs and skipped rows', async () => {
     const exportedWithUnresolvedErrors = await countExportedRowsWithUnresolvedErrors(conn, publishInput);
     console.log(`[#547 known totals] exported rows with an unresolved error: ${exportedWithUnresolvedErrors}`);

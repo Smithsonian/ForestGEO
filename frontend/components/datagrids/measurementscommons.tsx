@@ -62,18 +62,15 @@ import { LoadingBar, ContentSkeleton } from '@/components/loading';
 import { CMError, CoreMeasurementError, ErrorMap, ValidationPair } from '@/config/macros/uploadsystemmacros';
 import { useOrgCensusContext, useOrgCensusListContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
 import { useRouter } from 'next/navigation';
-import moment from 'moment';
-import { formatMeasurementDateForCsv, measurementDateToSaveString } from '@/components/datagrids/measurementdatecolumn';
-import { bitToBoolean, HTTPResponses } from '@/config/macros';
+import { measurementDateToSaveString } from '@/components/datagrids/measurementdatecolumn';
+import { HTTPResponses } from '@/config/macros';
 import { useLoading } from '@/app/contexts/loadingprovider';
 import { useSession } from 'next-auth/react';
 import { useBackgroundValidationState } from '@/config/store/appstore';
-import { FormType, getTableHeaders } from '@/config/macros/formdetails';
 import { getGridTypeLabel } from '@/config/macros/siteconfigs';
 import { applyFilterToColumns } from '@/components/datagrids/filtrationsystem';
 import { InputChip } from '@/components/client/datagridcolumns';
 import ValidationOverrideModal from '@/components/client/modals/validationoverridemodal';
-import { MeasurementsSummaryResult } from '@/lib/db/definitions/views';
 import MapperFactory from '@/config/datamapper';
 import { AttributesRDS, AttributesResult } from '@/lib/db/definitions/core';
 import ValidationCore from '@/components/client/validationcore';
@@ -89,7 +86,13 @@ import { EditOperationCancelledError, useEditPreviewFlow } from '@/app/hooks/use
 import PreviewDialog from '@/components/editplan/previewdialog';
 import UndoToast, { UndoRevertOutcome } from '@/components/editplan/undotoast';
 import { isFieldEditableByRole, isFieldEditableOnSurface } from '@/config/editplan/fieldpolicy';
-import { getMeasurementCsvErrorValue } from './measurementsexportutils';
+import {
+  buildMeasurementsFormCsv,
+  buildMeasurementsTableCsv,
+  EXPORT_FAILED_SNACKBAR_MESSAGE,
+  MEASUREMENTS_FORM_CSV_HEADERS,
+  readExportResponse
+} from './measurementsexportutils';
 import { describeValidationScopeActionProblem, requestValidationReset } from '@/lib/validations/request-validation-scope-action';
 import { VALIDATION_RESET_FAILED_MESSAGE, VALIDATION_RESET_SUCCESS_MESSAGE } from '@/config/validationscopeactions';
 import {
@@ -732,105 +735,46 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     [isMountedRef, sortModel, setPaginationModel]
   );
 
-  const fetchRowsForExport = async (visibility: VisibleFilter[], exportType: 'csv' | 'form') => {
+  const buildExportCsvText = async (visibility: VisibleFilter[], exportType: 'csv' | 'form'): Promise<string> => {
     const tempFilter: ExtendedGridFilterModel = {
       ...filterModel,
       visible: visibility
     };
-    if (exportType === 'form') {
-      const response = await fetch(
-        `/api/formdownload/measurements/${currentSite?.schemaName ?? ''}/${currentPlot?.plotID ?? 0}/${currentCensus?.dateRanges?.[0]?.censusID ?? 0}/${JSON.stringify(tempFilter)}`,
-        { method: 'GET' }
-      );
-      const data = await response.json();
-      let csvRows =
-        getTableHeaders(FormType.measurements)
-          .map(row => row.label)
-          .join(',') + '\n';
-      data.forEach((row: Record<string, unknown>) => {
-        const values = [...getTableHeaders(FormType.measurements), { label: 'stemID' }, { label: 'treeID' }]
-          .map(rowHeader => rowHeader.label)
-          .map(header => row[header])
-          .map(value => {
-            if (value === undefined || value === null || value === '') {
-              return null;
-            }
-            // Convert to string to safely call .match() on any value type
-            const strValue = String(value);
-            const match = strValue.match(/(\d{4})[\/.-](\d{1,2})[\/.-](\d{1,2})|(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})/);
+    const tempQuery = createQFFetchQuery(
+      currentSite?.schemaName ?? '',
+      gridType,
+      paginationModel.page,
+      paginationModel.pageSize,
+      currentPlot?.plotID,
+      currentCensus?.plotCensusNumber
+    );
 
-            if (match) {
-              let normalizedDate;
-              if (match[1]) {
-                normalizedDate = `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
-              } else {
-                normalizedDate = `${match[6]}-${match[5].padStart(2, '0')}-${match[4].padStart(2, '0')}`;
-              }
+    const { finishedQuery } = await readExportResponse<{ finishedQuery: string }>(
+      await fetch(tempQuery, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filterModel: tempFilter })
+      }),
+      'Export query build'
+    );
+    const results = await readExportResponse<Record<string, unknown>[]>(
+      await fetch(`/api/query`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(toUnpaginatedExportQuery(finishedQuery))
+      }),
+      'Export rows query'
+    );
+    return exportType === 'form' ? buildMeasurementsFormCsv(results, validationErrors) : buildMeasurementsTableCsv(results, validationErrors);
+  };
 
-              const parsedDate = moment(normalizedDate, 'YYYY-MM-DD', true);
-              if (parsedDate.isValid()) {
-                return parsedDate.format('YYYY-MM-DD');
-              }
-            }
-            if (/^0[0-9]+$/.test(strValue)) {
-              return strValue; // Return as a string if it has leading zeroes
-            }
-            // Attempt to parse as a float
-            const parsedValue = parseFloat(strValue);
-            if (!isNaN(parsedValue)) {
-              return parsedValue;
-            }
-            // Quote strings with special characters
-            let quotedValue = strValue.replace(/"/g, '""');
-            quotedValue = `"${quotedValue}"`;
-
-            return quotedValue;
-          });
-        csvRows += values.join(',') + '\n';
-      });
-      return csvRows;
-    } else {
-      const tempQuery = createQFFetchQuery(
-        currentSite?.schemaName ?? '',
-        gridType,
-        paginationModel.page,
-        paginationModel.pageSize,
-        currentPlot?.plotID,
-        currentCensus?.plotCensusNumber
-      );
-
-      const { finishedQuery } = await (
-        await fetch(tempQuery, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ filterModel: tempFilter })
-        })
-      ).json();
-      const results: MeasurementsSummaryResult[] = await (
-        await fetch(`/api/query`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(toUnpaginatedExportQuery(finishedQuery))
-        })
-      ).json();
-      const headers = Object.keys(results[0] ?? []).filter(header => !['CoreMeasurementID', 'SpeciesID', 'QuadratID', 'PlotID', 'CensusID'].includes(header));
-      let csvRows = headers.join(',') + '\n';
-      Object.entries(results).forEach(([_, row]) => {
-        const rowValues = headers.map(header => {
-          const value =
-            header === 'Errors' || header === 'errors'
-              ? getMeasurementCsvErrorValue(row as Record<string, unknown>, validationErrors)
-              : row[header as keyof MeasurementsSummaryResult];
-          if (header === 'StemGUID' || header === 'TreeID') return Number(row[header]);
-          if (header === 'IsValidated') return bitToBoolean(row[header]);
-          if (header === 'MeasurementDate') return formatMeasurementDateForCsv(value);
-          if (Object.prototype.toString.call(value) === '[object Object]') return `"${JSON.stringify(value).replace(/"/g, '""')}"`;
-          if (typeof value === 'string' && value.includes(',')) return `"${value.replace(/"/g, '""')}"`;
-          return value ?? 'NULL';
-        });
-        csvRows += rowValues.join(',') + '\n';
-      });
-      return csvRows;
+  const fetchRowsForExport = async (visibility: VisibleFilter[], exportType: 'csv' | 'form'): Promise<string | null> => {
+    try {
+      return await buildExportCsvText(visibility, exportType);
+    } catch (error: unknown) {
+      ailogger.error('Measurements export failed:', error instanceof Error ? error : new Error(String(error)));
+      setSnackbar({ children: EXPORT_FAILED_SNACKBAR_MESSAGE, severity: 'error' });
+      return null;
     }
   };
 
@@ -1568,7 +1512,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const exportCsvHeaders = isExportOpen
     ? gridColumns.filter(column => !Object.keys(apiRef.current?.state?.columns?.columnVisibilityModel ?? {}).includes(column.field)).map(column => column.field)
     : [];
-  const exportFormHeaders = getTableHeaders(FormType.measurements).map(header => header.label);
 
   if (!currentSite || !currentPlot || !currentCensus) {
     return null;
@@ -1738,7 +1681,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
             handleExport={fetchRowsForExport}
             initialVisibility={filterModel.visible}
             csvHeaders={exportCsvHeaders}
-            formHeaders={exportFormHeaders}
+            formHeaders={MEASUREMENTS_FORM_CSV_HEADERS}
             fileNameParts={{ schemaName: currentSite.schemaName, plotName: currentPlot.plotName, plotCensusNumber: currentCensus.plotCensusNumber }}
           />
         )}

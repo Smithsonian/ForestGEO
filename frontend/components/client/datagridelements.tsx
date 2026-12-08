@@ -49,7 +49,7 @@ declare module '@mui/x-data-grid' {
   interface ToolbarPropsOverrides {
     handleAddNewRow?: () => Promise<void>;
     handleRefresh?: () => Promise<void>;
-    handleExport?: (visibility: VisibleFilter[], exportType: 'csv' | 'form') => Promise<string>;
+    handleExport?: (visibility: VisibleFilter[], exportType: 'csv' | 'form') => Promise<string | null>;
     handleExportAll?: () => Promise<void>;
     handleExportCSV?: () => Promise<void>;
     showToolbarActions?: boolean;

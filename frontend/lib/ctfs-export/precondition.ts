@@ -32,6 +32,7 @@ import {
   EXPORTABLE_IN_MEASUREMENT_GRAPH,
   exportableMeasurementIdSelect,
   joinMeasurementLinks,
+  measurementLinksMatched,
   type MeasurementLinkAlias
 } from './exportable-measurement';
 import { TREE_TAG_MAX_WIDTH } from '../csv-to-sql-v2';
@@ -81,6 +82,7 @@ export type PreconditionFailureKind =
   | 'exported-with-unresolved-error'
   | 'no-stem-guid'
   | 'inactive-join'
+  | 'missing-link'
   | 'unknown-attribute-code'
   | 'missing-taxonomy-fields'
   | 'string-too-long'
@@ -93,6 +95,7 @@ const WARNING_PRECONDITION_KIND_LIST = [
   'exported-with-unresolved-error',
   'no-stem-guid',
   'inactive-join',
+  'missing-link',
   'insufficient-exportable-rows'
 ] as const;
 
@@ -108,6 +111,12 @@ export const NOT_VALIDATED_CONDITION = 'cm.IsValidated IS NULL OR cm.IsValidated
 
 /** Check 3's predicate, never NULL; the export preview's no-stem-guid and missing-link skip reasons reuse it. */
 export const NO_STEM_GUID_CONDITION = 'cm.StemGUID IS NULL';
+
+/**
+ * A measurement with a stem whose tree, quadrat, species, genus or family link is missing, which the
+ * export's inner joins drop. Never NULL once every link is LEFT JOINed; the overview's missing-link skip reason reuses it.
+ */
+export const MISSING_LINK_CONDITION = `NOT (${NO_STEM_GUID_CONDITION}) AND NOT (${measurementLinksMatched(ALL_MEASUREMENT_LINK_ALIASES)})`;
 
 export interface PreconditionFailure {
   kind: PreconditionFailureKind;
@@ -151,10 +160,11 @@ export interface PublishBlockerCount {
  *
  *  - WARNING kinds are data-quality notices. Surfacing them and letting the publish
  *    proceed ships nothing the artifact would not have carried anyway:
- *      • not-validated, unresolved-error, no-stem-guid, inactive-join — rows the export
+ *      • not-validated, unresolved-error, no-stem-guid, inactive-join, missing-link — rows the export
  *        excludes (exportableMeasurementBaseWhere plus the inner-joined links), so the
  *        operator is told which rows won't be exported. Each condition is true only of
- *        rows the export really drops (#546);
+ *        rows the export really drops (#546). missing-link states its exact count in the
+ *        message, because the ID list is capped;
  *      • exported-with-unresolved-error — the opposite case: rows the export DOES ship
  *        although they still carry an open measurement_error_log entry;
  *      • insufficient-exportable-rows — less than MIN_EXPORTABLE_FRACTION of the census's
@@ -217,7 +227,8 @@ async function gatherIds(conn: Connection, sql: string, params: unknown[]): Prom
 
 interface RowCheckDeclaration {
   kind: PreconditionFailureKind;
-  message: string;
+  /** A function words the message with the exact number of flagged measurements, which the capped ID list cannot give. */
+  message: string | ((flaggedCount: number) => string);
   /** Every column alias-qualified: the overview's single pass joins every link, where a bare name can be ambiguous. */
   condition: string;
 }
@@ -241,13 +252,18 @@ export type PreconditionRowCheck = MeasurementGraphRowCheck | RelatedRowsRowChec
 const UNRESOLVED_ERROR_LOG_JOIN = `JOIN ??.measurement_error_log mel ON mel.MeasurementID = cm.CoreMeasurementID
        ${joinMeasurementLinks(ALL_MEASUREMENT_LINK_ALIASES, 'LEFT JOIN')}`;
 
+function missingLinkMessage(flaggedCount: number): string {
+  const [noun, possessive] = flaggedCount === 1 ? ['measurement is', 'its'] : ['measurements are', 'their'];
+  return `${flaggedCount} ${noun} left out because ${possessive} tree, quadrat, species, genus or family link is missing`;
+}
+
 /** The census's measurements every row check starts from; the WHERE is bound [plotId, censusId]. */
 export const MEASUREMENT_SCOPE_FROM = `FROM ??.coremeasurements cm
        JOIN ??.census c ON c.CensusID = cm.CensusID`;
 export const MEASUREMENT_SCOPE_WHERE = 'c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1';
 
 /**
- * Row-level precondition checks 1-7, one declaration each. checkFinishedCensus
+ * Row-level precondition checks 1-7b, one declaration each. checkFinishedCensus
  * renders each through rowCheckFromWhere as a capped ID query. The overview
  * (countPublishPreconditions, export-preview.ts) counts the measurement-graph
  * checks in one LEFT JOIN pass and each related-rows check through
@@ -351,6 +367,14 @@ export const PRECONDITION_ROW_CHECKS: readonly PreconditionRowCheck[] = [
              WHERE cma.CoreMeasurementID = cm.CoreMeasurementID
                AND CHAR_LENGTH(COALESCE(cma.Code, '')) > ${CTFS_LIMITS.tsmCode}
           )`
+  },
+  // Check 7b: a stem link the export inner-joins is missing. Every link is LEFT JOINed so the condition can see the gap.
+  {
+    kind: 'missing-link',
+    message: missingLinkMessage,
+    joinShape: 'related-rows',
+    relatedRowsJoin: joinMeasurementLinks(ALL_MEASUREMENT_LINK_ALIASES, 'LEFT JOIN'),
+    condition: MISSING_LINK_CONDITION
   }
 ];
 
@@ -364,6 +388,15 @@ export function rowCheckFromWhere(check: PreconditionRowCheck): string {
        ${joins}
       WHERE ${MEASUREMENT_SCOPE_WHERE}
         AND (${check.condition})`;
+}
+
+/** Distinct measurements a check flags, uncapped. Bound [plotId, censusId]; the overview and the gate's count-bearing messages use it. */
+export async function countFlaggedMeasurements(conn: Connection, input: PreconditionInput, check: PreconditionRowCheck): Promise<number> {
+  const [rows] = await conn.query<RowDataPacket[]>(
+    safeFormatQuery(input.schema, `SELECT COUNT(DISTINCT cm.CoreMeasurementID) AS n ${rowCheckFromWhere(check)}`),
+    [input.plotId, input.censusId]
+  );
+  return Number(rows[0].n);
 }
 
 /**
@@ -444,7 +477,8 @@ export async function checkFinishedCensus(conn: Connection, input: PreconditionI
       [input.plotId, input.censusId, fetchLimit]
     );
     if (ids.length > 0) {
-      reasons.push({ kind: check.kind, message: check.message, coreMeasurementIds: ids });
+      const message = typeof check.message === 'string' ? check.message : check.message(await countFlaggedMeasurements(conn, input, check));
+      reasons.push({ kind: check.kind, message, coreMeasurementIds: ids });
     }
   }
 
