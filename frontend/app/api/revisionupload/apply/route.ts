@@ -49,7 +49,12 @@ import {
 } from '../shared/matchdiff';
 import { requireSession } from '@/lib/auth-helpers';
 import { callBulkIngestionInCallerTransaction, transactionExecutorFor } from '@/lib/ingestion/bulk-ingestion-call';
-import { snapshotCoreMeasurementsScope, auditCoreMeasurementsScopeDiff, recordDeletedCoreMeasurementsAudit } from '@/lib/changelog/ingestion-audit';
+import {
+  snapshotCoreMeasurementsScope,
+  auditCoreMeasurementsScopeDiff,
+  recordDeletedCoreMeasurementsAudit,
+  type CoreMeasurementsScopeSnapshot
+} from '@/lib/changelog/ingestion-audit';
 import { CHANGED_BY_MAX_LENGTH } from '@/lib/changelog/identity';
 import { recordAuditedIngestionFailureRows } from '@/lib/changelog/ingestion-failure-audit';
 import { IngestionFailureRowInput } from '@/config/measurementerrors';
@@ -157,6 +162,13 @@ interface ApplyRequest {
   // invalidRows. Recomputed server-side before any mutation; a mismatch
   // (tampered content, not just a stale value) 409s instead of writing.
   invalidRowsIntegrityHash: string;
+}
+
+interface NewRowIngestionOutcome {
+  /** Rows written to temporarymeasurements; every one of them ends up stored, as inserted or as failed. */
+  stagedCount: number;
+  insertedCount: number;
+  failedCount: number;
 }
 
 interface ApplyError {
@@ -743,8 +755,12 @@ async function assertNoConflictingApplyActivity(
  * this request throws) discards the ingested rows and their audit trail
  * together, and a commit keeps both together.
  *
- * Returns the number of rows inserted into temporarymeasurements.
- * The bulkingestionprocess handles its own error logging internally.
+ * Counts the outcome from the coremeasurements rows the batch holds after the
+ * CALL: the procedure stores every staged row exactly once, as a measurement
+ * with a stem (inserted) or as a StemGUID NULL failed measurement. A staged
+ * duplicate of another staged row is stored as a failed DUPLICATE_ENTRY row, so
+ * it counts as failed. The bulkingestionprocess handles its own error logging
+ * internally.
  */
 async function insertNewRowsThroughPipeline(
   connectionManager: ConnectionManager,
@@ -754,7 +770,7 @@ async function insertNewRowsThroughPipeline(
   newRows: FileRow[],
   transactionID: string,
   changedBy: string
-): Promise<number> {
+): Promise<NewRowIngestionOutcome> {
   const batchID = generateShortBatchID();
 
   const rowValues = newRows.map(csvRow => {
@@ -823,7 +839,7 @@ async function insertNewRowsThroughPipeline(
   // Same transaction as the CALL above: rollback discards the ingested rows
   // and this audit trail together (#507). ChangedBy is varchar(64) — a
   // deliberate truncation, not a bug (see identity.ts CHANGED_BY_MAX_LENGTH).
-  await auditCoreMeasurementsScopeDiff({
+  const { after } = await auditCoreMeasurementsScopeDiff({
     before,
     tx,
     schema,
@@ -834,7 +850,27 @@ async function insertNewRowsThroughPipeline(
     censusID
   });
 
-  return stagedCount;
+  const outcome = countNewRowIngestionOutcome(after);
+  if (outcome.insertedCount + outcome.failedCount !== stagedCount) {
+    ailogger.error('[revisionupload/apply] ingested batch does not hold one measurement per staged row', undefined, {
+      schema,
+      batchID,
+      stagedRows: stagedCount,
+      insertedRows: outcome.insertedCount,
+      failedRows: outcome.failedCount
+    });
+  }
+  return { stagedCount, ...outcome };
+}
+
+function countNewRowIngestionOutcome(batchSnapshot: CoreMeasurementsScopeSnapshot): { insertedCount: number; failedCount: number } {
+  let insertedCount = 0;
+  let failedCount = 0;
+  for (const measurement of batchSnapshot.values()) {
+    if (measurement.StemGUID === null) failedCount++;
+    else insertedCount++;
+  }
+  return { insertedCount, failedCount };
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -1343,9 +1379,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         }
       }
 
-      let insertedCount = 0;
+      let newRowIngestion: NewRowIngestionOutcome = { stagedCount: 0, insertedCount: 0, failedCount: 0 };
       if (confirmNewRows && normalizedNewRows.newRows.length > 0) {
-        insertedCount = await insertNewRowsThroughPipeline(
+        newRowIngestion = await insertNewRowsThroughPipeline(
           connectionManager,
           schema,
           normalizedPlotID,
@@ -1355,8 +1391,11 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           createdBy
         );
       }
+      const { insertedCount } = newRowIngestion;
+      failedRowCount += newRowIngestion.failedCount;
+      const newRowsWereStored = newRowIngestion.stagedCount > 0;
 
-      if (updatedCount > 0 || insertedCount > 0 || deletedDuplicateCount > 0 || speciesCorrections !== null) {
+      if (updatedCount > 0 || newRowsWereStored || deletedDuplicateCount > 0 || speciesCorrections !== null) {
         const viewRefreshStartedAt = Date.now();
         ailogger.info(
           `${logPrefix} derived view refresh start (tx=${transactionID}, updated=${updatedCount}, inserted=${insertedCount}, deletedDuplicate=${deletedDuplicateCount})`
@@ -1379,7 +1418,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       // already persisted unchanged (failurePersistenceChanged === false) and
       // nothing else mutated must NOT reach this branch: it has nothing new
       // to summarize.
-      if (updatedCount > 0 || insertedCount > 0 || deletedDuplicateCount > 0 || speciesCorrections !== null || failurePersistenceChanged) {
+      if (updatedCount > 0 || newRowsWereStored || deletedDuplicateCount > 0 || speciesCorrections !== null || failurePersistenceChanged) {
         const dedupedUpdatedCoreMeasurementIDs = Array.from(new Set(updatedCoreMeasurementIDs)).sort((a, b) => a - b);
         await writeEditOperation(
           connectionManager,
@@ -1418,7 +1457,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         );
       }
 
-      return { updatedCount, skippedCount, insertedCount, deletedDuplicateCount, failedRowCount, applyErrors, speciesCorrections };
+      return { updatedCount, skippedCount, insertedCount, deletedDuplicateCount, failedRowCount, applyErrors, speciesCorrections, newRowsWereStored };
     });
     ailogger.info(`${logPrefix} transaction complete in ${Date.now() - transactionStartedAt}ms`);
 
@@ -1429,7 +1468,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       deletedDuplicateCount: result.deletedDuplicateCount,
       failedRowCount: result.failedRowCount,
       applyErrors: result.applyErrors,
-      validationPending: result.updatedCount > 0 || result.insertedCount > 0 || result.deletedDuplicateCount > 0 || result.speciesCorrections !== null,
+      validationPending: result.updatedCount > 0 || result.newRowsWereStored || result.deletedDuplicateCount > 0 || result.speciesCorrections !== null,
       ...(result.speciesCorrections ? { speciesCorrections: result.speciesCorrections } : {})
     };
 

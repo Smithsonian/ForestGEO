@@ -155,12 +155,14 @@ export interface RevisionApplyError {
 export interface RevisionApplyResponse {
   updatedCount: number;
   skippedCount: number;
+  /** New rows that ingestion turned into measurements with a stem; a new row that failed ingestion is counted in failedRowCount instead. */
   insertedCount: number;
   deletedDuplicateCount: number;
   /**
-   * Number of invalid rows persisted as failed measurements (StemGUID=NULL
+   * Number of rows persisted as failed measurements (StemGUID=NULL
    * coremeasurements rows tagged via measurement_errors/measurement_error_log,
-   * e.g. DUPLICATE_ENTRY) during this apply. Every row submitted in the
+   * e.g. DUPLICATE_ENTRY) during this apply: the request's invalidRows plus
+   * the confirmed new rows that failed ingestion. Every row submitted in the
    * request's invalidRows is accounted for here or in applyErrors — none are
    * silently dropped.
    */
