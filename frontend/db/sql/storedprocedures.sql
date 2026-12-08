@@ -1520,12 +1520,11 @@ and e.MeasurementID is null
 and cm.IsActive is true
 and (@p_CensusID is null or cm.CensusID = @p_CensusID)
 and (@p_PlotID is null or c.PlotID = @p_PlotID)
--- Skip rows where plot/quadrat metadata is invalid (NULL or negative) - cannot validate stem positions
+-- Skip rows whose plot/quadrat metadata is NULL or unusable for a bounds test (a negative global origin is fine)
 and q.StartX is not null and q.StartY is not null
 and p.GlobalX is not null and p.GlobalY is not null
 and p.DimensionX is not null and p.DimensionY is not null
 and q.StartX >= 0 and q.StartY >= 0
-and p.GlobalX >= 0 and p.GlobalY >= 0
 and p.DimensionX > 0 and p.DimensionY > 0
 -- Flag if stem coordinates are NULL, negative, or outside boundaries (inclusive boundaries - stems can be on edge)
 and (
