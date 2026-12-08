@@ -880,8 +880,8 @@ async function anyJobFamilyHasMetrics(ctx: WorkerRunContext, batchIDs: string[])
 }
 
 /**
- * Between storing every file and ingesting the first. The cancellation check comes last, right before the first
- * delete: the progress write checks lease ownership but accepts a cancel request.
+ * Between storing every file and ingesting the first. Renewing the lease keeps the sweeper from handing the job to
+ * another worker as the first delete starts. The cancellation check comes last: the renewal accepts a cancel request.
  */
 async function replaceCensusOnceEveryFileIsStored(ctx: WorkerRunContext, stagedFiles: StagedJobFile[]): Promise<void> {
   const { job, connectionManager } = ctx;
@@ -894,6 +894,7 @@ async function replaceCensusOnceEveryFileIsStored(ctx: WorkerRunContext, stagedF
     [...ctx.assignedBatches.values()].map(assigned => assigned.batchID)
   );
   await setProgress(ctx, 'staging', UPLOAD_JOB_PHASE_PROGRESS.staging, REPLACING_CENSUS_MESSAGE);
+  if (!(await heartbeatBackgroundJob(ctx.catalogPool, job.jobID, ctx.workerID))) throw new WorkerLeaseLostError(job.jobID, ctx.workerID);
   await assertStillOwned(ctx);
 
   if (alreadyIngesting) {

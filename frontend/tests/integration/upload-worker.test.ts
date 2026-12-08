@@ -97,6 +97,8 @@ const sharedState = vi.hoisted(() => ({
   parkedStarts: [] as import('../setup/single-connection-manager-mock').ParkedTransactionStart[],
   // Test hook: awaited before a worker's progress write reaches the catalog, to change the job's state at that exact moment.
   onJobStatusWrite: null as null | ((update: { eventMessage?: string }) => Promise<void> | void),
+  // Test hook: awaited after that write committed.
+  afterJobStatusWrite: null as null | ((update: { eventMessage?: string }) => Promise<void> | void),
   // Workers whose lease heartbeat is held back: the tick neither touches the catalog nor ever learns of a lost lease.
   suppressedHeartbeatWorkers: new Set<string>(),
   // Every ailogger call in order, so a test can prove what a worker did and did not do after a point in time.
@@ -225,7 +227,8 @@ vi.mock('@/lib/background-jobs/repository', async importOriginal => {
     ...actual,
     setBackgroundJobStatus: async (...args: Parameters<typeof actual.setBackgroundJobStatus>) => {
       await sharedState.onJobStatusWrite?.(args[3]);
-      return actual.setBackgroundJobStatus(...args);
+      await actual.setBackgroundJobStatus(...args);
+      await sharedState.afterJobStatusWrite?.(args[3]);
     },
     heartbeatBackgroundJob: (...args: Parameters<typeof actual.heartbeatBackgroundJob>) => {
       const [, , workerID] = args;
@@ -392,6 +395,7 @@ describe('runJobIfClaimable — integration', () => {
   beforeEach(async () => {
     sharedState.onSchemaQuery = null;
     sharedState.onJobStatusWrite = null;
+    sharedState.afterJobStatusWrite = null;
     sharedState.statementLog = [];
     sharedState.parkedStarts.length = 0;
     sharedState.suppressedHeartbeatWorkers.clear();
@@ -2579,22 +2583,29 @@ describe('runJobIfClaimable — integration', () => {
       expect(await countTempRows()).toBe(0);
     }, 180000);
 
-    it('a worker whose lease was reclaimed at the replacement does not delete anything (catches: replacing without a final ownership check)', async () => {
-      const before = await censusSnapshot();
-      const jobID = await createTwoFileJob();
-      sharedState.onJobStatusWrite = async update => {
-        if (update.eventMessage !== REPLACING_CENSUS_PROGRESS_MESSAGE) return;
-        expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', 'sweeper: heartbeat expired')).toBe(true);
-      };
+    it.each([
+      ['before', 'onJobStatusWrite'],
+      ['after', 'afterJobStatusWrite']
+    ] as const)(
+      'a worker whose lease was reclaimed just %s the last progress write deletes nothing (catches: replacing without a final ownership check)',
+      async (_moment, hook) => {
+        const before = await censusSnapshot();
+        const jobID = await createTwoFileJob();
+        sharedState[hook] = async update => {
+          if (update.eventMessage !== REPLACING_CENSUS_PROGRESS_MESSAGE) return;
+          expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', 'sweeper: heartbeat expired')).toBe(true);
+        };
 
-      await expect(runJobIfClaimable(jobID, healthyDeps())).resolves.toBeUndefined();
+        await expect(runJobIfClaimable(jobID, healthyDeps())).resolves.toBeUndefined();
 
-      const job = await getBackgroundJob(catalogPool, jobID);
-      console.log(`[lease lost at replacement] job=${job?.status} writes=${censusReplacementWrites().length}`);
-      expect(job!.status).toBe('waiting_retry');
-      expect(censusReplacementWrites()).toEqual([]);
-      expect(await censusSnapshot()).toEqual(before);
-    }, 180000);
+        const job = await getBackgroundJob(catalogPool, jobID);
+        console.log(`[lease lost at replacement] job=${job?.status} writes=${censusReplacementWrites().length}`);
+        expect(job!.status).toBe('waiting_retry');
+        expect(censusReplacementWrites()).toEqual([]);
+        expect(await censusSnapshot()).toEqual(before);
+      },
+      180000
+    );
 
     it('replaces an old-code session that stored no upload mode with a new Clean Re-Upload session (catches: reusing a session the guards cannot recognise)', async () => {
       const jobID = await createTwoFileJob();

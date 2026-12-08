@@ -60,7 +60,7 @@ vi.mock('@/lib/background-jobs/repository', () => ({
   markBackgroundJobCompleted: mocks.complete,
   markBackgroundJobFailed: mocks.fail,
   markBackgroundJobWaitingRetryAsWorker: mocks.retry,
-  heartbeatBackgroundJob: vi.fn().mockResolvedValue(true),
+  heartbeatBackgroundJob: async () => true,
   recordSetupDiagnostic: mocks.recordDiagnostic
 }));
 vi.mock('@/config/uploadsessiontracker', () => ({
