@@ -84,6 +84,18 @@ describe('POST /api/uploadsession/censusreplacement', () => {
   });
 
   it.each([
+    ['a member of the schema who is not the session owner', { userId: 'other-member@forestgeo.test' }, HTTPResponses.FORBIDDEN],
+    ['a session that is not a Clean Re-Upload', { mode: UploadMode.REVISIONS }, HTTPResponses.CONFLICT]
+  ])('replaces nothing for %s', async (_label, sessionFields, expectedStatus) => {
+    getSessionMock.mockResolvedValue({ ...(await getSessionMock()), ...sessionFields });
+
+    const response = await POST(replacementRequest(validBody()), { params: Promise.resolve({}) });
+
+    expect(response.status).toBe(expectedStatus);
+    expect(replaceMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ['no session header', {}, validBody()],
     ['no files', { 'x-upload-session-id': SESSION_ID }, { schema: MEMBER_SCHEMA, files: [] }],
     ['a negative row count', { 'x-upload-session-id': SESSION_ID }, { schema: MEMBER_SCHEMA, files: [{ ...STAGED_FILE, expectedRows: -1 }] }],
