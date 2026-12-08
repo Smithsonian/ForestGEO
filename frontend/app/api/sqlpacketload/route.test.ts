@@ -2581,6 +2581,21 @@ describe('sqlpacketload fixed-data upload modes', () => {
     );
   });
 
+  it('answers an over-long reference value with the reference-data 400 after one rollback, without retrying', async () => {
+    mockConnectionManager.executeQuery.mockRejectedValue(Object.assign(new Error("Data too long for column 'Code' at row 1"), { code: 'ER_DATA_TOO_LONG' }));
+
+    const res = await POST(
+      makeFixedDataRequest('attributes', { 'row-1': { code: 'ATTRIBUTECODETOOLONG', description: 'Alive', status: 'alive' } }, { uploadMode: 'clean_reupload' })
+    );
+
+    const body = await res?.json();
+    console.log(`[sqlpacketload data too long] ${res?.status} ${JSON.stringify(body)}`);
+    expect(res?.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body).toEqual({ error: 'The value entered for Code is too long. Shorten it and try again.', code: 'INVALID_REFERENCE_DATA' });
+    expect(mockConnectionManager.beginTransaction).toHaveBeenCalledTimes(1);
+    expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledTimes(1);
+  });
+
   it('retries transient lock wait failures for species revisions uploads', async () => {
     const immediateSetTimeout = vi.spyOn(global, 'setTimeout').mockImplementation((callback, _delay, ...args) => {
       if (typeof callback === 'function') callback(...args);

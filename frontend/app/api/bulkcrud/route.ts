@@ -17,6 +17,8 @@ import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
 import { BULK_CRUD_FILE_ID } from '@/lib/uploads/file-names';
 import { BULKCRUD_REJECTION_MESSAGES, findMissingBulkcrudContext, isMeasurementGridType } from '@/lib/bulkcrud/required-context';
 import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
+import { FORM_DIMENSION_LABELS, fractionalQuadratDimensionError } from '@/lib/ingestion/quadrat-dimension-validation';
+import { dataTooLongMessage } from '@/lib/db/datatoolong';
 import { UploadRefusedError } from '@/lib/uploads/upload-refused-error';
 
 // Force Node.js runtime for database and Azure SDK compatibility
@@ -82,6 +84,13 @@ export async function POST(request: NextRequest) {
   } catch (error: any) {
     ailogger.error(`Invalid schema in bulkcrud: ${schema}`);
     return NextResponse.json({ error: error.message }, { status: HTTPResponses.BAD_REQUEST });
+  }
+
+  if (dataType === 'quadrats') {
+    for (const row of Object.values(rows)) {
+      const fractionalSizeError = fractionalQuadratDimensionError(String(row.quadrat ?? ''), { dimx: row.dimx, dimy: row.dimy }, FORM_DIMENSION_LABELS);
+      if (fractionalSizeError) return NextResponse.json({ error: fractionalSizeError }, { status: HTTPResponses.INVALID_REQUEST });
+    }
   }
 
   const connectionManager = ConnectionManager.getInstance();
@@ -150,6 +159,8 @@ export async function POST(request: NextRequest) {
   } catch (e: unknown) {
     ailogger.error(`bulkcrud ${dataType} write failed:`, toError(e));
     await connectionManager.rollbackTransaction(transactionID ?? '');
+    const tooLongMessage = isMeasurementUpload ? undefined : dataTooLongMessage(e);
+    if (tooLongMessage) return NextResponse.json({ error: tooLongMessage }, { status: HTTPResponses.INVALID_REQUEST });
     return new NextResponse(
       JSON.stringify({
         error: e instanceof UploadRefusedError ? e.message : INTERNAL_SERVER_ERROR_MESSAGE

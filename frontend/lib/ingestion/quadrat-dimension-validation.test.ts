@@ -19,11 +19,11 @@ describe('fractionalQuadratDimensionError', () => {
   it('names both fields when both are fractional', () => {
     const message = fractionalQuadratDimensionError('Q0042', { dimx: '2.5', dimy: '3.5' });
 
-    expect(message).toContain('dimx');
-    expect(message).toContain('dimy');
+    expect(message).toContain('dimx=2.5');
+    expect(message).toContain('dimy=3.5');
   });
 
-  it.each(['20', '20.0', '20.000000', ' 20 ', 20, 20.0, '1e1', 0])('accepts the whole number %j', whole => {
+  it.each(['20', '20.0', '20.000000', ' 20 ', 20, '1e1', 0])('accepts the whole number %j', whole => {
     expect(fractionalQuadratDimensionError('Q0042', { dimx: whole, dimy: whole })).toBeNull();
   });
 

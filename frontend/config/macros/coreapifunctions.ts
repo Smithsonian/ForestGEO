@@ -20,7 +20,8 @@ import type { TxExecutor } from '@/lib/db/connectionmanager';
 import { getCensusDatesError, getCensusOverlapError, getNewCensusOverlapError } from '@/config/censuswindow';
 import { loadNeighbourCensusWindows, reopenValidationOutsideCensusWindow } from '@/lib/census/censusdateedit';
 import { validateChangedPlotColumns, validateNewPlotColumns, type PlotFieldErrors } from '@/lib/plots/plot-validation';
-import { fractionalQuadratDimensionError, type QuadratDimensionLabels } from '@/lib/ingestion/quadrat-dimension-validation';
+import { dataTooLongMessage } from '@/lib/db/datatoolong';
+import { FORM_DIMENSION_LABELS, fractionalQuadratDimensionError } from '@/lib/ingestion/quadrat-dimension-validation';
 import { copyActivePersonnelFromPreviousCensus } from '@/lib/census/censuspersonnelrollover';
 import { countMeasurementsLinkedTo, describeLinkedMeasurements, MeasurementOwnerKind } from '@/lib/census/linkedmeasurements';
 import { toCalendarDayString, type CalendarDayInput } from '@/config/dateformats';
@@ -97,8 +98,6 @@ const MEASUREMENT_OWNER_KIND_BY_DATA_TYPE: Record<string, MeasurementOwnerKind> 
 // A census being created has no CensusID yet, so no existing census is excluded from its neighbours.
 const NO_CENSUS_ID = 0;
 
-const GRID_QUADRAT_DIMENSION_LABELS: QuadratDimensionLabels = { dimx: 'Dimension X', dimy: 'Dimension Y' };
-
 // demapData runs the grid's boolean `censusActive` through booleanToBit, so the
 // demapped flag is 1/0 rather than true/false.
 const CENSUS_ACTIVE_ENABLED = 1;
@@ -164,31 +163,15 @@ function refuseFractionalQuadratDimensions(quadrat: Record<string, unknown>): vo
   const message = fractionalQuadratDimensionError(
     String(quadrat.QuadratName ?? ''),
     { dimx: quadrat.DimensionX, dimy: quadrat.DimensionY },
-    GRID_QUADRAT_DIMENSION_LABELS
+    FORM_DIMENSION_LABELS
   );
   if (message) throw new MutationRequestError(message);
 }
 
-const DATA_TOO_LONG_ERROR_CODE = 'ER_DATA_TOO_LONG';
-const DATA_TOO_LONG_COLUMN_PATTERN = /Data too long for column '(\w+)'/;
-// Generated from several user-entered columns, so it overflows when those add up; users never see or fill it.
-const GENERATED_SIGNATURE_COLUMN = 'unique_sig';
-const VALUES_TOO_LONG_TOGETHER_MESSAGE = 'These values are too long together. Shorten the longer text fields and try again.';
-
-function humanizedColumnName(column: string): string {
-  return column.replace(/([a-z])([A-Z])/g, '$1 $2');
-}
-
-/** Turns MySQL's over-long-value error into a refusal naming the field. Only the column name is taken from it; no SQL text is passed on. */
-function dataTooLongRefusal(error: unknown): MutationRequestError | undefined {
-  if ((error as { code?: unknown } | null)?.code !== DATA_TOO_LONG_ERROR_CODE) return undefined;
-  const column = DATA_TOO_LONG_COLUMN_PATTERN.exec((error as Error).message)?.[1];
-  if (!column || column === GENERATED_SIGNATURE_COLUMN) return new MutationRequestError(VALUES_TOO_LONG_TOGETHER_MESSAGE);
-  return new MutationRequestError(`The value entered for ${humanizedColumnName(column)} is too long. Shorten it and try again.`);
-}
-
 function mutationRefusalFrom(error: unknown): MutationRequestError | undefined {
-  return error instanceof MutationRequestError ? error : dataTooLongRefusal(error);
+  if (error instanceof MutationRequestError) return error;
+  const tooLongMessage = dataTooLongMessage(error);
+  return tooLongMessage ? new MutationRequestError(tooLongMessage) : undefined;
 }
 
 function refuseInvalidPlot(fieldErrors: PlotFieldErrors): void {

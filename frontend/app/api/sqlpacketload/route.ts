@@ -53,6 +53,7 @@ import { ReferenceReplacementInProgressError } from '@/lib/uploads/upload-sessio
 import { referenceUploadRowLimitError } from '@/lib/uploads/reference-upload-limits';
 import { TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
 import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
+import { dataTooLongMessage } from '@/lib/db/datatoolong';
 import { UPLOAD_REFUSED_CODE, UploadRefusedError } from '@/lib/uploads/upload-refused-error';
 
 const REFERENCE_REPLACEMENT_IN_PROGRESS_CODE = 'REFERENCE_REPLACEMENT_IN_PROGRESS';
@@ -880,6 +881,11 @@ export async function POST(request: NextRequest) {
 
         if (error instanceof ReferenceUploadValidationError) {
           return NextResponse.json({ error: error.message, code: 'INVALID_REFERENCE_DATA' }, { status: HTTPResponses.INVALID_REQUEST });
+        }
+
+        const tooLongMessage = dataTooLongMessage(error);
+        if (tooLongMessage) {
+          return NextResponse.json({ error: tooLongMessage, code: 'INVALID_REFERENCE_DATA' }, { status: HTTPResponses.INVALID_REQUEST });
         }
 
         if (error instanceof ReferenceReplacementInProgressError) {

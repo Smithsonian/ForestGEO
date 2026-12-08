@@ -7,6 +7,9 @@ const DIMENSION_FIELDS = ['dimx', 'dimy'] as const;
 
 export type QuadratDimensionLabels = Record<(typeof DIMENSION_FIELDS)[number], string>;
 
+/** The labels the View Data grid and the Manual Entry Form both give the two sizes. */
+export const FORM_DIMENSION_LABELS: QuadratDimensionLabels = { dimx: 'Dimension X', dimy: 'Dimension Y' };
+
 /** The names the upload file's headers give the two sizes. The grid labels them differently and passes its own. */
 export const UPLOAD_DIMENSION_LABELS: QuadratDimensionLabels = { dimx: 'dimx', dimy: 'dimy' };
 
