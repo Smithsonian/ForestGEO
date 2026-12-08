@@ -35,10 +35,10 @@
  * procedure corequeries.sql also drives) independently produces.
  */
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import fs from 'fs';
 import path from 'path';
-import type { Connection, RowDataPacket } from 'mysql2/promise';
+import type { Connection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { setupTestDatabase, teardownTestDatabase, createAdditionalCensus, type TestData, type CensusInfo } from '../setup/local-db-setup';
 import { splitSqlFile } from '@/lib/provisioning/sql-runner';
 import { loadMigrationSources } from '@/scripts/apply-schema-migrations';
@@ -1059,5 +1059,413 @@ describe('Migration 2026-10-14-01: repair postvalidation statistics queries', ()
     );
     expect(q6Rows[0].LastRunResult, 'customized Q6 should preserve LastRunResult').toBe(fakeCache.lastRunResult);
     expect(q6Rows[0].LastRunStatus, 'customized Q6 should preserve LastRunStatus').toBe(fakeCache.lastRunStatus);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// "New stems" statistics.
+//
+// A stem measured in the current census is NEW unless the immediately previous census (PlotCensusNumber - 1, same
+// plot) has an active, measured stem with the same StemCrossID OR the same TreeTag + StemTag. The tag match applies
+// even when both StemCrossIDs are set: ingestion gives a returning stem a fresh StemCrossID when its tag was
+// ambiguous in the previous census or the earlier census was replaced (#371, #432). A previous stem without an active
+// measurement (Clean Re-Upload leaves them) was not present. With no previous census every stem is new.
+// ---------------------------------------------------------------------------
+const NEW_STEMS_LIST_NAME = 'Number of new stems, grouped by quadrat, and then by census';
+const NEW_STEMS_EXTREMES_NAME = 'Determining which quadrats have the most and least number of new stems for the current census';
+const NEW_STEMS_MIGRATION_ID = '2026-12-08-02-repair-new-stem-statistics-queries';
+const LEAST_NEW_STEMS_LABEL = 'Least New Stems';
+const MOST_NEW_STEMS_LABEL = 'Most New Stems';
+const SECOND_MEASUREMENT_DATE = '2024-07-01';
+
+/** The definitions as they were seeded before 2026-12-08-02, whitespace-normalised: the state the migration must repair. */
+const OLD_NEW_STEMS_LIST_SQL = `WITH current_census AS (SELECT PlotID, PlotCensusNumber FROM \${schema}.census WHERE CensusID = \${currentCensusID} AND IsActive = 1), previous_census AS (SELECT c2.CensusID FROM \${schema}.census AS c2 JOIN current_census AS cc ON c2.PlotID = cc.PlotID AND c2.PlotCensusNumber = cc.PlotCensusNumber - 1 AND c2.IsActive = 1) SELECT q.QuadratName, s_current.StemTag, t.TreeTag, s_current.LocalX, s_current.LocalY FROM \${schema}.census c_current JOIN current_census AS cc ON cc.PlotID = c_current.PlotID JOIN \${schema}.stems AS s_current ON s_current.CensusID = c_current.CensusID AND s_current.IsActive = 1 JOIN \${schema}.quadrats q ON q.QuadratID = s_current.QuadratID JOIN \${schema}.trees t ON t.TreeID = s_current.TreeID and t.CensusID = c_current.CensusID JOIN \${schema}.coremeasurements cm_current ON cm_current.StemGUID = s_current.StemGUID AND cm_current.CensusID = s_current.CensusID AND cm_current.IsActive = 1 WHERE c_current.IsActive = 1 AND c_current.PlotID = \${currentPlotID} AND NOT EXISTS (SELECT 1 FROM \${schema}.coremeasurements AS cm_last WHERE cm_last.StemGUID = s_current.StemGUID AND cm_last.CensusID = (SELECT CensusID FROM previous_census) AND cm_last.IsActive = 1) ORDER BY q.QuadratName, s_current.StemTag;`;
+const OLD_NEW_STEMS_EXTREMES_SQL = `WITH current_census AS (SELECT CensusID AS currentID, PlotID, PlotCensusNumber FROM \${schema}.census WHERE CensusID = \${currentCensusID} AND PlotID = \${currentPlotID} AND IsActive = 1), previous_census AS (SELECT c2.CensusID AS previousID FROM \${schema}.census AS c2 JOIN current_census AS cc ON c2.PlotID = cc.PlotID AND c2.PlotCensusNumber = cc.PlotCensusNumber - 1 AND c2.IsActive = 1), NewStems AS (SELECT s_current.QuadratID, s_current.StemGUID FROM \${schema}.stems AS s_current JOIN \${schema}.coremeasurements AS cm_current ON cm_current.StemGUID = s_current.StemGUID AND cm_current.CensusID = (SELECT currentID FROM current_census) AND cm_current.IsActive = 1 WHERE s_current.IsActive = 1 AND NOT EXISTS (SELECT 1 FROM \${schema}.coremeasurements AS cm_last WHERE cm_last.StemGUID = s_current.StemGUID AND cm_last.CensusID = (SELECT previousID FROM previous_census) AND cm_last.IsActive = 1)), NewStemCounts AS (SELECT q.QuadratName, COUNT(ns.StemGUID) AS NewStemCount FROM \${schema}.stems s JOIN NewStems AS ns ON ns.QuadratID = s.QuadratID AND s.CensusID = (SELECT currentID FROM current_census) JOIN \${schema}.quadrats q on q.QuadratID = s.QuadratID GROUP BY q.QuadratID, q.QuadratName), LeastNewStems AS (SELECT 'Least New Stems' AS StemType, QuadratName, NewStemCount FROM NewStemCounts ORDER BY NewStemCount, QuadratName LIMIT 1), MostNewStems AS (SELECT 'Most New Stems' AS StemType, QuadratName, NewStemCount FROM NewStemCounts ORDER BY NewStemCount DESC, QuadratName DESC LIMIT 1) SELECT * FROM LeastNewStems UNION ALL SELECT * FROM MostNewStems;`;
+
+type CensusRole = 'earlier' | 'previous' | 'current' | 'later';
+type MeasurementState = 'active' | 'twoActive' | 'inactiveOnly' | 'none';
+
+interface StemSpec {
+  census: CensusRole;
+  tree: string;
+  stem: string;
+  quadrat?: string;
+  crossID?: number | null;
+  measurements?: MeasurementState;
+  onOtherPlot?: boolean;
+}
+
+interface NewStemExpectation {
+  tree: string;
+  stem: string;
+  quadrat: string;
+}
+
+describe('New stems statistics: which stems are new, and how many per quadrat', () => {
+  const DEFAULT_QUADRAT = 'Q01';
+  const OTHER_PLOT_QUADRAT = 'OP-Q01';
+  let connection: Connection;
+  let testData: TestData;
+  let schema: string;
+  let speciesID: number;
+  let plotID: number;
+  let otherPlotID: number;
+  let seededList: SeededQueryRow;
+  let seededExtremes: SeededQueryRow;
+  const censusIDs = {} as Record<CensusRole, number> & { otherPrevious: number; otherCurrent: number };
+
+  beforeAll(async () => {
+    const setup = await setupTestDatabase();
+    connection = setup.connection;
+    testData = setup.testData;
+    schema = setup.config.database;
+    plotID = testData.plots[0].plotID;
+    await seedPostvalidationQueriesFromCoreQueries(connection);
+    seededList = await fetchQueryDefinition(connection, NEW_STEMS_LIST_NAME);
+    seededExtremes = await fetchQueryDefinition(connection, NEW_STEMS_EXTREMES_NAME);
+    const [speciesRows] = await connection.query<RowDataPacket[]>('SELECT SpeciesID FROM species WHERE SpeciesCode = ?', [SPECIES_CODE]);
+    speciesID = speciesRows[0].SpeciesID;
+
+    const [firstCensus] = await connection.query<RowDataPacket[]>('SELECT CensusID FROM census WHERE PlotID = ? AND PlotCensusNumber = 1', [plotID]);
+    censusIDs.earlier = firstCensus[0].CensusID;
+    censusIDs.previous = (await createAdditionalCensus(connection, testData, { plotCensusNumber: 2, startDate: '2024-01-01', endDate: '2024-12-31' })).censusID;
+    censusIDs.current = (await createAdditionalCensus(connection, testData, { plotCensusNumber: 3, startDate: '2024-01-01', endDate: '2024-12-31' })).censusID;
+    censusIDs.later = (await createAdditionalCensus(connection, testData, { plotCensusNumber: 4, startDate: '2024-01-01', endDate: '2024-12-31' })).censusID;
+
+    const [otherPlot] = await connection.query<ResultSetHeader>(
+      `INSERT INTO plots (PlotName, LocationName, CountryName, DimensionX, DimensionY, Area, GlobalX, GlobalY, GlobalZ, PlotShape, PlotDescription)
+       VALUES ('New Stems Other Plot', 'Test Location', 'Panama', 500, 500, 250000, 0, 0, 0, 'square', 'Same tags, other plot')`
+    );
+    otherPlotID = otherPlot.insertId;
+    await connection.query(
+      `INSERT INTO quadrats (PlotID, QuadratName, StartX, StartY, DimensionX, DimensionY, Area, QuadratShape) VALUES (?, ?, 0, 0, 20, 20, 400, 'square')`,
+      [otherPlotID, OTHER_PLOT_QUADRAT]
+    );
+    for (const [key, number] of [
+      ['otherPrevious', 2],
+      ['otherCurrent', 3]
+    ] as const) {
+      const [census] = await connection.query<ResultSetHeader>(
+        `INSERT INTO census (PlotID, PlotCensusNumber, StartDate, EndDate, IsActive) VALUES (?, ?, '2024-01-01', '2024-12-31', 1)`,
+        [otherPlotID, number]
+      );
+      censusIDs[key] = census.insertId;
+    }
+  }, 90000);
+
+  afterAll(async () => {
+    await teardownTestDatabase(connection);
+  });
+
+  beforeEach(async () => {
+    for (const table of ['cmattributes', 'coremeasurements', 'stems', 'trees']) await connection.query(`DELETE FROM ${table}`);
+  });
+
+  async function addStem(spec: StemSpec): Promise<void> {
+    const censusID = spec.onOtherPlot ? (spec.census === 'previous' ? censusIDs.otherPrevious : censusIDs.otherCurrent) : censusIDs[spec.census];
+    const quadratID = spec.onOtherPlot
+      ? await fetchQuadratID(connection, OTHER_PLOT_QUADRAT, otherPlotID)
+      : await fetchQuadratID(connection, spec.quadrat ?? DEFAULT_QUADRAT, plotID);
+    const measurements = spec.measurements ?? 'active';
+    const { stemGUID, coreMeasurementID } = await insertStemDirect(connection, speciesID, {
+      treeTag: spec.tree,
+      stemTag: spec.stem,
+      quadratID,
+      censusID,
+      localX: 5,
+      localY: 5,
+      coreMeasurementIsActive: measurements !== 'inactiveOnly'
+    });
+    await connection.query('UPDATE stems SET StemCrossID = ? WHERE StemGUID = ?', [spec.crossID ?? null, stemGUID]);
+    if (measurements === 'none') await connection.query('DELETE FROM coremeasurements WHERE CoreMeasurementID = ?', [coreMeasurementID]);
+    if (measurements === 'twoActive') {
+      await connection.query(
+        `INSERT INTO coremeasurements (StemGUID, CensusID, MeasuredDBH, MeasuredHOM, MeasurementDate, IsValidated, IsActive) VALUES (?, ?, ?, ?, ?, 1, 1)`,
+        [stemGUID, censusID, DEFAULT_DBH + 1, DEFAULT_HOM, SECOND_MEASUREMENT_DATE]
+      );
+    }
+  }
+
+  async function runQuery(definition: string, queriedCensusID: number, queriedPlotID = plotID): Promise<RowDataPacket[]> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      formatQueryDefinition(definition, { schema, currentPlotID: queriedPlotID, currentCensusID: queriedCensusID })
+    );
+    return rows;
+  }
+
+  const SCENARIOS: ReadonlyArray<{ name: string; queried?: CensusRole; stems: StemSpec[]; expectedNew: NewStemExpectation[] }> = [
+    {
+      name: 'a stem returning under the same StemCrossID with a changed tag is not new',
+      stems: [
+        { census: 'previous', tree: 'T1', stem: 'S1', crossID: 100 },
+        { census: 'current', tree: 'T1-RETAGGED', stem: 'S9', crossID: 100 }
+      ],
+      expectedNew: []
+    },
+    {
+      name: 'a stem returning under the same tags with a NULL StemCrossID is not new',
+      stems: [
+        { census: 'previous', tree: 'T2', stem: 'S1', crossID: null },
+        { census: 'current', tree: 'T2', stem: 'S1', crossID: null }
+      ],
+      expectedNew: []
+    },
+    {
+      name: 'a stem returning under the same tags with a different non-NULL StemCrossID is not new',
+      stems: [
+        { census: 'previous', tree: 'T3', stem: 'S1', crossID: 301 },
+        { census: 'current', tree: 'T3', stem: 'S1', crossID: 399 }
+      ],
+      expectedNew: []
+    },
+    {
+      name: 'a genuinely new tree is new',
+      stems: [
+        { census: 'previous', tree: 'T4-OLD', stem: 'S1', crossID: 41 },
+        { census: 'current', tree: 'T4', stem: 'S1', crossID: 42 }
+      ],
+      expectedNew: [{ tree: 'T4', stem: 'S1', quadrat: 'Q01' }]
+    },
+    {
+      name: 'a new second stem on an existing tree is new, the first stem is not',
+      stems: [
+        { census: 'previous', tree: 'T5', stem: 'S1', crossID: 51 },
+        { census: 'current', tree: 'T5', stem: 'S1', crossID: 51 },
+        { census: 'current', tree: 'T5', stem: 'S2', crossID: 52, quadrat: 'Q02' }
+      ],
+      expectedNew: [{ tree: 'T5', stem: 'S2', quadrat: 'Q02' }]
+    },
+    {
+      name: 'a previous stem with only an inactive measurement does not make the current stem returning',
+      stems: [
+        { census: 'previous', tree: 'T6', stem: 'S1', crossID: 61, measurements: 'inactiveOnly' },
+        { census: 'current', tree: 'T6', stem: 'S1', crossID: 61 }
+      ],
+      expectedNew: [{ tree: 'T6', stem: 'S1', quadrat: 'Q01' }]
+    },
+    {
+      name: 'a previous stem left without any measurement does not make the current stem returning',
+      stems: [
+        { census: 'previous', tree: 'T7', stem: 'S1', crossID: 71, measurements: 'none' },
+        { census: 'current', tree: 'T7', stem: 'S1', crossID: 71 }
+      ],
+      expectedNew: [{ tree: 'T7', stem: 'S1', quadrat: 'Q01' }]
+    },
+    {
+      name: 'a stem with two active measurements is listed once',
+      stems: [{ census: 'current', tree: 'T8', stem: 'S1', crossID: 81, measurements: 'twoActive' }],
+      expectedNew: [{ tree: 'T8', stem: 'S1', quadrat: 'Q01' }]
+    },
+    {
+      name: 'a current stem without an active measurement is not listed',
+      stems: [{ census: 'current', tree: 'T9', stem: 'S1', crossID: 91, measurements: 'inactiveOnly' }],
+      expectedNew: []
+    },
+    {
+      name: 'only the immediately previous census of the same plot counts: an earlier census, a later census and another plot do not leak in',
+      stems: [
+        { census: 'earlier', tree: 'T10', stem: 'S1', crossID: 101 },
+        { census: 'later', tree: 'T10-LATER', stem: 'S1', crossID: 102 },
+        { census: 'previous', tree: 'T10-OTHER', stem: 'S1', crossID: 103, onOtherPlot: true },
+        { census: 'current', tree: 'T10-OTHER', stem: 'S1', crossID: 103, onOtherPlot: true },
+        { census: 'current', tree: 'T10', stem: 'S1', crossID: 101 },
+        { census: 'current', tree: 'T10-OTHER', stem: 'S1', crossID: 103 }
+      ],
+      expectedNew: [
+        { tree: 'T10', stem: 'S1', quadrat: 'Q01' },
+        { tree: 'T10-OTHER', stem: 'S1', quadrat: 'Q01' }
+      ]
+    },
+    {
+      name: 'in the first census every stem is new',
+      queried: 'earlier',
+      stems: [
+        { census: 'earlier', tree: 'T11', stem: 'S1', crossID: 111 },
+        { census: 'earlier', tree: 'T11', stem: 'S2', crossID: 112, quadrat: 'Q02' },
+        { census: 'current', tree: 'T11', stem: 'S1', crossID: 111 }
+      ],
+      expectedNew: [
+        { tree: 'T11', stem: 'S1', quadrat: 'Q01' },
+        { tree: 'T11', stem: 'S2', quadrat: 'Q02' }
+      ]
+    }
+  ];
+
+  function expectedListRows(expectedNew: NewStemExpectation[]): string[] {
+    return expectedNew.map(({ tree, stem, quadrat }) => `${quadrat}:${tree}/${stem}`).sort();
+  }
+
+  describe.each(SCENARIOS)('$name', ({ queried = 'current', stems, expectedNew }) => {
+    it('lists exactly the new stems', async () => {
+      for (const stem of stems) await addStem(stem);
+
+      const rows = await runQuery(seededList.QueryDefinition, censusIDs[queried]);
+
+      console.log(`[new stems list] ${JSON.stringify(rows.map(row => `${row.QuadratName}:${row.TreeTag}/${row.StemTag}`))}`);
+      expect(rows.map(row => `${row.QuadratName}:${row.TreeTag}/${row.StemTag}`).sort()).toEqual(expectedListRows(expectedNew));
+      if (rows.length > 0) expect(Object.keys(rows[0])).toEqual(['QuadratName', 'StemTag', 'TreeTag', 'LocalX', 'LocalY']);
+    });
+
+    it('counts exactly those stems per quadrat', async () => {
+      for (const stem of stems) await addStem(stem);
+      const countsByQuadrat = new Map<string, number>();
+      for (const { quadrat } of expectedNew) countsByQuadrat.set(quadrat, (countsByQuadrat.get(quadrat) ?? 0) + 1);
+      const sortedCounts = [...countsByQuadrat.entries()].sort(([nameA, countA], [nameB, countB]) => countA - countB || nameA.localeCompare(nameB));
+
+      const rows = await runQuery(seededExtremes.QueryDefinition, censusIDs[queried]);
+
+      console.log(`[new stems extremes] ${JSON.stringify(rows)}`);
+      if (sortedCounts.length === 0) return expect(rows, 'no quadrat has a new stem').toEqual([]);
+      const [leastName, leastCount] = sortedCounts[0];
+      const [mostName, mostCount] = sortedCounts[sortedCounts.length - 1];
+      expect(rows.map(row => [row.StemType, row.QuadratName, Number(row.NewStemCount)])).toEqual([
+        [LEAST_NEW_STEMS_LABEL, leastName, leastCount],
+        [MOST_NEW_STEMS_LABEL, mostName, mostCount]
+      ]);
+    });
+  });
+
+  it('most/least report the plain per-quadrat counts, break ties by name, and skip quadrats without a new stem', async () => {
+    // Squaring (stems joined twice) and double counting (second measurement) would both change these numbers.
+    const returning = (quadrat: string, tree: string, crossID: number): StemSpec[] => [
+      { census: 'previous', tree, stem: 'S1', crossID, quadrat },
+      { census: 'current', tree, stem: 'S1', crossID, quadrat }
+    ];
+    const newStems = (quadrat: string, count: number, measurements: MeasurementState = 'active'): StemSpec[] =>
+      Array.from({ length: count }, (_, index) => ({
+        census: 'current' as const,
+        tree: `${quadrat}-NEW${index}`,
+        stem: 'S1',
+        crossID: 9000 + index,
+        quadrat,
+        measurements
+      }));
+    const stems = [
+      ...newStems('Q01', 3, 'twoActive'),
+      ...returning('Q01', 'Q01-OLD', 1),
+      ...newStems('Q02', 1),
+      ...returning('Q02', 'Q02-OLD-A', 2),
+      ...returning('Q02', 'Q02-OLD-B', 3),
+      ...newStems('Q03', 3),
+      ...newStems('Q04', 1),
+      ...returning('Q05', 'Q05-OLD', 4)
+    ];
+    for (const stem of stems) await addStem(stem);
+
+    const rows = await runQuery(seededExtremes.QueryDefinition, censusIDs.current);
+
+    console.log(`[new stems extremes] ${JSON.stringify(rows)}`);
+    expect(rows.map(row => [row.StemType, row.QuadratName, Number(row.NewStemCount)])).toEqual([
+      [LEAST_NEW_STEMS_LABEL, 'Q02', 1],
+      [MOST_NEW_STEMS_LABEL, 'Q03', 3]
+    ]);
+  });
+
+  it('keeps the query names and descriptions', () => {
+    expect([seededList.Description, seededExtremes.Description]).toEqual([
+      'Finds new stems by quadrat for the current census',
+      'Finds quadrats with most and least new stems. Useful for determining overall growth or changes from census to census'
+    ]);
+  });
+});
+
+describe(`Migration ${NEW_STEMS_MIGRATION_ID}: repair the new stems statistics queries`, () => {
+  let connection: Connection;
+  let migrationSql: string;
+  const seeded: Record<string, SeededQueryRow> = {};
+  const QUERIES = [
+    { name: NEW_STEMS_LIST_NAME, oldSql: OLD_NEW_STEMS_LIST_SQL, counterPrefix: 'q1' },
+    { name: NEW_STEMS_EXTREMES_NAME, oldSql: OLD_NEW_STEMS_EXTREMES_SQL, counterPrefix: 'q2' }
+  ] as const;
+  const CACHED_RUN = { lastRunAt: '2024-06-01 12:00:00', lastRunResult: '{"count": 999}', lastRunStatus: 'success', lastRunPlotID: 1, lastRunCensusID: 1 };
+
+  /** Same words, different layout: the guard compares whitespace-normalised text. */
+  const withDifferentLayout = (sql: string) => sql.replace(/ (FROM|WHERE|JOIN|SELECT) /g, '\n    $1 ');
+
+  async function seedRow(name: string, definition: string, description = 'stale description'): Promise<void> {
+    await resetRow(connection, name, definition, description);
+    await connection.query(
+      'UPDATE postvalidationqueries SET LastRunAt = ?, LastRunResult = ?, LastRunStatus = ?, LastRunPlotID = ?, LastRunCensusID = ? WHERE QueryName = ?',
+      [CACHED_RUN.lastRunAt, CACHED_RUN.lastRunResult, CACHED_RUN.lastRunStatus, CACHED_RUN.lastRunPlotID, CACHED_RUN.lastRunCensusID, name]
+    );
+  }
+
+  async function readRow(name: string): Promise<RowDataPacket> {
+    const [rows] = await connection.query<RowDataPacket[]>('SELECT * FROM postvalidationqueries WHERE QueryName = ?', [name]);
+    return rows[0];
+  }
+
+  async function readCounters(prefix: string): Promise<{ repaired: number; inserted: number; customized: number }> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT @${prefix}_repaired AS repaired, @${prefix}_inserted AS inserted, @${prefix}_customized AS customized`
+    );
+    return { repaired: Number(rows[0].repaired), inserted: Number(rows[0].inserted), customized: Number(rows[0].customized) };
+  }
+
+  beforeAll(async () => {
+    const setup = await setupTestDatabase();
+    connection = setup.connection;
+    await seedPostvalidationQueriesFromCoreQueries(connection);
+    for (const { name } of QUERIES) seeded[name] = await fetchQueryDefinition(connection, name);
+    const migration = loadMigrationSources().find(source => source.id === NEW_STEMS_MIGRATION_ID);
+    if (!migration) throw new Error(`Migration "${NEW_STEMS_MIGRATION_ID}" is not in the manifest`);
+    migrationSql = migration.contents;
+  }, 90000);
+
+  afterAll(async () => {
+    await teardownTestDatabase(connection);
+  });
+
+  describe.each(QUERIES)('$name', ({ name, oldSql, counterPrefix }) => {
+    it('replaces the old text with exactly the text corequeries.sql seeds, clears the cached run, and a second run changes nothing', async () => {
+      await seedRow(name, withDifferentLayout(oldSql));
+
+      await connection.query(migrationSql);
+
+      const repaired = await readRow(name);
+      expect(normalizeWhitespace(repaired.QueryDefinition)).toBe(normalizeWhitespace(seeded[name].QueryDefinition));
+      expect(
+        [repaired.LastRunAt, repaired.LastRunResult, repaired.LastRunStatus, repaired.LastRunPlotID, repaired.LastRunCensusID],
+        'cached run cleared'
+      ).toEqual([null, null, null, null, null]);
+      expect(await readCounters(counterPrefix)).toEqual({ repaired: 1, inserted: 0, customized: 0 });
+
+      await connection.query('UPDATE postvalidationqueries SET LastRunResult = ? WHERE QueryName = ?', [CACHED_RUN.lastRunResult, name]);
+      await connection.query(migrationSql);
+
+      expect((await readRow(name)).LastRunResult, 'a rerun must not clear a cache it did not invalidate').toBe(CACHED_RUN.lastRunResult);
+      expect(await readCounters(counterPrefix)).toEqual({ repaired: 0, inserted: 0, customized: 0 });
+    });
+
+    it('leaves a site customisation and its cache untouched', async () => {
+      const customised = `${oldSql} /* site customisation */`;
+      await seedRow(name, customised);
+
+      await connection.query(migrationSql);
+
+      const row = await readRow(name);
+      expect([row.QueryDefinition, row.LastRunResult]).toEqual([customised, CACHED_RUN.lastRunResult]);
+      expect(await readCounters(counterPrefix)).toEqual({ repaired: 0, inserted: 0, customized: 1 });
+    });
+
+    it('inserts the query, enabled and described, when the row is missing', async () => {
+      await deleteRow(connection, name);
+
+      await connection.query(migrationSql);
+
+      const row = await readRow(name);
+      expect(normalizeWhitespace(row.QueryDefinition)).toBe(normalizeWhitespace(seeded[name].QueryDefinition));
+      expect([row.Description, isEnabledFlag(row.IsEnabled)]).toEqual([seeded[name].Description, true]);
+      expect(await readCounters(counterPrefix)).toEqual({ repaired: 0, inserted: 1, customized: 0 });
+    });
+
+    it('converges to the same text reinsertdefaultpostvalidations() produces', async () => {
+      await connection.query('CALL reinsertdefaultpostvalidations()');
+
+      const procedureRow = await fetchQueryDefinition(connection, name);
+
+      expect(normalizeWhitespace(procedureRow.QueryDefinition)).toBe(normalizeWhitespace(seeded[name].QueryDefinition));
+      expect(procedureRow.Description).toBe(seeded[name].Description);
+    });
   });
 });
