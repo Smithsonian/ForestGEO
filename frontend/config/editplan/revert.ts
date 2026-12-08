@@ -202,10 +202,11 @@ export async function revertEdit(cm: ConnectionManager, input: RevertInput): Pro
     } else {
       const targetID = locked.targetID as number;
       const newRow = reconstructNewRow(locked);
-      const restoredAttributeCodes = locked.dataType === 'measurementssummary' ? findAttributeCodesToRestore(locked) : null;
+      const restoredAttributeCodes = locked.dataType === 'measurementssummary' ? (findAttributeCodesToRestore(locked) ?? undefined) : undefined;
 
       const restorePlan = await analyzeEdit(cm, input.schema, locked.dataType, locked.plotID, locked.censusID, targetID, newRow, txID, {
-        role: input.role
+        role: input.role,
+        restoredAttributeCodes
       });
 
       assertEditPlanCanApply(restorePlan);
@@ -228,7 +229,7 @@ export async function revertEdit(cm: ConnectionManager, input: RevertInput): Pro
         role: input.role,
         assertAuthorizationFresh: input.assertAuthorizationFresh,
         transactionID: txID,
-        restoredAttributeCodes: restoredAttributeCodes ?? undefined,
+        restoredAttributeCodes,
         // ensureEditOperationsTable already ran pre-transaction above; passing
         // schemaEnsured: true skips the per-call DDL inside the tx, which
         // MySQL treats as an implicit commit even when the table already exists.

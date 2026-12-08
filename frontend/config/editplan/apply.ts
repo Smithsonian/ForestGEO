@@ -116,7 +116,8 @@ export async function applyEditInTransaction(cm: ConnectionManager, input: Apply
 
   const freshPlan = await analyzeEdit(cm, input.schema, input.dataType, input.plotID, input.censusID, input.targetID, input.newRow, input.transactionID, {
     role: input.role,
-    decimalPrecision: input.operationType === REVISION_ROW_OPERATION_TYPE ? 'stored' : 'grid'
+    decimalPrecision: input.operationType === REVISION_ROW_OPERATION_TYPE ? 'stored' : 'grid',
+    restoredAttributeCodes: input.restoredAttributeCodes
   });
 
   assertEditPlanCanApply(freshPlan);

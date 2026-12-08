@@ -757,6 +757,42 @@ describe('revertEdit (integration)', () => {
       expect(await ledgerAfterStateLinkCodes(revertID)).toEqual([]);
     });
 
+    it('undo restores the links even when a later edit already brought the text back', async () => {
+      await setCodeState(SPACED_CODES, [ATTR_CODE_ALIVE]);
+      const editID = await applyForRevert({ Attributes: ATTR_CODE_DEAD });
+      await applyForRevert({ Attributes: SPACED_CODES });
+      expect(await readCodeState()).toEqual({ rawCodes: SPACED_CODES, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+
+      const revertID = await revertConfirmingPlan(editID);
+
+      expect(await readCodeState()).toEqual({ rawCodes: SPACED_CODES, linkCodes: [ATTR_CODE_ALIVE] });
+      expect(await ledgerAfterStateLinkCodes(revertID)).toEqual([ATTR_CODE_ALIVE]);
+    });
+
+    it('undo asks for confirmation when it removes a live link, even if the restored text still names that code', async () => {
+      await setCodeState(SPACED_CODES, []);
+      const editID = await applyForRevert({ Attributes: SINGLE_CODE_TEXT });
+
+      const refusal = await revertEdit(cm, { schema: config.database, editOperationID: editID, createdBy: CREATED_BY_REVERT }).catch(err => err);
+
+      expect(refusal).toBeInstanceOf(RevertDriftError);
+      expect((refusal as RevertDriftError).freshPlan.effects.map(effect => effect.title)).toEqual(['Attribute codes A will be removed']);
+      expect(await readCodeState(), 'an unconfirmed undo writes nothing').toEqual({ rawCodes: SINGLE_CODE_TEXT, linkCodes: [ATTR_CODE_ALIVE] });
+
+      await revertConfirmingPlan(editID);
+      expect(await readCodeState()).toEqual({ rawCodes: SPACED_CODES, linkCodes: [] });
+    });
+
+    it('undo that brings links back under NULL text removes no code, so the preview does not claim one is removed', async () => {
+      await setCodeState(null, [ATTR_CODE_ALIVE, ATTR_CODE_DEAD]);
+      const editID = await applyForRevert({ Attributes: SINGLE_CODE_TEXT });
+
+      const result = await revertEdit(cm, { schema: config.database, editOperationID: editID, createdBy: CREATED_BY_REVERT });
+
+      expect(result.editOperationID).not.toBeNull();
+      expect(await readCodeState()).toEqual({ rawCodes: null, linkCodes: [ATTR_CODE_ALIVE, ATTR_CODE_DEAD] });
+    });
+
     it('undoing a DBH-only edit changes neither text nor links when the text lists more codes than the links', async () => {
       await setCodeState(SEMICOLON_SEPARATED_CODES, [ATTR_CODE_ALIVE]);
       const editID = await applyForRevert({ MeasuredDBH: EDITED_DBH });

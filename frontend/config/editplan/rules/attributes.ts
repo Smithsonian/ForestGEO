@@ -29,11 +29,15 @@ export function parseAttributeCodes(raw: unknown): string[] {
     .filter(Boolean);
 }
 
+export function hasSameCodes(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
+  return left.size === right.size && [...left].every(code => right.has(code));
+}
+
 export async function applyAttributeRules(ctx: RuleContext): Promise<Effect[]> {
   if (!ctx.changedFields.has('Attributes')) return [];
-  const oldCodes = new Set(parseAttributeCodes(ctx.oldRow.Attributes));
-  const newCodes = new Set(parseAttributeCodes(ctx.newRow.Attributes));
-  if (oldCodes.size === newCodes.size && [...oldCodes].every(c => newCodes.has(c))) return [];
+  const oldCodes = new Set(ctx.attributeLinkChange?.currentCodes ?? parseAttributeCodes(ctx.oldRow.Attributes));
+  const newCodes = new Set(ctx.attributeLinkChange?.restoredCodes ?? parseAttributeCodes(ctx.newRow.Attributes));
+  if (hasSameCodes(oldCodes, newCodes)) return [];
 
   const dropped = [...oldCodes].filter(c => !newCodes.has(c));
   const severity: 'info' | 'destructive' = dropped.length > 0 ? 'destructive' : 'info';
