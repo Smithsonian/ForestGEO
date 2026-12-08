@@ -1,12 +1,17 @@
 // viewfulltable view datagrid
 'use client';
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { ViewFullTableGridColumns } from '@/components/client/datagridcolumns';
 import { ViewFullTableRDS } from '@/lib/db/definitions/views';
-import { useSiteContext } from '@/app/contexts/compat-hooks';
-import IsolatedDataGridCommons from '@/components/datagrids/isolateddatagridcommons';
+import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
+import { useLoading } from '@/app/contexts/loadingprovider';
+import IsolatedDataGridCommons, { IsolatedDataGridCommonsHandle } from '@/components/datagrids/isolateddatagridcommons';
 import { CachedOutlined } from '@mui/icons-material';
+import ailogger from '@/ailogger';
+
+const RESET_VIEW_LOADING_MESSAGE = 'Refreshing Historical Data View...';
+const RESET_VIEW_FAILURE_MESSAGE = 'Reset View failed. The view was not rebuilt; please try again.';
 
 export default function ViewFullTableDataGrid() {
   const initialViewFullTable: ViewFullTableRDS = {
@@ -93,14 +98,35 @@ export default function ViewFullTableDataGrid() {
   };
 
   const [refresh, setRefresh] = useState(false);
+  const dataGridRef = useRef<IsolatedDataGridCommonsHandle>(null);
   const currentSite = useSiteContext();
+  const currentPlot = usePlotContext();
+  const currentCensus = useOrgCensusContext();
+  const { setLoading } = useLoading();
 
   async function reloadVFT() {
-    await fetch(`/api/refreshviews/viewfulltable/${currentSite?.schemaName}`);
+    try {
+      setLoading(true, RESET_VIEW_LOADING_MESSAGE);
+      const censusID = currentCensus?.dateRanges?.[0]?.censusID;
+      const body = currentPlot?.plotID != null && censusID != null ? JSON.stringify({ plotID: currentPlot.plotID, censusID }) : undefined;
+      const response = await fetch(`/api/refreshviews/viewfulltable/${currentSite?.schemaName ?? ''}`, {
+        method: 'POST',
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body
+      });
+      if (!response.ok) throw new Error(`Historical Data view refresh answered HTTP ${response.status}`);
+      setRefresh(true);
+    } catch (error: unknown) {
+      ailogger.error('Historical Data view refresh failed', error instanceof Error ? error : new Error(String(error)));
+      dataGridRef.current?.showSnackbar(RESET_VIEW_FAILURE_MESSAGE, 'error');
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
     <IsolatedDataGridCommons
+      ref={dataGridRef}
       initialRow={initialViewFullTable}
       gridType={'viewfulltable'}
       gridColumns={ViewFullTableGridColumns}
