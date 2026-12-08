@@ -8,8 +8,9 @@ import ailogger from '@/ailogger';
 import { toError, INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
 import { moveTemporaryBatchToFailedMeasurements } from '@/lib/batchfailuretransfer';
 import { requireUploadSessionOwnership, UploadSessionOwnershipError, UploadSessionState } from '@/config/uploadsessiontracker';
+import { buildCensusNotReplacedConflictBody, isUnreplacedCleanReuploadSession } from '@/lib/uploads/upload-session-replacement-marker';
 import { fromQuery, withRouteAuthz, type RouteContext } from '@/lib/route-authz';
-import { BatchFamilyScopeError, discoverBatchFamily } from '@/lib/uploads/batch-family';
+import { BatchFamilyScopeError, discoverBatchFamily, familyRootOf, isArcgisCommitBatchShape } from '@/lib/uploads/batch-family';
 import { inferSystemFailureKind } from '@/config/measurementerrors';
 import { ChangelogWriteError } from '@/lib/changelog/record-mutation';
 
@@ -46,6 +47,10 @@ async function handler(request: NextRequest, context: RouteContext) {
   const connectionManager = ConnectionManager.getInstance();
   let operationError: unknown;
   try {
+    if (!isArcgisCommitBatchShape(familyRootOf(batchID)) && (await isUnreplacedCleanReuploadSession(connectionManager, schema, sessionId))) {
+      ailogger.warn(`Refused ${fileID}-${batchID} for session ${sessionId}: its Clean Re-Upload has not replaced the census`);
+      return new NextResponse(JSON.stringify(buildCensusNotReplacedConflictBody(sessionId, fileID, batchID)), { status: HTTPResponses.CONFLICT });
+    }
     const family = await discoverBatchFamily((sql, params) => connectionManager.executeQuery(sql, params), schema, fileID, batchID);
     if (family) {
       await requireUploadSessionOwnership({

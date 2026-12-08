@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, waitFor } from '@testing-library/react';
+import { useMemo } from 'react';
 import UploadFireSQL from './uploadfiresql';
 import { FileWithStream, ReviewStates, type UploadFireProps } from '@/config/macros/uploadsystemmacros';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
@@ -26,8 +27,8 @@ const uploadSession = vi.hoisted(() => ({
 }));
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
-  usePlotContext: () => ({ plotID: 7, plotName: 'Test Plot', dimensionX: 100, dimensionY: 100 }),
-  useOrgCensusContext: () => ({ dateRanges: [{ censusID: selectedCensus.censusID }] })
+  usePlotContext: () => useMemo(() => ({ plotID: 7, plotName: 'Test Plot', dimensionX: 100, dimensionY: 100 }), []),
+  useOrgCensusContext: () => useMemo(() => ({ dateRanges: [{ censusID: selectedCensus.censusID }] }), [selectedCensus.censusID])
 }));
 
 vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
@@ -45,36 +46,39 @@ vi.mock('@/app/hooks/useuploadsession', async importOriginal => ({
   ...(await importOriginal<typeof import('@/app/hooks/useuploadsession')>()),
   useUploadSession: (options: { onSessionExpired?: () => void }) => {
     uploadSession.onSessionExpired = options.onSessionExpired ?? null;
-    return {
-      sessionId: uploadSession.currentSessionId,
-      getCurrentSessionId: () => uploadSession.currentSessionId,
-      createSession,
-      updateState: vi.fn(async (state: string) => {
-        if (state !== uploadSession.stateToHold) return;
-        uploadSession.stateToHold = null;
-        await new Promise<void>(resolve => {
-          uploadSession.releaseHeldStateUpdate = resolve;
-        });
+    const actions = useMemo(
+      () => ({
+        getCurrentSessionId: () => uploadSession.currentSessionId,
+        createSession,
+        updateState: vi.fn(async (state: string) => {
+          if (state !== uploadSession.stateToHold) return;
+          uploadSession.stateToHold = null;
+          await new Promise<void>(resolve => {
+            uploadSession.releaseHeldStateUpdate = resolve;
+          });
+        }),
+        completeSession: vi.fn().mockResolvedValue(undefined),
+        cancelSession: vi.fn().mockResolvedValue(undefined),
+        // As the real hook (app/hooks/useuploadsession.ts): true for a live session; on HTTP 404 it drops the
+        // session ID, reports the expiry and returns false; with no answer it only returns false.
+        sendManualHeartbeat: vi.fn(async () => {
+          uploadSession.heartbeatCalls += 1;
+          if (uploadSession.heartbeatAnswer === 'session-ended') {
+            uploadSession.currentSessionId = null;
+            uploadSession.onSessionExpired?.();
+          }
+          return uploadSession.heartbeatAnswer === 'live';
+        }),
+        isSessionActive: true
       }),
-      completeSession: vi.fn().mockResolvedValue(undefined),
-      cancelSession: vi.fn().mockResolvedValue(undefined),
-      // As the real hook (app/hooks/useuploadsession.ts): true for a live session; on HTTP 404 it drops the
-      // session ID, reports the expiry and returns false; with no answer it only returns false.
-      sendManualHeartbeat: vi.fn(async () => {
-        uploadSession.heartbeatCalls += 1;
-        if (uploadSession.heartbeatAnswer === 'session-ended') {
-          uploadSession.currentSessionId = null;
-          uploadSession.onSessionExpired?.();
-        }
-        return uploadSession.heartbeatAnswer === 'live';
-      }),
-      isSessionActive: true
-    };
+      []
+    );
+    return { sessionId: uploadSession.currentSessionId, ...actions };
   }
 }));
 
 vi.mock('next-auth/react', () => ({
-  useSession: () => ({ data: { user: { name: 'Test User' } }, status: 'authenticated' })
+  useSession: () => useMemo(() => ({ data: { user: { name: 'Test User' } }, status: 'authenticated' }), [])
 }));
 
 vi.mock('@/app/contexts/animationcacheprovider', () => ({
@@ -113,6 +117,8 @@ const WIZARD_PLOT_ID = 7;
 const WIZARD_CENSUS_ID = 3;
 const UPLOAD_COMPLETION_TIMEOUT_MS = 10_000;
 const SQL_PACKET_LOAD_PATH = '/api/sqlpacketload';
+const CENSUS_REPLACEMENT_PATH = '/api/uploadsession/censusreplacement';
+const CENSUS_REPLACED_ANSWER = { completed: true, deletedRows: 0 };
 
 /** The fetch and callbacks of the wizard that wizardProps renders, shared by the describe blocks below that use it. */
 const wizardFetch = vi.fn();
@@ -571,6 +577,7 @@ describe('UploadFireSQL — the rawPayload request branch (measurements/mapping 
           })
         );
       }
+      if (String(url).includes(CENSUS_REPLACEMENT_PATH)) return Promise.resolve(jsonResponse(CENSUS_REPLACED_ANSWER));
       return Promise.resolve(jsonResponse({ message: 'Inserted ingestion error rows', rowCount: 1 }));
     });
 
@@ -642,6 +649,7 @@ describe('UploadFireSQL — the reconciled upload outcome (#525 item 4)', () => 
         const body = JSON.parse(String(init?.body));
         return Promise.resolve(jsonResponse({ transactionCompleted: true, batchID: body.batchID, failingRows: [], ...sqlPacketLoadExtras }));
       }
+      if (url.pathname === CENSUS_REPLACEMENT_PATH) return Promise.resolve(jsonResponse(CENSUS_REPLACED_ANSWER));
       if (url.pathname === '/api/arcgis/commit') return Promise.resolve(jsonResponse({ rowCount: ARCGIS_COMMITTED_ROWS, batchID: ARCGIS_SERVER_BATCH }));
       if (url.pathname === '/api/verifyupload') return Promise.resolve(jsonResponse({ count: stagedRowsByFile[url.searchParams.get('fileName') ?? ''] }));
       if (url.pathname === '/api/verifyprocessing') return Promise.resolve(jsonResponse({ processedCount: 0, failedCount: 0, remainingCount: 0 }));
@@ -833,6 +841,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
   const VERIFY_PROCESSING_PATH = '/api/verifyprocessing';
   const VERIFY_SESSION_PATH = '/api/verifysession';
   const DISCOVER_STAGED_BATCHES_PATH_PREFIX = '/api/setupbulkprocessor/';
+  const CENSUS_KEPT_MESSAGE = 'Upload session did not store what was declared (first.csv: declared 5 row(s), 1 staged). The existing census data was kept.';
   // HTTPResponses has no gateway timeout: it is the answer of the proxy in front of the app, not of a route.
   const HTTP_GATEWAY_TIMEOUT = 504;
   // Long enough that a request sent while ingestion is still in flight is recorded before its response.
@@ -871,6 +880,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
 
   type IngestionResponse = 'answered' | 'held' | 'monitoring-error' | 'gateway-timeout' | 'setup-unavailable';
   type RejectedRowAcknowledgement = 'confirmed' | 'http-error' | 'one-row-short';
+  type CensusReplacementAnswer = 'completed' | 'not-completed' | 'unavailable' | 'refused';
 
   interface StandInServerOptions {
     failStagingOf?: string;
@@ -880,6 +890,8 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     /** How /api/setupbulkprocedure ends for a file, as the browser sees it. Default: 'answered'. 'held' waits for releaseHeldIngestionResponse(). */
     ingestionResponseByFile?: Record<string, IngestionResponse>;
     refuseMoveToFailedRows?: boolean;
+    /** The answers of /api/uploadsession/censusreplacement in order; once used up it answers 'completed'. */
+    censusReplacementAnswers?: CensusReplacementAnswer[];
   }
 
   interface WizardRequestEvent {
@@ -929,6 +941,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
    *    moment at which the wizard's final check would still find it complete.
    */
   function standInServer(options: StandInServerOptions = {}) {
+    const censusReplacementAnswers = [...(options.censusReplacementAnswers ?? [])];
     return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const url = new URL(String(input), 'http://localhost');
       const respond = (
@@ -1023,6 +1036,13 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
             heldUntilReleased: ingestionResponse === 'held' ? release => heldIngestionResponses.set(fileName, release) : undefined
           }
         );
+      }
+
+      if (url.pathname === CENSUS_REPLACEMENT_PATH) {
+        const answer = censusReplacementAnswers.shift() ?? 'completed';
+        if (answer === 'unavailable') return respond({ fileName: null }, { error: 'Service unavailable' }, { status: HTTPResponses.SERVICE_UNAVAILABLE });
+        if (answer === 'refused') return respond({ fileName: null }, { error: CENSUS_KEPT_MESSAGE }, { status: HTTPResponses.CONFLICT });
+        return respond({ fileName: null }, { completed: answer === 'completed', deletedRows: 0 });
       }
 
       if (url.pathname.startsWith(MOVE_BATCH_TO_FAILED_PATH_PREFIX)) {
@@ -1687,6 +1707,81 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     ).toEqual([]);
     expectUploadReportedFailed();
     expect(isUploadSessionRestartRequiredError(setUploadError.mock.calls[0]?.[0]), `reported: ${uploadErrorMessage()}`).toBe(true);
+  });
+
+  describe('the census replacement request of a Clean Re-Upload', () => {
+    const censusReplacementCalls = () =>
+      fetchMock.mock.calls
+        .filter(([input]) => new URL(String(input), 'http://localhost').pathname === CENSUS_REPLACEMENT_PATH)
+        .map(([, init]) => ({ headers: (init as RequestInit).headers as Record<string, string>, body: JSON.parse(String((init as RequestInit).body)) }));
+    const oneValidFileAndOneAllRejectedFile = () => [
+      buildMeasurementFile('first.csv', [acceptedRow('A0001'), rowTheServerRejects('A0002')]),
+      buildMeasurementFile('all-rejected.csv', [rowTheServerRejects('B0001')])
+    ];
+
+    it('is sent once after every file is stored and verified and before any file is processed, declaring every file with its staged row count', async () => {
+      fetchMock.mockImplementation(standInServer());
+      renderMeasurementUpload(oneValidFileAndOneAllRejectedFile());
+
+      await waitForUploadToEnd('census replacement order');
+
+      const [request] = censusReplacementCalls();
+      expect(censusReplacementCalls()).toHaveLength(1);
+      expect(request.headers['x-upload-session-id']).toBe(DEFAULT_SESSION_ID);
+      expect(request.body).toEqual({
+        schema: WIZARD_SCHEMA,
+        files: [
+          { fileName: 'first.csv', batchID: expect.any(String), expectedRows: 1 },
+          { fileName: 'all-rejected.csv', batchID: expect.any(String), expectedRows: 0 }
+        ]
+      });
+      const [replacementRequestPosition] = positionsOf('request', CENSUS_REPLACEMENT_PATH);
+      const lastStoredOrVerified = Math.max(...positionsOf('response', SQL_PACKET_LOAD_PATH), ...positionsOf('response', VERIFY_UPLOAD_PATH));
+      expect(replacementRequestPosition, describeRequestLog()).toBeGreaterThan(lastStoredOrVerified);
+      expect(replacementRequestPosition, describeRequestLog()).toBeLessThan(Math.min(...positionsOf('request', INGEST_FILE_PATH_PREFIX)));
+      expectUploadReportedComplete();
+    });
+
+    it.each([
+      ['repeats while the server answers completed: false', ['not-completed', 'not-completed', 'completed'] as CensusReplacementAnswer[], 3],
+      ['repeats after one unavailable answer', ['unavailable', 'completed'] as CensusReplacementAnswer[], 2]
+    ])('%s, then processes', async (_label, answers, expectedRequests) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      fetchMock.mockImplementation(standInServer({ censusReplacementAnswers: answers }));
+      renderMeasurementUpload(oneValidFileAndOneAllRejectedFile());
+
+      await runWizardClockUntilUploadEnds();
+      logRun('census replacement repeated');
+
+      expect(censusReplacementCalls()).toHaveLength(expectedRequests);
+      expectUploadReportedComplete();
+    });
+
+    it.each([
+      ['stops after five unavailable answers in a row', Array(5).fill('unavailable') as CensusReplacementAnswer[], 5],
+      ['stops at once when the server refuses and says the existing data was kept', ['refused'] as CensusReplacementAnswer[], 1]
+    ])('%s, ingests nothing and reports the upload as failed', async (_label, answers, expectedRequests) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      fetchMock.mockImplementation(standInServer({ censusReplacementAnswers: answers }));
+      renderMeasurementUpload(oneValidFileAndOneAllRejectedFile());
+
+      await runWizardClockUntilUploadEnds();
+      logRun('census replacement stopped');
+
+      expect(censusReplacementCalls()).toHaveLength(expectedRequests);
+      expect(positionsOf('request', INGEST_FILE_PATH_PREFIX), 'no file may be ingested before the census was replaced').toEqual([]);
+      expect(rejectedRowRequests(), 'no rejected row may be recorded into the old census').toEqual([]);
+      expectUploadReportedFailed();
+    });
+
+    it('is never sent by a revisions upload', async () => {
+      fetchMock.mockImplementation(standInServer());
+      render(<UploadFireSQL {...wizardProps(oneValidFileAndOneAllRejectedFile(), { uploadMode: UploadMode.REVISIONS })} />);
+
+      await waitForUploadToEnd('revisions upload');
+
+      expect(censusReplacementCalls()).toEqual([]);
+    });
   });
 
   it('a reference-form upload still records its rejected rows during the upload, before it completes', async () => {

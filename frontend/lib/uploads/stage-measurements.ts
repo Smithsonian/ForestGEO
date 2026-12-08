@@ -155,6 +155,14 @@ export class CensusReplacementIncompleteError extends Error {
   }
 }
 
+/** The request's time for replacing the census is spent; every committed window stays, and a new request continues with the rows left. */
+export class CensusReplacementBudgetSpentError extends Error {
+  constructor() {
+    super('The time for this census replacement request is spent; repeat the request to continue.');
+    this.name = 'CensusReplacementBudgetSpentError';
+  }
+}
+
 /** The rows staged for a Clean Re-Upload are not the rows the caller declared, so nothing was replaced. */
 export class StagedRowsMismatchError extends Error {
   constructor(uploadSessionID: string, differences: string[]) {
@@ -721,9 +729,16 @@ export interface CensusReplacementRunResult extends CensusReplacementProgress {
 
 const NO_REPLACEMENT_WORK = { deletedRows: 0, windowCount: 0 } as const;
 
-function uploadSessionReplacementOwner(connectionManager: ConnectionManager, scope: CensusReplacementSessionScope): CensusReplacementOwner {
+function uploadSessionReplacementOwner(
+  connectionManager: ConnectionManager,
+  scope: CensusReplacementSessionScope,
+  deadlineAt?: number
+): CensusReplacementOwner {
   return {
-    lockForUnit: transactionID => lockUploadSessionForCensusReplacement(connectionManager, scope, transactionID),
+    lockForUnit: async transactionID => {
+      if (deadlineAt !== undefined && Date.now() > deadlineAt) throw new CensusReplacementBudgetSpentError();
+      return lockUploadSessionForCensusReplacement(connectionManager, scope, transactionID);
+    },
     recordCompletion: transactionID =>
       markUploadSessionReplacementCompleted(connectionManager, scope.schema, scope.uploadSessionID, CENSUS_REPLACEMENT_MARKER_COLUMN, transactionID)
   };
@@ -861,6 +876,8 @@ export interface CensusReplacementParams {
   changedBy?: string | null;
   /** Names the upload's Recent Changes summary row; defaults to the upload session (buildCensusReplacementSummaryRecordID). */
   summaryRecordID?: string;
+  /** Epoch ms after which no further replacement transaction starts: CensusReplacementBudgetSpentError. */
+  deadlineAt?: number;
 }
 
 const STAGED_ROWS_PER_FAMILY_SQL = `SELECT FileID, BatchID, COUNT(*) AS stagedRows FROM ??.temporarymeasurements
@@ -957,7 +974,7 @@ export async function replaceCensusForCleanReupload(connectionManager: Connectio
       changedBy: params.changedBy ?? null
     }
   };
-  const run = await runCensusReplacementUnits(connectionManager, target, uploadSessionReplacementOwner(connectionManager, scope));
+  const run = await runCensusReplacementUnits(connectionManager, target, uploadSessionReplacementOwner(connectionManager, scope, params.deadlineAt));
   const { outcome, ...progress } = run;
   ailogger.info(CENSUS_REPLACEMENT_COMPLETED_EVENT, { ...logKeys, outcome, ...progress, elapsedMs: Date.now() - startedAt });
   return { outcome, deletedRows: run.deletedRows, windowCount: run.windowCount };

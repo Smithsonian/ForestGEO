@@ -41,6 +41,7 @@ vi.mock('@lottiefiles/dotlottie-react', () => ({
 }));
 
 const SQL_PACKET_LOAD_ENDPOINT = '/api/sqlpacketload';
+const CENSUS_REPLACEMENT_ENDPOINT = '/api/uploadsession/censusreplacement';
 const MEASUREMENT_ROW_COUNT = 30_001;
 const MINIMUM_CHUNK_COUNT = 3;
 const FIRST_REQUEST_RESOLVE_DELAY_MS = 300;
@@ -87,6 +88,7 @@ describe('UploadFireSQL — firstRowOrdinal on /api/sqlpacketload', () => {
     startValidation.mockReset();
     let sqlPacketLoadCallCount = 0;
     fetchMock.mockImplementation(async (url: RequestInfo | URL) => {
+      if (String(url).includes(CENSUS_REPLACEMENT_ENDPOINT)) return jsonResponse({ completed: true, deletedRows: 0 });
       if (!String(url).includes(SQL_PACKET_LOAD_ENDPOINT)) {
         return jsonResponse({ transactionCompleted: true });
       }
