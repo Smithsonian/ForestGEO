@@ -17,7 +17,7 @@ import { ChangelogOperation, recordMutation } from '@/lib/changelog/record-mutat
 import { safeEscapeId, safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { trimReferenceTextFields } from '@/lib/reference-text';
 import type { TxExecutor } from '@/lib/db/connectionmanager';
-import { getCensusDatesError, getCensusOverlapError } from '@/config/censuswindow';
+import { getCensusDatesError, getCensusOverlapError, getNewCensusOverlapError } from '@/config/censuswindow';
 import { loadNeighbourCensusWindows, reopenValidationOutsideCensusWindow } from '@/lib/census/censusdateedit';
 import { copyActivePersonnelFromPreviousCensus } from '@/lib/census/censuspersonnelrollover';
 import { countMeasurementsLinkedTo, describeLinkedMeasurements, MeasurementOwnerKind } from '@/lib/census/linkedmeasurements';
@@ -92,6 +92,9 @@ const MEASUREMENT_OWNER_KIND_BY_DATA_TYPE: Record<string, MeasurementOwnerKind> 
   attributes: MeasurementOwnerKind.StemCode
 };
 
+// A census being created has no CensusID yet, so no existing census is excluded from its neighbours.
+const NO_CENSUS_ID = 0;
+
 // demapData runs the grid's boolean `censusActive` through booleanToBit, so the
 // demapped flag is 1/0 rather than true/false.
 const CENSUS_ACTIVE_ENABLED = 1;
@@ -151,6 +154,24 @@ function parseOptionalPositiveInt(value: string | undefined, label: string): num
 // The grids read `message` on a failed delete and `error` elsewhere, so a refusal carries both.
 function mutationErrorResponse(error: MutationRequestError): NextResponse {
   return NextResponse.json({ error: error.message, message: error.message }, { status: error.status });
+}
+
+async function refuseInvalidNewCensusWindow(tx: TxExecutor, schema: string, censusRow: Record<string, unknown>): Promise<void> {
+  const { StartDate, EndDate } = censusRow;
+  if (StartDate === undefined || StartDate === null) return;
+  const dateError = getCensusDatesError(StartDate, EndDate);
+  if (dateError) throw new MutationRequestError(dateError);
+  const neighbours = await loadNeighbourCensusWindows(tx, schema, {
+    censusID: NO_CENSUS_ID,
+    plotID: Number(censusRow.PlotID),
+    plotCensusNumber: Number(censusRow.PlotCensusNumber)
+  });
+  const overlapError = getNewCensusOverlapError(
+    { startDate: StartDate as string, endDate: (EndDate ?? null) as string | null },
+    Number(censusRow.PlotCensusNumber),
+    neighbours
+  );
+  if (overlapError) throw new MutationRequestError(overlapError);
 }
 
 async function refuseDeleteWhileMeasurementsLinked(tx: TxExecutor, schema: string, kind: MeasurementOwnerKind, id: number | string): Promise<void> {
@@ -753,6 +774,7 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
             recordIDColumns: ['CoreMeasurementID']
           });
         } else {
+          if (params.dataType === 'census') await refuseInvalidNewCensusWindow(tx, schema, newRowData);
           const insertQuery = format('INSERT INTO ?? SET ?', [`${schema}.${params.dataType}`, newRowData]);
           const results = await tx.query(insertQuery);
           createdIDs[params.dataType] = results.insertId;

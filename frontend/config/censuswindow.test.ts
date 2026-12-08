@@ -9,6 +9,7 @@ import {
   isCensusEndBeforeStart,
   getCensusDatesError,
   getCensusOverlapError,
+  getNewCensusOverlapError,
   formatCensusOverlapMessage,
   type NeighbourCensusWindow,
   CENSUS_INVALID_DATE_MESSAGE
@@ -233,5 +234,33 @@ describe('getCensusOverlapError', () => {
     const result = getCensusOverlapError(dates, [CENSUS_1, CENSUS_3_OPEN, CENSUS_WITHOUT_START]);
     console.log(`[census overlap] ${JSON.stringify(dates)} -> ${result}`);
     expect(result).toBe(expected);
+  });
+});
+
+describe('getNewCensusOverlapError', () => {
+  const OPEN_PREVIOUS: NeighbourCensusWindow = { plotCensusNumber: 2, start: '2024-01-01', end: null };
+  const NEW_CENSUS_NUMBER = 3;
+
+  it.each([
+    ['starts after an open earlier census began', { startDate: '2025-01-01', endDate: null }, [OPEN_PREVIOUS], null],
+    ['starts after an open earlier census began and has an end', { startDate: '2025-01-01', endDate: '2025-06-30' }, [OPEN_PREVIOUS], null],
+    ['starts on the day an open earlier census began', { startDate: '2024-01-01', endDate: null }, [OPEN_PREVIOUS], formatCensusOverlapMessage(2)],
+    ['starts before an open earlier census began', { startDate: '2023-06-01', endDate: '2023-12-31' }, [OPEN_PREVIOUS], null],
+    ['runs into an open earlier census that began later', { startDate: '2023-06-01', endDate: '2024-06-30' }, [OPEN_PREVIOUS], formatCensusOverlapMessage(2)],
+    ['starts inside a closed earlier census', { startDate: '2020-06-01', endDate: null }, [CENSUS_1], formatCensusOverlapMessage(1)],
+    [
+      'starts before a later open census ends',
+      { startDate: '2025-01-01', endDate: '2025-06-30' },
+      [{ ...OPEN_PREVIOUS, plotCensusNumber: 4 }],
+      formatCensusOverlapMessage(4)
+    ]
+  ])('a new census that %s', (_name, dates, neighbours, expected) => {
+    const result = getNewCensusOverlapError(dates, NEW_CENSUS_NUMBER, neighbours);
+    console.log(`[new census overlap] ${JSON.stringify(dates)} vs ${JSON.stringify(neighbours)} -> ${result}`);
+    expect(result).toBe(expected);
+  });
+
+  it('leaves what an edit accepts unchanged: the same open earlier census still blocks getCensusOverlapError', () => {
+    expect(getCensusOverlapError({ startDate: '2025-01-01', endDate: null }, [OPEN_PREVIOUS])).toBe(formatCensusOverlapMessage(2));
   });
 });

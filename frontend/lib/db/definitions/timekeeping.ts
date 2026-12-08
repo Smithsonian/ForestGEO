@@ -2,6 +2,7 @@ import { ResultType } from '@/config/utils';
 import MapperFactory, { IDataMapper } from '@/config/datamapper';
 import { bitToBoolean } from '@/config/macros/bitconversion';
 import type { CensusDates } from '@/config/censuswindow';
+import { HTTPResponses } from '@/config/macros';
 
 // Types and constants
 export type CensusRDS =
@@ -22,6 +23,24 @@ export type CensusRDS =
     }
   | undefined;
 export type CensusResult = ResultType<CensusRDS>;
+
+/** The server refused the census as submitted (HTTP 400); `message` is the sentence to show the user. */
+export class CensusRequestRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CensusRequestRefusedError';
+  }
+}
+
+function refusalSentenceFrom(responseBody: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(responseBody);
+    const message = parsed !== null && typeof parsed === 'object' ? (parsed as { message?: unknown }).message : undefined;
+    return typeof message === 'string' && message.trim() ? message.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface CensusDateRange {
   censusID: number;
@@ -118,6 +137,8 @@ export class OrgCensusToCensusResultMapper {
 
     if (!response.ok) {
       const errorBody = await response.text();
+      const refusalSentence = response.status === HTTPResponses.INVALID_REQUEST ? refusalSentenceFrom(errorBody) : undefined;
+      if (refusalSentence) throw new CensusRequestRefusedError(refusalSentence);
       throw new Error(`Census creation failed (HTTP ${response.status}): ${errorBody}`);
     }
 

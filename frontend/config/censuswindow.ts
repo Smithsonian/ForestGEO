@@ -176,3 +176,23 @@ export function getCensusOverlapError(dates: CensusDates, neighbours: readonly N
   }
   return null;
 }
+
+/**
+ * Starting the next census while the previous one still has no end date is the normal rollover (#522), and
+ * getCensusOverlapError reads a missing end as open forever. So when creating a census, an earlier census
+ * with no end that started before the new start is not an overlap; every other neighbour still is.
+ */
+export function getNewCensusOverlapError(dates: CensusDates, plotCensusNumber: number, neighbours: readonly NeighbourCensusWindow[]): string | null {
+  const start = parseCalendarDay(dates.startDate);
+  const comparableNeighbours = neighbours.filter(neighbour => {
+    const neighbourStart = parseCalendarDay(neighbour.start);
+    const isOpenEarlierCensusStartedBefore =
+      neighbour.plotCensusNumber < plotCensusNumber &&
+      parseCalendarDay(neighbour.end) === undefined &&
+      neighbourStart !== undefined &&
+      start !== undefined &&
+      compareCalendarDays(neighbourStart, start) < 0;
+    return !isOpenEarlierCensusStartedBefore;
+  });
+  return getCensusOverlapError(dates, comparableNeighbours);
+}
