@@ -21,12 +21,25 @@ function normalizeAtPrecision(field: string, value: unknown, resolvePrecision: (
   return value;
 }
 
-export function normalizeForDiff(field: string, value: unknown): unknown {
-  return normalizeAtPrecision(field, value, f => PER_COLUMN_DECIMAL_PRECISION[f]);
+/**
+ * How many decimals a numeric edit-plan field is compared and hashed at:
+ * `grid` is the 2-decimal PER_COLUMN_DECIMAL_PRECISION that hand edits use,
+ * `stored` is the full DECIMAL(12,6) scale that Revisions use.
+ */
+export type DecimalPrecisionMode = 'grid' | 'stored';
+
+function resolveDecimalPlaces(field: string, mode: DecimalPrecisionMode): number | undefined {
+  const gridPlaces = PER_COLUMN_DECIMAL_PRECISION[field];
+  if (gridPlaces === undefined) return undefined;
+  return mode === 'stored' ? STORED_DECIMAL_SCALE : gridPlaces;
 }
 
-export function fieldChanged(field: string, from: unknown, to: unknown): boolean {
-  return !Object.is(normalizeForDiff(field, from), normalizeForDiff(field, to));
+export function normalizeForDiff(field: string, value: unknown, mode: DecimalPrecisionMode = 'grid'): unknown {
+  return normalizeAtPrecision(field, value, f => resolveDecimalPlaces(f, mode));
+}
+
+export function fieldChanged(field: string, from: unknown, to: unknown, mode: DecimalPrecisionMode = 'grid'): boolean {
+  return !Object.is(normalizeForDiff(field, from, mode), normalizeForDiff(field, to, mode));
 }
 
 // Every PER_COLUMN_DECIMAL_PRECISION column is a DECIMAL(12,6) in the DB;
@@ -161,6 +174,5 @@ export function roundDecimalTextToStoredScale(text: string): string | null {
  * identical to `fieldChanged`.
  */
 export function fieldChangedAtStoredPrecision(field: string, from: unknown, to: unknown): boolean {
-  const resolveStoredPrecision = (f: string): number | undefined => (PER_COLUMN_DECIMAL_PRECISION[f] !== undefined ? STORED_DECIMAL_SCALE : undefined);
-  return !Object.is(normalizeAtPrecision(field, from, resolveStoredPrecision), normalizeAtPrecision(field, to, resolveStoredPrecision));
+  return fieldChanged(field, from, to, 'stored');
 }

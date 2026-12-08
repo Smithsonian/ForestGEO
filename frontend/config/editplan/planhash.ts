@@ -9,7 +9,8 @@ import {
   SpeciesCorrectionSummary,
   SpeciesCorrectionUndoRestoration
 } from './types';
-import { PER_COLUMN_DECIMAL_PRECISION, isDateField } from './fieldpolicy';
+import { isDateField } from './fieldpolicy';
+import { DecimalPrecisionMode, normalizeForDiff } from './storedfieldcomparison';
 
 function normalizeDate(value: unknown): unknown {
   if (value instanceof Date) return value.toISOString().slice(0, 10);
@@ -17,23 +18,17 @@ function normalizeDate(value: unknown): unknown {
   return value;
 }
 
-function normalizeDecimal(value: unknown, precision: number): unknown {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return value;
-  return Number(value.toFixed(precision));
-}
-
 /** Applies the hash's own date/decimal normalization so callers compare values exactly as the hash does. */
-export function normalizeFieldValueForComparison(field: string, value: unknown): unknown {
+export function normalizeFieldValueForComparison(field: string, value: unknown, mode: DecimalPrecisionMode = 'grid'): unknown {
   if (isDateField(field)) return normalizeDate(value);
-  const precision = PER_COLUMN_DECIMAL_PRECISION[field];
-  return precision !== undefined ? normalizeDecimal(value, precision) : value;
+  return typeof value === 'number' && Number.isFinite(value) ? normalizeForDiff(field, value, mode) : value;
 }
 
-function normalizeFieldChange(fc: FieldChange): FieldChange {
+function normalizeFieldChange(fc: FieldChange, mode: DecimalPrecisionMode): FieldChange {
   return {
     field: fc.field,
-    from: normalizeFieldValueForComparison(fc.field, fc.from),
-    to: normalizeFieldValueForComparison(fc.field, fc.to)
+    from: normalizeFieldValueForComparison(fc.field, fc.from, mode),
+    to: normalizeFieldValueForComparison(fc.field, fc.to, mode)
   };
 }
 
@@ -109,28 +104,30 @@ function normalizeSpeciesCorrectionGroups(groups: BulkEditPlan['speciesCorrectio
     .sort((a, b) => a.treeID - b.treeID || a.censusID - b.censusID);
 }
 
-function canonicalizeEditPlan(plan: EditPlan): unknown {
+function canonicalizeEditPlan(plan: EditPlan, mode: DecimalPrecisionMode): unknown {
   const { planHash: _planHash, generatedAt: _generatedAt, ...rest } = plan;
   const canonical = {
     ...rest,
     effects: sortEffects(plan.effects).map(effect => sortKeys(effect)),
-    fieldChanges: plan.fieldChanges.map(normalizeFieldChange).sort((a, b) => a.field.localeCompare(b.field)),
+    fieldChanges: plan.fieldChanges.map(change => normalizeFieldChange(change, mode)).sort((a, b) => a.field.localeCompare(b.field)),
     speciesCorrection: normalizeSpeciesCorrection(plan.speciesCorrection),
     speciesCorrectionUndo: normalizeSpeciesCorrectionUndo(plan.speciesCorrectionUndo)
   };
   return sortKeys(canonical);
 }
 
-function canonicalizeRowPlan(rowPlan: RowPlan): unknown {
+function canonicalizeRowPlan(rowPlan: RowPlan, mode: DecimalPrecisionMode): unknown {
   const { plan: nested, ...rest } = rowPlan;
   return sortKeys({
     ...rest,
-    plan: nested ? canonicalizeEditPlan(nested) : undefined
+    plan: nested ? canonicalizeEditPlan(nested, mode) : undefined
   });
 }
 
-export function canonicalizePlan(plan: EditPlan | BulkEditPlan): unknown {
+/** Only Revisions build bulk plans, and they compare at the stored scale; a single edit stays on the grid precision. */
+export function canonicalizePlan(plan: EditPlan | BulkEditPlan, requestedMode?: DecimalPrecisionMode): unknown {
   if ('rowPlans' in plan) {
+    const mode = requestedMode ?? 'stored';
     const { planHash: _planHash, generatedAt: _generatedAt, ...rest } = plan;
     const sortedDuplicates = [...plan.duplicateDeletions].sort(
       (a, b) => a.coreMeasurementID - b.coreMeasurementID || a.survivorCoreMeasurementID - b.survivorCoreMeasurementID
@@ -138,7 +135,7 @@ export function canonicalizePlan(plan: EditPlan | BulkEditPlan): unknown {
     return sortKeys({
       ...rest,
       rowPlans: plan.rowPlans
-        .map(canonicalizeRowPlan)
+        .map(rowPlan => canonicalizeRowPlan(rowPlan, mode))
         .sort((a, b) => Number((a as { rowIndex: number }).rowIndex) - Number((b as { rowIndex: number }).rowIndex)),
       aggregateEffects: sortEffects(plan.aggregateEffects).map(effect => sortKeys(effect)),
       duplicateDeletions: sortedDuplicates,
@@ -147,10 +144,10 @@ export function canonicalizePlan(plan: EditPlan | BulkEditPlan): unknown {
     });
   }
 
-  return canonicalizeEditPlan(plan);
+  return canonicalizeEditPlan(plan, requestedMode ?? 'grid');
 }
 
-export function hashPlan(plan: EditPlan | BulkEditPlan): string {
-  const canonical = canonicalizePlan(plan);
+export function hashPlan(plan: EditPlan | BulkEditPlan, mode?: DecimalPrecisionMode): string {
+  const canonical = canonicalizePlan(plan, mode);
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
 }

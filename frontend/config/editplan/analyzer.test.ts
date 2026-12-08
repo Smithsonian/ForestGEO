@@ -166,6 +166,47 @@ describe('analyzeEdit', () => {
     expect(ctx.changedFields.has('MeasuredDBH')).toBe(false);
   });
 
+  describe('decimal precision', () => {
+    const STORED_DBH_FOURTEEN_POINT_FIVE = '14.500000';
+    const ROW_WITH_SIX_DECIMAL_DBH = { ...MEASUREMENT_OLD_ROW, MeasuredDBH: STORED_DBH_FOURTEEN_POINT_FIVE };
+    const SUB_GRID_STEP_DBH = 14.504;
+
+    it('ignores a sub-0.01 DBH change for a grid edit: typing 12.341 over a stored 12.34 is a no-op', async () => {
+      const cm = makeConnectionManager({ ...MEASUREMENT_OLD_ROW, MeasuredDBH: '12.340000' });
+      const plan = await analyzeEdit(cm, SCHEMA, 'measurementssummary', PLOT_ID, CENSUS_ID, TARGET_ID, { MeasuredDBH: 12.341 });
+
+      expect(plan.fieldChanges).toEqual([]);
+    });
+
+    it('ignores the same sub-0.01 change when the grid precision is asked for explicitly', async () => {
+      const cm = makeConnectionManager(ROW_WITH_SIX_DECIMAL_DBH);
+      const plan = await analyzeEdit(cm, SCHEMA, 'measurementssummary', PLOT_ID, CENSUS_ID, TARGET_ID, { MeasuredDBH: SUB_GRID_STEP_DBH }, undefined, {
+        decimalPrecision: 'grid'
+      });
+
+      expect(plan.fieldChanges).toEqual([]);
+    });
+
+    it('reports the sub-0.01 change when the stored precision is asked for (Revisions)', async () => {
+      const cm = makeConnectionManager(ROW_WITH_SIX_DECIMAL_DBH);
+      const plan = await analyzeEdit(cm, SCHEMA, 'measurementssummary', PLOT_ID, CENSUS_ID, TARGET_ID, { MeasuredDBH: SUB_GRID_STEP_DBH }, undefined, {
+        decimalPrecision: 'stored'
+      });
+
+      expect(plan.fieldChanges).toEqual([{ field: 'MeasuredDBH', from: STORED_DBH_FOURTEEN_POINT_FIVE, to: SUB_GRID_STEP_DBH }]);
+      expect(applySpeciesRules).toHaveBeenCalledTimes(1);
+    });
+
+    it('still reports an unchanged six-decimal value as unchanged in stored mode', async () => {
+      const cm = makeConnectionManager(ROW_WITH_SIX_DECIMAL_DBH);
+      const plan = await analyzeEdit(cm, SCHEMA, 'measurementssummary', PLOT_ID, CENSUS_ID, TARGET_ID, { MeasuredDBH: 14.5 }, undefined, {
+        decimalPrecision: 'stored'
+      });
+
+      expect(plan.fieldChanges).toEqual([]);
+    });
+  });
+
   it('computes maxSeverity via SEVERITY_RANK (destructive > warn > info)', async () => {
     const cm = makeConnectionManager(MEASUREMENT_OLD_ROW);
     vi.mocked(applySpeciesRules).mockResolvedValueOnce({ effects: [makeEffect('R1a', 'warn')], errors: [] });

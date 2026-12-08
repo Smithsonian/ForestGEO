@@ -296,6 +296,32 @@ async function runAnalyzeBulk(input: BulkInput, cm: ConnectionManager = CONNECTI
   return analyzeBulk(cm, SCHEMA, DATA_TYPE, PLOT_ID, CENSUS_ID, input);
 }
 
+describe('analyzeBulk - decimal precision', () => {
+  beforeEach(() => {
+    mockedAnalyzeEdit.mockReset();
+  });
+
+  it('analyzes every matched row at the stored (six-decimal) precision, whatever options the caller passed', async () => {
+    configureAnalyzeEditMock(new Map([[CM_ID_A1, buildMatchedEditPlan({ targetID: CM_ID_A1 })]]));
+
+    await analyzeBulk(
+      CONNECTION_MANAGER_STUB,
+      SCHEMA,
+      DATA_TYPE,
+      PLOT_ID,
+      CENSUS_ID,
+      buildBulkInput([{ rowIndex: ROW_INDEX_A, targetID: CM_ID_A1, newRow: { MeasuredDBH: 14.504 } }]),
+      undefined,
+      {
+        role: 'global'
+      }
+    );
+
+    const analyzerOptions = mockedAnalyzeEdit.mock.calls[0][8];
+    expect(analyzerOptions).toMatchObject({ role: 'global', decimalPrecision: 'stored' });
+  });
+});
+
 describe('analyzeBulk - #427 batch species corrections', () => {
   beforeEach(() => {
     mockedAnalyzeEdit.mockReset();

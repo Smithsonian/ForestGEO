@@ -239,6 +239,35 @@ describe('applyEditInTransaction', () => {
     expect(cm.acquireApplicationLock).not.toHaveBeenCalled();
   });
 
+  it('asks the analyzer for the stored (six-decimal) precision for a bulk revision row, so a sub-0.01 change is not dropped and then not written', async () => {
+    const cm = makeCM({ lockAcquired: true });
+    mockFreshPlan();
+    mockWriterSuccess();
+
+    await applyEditInTransaction(cm, {
+      ...baseInput,
+      expectedPlanHash: null,
+      operationType: 'bulk-revision-row',
+      writeLedger: false,
+      transactionID: 'outer-tx',
+      schemaEnsured: true
+    });
+
+    const analyzerOptions = (analyzer.analyzeEdit as any).mock.calls[0][8];
+    expect(analyzerOptions.decimalPrecision).toBe('stored');
+  });
+
+  it.each([undefined, 'single-row-edit', 'revert'] as const)('keeps the grid precision for a %s operation', async operationType => {
+    const cm = makeCM({ lockAcquired: true });
+    mockFreshPlan();
+    mockWriterSuccess();
+
+    await applyEditInTransaction(cm, { ...baseInput, operationType, transactionID: 'outer-tx', schemaEnsured: true });
+
+    const analyzerOptions = (analyzer.analyzeEdit as any).mock.calls[0][8];
+    expect(analyzerOptions.decimalPrecision).toBe('grid');
+  });
+
   it('writes a ledger row using the caller-provided transaction', async () => {
     const cm = makeCM({ lockAcquired: true });
     mockFreshPlan();

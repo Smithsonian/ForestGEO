@@ -1469,6 +1469,45 @@ describe('tree-wide species correction (#427, integration)', () => {
       }
     );
 
+    const STORED_DBH_BEFORE_SUB_HUNDREDTH_EDIT = '21.100000';
+    const SUB_HUNDREDTH_EDIT_DBH = '21.104';
+    const SUB_HUNDREDTH_EDIT_STORED_DBH = '21.104000';
+
+    it('writes a species-correction group member whose own DBH changes by less than 0.01 (#620)', async () => {
+      await connection.query('UPDATE coremeasurements SET MeasuredDBH = ? WHERE CoreMeasurementID = ?', [
+        STORED_DBH_BEFORE_SUB_HUNDREDTH_EDIT,
+        fixture.coreMeasurementIDs.cm1
+      ]);
+      const requestInputWithoutHash = {
+        schema: config.database,
+        plotID: fixture.plotID,
+        censusID: fixture.censusID,
+        matchedRows: [
+          {
+            csvIndex: 0,
+            coreMeasurementID: fixture.coreMeasurementIDs.cm1,
+            csvRow: { spcode: SPECIES_CODE_QUERCO, dbh: SUB_HUNDREDTH_EDIT_DBH } as FileRow
+          },
+          {
+            csvIndex: 1,
+            coreMeasurementID: fixture.coreMeasurementIDs.cm2,
+            csvRow: { spcode: SPECIES_CODE_QUERCO } as FileRow
+          }
+        ]
+      };
+
+      await ensureEditOperationsTable(cm, config.database);
+      const freshBulkPlanHash = await expectStaleBulkPlanHashRejectionAndReturnFreshPlanHash(connection, cm, requestInputWithoutHash);
+      const response = await performRevisionApplyPost({ ...requestInputWithoutHash, bulkPlanHash: freshBulkPlanHash });
+      expect(response.status, 'the fresh-hash apply must succeed').toBe(HTTPResponses.OK);
+
+      const cm1After = await loadCoreMeasurement(connection, fixture.coreMeasurementIDs.cm1);
+      expect(String(cm1After.MeasuredDBH), 'the sub-0.01 DBH change must be stored exactly alongside the group correction').toBe(SUB_HUNDREDTH_EDIT_STORED_DBH);
+      expect(cm1After.RawSpCode).toBe(SPECIES_CODE_QUERCO);
+      const treeAfter = await loadTree(connection, fixture.treeID);
+      expect(Number(treeAfter.SpeciesID)).toBe(fixture.speciesIDs[SPECIES_CODE_QUERCO]);
+    });
+
     const NEGATIVE_SEEDED_MEASURED_DBH = -5.5;
     const ERROR_CODE_NEGATIVE_DBH = 'NEGATIVE_DBH';
     const OMITTED_SPCODE_POSITIVE_DBH_CM2 = '15.5';

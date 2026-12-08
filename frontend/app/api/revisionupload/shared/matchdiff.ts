@@ -268,7 +268,7 @@ export function computeDiff(csvRow: FileRow, dbRow: ExistingMeasurementRow): Rec
 
     const descriptor = FIELD_DESCRIPTORS[field];
     const dbValue = readDbValueForDisplay(field, dbRow);
-    // Canonicalize BOTH sides at the field's declared precision. Rounding only
+    // Canonicalize BOTH sides at the stored DECIMAL(12,6) scale. Rounding only
     // the CSV value and comparing it against the raw DECIMAL(12,6) column made
     // a stored 12.345 differ from a CSV 12.345, surfacing a change whose `from`
     // and `to` render identically and whose apply silently truncated the row.

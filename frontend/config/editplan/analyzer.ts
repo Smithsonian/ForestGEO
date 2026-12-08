@@ -19,7 +19,7 @@ import { applyAttributeRules } from './rules/attributes';
 import { assertNonNegativeFields, canonicalizeEditPayload, rejectDisallowedFields, EditSurface, isFieldEditableByRole } from './fieldpolicy';
 import { hashPlan } from './planhash';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
-import { fieldChanged } from './storedfieldcomparison';
+import { DecimalPrecisionMode, fieldChanged } from './storedfieldcomparison';
 
 export class DisallowedFieldError extends Error {
   constructor(public fields: string[]) {
@@ -61,6 +61,8 @@ export class EditPlanUnapplicableError extends Error {
 
 export interface AnalyzeEditOptions {
   role?: UserAuthRoles | null;
+  /** Decimals a numeric field is compared and hashed at. Hand edits use the default `grid`; Revisions pass `stored`. */
+  decimalPrecision?: DecimalPrecisionMode;
 }
 
 function roleLabel(role: UserAuthRoles | null | undefined): UserAuthRoles | 'unknown' {
@@ -133,7 +135,7 @@ export async function analyzeEdit(
   const fieldChanges: FieldChange[] = [];
   for (const [field, to] of Object.entries(newRow)) {
     const from = (oldRow as Record<string, unknown>)[field];
-    if (fieldChanged(field, from, to)) {
+    if (fieldChanged(field, from, to, options.decimalPrecision)) {
       changedFields.add(field);
       fieldChanges.push({ field, from, to });
     }
@@ -213,7 +215,7 @@ export async function analyzeEdit(
     generatedAt: new Date().toISOString(),
     ...(speciesCorrection ? { speciesCorrection } : {})
   };
-  plan.planHash = hashPlan(plan);
+  plan.planHash = hashPlan(plan, options.decimalPrecision);
   return plan;
 }
 

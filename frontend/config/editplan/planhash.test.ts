@@ -87,6 +87,14 @@ describe('hashPlan', () => {
     expect(hashPlan(a)).toBe(hashPlan(b));
   });
 
+  // Computed on the code before the Revisions six-decimal change; a single edit must keep its 2-decimal hash.
+  const PINNED_SINGLE_EDIT_HASH = '03f102194142ebe6d3daf78d3f06934955b61f81881bf792c8096ddf82f9fffc';
+
+  it('keeps the hash of a single-edit plan exactly as it was before Revisions moved to six decimals', () => {
+    const plan: EditPlan = { ...base, fieldChanges: [{ field: 'MeasuredDBH', from: 10.004, to: 12.3456 }] };
+    expect(hashPlan(plan)).toBe(PINNED_SINGLE_EDIT_HASH);
+  });
+
   it('sorts reference arrays deterministically', () => {
     const a: EditPlan = {
       ...base,
@@ -185,6 +193,37 @@ describe('hashPlan', () => {
       ]
     };
     expect(hashPlan(bulkA)).toBe(hashPlan(bulkB));
+  });
+});
+
+describe('planhash - bulk plans normalize decimals at the stored scale', () => {
+  function bulkPlanWithRowChange(to: number): BulkEditPlan {
+    const rowPlan: EditPlan = { ...base, fieldChanges: [{ field: 'MeasuredDBH', from: 14.5, to }] };
+    return buildBulkPlanShell({ rowCount: 1, rowPlans: [{ rowIndex: 0, targetID: 1, status: 'matched', plan: rowPlan }] });
+  }
+
+  it('changes when a nested field change differs by less than 0.01', () => {
+    expect(hashPlan(bulkPlanWithRowChange(14.504))).not.toBe(hashPlan(bulkPlanWithRowChange(14.5)));
+  });
+
+  it('ignores a difference beyond the sixth decimal in a nested field change', () => {
+    expect(hashPlan(bulkPlanWithRowChange(14.5040001))).toBe(hashPlan(bulkPlanWithRowChange(14.5040002)));
+  });
+
+  it('changes when a new row differs by less than 0.01', () => {
+    const newRowPlan = (dbh: number) =>
+      buildBulkPlanShell({ rowCount: 1, rowPlans: [{ rowIndex: 0, status: 'new', canonicalNewRow: { MeasuredDBH: dbh, TreeTag: 'T1' } }] });
+    expect(hashPlan(newRowPlan(12.3456))).not.toBe(hashPlan(newRowPlan(12.3412)));
+  });
+
+  it('hashes a bulk plan whose nested values only have two decimals the same as the old 2-decimal normalization did', () => {
+    const twoDecimalOnly = bulkPlanWithRowChange(14.51);
+    expect(hashPlan(twoDecimalOnly)).toBe(hashPlan(twoDecimalOnly, 'grid'));
+  });
+
+  it('hashes a bulk plan with a sub-0.01 nested change differently from the old 2-decimal normalization', () => {
+    const sub0Point01 = bulkPlanWithRowChange(14.504);
+    expect(hashPlan(sub0Point01)).not.toBe(hashPlan(sub0Point01, 'grid'));
   });
 });
 
