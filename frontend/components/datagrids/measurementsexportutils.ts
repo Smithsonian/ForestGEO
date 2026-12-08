@@ -1,6 +1,8 @@
 import Papa from 'papaparse';
 import type { ErrorMap } from '@/config/macros/uploadsystemmacros';
 import { bitToBoolean } from '@/config/macros';
+import { FormType, getTableHeaders } from '@/config/macros/formdetails';
+import { toCalendarDayString } from '@/config/dateformats';
 import { formatMeasurementDateForCsv } from '@/components/datagrids/measurementdatecolumn';
 
 export function getMeasurementCsvErrorValue(row: Record<string, unknown>, validationErrors: ErrorMap): string | null {
@@ -61,5 +63,55 @@ export function buildMeasurementsTableCsv(rows: Record<string, unknown>[], valid
   return writeCsv(
     headers,
     rows.map(row => headers.map(header => tableCsvCell(header, row, validationErrors)))
+  );
+}
+
+const FORM_HEADERS = [...getTableHeaders(FormType.measurements).map(header => header.label), 'stemID', 'treeID'];
+const FORM_SOURCE_COLUMN: Record<string, string> = {
+  measurementID: 'CoreMeasurementID',
+  tag: 'TreeTag',
+  stemtag: 'StemTag',
+  spcode: 'SpeciesCode',
+  quadrat: 'QuadratName',
+  lx: 'StemLocalX',
+  ly: 'StemLocalY',
+  px: 'StemPlotX',
+  py: 'StemPlotY',
+  dbh: 'MeasuredDBH',
+  hom: 'MeasuredHOM',
+  comments: 'Description',
+  stemID: 'StemGUID',
+  treeID: 'TreeID'
+};
+
+function isBlank(value: unknown): boolean {
+  return value === undefined || value === null || value === '';
+}
+
+function formCsvCell(header: string, row: Record<string, unknown>, validationErrors: ErrorMap): string {
+  const value = formCellValue(header, row, validationErrors);
+  return isBlank(value) ? '' : String(value);
+}
+
+function formCellValue(header: string, row: Record<string, unknown>, validationErrors: ErrorMap): unknown {
+  switch (header) {
+    case 'date':
+      return toCalendarDayString(row.MeasurementDate as string | Date | null | undefined);
+    case 'codes':
+      return isBlank(row.RawCodes) ? row.Attributes : row.RawCodes;
+    case 'errors':
+      return getMeasurementCsvErrorValue(row, validationErrors);
+    case 'publishedstemid':
+      return null;
+    default:
+      return row[FORM_SOURCE_COLUMN[header]];
+  }
+}
+
+/** Same rows as the Table CSV, projected to the upload form's columns and written as text exactly as stored. */
+export function buildMeasurementsFormCsv(rows: Record<string, unknown>[], validationErrors: ErrorMap): string {
+  return writeCsv(
+    FORM_HEADERS,
+    rows.map(row => FORM_HEADERS.map(header => formCsvCell(header, row, validationErrors)))
   );
 }

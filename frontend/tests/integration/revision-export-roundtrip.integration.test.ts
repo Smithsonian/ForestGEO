@@ -14,7 +14,7 @@ import type { RevisionUploadResponse } from '@/config/revisionuploadtypes';
 import type { FileRow } from '@/config/macros/formdetails';
 import { HTTPResponses } from '@/config/macros';
 import { canonicalizeRevisionRow, normalizeRevisionHeader } from '@/components/uploadsystemhelpers/revisionfileparse';
-import { buildMeasurementsTableCsv, writeCsv } from '@/components/datagrids/measurementsexportutils';
+import { buildMeasurementsFormCsv, buildMeasurementsTableCsv, writeCsv } from '@/components/datagrids/measurementsexportutils';
 import { toUnpaginatedExportQuery } from '@/components/datagrids/measurementscommonsutils';
 import { buildMeasurementsSummaryPageQueries } from '@/lib/viewdata/measurementssummaryquery';
 import { refreshMeasurementsSummaryForScope } from '@/lib/measurementviewrefresh';
@@ -268,9 +268,13 @@ describe('Table CSV round trip through Revisions (integration, real routes)', ()
     return body as RevisionUploadResponse;
   }
 
-  async function roundTripTableCsv(keepRow: (row: Record<string, unknown>) => boolean = () => true) {
+  type ExportFormat = 'table' | 'form';
+  const buildCsv = (format: ExportFormat, rows: Record<string, unknown>[]) =>
+    format === 'form' ? buildMeasurementsFormCsv(rows, {}) : buildMeasurementsTableCsv(rows, {});
+
+  async function roundTripCsv(format: ExportFormat, keepRow: (row: Record<string, unknown>) => boolean = () => true) {
     const exported = (await exportedSummaryRows()).filter(keepRow);
-    const csv = buildMeasurementsTableCsv(exported, {});
+    const csv = buildCsv(format, exported);
     const rows = parseLikeRevisionsUpload(csv);
     const body = await matchRows(rows);
     console.log(
@@ -279,6 +283,8 @@ describe('Table CSV round trip through Revisions (integration, real routes)', ()
     );
     return { csv, rows, body };
   }
+
+  const roundTripTableCsv = (keepRow?: (row: Record<string, unknown>) => boolean) => roundTripCsv('table', keepRow);
 
   const changedRows = (body: RevisionUploadResponse) => body.matchedRows.filter(row => Object.keys(row.changes).length > 0);
 
@@ -386,5 +392,80 @@ describe('Table CSV round trip through Revisions (integration, real routes)', ()
 
     expect(body.unchangedFailedRows).toEqual([]);
     expect(body.invalidRows.map(row => row.csvRow.tag)).toEqual([FAILED_WITH_EVERYTHING.tag]);
+  });
+
+  describe.each<ExportFormat>(['table', 'form'])('%s export of every row View Data holds', format => {
+    const MULTI_CODE_TREE_TAG = 'MULTI1';
+    const AWKWARD_COMMENT = 'She said "hello", then\nleft';
+    const EDITED_TREE_TAG = 'LNK1';
+    const DBH_INCREASE = 1;
+
+    async function seedRealisticCensus() {
+      const linkedIDs = await seedLinkedRows();
+      await connection.query('UPDATE coremeasurements SET Description = ? WHERE CoreMeasurementID = ?', [AWKWARD_COMMENT, linkedIDs[1]]);
+      const { coreMeasurementIDs } = await insertDirectMeasurements(connection, testData, censusID(), [
+        {
+          treeTag: MULTI_CODE_TREE_TAG,
+          stemTag: '1',
+          speciesCode: 'ACERRU',
+          quadratName: 'Q02',
+          x: 25.5,
+          y: 5.5,
+          dbh: 31.75,
+          hom: 1.3,
+          date: '2024-03-03',
+          codes: 'A;B'
+        }
+      ]);
+      await connection.query('UPDATE coremeasurements SET RawCodes = ? WHERE CoreMeasurementID = ?', ['A; B', coreMeasurementIDs[0]]);
+      await seedFailedRow(FAILED_WITH_EVERYTHING);
+      await seedFailedRow(FAILED_WITH_EVERYTHING);
+      await seedFailedRow(FAILED_WITHOUT_TAG);
+      return { linkedIDs, multiCodeID: coreMeasurementIDs[0] };
+    }
+
+    const SEEDED_ROW_COUNT = LINKED_ROWS.length + 1 + 3;
+
+    it('exports every row the grid query matches, including the failed ones and rows without tree-stem state', async () => {
+      await seedRealisticCensus();
+      const { rows } = await roundTripCsv(format);
+
+      expect(rows).toHaveLength(SEEDED_ROW_COUNT);
+    });
+
+    it('re-uploads unchanged as 0 changed, 0 new and 0 invalid', async () => {
+      await seedRealisticCensus();
+      const { body, rows } = await roundTripCsv(format);
+
+      expect(body.invalidRows.map(row => row.reason)).toEqual([]);
+      expect(changedRows(body)).toEqual([]);
+      expect(body.newRows).toEqual([]);
+      expect(body.counts).toMatchObject({ matchedWithChanges: 0, new: 0, invalid: 0, unchangedFailed: 3, total: rows.length });
+      expect(body.matchedRows).toHaveLength(LINKED_ROWS.length + 1);
+    });
+
+    it('keeps the comment with quotes, a comma and a line break exactly', async () => {
+      await seedRealisticCensus();
+      const { rows } = await roundTripCsv(format);
+
+      expect(rows.map(row => row.comments)).toContain(AWKWARD_COMMENT);
+    });
+
+    it('proposes exactly one change after one DBH is raised by 1.0', async () => {
+      await seedRealisticCensus();
+      const { rows } = await roundTripCsv(format);
+      const editedRow = rows.find(row => row.tag === EDITED_TREE_TAG)!;
+      const originalDBH = Number(editedRow.dbh);
+      const editedRows = rows.map(row => (row === editedRow ? { ...row, dbh: String(originalDBH + DBH_INCREASE) } : row));
+      const body = await matchRows(editedRows);
+
+      console.log('[edited round trip]', JSON.stringify({ format, counts: body.counts, changes: changedRows(body).map(row => row.changes) }));
+      expect(changedRows(body)).toHaveLength(1);
+      const dbhChange = changedRows(body)[0].changes;
+      expect(Object.keys(dbhChange)).toEqual(['dbh']);
+      expect(Number(dbhChange.dbh.from)).toBe(originalDBH);
+      expect(Number(dbhChange.dbh.to)).toBe(originalDBH + DBH_INCREASE);
+      expect(body.counts).toMatchObject({ matchedWithChanges: 1, new: 0, invalid: 0, unchangedFailed: 3 });
+    });
   });
 });
