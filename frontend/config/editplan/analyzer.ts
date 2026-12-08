@@ -15,11 +15,12 @@ import {
 import { applySpeciesRules } from './rules/species';
 import { applyTreeStemRules } from './rules/treestem';
 import { applyCoordinateRules } from './rules/coordinates';
-import { applyAttributeRules } from './rules/attributes';
+import { applyAttributeRules, hasSameCodes } from './rules/attributes';
+import type { AttributeLinkChange } from './rules/context';
 import { assertNonNegativeFields, canonicalizeEditPayload, rejectDisallowedFields, EditSurface, isFieldEditableByRole } from './fieldpolicy';
 import { hashPlan } from './planhash';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
-import { fieldChanged } from './storedfieldcomparison';
+import { DecimalPrecisionMode, fieldChanged } from './storedfieldcomparison';
 
 export class DisallowedFieldError extends Error {
   constructor(public fields: string[]) {
@@ -61,6 +62,10 @@ export class EditPlanUnapplicableError extends Error {
 
 export interface AnalyzeEditOptions {
   role?: UserAuthRoles | null;
+  /** Decimals a numeric field is compared and hashed at. Hand edits use the default `grid`; Revisions pass `stored`. */
+  decimalPrecision?: DecimalPrecisionMode;
+  /** Set only by an undo of a code edit: the exact cmattributes codes it puts back. */
+  restoredAttributeCodes?: readonly string[];
 }
 
 function roleLabel(role: UserAuthRoles | null | undefined): UserAuthRoles | 'unknown' {
@@ -133,9 +138,20 @@ export async function analyzeEdit(
   const fieldChanges: FieldChange[] = [];
   for (const [field, to] of Object.entries(newRow)) {
     const from = (oldRow as Record<string, unknown>)[field];
-    if (fieldChanged(field, from, to)) {
+    if (fieldChanged(field, from, to, options.decimalPrecision)) {
       changedFields.add(field);
       fieldChanges.push({ field, from, to });
+    }
+  }
+
+  let attributeLinkChange: AttributeLinkChange | undefined;
+  if (options.restoredAttributeCodes) {
+    const currentCodes = await loadAttributeLinkCodes(cm, schema, targetID, transactionID);
+    attributeLinkChange = { currentCodes, restoredCodes: options.restoredAttributeCodes };
+    // The text can already match while the links do not; the writer only restores links for a changed Attributes field.
+    if (!changedFields.has('Attributes') && !hasSameCodes(new Set(currentCodes), new Set(options.restoredAttributeCodes))) {
+      changedFields.add('Attributes');
+      fieldChanges.push({ field: 'Attributes', from: oldRow.Attributes, to: newRow.Attributes });
     }
   }
 
@@ -145,7 +161,7 @@ export async function analyzeEdit(
   const roleForbiddenEffects = roleErrors.map(buildRoleForbiddenEffect);
   const errors: PreviewError[] = [...roleErrors];
 
-  const ctx = { cm, schema, transactionID, dataType, plotID, censusID, oldRow, newRow, changedFields };
+  const ctx = { cm, schema, transactionID, dataType, plotID, censusID, oldRow, newRow, changedFields, attributeLinkChange };
   const effects: Effect[] = [...roleForbiddenEffects];
 
   let speciesRulesMs = 0;
@@ -213,8 +229,17 @@ export async function analyzeEdit(
     generatedAt: new Date().toISOString(),
     ...(speciesCorrection ? { speciesCorrection } : {})
   };
-  plan.planHash = hashPlan(plan);
+  plan.planHash = hashPlan(plan, options.decimalPrecision);
   return plan;
+}
+
+async function loadAttributeLinkCodes(cm: ConnectionManager, schema: string, coreMeasurementID: number, transactionID?: string): Promise<string[]> {
+  const rows: Array<{ Code: string }> = await cm.executeQuery(
+    safeFormatQuery(schema, `SELECT Code FROM ??.cmattributes WHERE CoreMeasurementID = ? ORDER BY CMAID`),
+    [coreMeasurementID],
+    transactionID
+  );
+  return rows.map(row => row.Code);
 }
 
 async function loadCurrentRow(

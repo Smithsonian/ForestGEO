@@ -157,6 +157,10 @@ async function useRealMapper(): Promise<void> {
 const PERSONNEL_GRID_ROW = { id: 1, personnelID: 1, firstName: 'Ada', lastName: 'Audit' } as const;
 const PERSISTED_PERSONNEL_ROW = { PersonnelID: 1, FirstName: 'Ada', LastName: 'Audit', RoleID: null, IsActive: 1 };
 const SEEDED_RELATION_ID = 91;
+const SHOWN_PLOT_ID = 1;
+const SHOWN_CENSUS_ID = 1;
+const SHOWN_PLOT_AND_CENSUS_SLUGS = [String(SHOWN_PLOT_ID), String(SHOWN_CENSUS_ID)];
+const ACTIVE_CENSUS_OF_SHOWN_PLOT = { CensusID: SHOWN_CENSUS_ID, PlotID: SHOWN_PLOT_ID, IsActive: 1 };
 
 /** True only for the allowlist's own rejection, not other 405s or failures. */
 async function rejectedAsUnsupportedDataType(response: Response): Promise<boolean> {
@@ -516,9 +520,13 @@ describe('CoreAPIFunctions', () => {
      * These two tests go through the REAL mapper, so the key the handler reads
      * has to be the key the real mapper produces from the real client field.
      */
-    function mockPersonnelRelationQueries(existingRelation: Record<string, unknown> | null) {
+    function mockPersonnelRelationQueries(
+      existingRelation: Record<string, unknown> | null,
+      census: Record<string, unknown> | null = ACTIVE_CENSUS_OF_SHOWN_PLOT
+    ) {
       mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
         if (sql.includes(CHANGELOG_TABLE)) return { affectedRows: 1 };
+        if (sql.includes('`census`') && sql.trimStart().toUpperCase().startsWith('SELECT')) return census ? [census] : [];
         if (sql.includes('censusactivepersonnel')) {
           if (sql.trimStart().toUpperCase().startsWith('SELECT')) {
             // The CAPID read-back follows the INSERT; the lookup precedes it.
@@ -535,25 +543,42 @@ describe('CoreAPIFunctions', () => {
       });
     }
 
+    // The grid reads an active person as censusActive 1 and an inactive one with no key at all.
+    const ACTIVE_PERSON_AS_READ = { ...PERSONNEL_GRID_ROW, censusActive: 1 };
+
     function personnelPatchRequest(censusActive: boolean): NextRequest {
       return new NextRequest('http://localhost/api/test', {
         method: 'PATCH',
         body: JSON.stringify({
           newRow: { ...PERSONNEL_GRID_ROW, censusActive },
-          oldRow: PERSONNEL_GRID_ROW
+          oldRow: censusActive ? PERSONNEL_GRID_ROW : ACTIVE_PERSON_AS_READ
         })
       });
+    }
+
+    function relationWritesAndTheirParameters(): { insertParameters: unknown[][]; deleteCount: number } {
+      const calls = mockConnectionManager.executeQuery.mock.calls as [string, unknown[]?][];
+      const relationCalls = calls.filter(([sql]) => typeof sql === 'string' && sql.includes('censusactivepersonnel'));
+      return {
+        insertParameters: relationCalls.filter(([sql]) => sql.trimStart().toUpperCase().startsWith('INSERT')).map(([, parameters]) => parameters ?? []),
+        deleteCount: relationCalls.filter(([sql]) => sql.trimStart().toUpperCase().startsWith('DELETE')).length
+      };
     }
 
     it('creates the census relation when the grid toggles censusActive on', async () => {
       await useRealMapper();
       mockPersonnelRelationQueries(null);
 
+      vi.mocked(getCookie).mockResolvedValue(String(SHOWN_CENSUS_ID + 1));
+
       const response = await PATCH(personnelPatchRequest(true), {
-        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID'] })
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID', ...SHOWN_PLOT_AND_CENSUS_SLUGS] })
       });
 
       expect(response.status).toBe(HTTPResponses.OK);
+      expect(relationWritesAndTheirParameters().insertParameters, 'the link is written for the census in the request, not the cookie census').toEqual([
+        [SHOWN_CENSUS_ID, PERSISTED_PERSONNEL_ROW.PersonnelID]
+      ]);
       const queries = mockConnectionManager.executeQuery.mock.calls.map((call: any) => call[0]);
       const hasInsertQuery = queries.some((q: string) => typeof q === 'string' && q.includes('INSERT INTO') && q.includes('censusactivepersonnel'));
       expect(hasInsertQuery, 'toggling censusActive on must write the relation, not silently no-op').toBe(true);
@@ -575,7 +600,7 @@ describe('CoreAPIFunctions', () => {
       mockPersonnelRelationQueries({ CAPID: SEEDED_RELATION_ID, CensusID: 1, PersonnelID: 1 });
 
       const response = await PATCH(personnelPatchRequest(false), {
-        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID'] })
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID', ...SHOWN_PLOT_AND_CENSUS_SLUGS] })
       });
 
       expect(response.status).toBe(HTTPResponses.OK);
@@ -592,6 +617,50 @@ describe('CoreAPIFunctions', () => {
       expect(auditRows[0].tableName).toBe('censusactivepersonnel');
       expect(auditRows[0].operation).toBe('DELETE');
       expect(auditRows[0].newRowState, 'a removal has no after-state').toBeNull();
+    });
+
+    it('answers 400 and writes nothing when a toggle names no census, whatever the cookie holds', async () => {
+      await useRealMapper();
+      mockPersonnelRelationQueries(null);
+      vi.mocked(getCookie).mockResolvedValue(String(SHOWN_CENSUS_ID));
+
+      const response = await PATCH(personnelPatchRequest(true), {
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID'] })
+      });
+
+      expect(response.status).toBe(HTTPResponses.INVALID_REQUEST);
+      expect(relationWritesAndTheirParameters()).toEqual({ insertParameters: [], deleteCount: 0 });
+    });
+
+    it('refuses a toggle for a census that belongs to another plot, with a client error and no write', async () => {
+      await useRealMapper();
+      mockPersonnelRelationQueries(null, { ...ACTIVE_CENSUS_OF_SHOWN_PLOT, PlotID: SHOWN_PLOT_ID + 1 });
+
+      const response = await PATCH(personnelPatchRequest(true), {
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID', ...SHOWN_PLOT_AND_CENSUS_SLUGS] })
+      });
+
+      expect(response.status).toBe(HTTPResponses.CONFLICT);
+      expect(relationWritesAndTheirParameters()).toEqual({ insertParameters: [], deleteCount: 0 });
+    });
+
+    it('re-sending the unchanged flag with a name edit adds or removes no link, with or without a census', async () => {
+      await useRealMapper();
+      mockPersonnelRelationQueries({ CAPID: SEEDED_RELATION_ID, CensusID: 1, PersonnelID: 1 });
+      const renameWithResentFlag = new NextRequest('http://localhost/api/test', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          newRow: { ...ACTIVE_PERSON_AS_READ, lastName: 'Renamed' },
+          oldRow: ACTIVE_PERSON_AS_READ
+        })
+      });
+
+      const response = await PATCH(renameWithResentFlag, {
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID'] })
+      });
+
+      expect(response.status, 'an ordinary edit needs no census').toBe(HTTPResponses.OK);
+      expect(relationWritesAndTheirParameters()).toEqual({ insertParameters: [], deleteCount: 0 });
     });
 
     it('rejects a censusActive flag that is not a boolean', async () => {

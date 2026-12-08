@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { fieldChanged, fieldChangedAtStoredPrecision, roundDecimalTextToStoredScale } from './storedfieldcomparison';
+import { fieldChanged, fieldChangedAtStoredPrecision, normalizeForDiff, roundDecimalTextToStoredScale } from './storedfieldcomparison';
 
 // F31 regression coverage: MeasuredDBH/MeasuredHOM/StemLocalX/StemLocalY are
 // DECIMAL(12,6) columns, but PER_COLUMN_DECIMAL_PRECISION rounds them to 2
@@ -11,6 +11,23 @@ import { fieldChanged, fieldChangedAtStoredPrecision, roundDecimalTextToStoredSc
 describe('fieldChanged (default, UI precision) — unchanged by the stored-precision addition', () => {
   it('still treats a sixth-decimal MeasuredDBH difference as UNCHANGED (UI precision is 2, not 6)', () => {
     expect(fieldChanged('MeasuredDBH', 10.0, 10.000001)).toBe(false);
+  });
+});
+
+describe('fieldChanged with the stored precision mode (Revisions)', () => {
+  it('reports a sub-0.01 MeasuredDBH difference that the grid precision calls unchanged', () => {
+    expect(fieldChanged('MeasuredDBH', 14.5, 14.504)).toBe(false);
+    expect(fieldChanged('MeasuredDBH', 14.5, 14.504, 'stored')).toBe(true);
+  });
+
+  it.each(['MeasuredDBH', 'MeasuredHOM', 'StemLocalX', 'StemLocalY'])('compares %s at six decimals in stored mode', field => {
+    expect(fieldChanged(field, '13.500000', 13.5004, 'stored')).toBe(true);
+    expect(fieldChanged(field, '13.500000', 13.5, 'stored')).toBe(false);
+  });
+
+  it('normalizes at six decimals in stored mode and two in grid mode', () => {
+    expect(normalizeForDiff('MeasuredDBH', 14.504)).toBe(14.5);
+    expect(normalizeForDiff('MeasuredDBH', 14.504, 'stored')).toBe(14.504);
   });
 });
 

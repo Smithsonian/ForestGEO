@@ -18,7 +18,7 @@ interface UploadRevisionMatchProps {
   matchedRows: RevisionMatchedRow[];
   newRows: RevisionNewRowCandidate[];
   invalidRows: RevisionInvalidRow[];
-  /** Rows collapsed into an earlier same-key row that differed only beyond stored DECIMAL(12,6) precision. See RevisionCollapsedRow. */
+  /** Rows collapsed into an earlier same-key row that store the same values. See RevisionCollapsedRow. */
   collapsedRows?: RevisionCollapsedRow[];
   unchangedFailedRows?: RevisionUnchangedFailedRow[];
   counts: RevisionMatchCounts;
@@ -219,7 +219,7 @@ export default function UploadRevisionMatch(props: Readonly<UploadRevisionMatchP
         )}
         {collapsedRows.length > 0 && (
           <Chip color="neutral" variant="soft" size="lg" data-testid="revision-collapsed-chip">
-            {collapsedRows.length} {collapsedRows.length === 1 ? 'row' : 'rows'} collapsed (precision-only duplicate)
+            {collapsedRows.length} {collapsedRows.length === 1 ? 'row' : 'rows'} collapsed (same values as an earlier row)
           </Chip>
         )}
         {unchangedFailedRows.length > 0 && (
@@ -456,7 +456,8 @@ export default function UploadRevisionMatch(props: Readonly<UploadRevisionMatchP
           <TabPanel value="collapsed">
             <Stack spacing={2}>
               <Typography level="body-md" color="neutral">
-                These rows match an earlier row in this upload at the stored measurement precision. The earlier row is kept; see which row below.
+                These rows store the same values as an earlier row in this upload: a number written differently (11.50 and 11.5) or a difference beyond the
+                stored precision. The earlier row is kept; see which row below.
               </Typography>
               <Sheet variant="outlined" sx={{ borderRadius: 'sm', overflow: 'auto', maxHeight: 480 }}>
                 <Table stickyHeader hoverRow size="sm">

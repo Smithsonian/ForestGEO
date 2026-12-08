@@ -102,6 +102,8 @@ const NO_CENSUS_ID = 0;
 // demapped flag is 1/0 rather than true/false.
 const CENSUS_ACTIVE_ENABLED = 1;
 const CENSUS_ACTIVE_DISABLED = 0;
+const INACTIVE_CENSUS_MESSAGE = 'This census is no longer active. Reload the page and try again.';
+const CENSUS_OF_ANOTHER_PLOT_MESSAGE = 'This census belongs to a different plot than the one being edited. Reload the page and try again.';
 
 type MutationMethod = 'PATCH' | 'POST' | 'DELETE';
 type RowLookup = { column: string; value: unknown };
@@ -189,6 +191,13 @@ function refuseSpeciesLimitScopeChange(requestedChanges: Record<string, unknown>
 function refuseInvalidPlot(fieldErrors: PlotFieldErrors): void {
   const messages = Object.values(fieldErrors);
   if (messages.length > 0) throw new MutationRequestError(messages.join(' '));
+}
+
+async function refuseCensusNotActiveInPlot(tx: TxExecutor, schema: string, plotID: number, censusID: number): Promise<void> {
+  const [census] = await loadPersistedRows(tx, schema, 'census', [{ column: 'CensusID', value: censusID }]);
+  if (!census) throw new MutationRequestError(`No census found for CensusID=${censusID}`, HTTPResponses.NOT_FOUND);
+  if (Number(census.PlotID) !== plotID) throw new MutationRequestError(CENSUS_OF_ANOTHER_PLOT_MESSAGE, HTTPResponses.CONFLICT);
+  if (!census.IsActive) throw new MutationRequestError(INACTIVE_CENSUS_MESSAGE, HTTPResponses.CONFLICT);
 }
 
 async function refuseInvalidNewCensusWindow(tx: TxExecutor, schema: string, censusRow: Record<string, unknown>): Promise<void> {
@@ -398,7 +407,7 @@ class RowNotFoundError extends Error {
 
 export async function PATCH(request: NextRequest, props: { params: Promise<{ dataType: string; slugs?: string[] }> }) {
   const { dataType, slugs } = await props.params;
-  const [schema, gridID] = slugs ?? [];
+  const [schema, gridID, plotIDSlug, censusIDSlug] = slugs ?? [];
   if (!schema || !gridID) throw new Error('no schema or gridID provided');
 
   // Measurement editing is handled exclusively by POST /api/edits/preview +
@@ -534,22 +543,32 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         // never fired, so the toggle silently persisted nothing and still
         // reported success.
         const hasCensusActiveFlag = Object.prototype.hasOwnProperty.call(requestedChanges, 'CensusActive');
-        if (hasCensusActiveFlag) {
-          const desiredActive = requestedChanges.CensusActive;
-          if (desiredActive !== CENSUS_ACTIVE_ENABLED && desiredActive !== CENSUS_ACTIVE_DISABLED) {
-            throw new MutationRequestError('censusActive must be a boolean');
-          }
-          if (!censusID) throw new MutationRequestError('Census context required to update personnel census activity');
+        const desiredActive = requestedChanges.CensusActive;
+        if (hasCensusActiveFlag && desiredActive !== CENSUS_ACTIVE_ENABLED && desiredActive !== CENSUS_ACTIVE_DISABLED) {
+          throw new MutationRequestError('censusActive must be a boolean');
+        }
+        // Any edit re-sends the whole row, flag included. Only a flag that differs
+        // from the row the user saw (an absent one differs) is a toggle; anything
+        // else must not add or remove a census link.
+        const isCensusActiveToggle = hasCensusActiveFlag && desiredActive !== oldRowData.CensusActive;
+        if (isCensusActiveToggle) {
+          // The toggle acts on the plot and census the request names, never on the
+          // census cookie: that cookie is shared by every open tab.
+          const toggledPlotID = parseOptionalPositiveInt(plotIDSlug, 'Plot ID');
+          const toggledCensusID = parseOptionalPositiveInt(censusIDSlug, 'Census ID');
+          if (!toggledCensusID) throw new MutationRequestError('Census context required to update personnel census activity');
+          if (!toggledPlotID) throw new MutationRequestError('Plot context required to update personnel census activity');
+          await refuseCensusNotActiveInPlot(tx, schema, toggledPlotID, toggledCensusID);
 
           const relationLookup = [
-            { column: 'CensusID', value: censusID },
+            { column: 'CensusID', value: toggledCensusID },
             { column: 'PersonnelID', value: previousGridIDKey }
           ];
           const existingRelation = (await loadPersistedRows(tx, schema, 'censusactivepersonnel', relationLookup, { forUpdate: true }))[0];
 
           if (desiredActive === CENSUS_ACTIVE_ENABLED && !existingRelation) {
             const insertResult = await tx.query(safeFormatQuery(schema, 'INSERT INTO ??.censusactivepersonnel (CensusID, PersonnelID) VALUES (?, ?)'), [
-              censusID,
+              toggledCensusID,
               previousGridIDKey
             ]);
             const persistedRelation = await loadSinglePersistedRow(tx, schema, 'censusactivepersonnel', [{ column: 'CAPID', value: insertResult.insertId }]);
@@ -562,7 +581,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
               operation: ChangelogOperation.INSERT,
               newRowState: persistedRelation,
               changedBy,
-              censusID
+              censusID: toggledCensusID
             });
           } else if (desiredActive === CENSUS_ACTIVE_DISABLED && existingRelation) {
             const deleteSQL = safeFormatQuery(schema, 'DELETE FROM ??.censusactivepersonnel WHERE CAPID = ?');
@@ -576,7 +595,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
               operation: ChangelogOperation.DELETE,
               oldRowState: existingRelation,
               changedBy,
-              censusID
+              censusID: toggledCensusID
             });
           }
         }

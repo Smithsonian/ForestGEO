@@ -959,10 +959,11 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
           requestRow.date = parsedDate.format('YYYY-MM-DD');
         }
       }
-      let fetchProcessQuery =
-        gridType !== 'quadrats'
-          ? createPostPatchQuery(schemaName ?? '', gridType, gridID)
-          : createPostPatchQuery(schemaName ?? '', gridType, gridID, currentPlot?.plotID, currentCensus?.dateRanges?.[0]?.censusID);
+      // Only a personnel PATCH names the census: the personnel POST takes one as a request to link an existing person.
+      const sendsOnScreenScope = gridType === 'quadrats' || (gridType === 'personnel' && !isExplicitNewRow(oldRow));
+      let fetchProcessQuery = sendsOnScreenScope
+        ? createPostPatchQuery(schemaName ?? '', gridType, gridID, currentPlot?.plotID, currentCensus?.dateRanges?.[0]?.censusID)
+        : createPostPatchQuery(schemaName ?? '', gridType, gridID);
       if (adminEmail) fetchProcessQuery = `/api/administrative/fetch/${gridType}?email=${encodeURIComponent(adminEmail)}`;
       const response = await fetch(fetchProcessQuery, {
         method: isExplicitNewRow(oldRow) ? 'POST' : 'PATCH',
