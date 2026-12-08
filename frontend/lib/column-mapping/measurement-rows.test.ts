@@ -3,7 +3,7 @@ import { FileRow, FormType, RequiredTableHeadersByFormType, SourceFormat } from 
 import { ColumnMapping } from './types';
 import { headerSignature } from './mapping';
 import { inferAllIngestionErrorCodes } from '@/config/measurementerrors';
-import { resolveMeasurementChunk, transformMeasurementValue, validateMeasurementRow } from './measurement-rows';
+import { resolveMeasurementChunk, toRejectedRowDate, transformMeasurementValue, validateMeasurementRow } from './measurement-rows';
 
 const MEASUREMENTS_REQUIRED = [{ label: 'tag' }, { label: 'spcode' }, { label: 'quadrat' }];
 const DEFAULT_DELIMITER = ',';
@@ -58,6 +58,23 @@ describe('transformMeasurementValue', () => {
   it('returns the original string when a measurement date cannot be parsed', () => {
     const garbage = 'not-a-date-at-all';
     expect(transformMeasurementValue(garbage, 'date', FormType.measurements)).toBe(garbage);
+  });
+
+  it.each(['0001-1-1', '1/1/0001', '0024-6-15', 'Jan 1, 0001'])('refuses %s instead of moving its year into this century', text => {
+    expect(transformMeasurementValue(text, 'date', FormType.measurements)).toBe(text);
+  });
+
+  it.each([
+    '2024-06-15T00:30:00.000+14:00',
+    '2024-06-15T23:30:00-11:00',
+    '2024-06-15 00:30:00+0800',
+    '2024-06-15T23:30-0800',
+    '2024-06-15T00:30:00.000Z',
+    '2024-06-15T23:30:00Z'
+  ])('keeps the day written in %s, whatever zone the server runs in', text => {
+    const parsed = transformMeasurementValue(text, 'date', FormType.measurements);
+    expect(parsed, `parsed from ${text}`).toBeInstanceOf(Date);
+    expect(toRejectedRowDate(parsed), `day of ${String(parsed)}`).toBe('2024-06-15');
   });
 
   describe('measurement dates the flexible fallback must not invent', () => {

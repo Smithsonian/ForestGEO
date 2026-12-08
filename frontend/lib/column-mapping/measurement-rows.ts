@@ -35,6 +35,9 @@ const DATE_FORMATS = [
 
 const COMPACT_DATE_FORMAT = 'YYYYMMDD';
 const CALENDAR_DATE_FORMAT = 'YYYY-MM-DD';
+// The flexible parser moves a year such as 0001 into this century.
+const YEAR_WITH_LEADING_ZERO = /(^|[^\dT])0\d{3}(\D|$)/;
+const TIME_WITH_UTC_OFFSET = /([T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?) ?(?:Z|[+-]\d{2}:?\d{2})$/i;
 const MYSQL_DATE_FIRST_YEAR = 1000;
 const MYSQL_DATE_LAST_YEAR = 9999;
 
@@ -90,12 +93,16 @@ export function withPlainRejectedRowDates(rejectedRows: FileRow[]): FileRow[] {
 /**
  * Parses an uploaded date through the format list, then flexibly. A bare number (an Excel serial, a year)
  * is not a date to the flexible parser, only compact YYYYMMDD is. A date MySQL DATE cannot hold is refused.
+ * The field day is the day as written, so a UTC offset is dropped rather than converted to the server's zone.
  */
-function parseMeasurementDate(text: string): Date | null {
+function parseMeasurementDate(uploadedText: string): Date | null {
+  const text = uploadedText.replace(TIME_WITH_UTC_OFFSET, '$1');
   for (const fmt of DATE_FORMATS) {
     const parsed = moment(text, fmt, true);
     if (parsed.isValid()) return isStorableDate(parsed) ? parsed.toDate() : null;
   }
+  const [textBeforeTime] = text.split(':');
+  if (YEAR_WITH_LEADING_ZERO.test(textBeforeTime)) return null;
   const flexible = BASE_10_NUMBER_PATTERN.test(text) ? moment(text, COMPACT_DATE_FORMAT, true) : moment(text);
   return isStorableDate(flexible) ? flexible.toDate() : null;
 }
