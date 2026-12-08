@@ -109,6 +109,8 @@ const CENSUS_SCOPED_TABLES = [
   'viewfulltable',
   'cmattributes',
   'measurement_error_log',
+  'censusactivepersonnel',
+  'specieslimits',
   'census'
 ] as const;
 
@@ -143,6 +145,10 @@ function censusScopedSnapshotQuery(table: CensusScopedTable, censusID: number): 
          WHERE cm.CensusID = ? ORDER BY mel.MeasurementID, mel.ErrorID`,
         [censusID]
       ];
+    case 'censusactivepersonnel':
+      return ['SELECT * FROM censusactivepersonnel WHERE CensusID = ? ORDER BY CAPID', [censusID]];
+    case 'specieslimits':
+      return ['SELECT * FROM specieslimits WHERE CensusID = ? ORDER BY SpeciesLimitID', [censusID]];
     case 'census':
       return ['SELECT * FROM census WHERE CensusID = ?', [censusID]];
   }
@@ -277,6 +283,7 @@ interface SeededDataset {
   stemGUID: number;
   coreMeasurementID: number;
   attributeCode: string;
+  personnelID: number;
 }
 
 /** Existing catalog row (seeded once by tablestructures.sql, never wiped here) reused for measurement_error_log. */
@@ -353,7 +360,12 @@ async function seedDataset(connection: Connection, suffix: string): Promise<Seed
   ]);
   const roleID = Number(roleResult.insertId);
 
-  await connection.query(`INSERT INTO personnel (FirstName, LastName, RoleID) VALUES (?, ?, ?)`, [`First${suffix}`, `Last${suffix}`, roleID]);
+  const [personnelResult] = await connection.query<ResultSetHeader>(`INSERT INTO personnel (FirstName, LastName, RoleID) VALUES (?, ?, ?)`, [
+    `First${suffix}`,
+    `Last${suffix}`,
+    roleID
+  ]);
+  const personnelID = Number(personnelResult.insertId);
 
   const attributeCode = `A${suffix}`.slice(0, 10);
   await connection.query(`INSERT INTO attributes (Code, Description, Status) VALUES (?, ?, 'alive')`, [attributeCode, `Attribute for ${suffix}`]);
@@ -382,6 +394,8 @@ async function seedDataset(connection: Connection, suffix: string): Promise<Seed
     plotID,
     censusID
   ]);
+
+  await connection.query(`INSERT INTO censusactivepersonnel (PersonnelID, CensusID) VALUES (?, ?)`, [personnelID, censusID]);
 
   const [treeResult] = await connection.query<ResultSetHeader>(`INSERT INTO trees (TreeTag, SpeciesID, CensusID, IsActive) VALUES (?, ?, ?, 1)`, [
     `TREE${suffix}`,
@@ -422,7 +436,44 @@ async function seedDataset(connection: Connection, suffix: string): Promise<Seed
     [coreMeasurementID, censusID, plotID, quadratID]
   );
 
-  return { plotID, censusID, quadratID, speciesID, treeID, stemGUID, coreMeasurementID, attributeCode };
+  return { plotID, censusID, quadratID, speciesID, treeID, stemGUID, coreMeasurementID, attributeCode, personnelID };
+}
+
+/** A later census of the same plot, with its own personnel link and species limit. */
+async function seedSiblingCensusWithLinks(connection: Connection, dataset: SeededDataset): Promise<number> {
+  const [censusResult] = await connection.query<ResultSetHeader>(
+    `INSERT INTO census (PlotID, PlotCensusNumber, StartDate, EndDate) VALUES (?, 2, '2025-01-01', '2025-12-31')`,
+    [dataset.plotID]
+  );
+  const siblingCensusID = Number(censusResult.insertId);
+  await connection.query(`INSERT INTO censusactivepersonnel (PersonnelID, CensusID) VALUES (?, ?)`, [dataset.personnelID, siblingCensusID]);
+  await connection.query(`INSERT INTO specieslimits (SpeciesID, PlotID, CensusID, LimitType, UpperBound, LowerBound) VALUES (?, ?, ?, 'DBH', 400, 2)`, [
+    dataset.speciesID,
+    dataset.plotID,
+    siblingCensusID
+  ]);
+  return siblingCensusID;
+}
+
+async function seedLimitWithoutCensus(connection: Connection, dataset: SeededDataset): Promise<void> {
+  await connection.query(`INSERT INTO specieslimits (SpeciesID, PlotID, CensusID, LimitType, UpperBound, LowerBound) VALUES (?, ?, NULL, 'DBH', 300, 3)`, [
+    dataset.speciesID,
+    dataset.plotID
+  ]);
+}
+
+async function countWholeTable(connection: Connection, table: string): Promise<number> {
+  const [rows] = await connection.query<RowDataPacket[]>(`SELECT COUNT(*) AS total FROM ${table}`);
+  return Number(rows[0].total);
+}
+
+/** Calls a procedure the way app/api/clearcensus does: inside the caller's transaction, so it reports what it deleted. */
+async function callInCallerOwnedMode(connection: Connection, procedure: string, censusID: number): Promise<RowDataPacket> {
+  await connection.query('START TRANSACTION');
+  await connection.query('SET @clearcensus_caller_owns_transaction = 1');
+  const [result] = await connection.query<RowDataPacket[][]>(`CALL ${procedure}(?)`, [censusID]);
+  await connection.query('COMMIT');
+  return result[0][0];
 }
 
 async function seedUnifiedChangelogRow(connection: Connection, censusID: number, plotID: number): Promise<void> {
@@ -558,6 +609,8 @@ describe('clearcensusfull / clearcensusmsmts — viewfulltable cleanup + failure
     const viewfulltableCount = await countCensusRows(connection, 'viewfulltable', only.censusID);
     expect(viewfulltableCount, 'viewfulltable rows for the cleared (and only) census must be gone').toBe(0);
 
+    expect(await countCensusRows(connection, 'censusactivepersonnel', only.censusID), 'the cleared census keeps no personnel link').toBe(0);
+
     const [censusCountAfter] = await connection.query<RowDataPacket[]>('SELECT COUNT(*) AS count FROM census');
     expect(Number(censusCountAfter[0].count), 'the census row itself must be gone').toBe(0);
 
@@ -575,6 +628,81 @@ describe('clearcensusfull / clearcensusmsmts — viewfulltable cleanup + failure
     const flagsAfter = await readSessionFlags(connection);
     expectSessionFlagsRestored(flagsAfter, flagsBefore, 'successful single-remaining-census clearcensusfull call');
   }, 60000);
+
+  // -------------------------------------------------------------------------
+  // Personnel links and species limits of the cleared census
+  // -------------------------------------------------------------------------
+
+  const CLEAR_PROCEDURES = [CLEAR_CENSUS_MSMTS_PROCEDURE, CLEAR_CENSUS_FULL_PROCEDURE];
+
+  for (const procedure of CLEAR_PROCEDURES) {
+    it(`${procedure} keeps the links and limits of another census of the same plot, and limits that belong to no census`, async () => {
+      const target = await seedDataset(connection, 'TGT');
+      const siblingCensusID = await seedSiblingCensusWithLinks(connection, target);
+      await seedLimitWithoutCensus(connection, target);
+      const siblingBefore = await snapshotCensusRows(connection, siblingCensusID);
+      const limitsWithoutCensusBefore = await snapshotWholeTable(connection, 'specieslimits', 'SpeciesLimitID');
+
+      await connection.query(`CALL ${procedure}(?)`, [target.censusID]);
+
+      expect(await countCensusRows(connection, 'censusactivepersonnel', target.censusID), 'target personnel link removed').toBe(0);
+      expect(await countCensusRows(connection, 'specieslimits', target.censusID), 'target species limit removed').toBe(0);
+      const siblingAfter = await snapshotCensusRows(connection, siblingCensusID);
+      expect(siblingAfter.censusactivepersonnel, 'sibling census personnel link').toBe(siblingBefore.censusactivepersonnel);
+      expect(siblingAfter.specieslimits, 'sibling census species limit').toBe(siblingBefore.specieslimits);
+      const [limitsWithoutCensus] = await connection.query<RowDataPacket[]>('SELECT SpeciesLimitID FROM specieslimits WHERE CensusID IS NULL');
+      expect(limitsWithoutCensus, `the limit with no census must survive; table before: ${limitsWithoutCensusBefore}`).toHaveLength(1);
+    }, 60000);
+  }
+
+  // The deployed app cancels a clear unless DeletedSpecieslimits is 0 (other censuses remain) or the whole table (last census).
+  it('clearcensusfull reports DeletedSpecieslimits = 0 and the target limits under DeletedCensusSpecieslimits when other censuses remain', async () => {
+    const target = await seedDataset(connection, 'TGT');
+    await seedSiblingCensusWithLinks(connection, target);
+
+    const counts = await callInCallerOwnedMode(connection, CLEAR_CENSUS_FULL_PROCEDURE, target.censusID);
+
+    console.log('[clearcensusfull non-last] result set:', JSON.stringify(counts));
+    expect(counts).toMatchObject({
+      DeletedMeasurements: 1,
+      DeletedSpecieslimits: 0,
+      DeletedCensusSpecieslimits: 1,
+      DeletedCensusActivePersonnel: 1
+    });
+  }, 60000);
+
+  it('clearcensusfull on the last census reports the WHOLE specieslimits table as DeletedSpecieslimits and nothing as DeletedCensusSpecieslimits', async () => {
+    const only = await seedDataset(connection, 'TGT');
+    await seedLimitWithoutCensus(connection, only);
+    const wholeTable = await countWholeTable(connection, 'specieslimits');
+    expect(wholeTable, 'sanity: the table holds the census limit and the census-less one').toBe(2);
+
+    const counts = await callInCallerOwnedMode(connection, CLEAR_CENSUS_FULL_PROCEDURE, only.censusID);
+
+    console.log('[clearcensusfull last] result set:', JSON.stringify(counts));
+    expect(counts).toMatchObject({ DeletedSpecieslimits: wholeTable, DeletedCensusSpecieslimits: 0, DeletedCensusActivePersonnel: 1 });
+  }, 60000);
+
+  it('clearcensusmsmts reports the target census links and limits next to DeletedMeasurements', async () => {
+    const target = await seedDataset(connection, 'TGT');
+    await seedSiblingCensusWithLinks(connection, target);
+
+    const counts = await callInCallerOwnedMode(connection, CLEAR_CENSUS_MSMTS_PROCEDURE, target.censusID);
+
+    console.log('[clearcensusmsmts] result set:', JSON.stringify(counts));
+    expect(counts).toMatchObject({ DeletedMeasurements: 1, DeletedCensusSpecieslimits: 1, DeletedCensusActivePersonnel: 1 });
+  }, 60000);
+
+  for (const procedure of CLEAR_PROCEDURES) {
+    it(`${procedure} still returns no result set outside caller-owned mode (the live app calls it that way)`, async () => {
+      const target = await seedDataset(connection, 'TGT');
+      await seedSiblingCensusWithLinks(connection, target);
+
+      const [result] = await connection.query<RowDataPacket[][]>(`CALL ${procedure}(?)`, [target.censusID]);
+
+      expect(Array.isArray(result), `a CALL without a result set resolves to an OK packet, got ${JSON.stringify(result)}`).toBe(false);
+    }, 60000);
+  }
 
   // -------------------------------------------------------------------------
   // 4. Failure-safety — clearcensusmsmts

@@ -435,6 +435,8 @@ BEGIN
     declare vDeletedGenus int default 0;
     declare vDeletedFamily int default 0;
     declare vDeletedReference int default 0;
+    declare vDeletedCensusActivePersonnel int default 0;
+    declare vDeletedCensusSpecieslimits int default 0;
 
     -- Issue #509: restore the caller's EXACT prior foreign_key_checks /
     -- @disable_triggers on every exit path (a caller may invoke this from
@@ -496,6 +498,10 @@ BEGIN
 
     delete from trees where CensusID = targetCensusID;
 
+    -- foreign_key_checks is off, so the census row's ON DELETE CASCADE never reaches these.
+    delete from censusactivepersonnel where CensusID = targetCensusID;
+    SET vDeletedCensusActivePersonnel = ROW_COUNT();
+
     select count(*) into vCountCensus from census;
 
     if vCountCensus = 1 then
@@ -522,6 +528,11 @@ BEGIN
         SET vDeletedReference = ROW_COUNT();
         -- Issue #509: unifiedchangelog is audit history, not census data —
         -- intentionally NOT cleared here (previously destroyed by TRUNCATE).
+    else
+        -- Kept out of the branch above so DeletedSpecieslimits keeps the meaning the deployed
+        -- app audits: 0 while other censuses remain, the whole table on the last census.
+        delete from specieslimits where CensusID = targetCensusID;
+        SET vDeletedCensusSpecieslimits = ROW_COUNT();
     end if;
 
     DELETE
@@ -546,7 +557,9 @@ BEGIN
                vDeletedSpecieslimits AS DeletedSpecieslimits,
                vDeletedGenus AS DeletedGenus,
                vDeletedFamily AS DeletedFamily,
-               vDeletedReference AS DeletedReference;
+               vDeletedReference AS DeletedReference,
+               vDeletedCensusActivePersonnel AS DeletedCensusActivePersonnel,
+               vDeletedCensusSpecieslimits AS DeletedCensusSpecieslimits;
     END IF;
 END $$
 
@@ -557,6 +570,8 @@ BEGIN
     declare vPrevDisableTriggers int default null;
     declare vCallerOwnsTransaction boolean default false;
     declare vDeletedMeasurements int default 0;
+    declare vDeletedCensusActivePersonnel int default 0;
+    declare vDeletedCensusSpecieslimits int default 0;
 
     -- Issue #509: restore the caller's EXACT prior foreign_key_checks /
     -- @disable_triggers on every exit path (a caller may invoke this from
@@ -616,6 +631,12 @@ BEGIN
     delete from stems where CensusID = targetCensusID;
     delete from trees where CensusID = targetCensusID;
 
+    -- foreign_key_checks is off, so the census row's ON DELETE CASCADE never reaches these.
+    delete from censusactivepersonnel where CensusID = targetCensusID;
+    SET vDeletedCensusActivePersonnel = ROW_COUNT();
+    delete from specieslimits where CensusID = targetCensusID;
+    SET vDeletedCensusSpecieslimits = ROW_COUNT();
+
     DELETE
     FROM census
     WHERE CensusID = targetCensusID;
@@ -627,7 +648,9 @@ BEGIN
     SET foreign_key_checks = vPrevForeignKeyChecks;
     SET @disable_triggers = vPrevDisableTriggers;
     IF vCallerOwnsTransaction THEN
-        SELECT vDeletedMeasurements AS DeletedMeasurements;
+        SELECT vDeletedMeasurements AS DeletedMeasurements,
+               vDeletedCensusActivePersonnel AS DeletedCensusActivePersonnel,
+               vDeletedCensusSpecieslimits AS DeletedCensusSpecieslimits;
     END IF;
 END $$
 

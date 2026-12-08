@@ -38,6 +38,10 @@ const CLEAR_CENSUS_FULL_TYPE: ClearCensusType = 'full';
 const CENSUS_TABLE_NAME = 'census';
 const COREMEASUREMENTS_TABLE_NAME = 'coremeasurements';
 const DELETED_MEASUREMENTS_COLUMN = 'DeletedMeasurements';
+const DELETED_CENSUS_ACTIVE_PERSONNEL_COLUMN = 'DeletedCensusActivePersonnel';
+const DELETED_CENSUS_SPECIESLIMITS_COLUMN = 'DeletedCensusSpecieslimits';
+const CENSUS_ACTIVE_PERSONNEL_TABLE_NAME = 'censusactivepersonnel';
+const SPECIESLIMITS_TABLE_NAME = 'specieslimits';
 
 /** The result-set column each table's delete count arrives in, in clearcensusfull's delete order. */
 const CLEAR_CENSUS_DELETED_COUNT_COLUMNS: Readonly<Record<string, string>> = {
@@ -116,12 +120,16 @@ function assertDeletedOnlyLockedRows(locked: DeletedRowCounts, deleted: DeletedR
 }
 
 /** A CALL returns `[resultSetRows, okPacket]`; the caller-owned clears end with one row of delete counts. */
-function readDeletedRowCounts(procedureResult: unknown): DeletedRowCounts {
+function readDeletedCountsRow(procedureResult: unknown): Record<string, unknown> {
   const resultSet = Array.isArray(procedureResult) && Array.isArray(procedureResult[0]) ? procedureResult[0] : undefined;
   const countsRow = resultSet?.[0] as Record<string, unknown> | undefined;
   if (!countsRow || !(DELETED_MEASUREMENTS_COLUMN in countsRow)) {
     throw new Error('The census clear procedure reported no delete counts; it may predate caller-owned mode, so the clear was not committed.');
   }
+  return countsRow;
+}
+
+function readDeletedRowCounts(countsRow: Record<string, unknown>): DeletedRowCounts {
   return Object.fromEntries(
     Object.entries(CLEAR_CENSUS_DELETED_COUNT_COLUMNS)
       .filter(([, column]) => column in countsRow)
@@ -129,17 +137,31 @@ function readDeletedRowCounts(procedureResult: unknown): DeletedRowCounts {
   );
 }
 
+/**
+ * The census's own personnel links and species limits are not locked rows, so they stay out of the lock comparison;
+ * a procedure that predates these columns reports none, and a clear that removed none leaves the counts unchanged.
+ */
+function addCensusLinkCounts(deletedRowCounts: DeletedRowCounts, countsRow: Record<string, unknown>): DeletedRowCounts {
+  const personnelLinks = Number(countsRow[DELETED_CENSUS_ACTIVE_PERSONNEL_COLUMN] ?? 0);
+  const speciesLimits = Number(countsRow[DELETED_CENSUS_SPECIESLIMITS_COLUMN] ?? 0);
+  return {
+    ...deletedRowCounts,
+    ...(personnelLinks > 0 && { [CENSUS_ACTIVE_PERSONNEL_TABLE_NAME]: personnelLinks }),
+    ...(speciesLimits > 0 && { [SPECIESLIMITS_TABLE_NAME]: (deletedRowCounts[SPECIESLIMITS_TABLE_NAME] ?? 0) + speciesLimits })
+  };
+}
+
 async function callClearCensusInCallerTransaction(
   tx: CallerTransactionExecutor,
   schema: string,
   type: ClearCensusType,
   censusID: number
-): Promise<DeletedRowCounts> {
+): Promise<Record<string, unknown>> {
   const procedureName = `clearcensus${type}`;
   const result = await callProcedureInCallerTransaction(tx, CLEAR_CENSUS_CALLER_FLAG, safeFormatQuery(schema, `CALL ??.${safeEscapeId(procedureName)}(?)`), [
     censusID
   ]);
-  return readDeletedRowCounts(result);
+  return readDeletedCountsRow(result);
 }
 
 /**
@@ -158,8 +180,10 @@ export async function clearCensusWithAudit(params: {
   const [censusRow] = await tx.query<ChangelogRowState[]>(safeFormatQuery(schema, 'SELECT * FROM ??.census WHERE CensusID = ? FOR UPDATE'), [censusID]);
   if (!censusRow) throw new Error(`Census ${censusID} was not found under lock; the caller must lock it before clearing.`);
   const lockedRows = await lockRowsTheClearDeletes(tx, schema, type, censusID);
-  const deletedRowCounts = await callClearCensusInCallerTransaction(tx, schema, type, censusID);
-  assertDeletedOnlyLockedRows(lockedRows, deletedRowCounts);
+  const countsRow = await callClearCensusInCallerTransaction(tx, schema, type, censusID);
+  const lockedTableCounts = readDeletedRowCounts(countsRow);
+  assertDeletedOnlyLockedRows(lockedRows, lockedTableCounts);
+  const deletedRowCounts = addCensusLinkCounts(lockedTableCounts, countsRow);
   const summary: CensusDeleteSummaryState = {
     ...normalizeBitColumns(censusRow),
     summaryKind: DELETION_SUMMARY_KIND.censusDelete,
