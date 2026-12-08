@@ -32,11 +32,12 @@ Before generating an artifact the app runs its checks over the census. They are 
 
 When one of these fails, the modal returns a structured list of disqualifying `CoreMeasurementID`s grouped by failure kind. Fix them in the app and retry.
 
-**These warn, and the publish proceeds.** Four of them name rows the artifact **leaves out**; the export already filters them, so nothing broken is sent:
+**These warn, and the publish proceeds.** Five of them name rows the artifact **leaves out**; the export already filters them, so nothing broken is sent:
 
 - `not-validated`: `IsValidated` is `FALSE` or `NULL`
 - `no-stem-guid`: `StemGUID IS NULL` (an app-side failure marker)
 - `inactive-join`: the joined stem or tree is inactive (`IsActive = 0`)
+- `missing-link`: the stem's tree, quadrat, species, genus or family link is missing, so the measurement cannot be joined to its taxonomy. The warning states how many measurements are left out.
 - `unresolved-error`: a row the artifact leaves out, for any reason, that also carries an unresolved `measurement_error_log` entry
 
 :::caution
@@ -210,6 +211,7 @@ The modal returns a structured list of failure kinds with the first 20 `CoreMeas
 | `not-validated` | Warns; rows excluded | Re-run validation in the app for those rows, then re-publish to include them. |
 | `no-stem-guid` | Warns; rows excluded | App-side failure marker. The row needs re-ingestion, then a re-publish to include it. |
 | `inactive-join` | Warns; rows excluded | The joined stem or tree is inactive. Restore or remove the measurement. |
+| `missing-link` | Warns; rows excluded | The warning gives the exact count. A species without a genus, or a genus without a family, is fixed in **Stem & Plot Details -> All Taxonomies**. A stem without a tree or quadrat needs its measurements corrected or re-uploaded. Then re-publish to include the rows. |
 | `unresolved-error` | Warns; rows excluded | The row is left out of the artifact and also has an unresolved error. Resolve it in **Census Hub -> Errors**. |
 | `exported-with-unresolved-error` | Warns; **rows still exported** | Resolve the rows in **Census Hub -> Errors** before running the artifact, or they will be loaded as-is. |
 | `insufficient-exportable-rows` | Warns; needs confirmation | Fewer than half the active measurements are exportable. Tick the confirmation to publish anyway, or resolve the warnings above first. |

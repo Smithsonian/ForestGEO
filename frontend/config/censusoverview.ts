@@ -69,7 +69,7 @@ export const EXPORT_SKIP_REASON_ROW_LABELS: Record<ExportSkipReasonKind, string>
   'not-validated': 'Not validated',
   'no-stem-guid': 'Failed (no stem)',
   'inactive-stem-or-tree': 'Inactive tree or stem',
-  'missing-link': 'Missing quadrat, species, genus or family link',
+  'missing-link': 'Missing tree, quadrat, species, genus or family link',
   other: 'Other reason'
 };
 

@@ -83,7 +83,8 @@ const MODELLED_ROW_KINDS = [
   'inactive-join',
   'unknown-attribute-code',
   'missing-taxonomy-fields',
-  'string-too-long'
+  'string-too-long',
+  'missing-link'
 ] as const satisfies readonly PreconditionFailureKind[];
 type ModelledRowKind = (typeof MODELLED_ROW_KINDS)[number];
 
@@ -733,6 +734,7 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
   // The export ignores DeletedAt; only IsActive excludes a stem or tree.
   const exportable = fullChain && row.isValidated === true && row.stemGUID !== null && stem?.isActive === true && tree?.isActive === true;
   const hasUnresolvedError = row.errorLogs.some(log => !log.isResolved);
+  const missingLink = row.stemGUID !== null && !fullChain;
   const flags: Record<ModelledRowKind, boolean> = {
     'not-validated': row.isValidated !== true,
     'unresolved-error': hasUnresolvedError && !exportable,
@@ -741,13 +743,14 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
     'inactive-join': stem !== undefined && tree !== undefined && (!stem.isActive || !tree.isActive),
     'unknown-attribute-code': row.attributeCodes.some(code => code === null || !world.activeAttributeCodes.has(code)),
     'missing-taxonomy-fields': taxonomyChain && (species?.speciesCode === null || species?.speciesCode === ''),
-    'string-too-long': stringTooLong
+    'string-too-long': stringTooLong,
+    'missing-link': missingLink
   };
   const namedSkipReasons = {
     'not-validated': row.isValidated !== true,
     'no-stem-guid': row.stemGUID === null,
     'inactive-stem-or-tree': (stem !== undefined && !stem.isActive) || (tree !== undefined && !tree.isActive),
-    'missing-link': row.stemGUID !== null && !fullChain
+    'missing-link': missingLink
   };
   const skipReasons: Record<ModelledSkipReasonKind, boolean> = {
     ...namedSkipReasons,
@@ -1298,17 +1301,21 @@ describe('publish-precondition counts equal the model, the gate and each other (
       JSON.stringify(Object.values(WITNESS_ROW_IDS).map(id => ({ id, flags: flaggedKinds(id), skip: skipped(id) })))
     );
 
-    expect(flaggedKinds(WITNESS_ROW_IDS.W1a), 'W1a: the inner join to species drops the row, so no check flags it').toEqual([]);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W1a), 'W1a: the inner join to species drops the row from every check but missing-link').toEqual(['missing-link']);
     expect(skipped(WITNESS_ROW_IDS.W1a), 'W1a').toEqual(['missing-link']);
-    expect(flaggedKinds(WITNESS_ROW_IDS.W1b), 'W1b: the inner join to quadrats drops the row from check 7').toEqual([]);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W1b), 'W1b: the inner join to quadrats drops the row from check 7, so only missing-link flags it').toEqual([
+      'missing-link'
+    ]);
     expect(skipped(WITNESS_ROW_IDS.W1b), 'W1b').toEqual(['missing-link']);
     expect(flaggedKinds(WITNESS_ROW_IDS.W2), 'W2').toEqual(['not-validated']);
     expect(skipped(WITNESS_ROW_IDS.W2), 'W2: counted in skip:not-validated').toEqual(['not-validated']);
     expect(flaggedKinds(WITNESS_ROW_IDS.W3), 'W3: 128 characters is not over the width').toEqual([]);
     expect(verdictOf(WITNESS_ROW_IDS.W3).exportable, 'W3 is exported').toBe(true);
-    expect(flaggedKinds(WITNESS_ROW_IDS.W4), 'W4: the inner join to trees drops the row from inactive-join').toEqual([]);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W4), 'W4: the inner join to trees drops the row from inactive-join, so only missing-link flags it').toEqual([
+      'missing-link'
+    ]);
     expect(skipped(WITNESS_ROW_IDS.W4), 'W4').toEqual(['inactive-stem-or-tree', 'missing-link']);
-    expect(flaggedKinds(WITNESS_ROW_IDS.W5), 'W5: the inner join to family drops the row from checks 6 and 7').toEqual(['not-validated']);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W5), 'W5: the inner join to family drops the row from checks 6 and 7').toEqual(['not-validated', 'missing-link']);
     expect(skipped(WITNESS_ROW_IDS.W5), 'W5: skipped as not-validated and missing-link').toEqual(['not-validated', 'missing-link']);
   });
 

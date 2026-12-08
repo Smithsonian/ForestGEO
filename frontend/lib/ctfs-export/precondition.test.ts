@@ -633,6 +633,29 @@ describe('checkFinishedCensus', () => {
     }
   });
 
+  it('reports the exact count of rows left out for a missing link even when more than MAX_DISPLAY_FAILURES are left out', async () => {
+    const leftOutRows = MAX_DISPLAY_FAILURES + 10;
+    await conn.query(`INSERT INTO stems (StemGUID, TreeID, QuadratID, CensusID, StemTag, LocalX, LocalY, IsActive) VALUES (2, NULL, 1, 1, '2', 3.0, 4.0, 1)`);
+    for (let index = 0; index < leftOutRows; index++) {
+      await conn.query(
+        `INSERT INTO coremeasurements
+           (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
+         VALUES (?, 1, 2, TRUE, '2024-07-01', ?, 1.3, 1)`,
+        [300 + index, 10 + index]
+      );
+    }
+
+    const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      const missingLink = result.reasons.find(reason => reason.kind === 'missing-link');
+      console.log('[missing-link above the cap]', JSON.stringify({ ids: missingLink?.coreMeasurementIds.length, message: missingLink?.message }));
+      expect(missingLink?.coreMeasurementIds.length, 'the ID list stays capped').toBe(MAX_DISPLAY_FAILURES);
+      expect(missingLink?.message).toBe(`${leftOutRows} measurements are left out because their tree, quadrat, species, genus or family link is missing`);
+    }
+  });
+
   // -------------------------------------------------------------------------
   // Task 10C: an all-quality-warning census still catches "nothing left to export"
   // -------------------------------------------------------------------------
@@ -669,6 +692,7 @@ describe('checkFinishedCensus', () => {
       'exported-with-unresolved-error',
       'no-stem-guid',
       'inactive-join',
+      'missing-link',
       'insufficient-exportable-rows'
     ] as const) {
       expect(isBlockingPreconditionKind(kind), `${kind} should be a WARNING`).toBe(false);
