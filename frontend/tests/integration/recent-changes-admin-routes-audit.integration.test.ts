@@ -302,10 +302,12 @@ describe('Recent Changes audit for admin mutation routes (#507)', () => {
         }
 
         const response = await clearCensusPost(clearCensusRequest(censusID, clearType));
-        const limitsAndLinksOfOtherCensus = [
-          await countRows('SELECT COUNT(*) AS total FROM specieslimits WHERE CensusID = ?', [otherCensusID]),
-          await countRows('SELECT COUNT(*) AS total FROM censusactivepersonnel WHERE CensusID = ?', [otherCensusID])
+        const countLimitsAndLinks = async (linkedCensusID: number) => [
+          await countRows('SELECT COUNT(*) AS total FROM specieslimits WHERE CensusID = ?', [linkedCensusID]),
+          await countRows('SELECT COUNT(*) AS total FROM censusactivepersonnel WHERE CensusID = ?', [linkedCensusID])
         ];
+        const limitsAndLinksOfClearedCensus = await countLimitsAndLinks(censusID);
+        const limitsAndLinksOfOtherCensus = await countLimitsAndLinks(otherCensusID);
         await connection.query('DELETE FROM censusactivepersonnel WHERE PersonnelID = ?', [personnel.insertId]);
         await connection.query('DELETE FROM specieslimits WHERE CensusID = ?', [otherCensusID]);
         await connection.query('DELETE FROM personnel WHERE PersonnelID = ?', [personnel.insertId]);
@@ -313,8 +315,7 @@ describe('Recent Changes audit for admin mutation routes (#507)', () => {
 
         expect(response.status, await response.clone().text()).toBe(HTTPResponses.OK);
         expect(await countRows('SELECT COUNT(*) AS total FROM census WHERE CensusID = ?', [censusID])).toBe(0);
-        expect(await countRows('SELECT COUNT(*) AS total FROM specieslimits WHERE CensusID = ?', [censusID]), 'target species limit').toBe(0);
-        expect(await countRows('SELECT COUNT(*) AS total FROM censusactivepersonnel WHERE CensusID = ?', [censusID]), 'target personnel link').toBe(0);
+        expect(limitsAndLinksOfClearedCensus, 'the cleared census loses its species limit and personnel link').toEqual([0, 0]);
         expect(limitsAndLinksOfOtherCensus, 'the other census keeps its species limit and personnel link').toEqual([1, 1]);
         const [summary] = await loadAuditRows('census');
         console.log(`[clearcensus ${clearType} with links] summary row:`, JSON.stringify(summary));

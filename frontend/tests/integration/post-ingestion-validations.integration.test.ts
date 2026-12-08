@@ -1168,7 +1168,8 @@ describe('Post-Ingestion Validation Tests', () => {
       }
 
       async function flaggedTreeTags(): Promise<string[]> {
-        await runValidationForTest(connection, VALIDATION_IDS.STEMS_OUTSIDE_PLOTS, { censusID: census1.censusID, plotID });
+        const ran = await runValidationForTest(connection, VALIDATION_IDS.STEMS_OUTSIDE_PLOTS, { censusID: census1.censusID, plotID });
+        expect(ran, 'validation 8 ran without a SQL error').toBe(true);
         const [rows] = await connection.query<RowDataPacket[]>(
           `SELECT t.TreeTag FROM measurement_error_log mel
            JOIN measurement_errors me ON me.ErrorID = mel.ErrorID AND me.ErrorSource = 'validation' AND me.ErrorCode = CAST(? AS CHAR)
