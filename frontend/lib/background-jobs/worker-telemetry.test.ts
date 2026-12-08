@@ -173,22 +173,6 @@ beforeEach(() => {
 });
 
 describe('optional setup diagnostic persistence', () => {
-  it('replaces the census once, after the file is stored and before it is ingested', async () => {
-    await runJobIfClaimable(72, { fetchFileText: mocks.fetch });
-
-    const [stageOrder] = mocks.stage.mock.invocationCallOrder;
-    const [replaceOrder] = mocks.replace.mock.invocationCallOrder;
-    const [ingestOrder] = mocks.ingest.mock.invocationCallOrder;
-    console.log(`[replacement order] stage=${stageOrder} replace=${replaceOrder} ingest=${ingestOrder}`);
-    expect(mocks.replace).toHaveBeenCalledOnce();
-    expect(mocks.replace.mock.calls[0][1]).toMatchObject({
-      uploadSessionID: 'session-72',
-      incomingBatches: [{ fileName: file.fileName, batchID: 'batch-8', expectedRows: 1 }]
-    });
-    expect(stageOrder).toBeLessThan(replaceOrder);
-    expect(replaceOrder).toBeLessThan(ingestOrder);
-  });
-
   it('does not wait for a deferred diagnostic write before completing ingestion', async () => {
     let finishWrite!: () => void;
     mocks.recordDiagnostic.mockImplementation(

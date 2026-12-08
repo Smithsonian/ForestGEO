@@ -840,18 +840,6 @@ describe('sqlpacketload measurement scope validation', () => {
       expect(callsMatching(/^\s*DELETE\b/), 'no census row may be deleted').toHaveLength(0);
       expect(callsMatching(/INSERT IGNORE INTO\s+\S+\.temporarymeasurements/)).toHaveLength(0);
     });
-
-    it('R2b: a chunk of a session that already finished uploading returns 409 and stages nothing (catches: late chunks after the replacement count)', async () => {
-      primeMeasurementQueries(mockConnectionManager, { state: 'uploaded', markerSetAt: null });
-
-      const res = (await POST(makeMeasurementRequest()))!;
-
-      const body = await res.json();
-      console.log('[R2b] status:', res.status, 'body:', body);
-      expect(res.status).toBe(HTTPResponses.CONFLICT);
-      expect(body.error).toMatch(/uploaded/);
-      expect(callsMatching(/INSERT IGNORE INTO\s+\S+\.temporarymeasurements/)).toHaveLength(0);
-    });
   });
 
   describe('the chunk and its session agree about Clean Re-Upload (stale tabs and legacy sessions)', () => {

@@ -314,6 +314,12 @@ const FILE2_CSV = [
   `W2004,1,FAGUGR,Q01,6.5,5.5,17.2,1.3,${MEASUREMENT_DATE},A`
 ].join('\n');
 
+const PRIOR_MEASUREMENTS = [
+  { treeTag: 'OLD-1', stemTag: '1', speciesCode: 'ACERRU', quadratName: 'Q01', x: 1.1, y: 1.1, dbh: 11.25, hom: 1.3, date: MEASUREMENT_DATE },
+  { treeTag: 'OLD-2', stemTag: '1', speciesCode: 'QUERCO', quadratName: 'Q02', x: 2.2, y: 2.2, dbh: 22.5, hom: 1.3, date: MEASUREMENT_DATE },
+  { treeTag: 'OLD-3', stemTag: '1', speciesCode: 'PINUST', quadratName: 'Q03', x: 3.3, y: 3.3, dbh: 33.75, hom: 1.3, date: MEASUREMENT_DATE }
+];
+
 const FIXTURE_TEXTS: Record<string, string> = {
   [FILE1_NAME]: FILE1_CSV,
   [FILE2_NAME]: FILE2_CSV
@@ -529,6 +535,11 @@ describe('runJobIfClaimable — integration', () => {
       await action();
     };
     return { reached: () => reached };
+  }
+
+  async function censusSnapshot(): Promise<RowDataPacket[]> {
+    const [rows] = await connection.query<RowDataPacket[]>('SELECT * FROM coremeasurements WHERE CensusID = ? ORDER BY CoreMeasurementID', [censusID]);
+    return rows;
   }
 
   async function requestCancel(jobID: number): Promise<void> {
@@ -900,11 +911,6 @@ describe('runJobIfClaimable — integration', () => {
   }, 180000);
 
   describe('a Clean Re-Upload that stops before every file is stored keeps the old census', () => {
-    const PRIOR_MEASUREMENTS = [
-      { treeTag: 'OLD-1', stemTag: '1', speciesCode: 'ACERRU', quadratName: 'Q01', x: 1.1, y: 1.1, dbh: 11.25, hom: 1.3, date: MEASUREMENT_DATE },
-      { treeTag: 'OLD-2', stemTag: '1', speciesCode: 'QUERCO', quadratName: 'Q02', x: 2.2, y: 2.2, dbh: 22.5, hom: 1.3, date: MEASUREMENT_DATE },
-      { treeTag: 'OLD-3', stemTag: '1', speciesCode: 'PINUST', quadratName: 'Q03', x: 3.3, y: 3.3, dbh: 33.75, hom: 1.3, date: MEASUREMENT_DATE }
-    ];
     const ROWS_PER_CHUNK = 2;
     const CHUNK_ROWS_ENV = 'BACKGROUND_UPLOAD_CHUNK_ROWS';
     const STAGING_FAULT_MESSAGE = 'injected fault while storing the second chunk of file two';
@@ -922,11 +928,6 @@ describe('runJobIfClaimable — integration', () => {
       if (originalChunkRows === undefined) delete process.env[CHUNK_ROWS_ENV];
       else process.env[CHUNK_ROWS_ENV] = originalChunkRows;
     });
-
-    async function censusSnapshot(): Promise<RowDataPacket[]> {
-      const [rows] = await connection.query<RowDataPacket[]>('SELECT * FROM coremeasurements WHERE CensusID = ? ORDER BY CoreMeasurementID', [censusID]);
-      return rows;
-    }
 
     /** Runs `action` when the worker is about to store the given 1-based chunk of `fileName`. */
     function whenStoringChunk(fileName: string, chunkNumber: number, action: () => Promise<void> | void): { reached: () => boolean } {
@@ -946,31 +947,25 @@ describe('runJobIfClaimable — integration', () => {
       expect(after, `${label}: every prior coremeasurements row must be unchanged and no row added`).toEqual(before);
     }
 
-    it('cancelled while the first file is being stored', async () => {
-      const before = await censusSnapshot();
-      const jobID = await createTwoFileJob();
-      const cancelPoint = whenStoringChunk(FILE1_NAME, 1, () => requestCancel(jobID));
+    it.each([
+      ['first', FILE1_NAME],
+      ['second', FILE2_NAME]
+    ])(
+      'cancelled while the %s file is being stored',
+      async (_position, cancelledFileName) => {
+        const before = await censusSnapshot();
+        const jobID = await createTwoFileJob();
+        const cancelPoint = whenStoringChunk(cancelledFileName, 1, () => requestCancel(jobID));
 
-      await runJobIfClaimable(jobID, healthyDeps());
+        await runJobIfClaimable(jobID, healthyDeps());
 
-      expect(cancelPoint.reached()).toBe(true);
-      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
-      expect(await countTempRows()).toBe(0);
-      await expectOldCensusUnchanged('cancel in file 1', before);
-    }, 180000);
-
-    it('two-file job cancelled while file 2 is being stored', async () => {
-      const before = await censusSnapshot();
-      const jobID = await createTwoFileJob();
-      const cancelPoint = whenStoringChunk(FILE2_NAME, 1, () => requestCancel(jobID));
-
-      await runJobIfClaimable(jobID, healthyDeps());
-
-      expect(cancelPoint.reached()).toBe(true);
-      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
-      expect(await countTempRows()).toBe(0);
-      await expectOldCensusUnchanged('cancel in file 2', before);
-    }, 180000);
+        expect(cancelPoint.reached()).toBe(true);
+        expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
+        expect(await countTempRows()).toBe(0);
+        await expectOldCensusUnchanged(`cancel in ${cancelledFileName}`, before);
+      },
+      180000
+    );
 
     it('two-file job failing while file 2 is being stored', async () => {
       const before = await censusSnapshot();
@@ -2467,10 +2462,6 @@ describe('runJobIfClaimable — integration', () => {
   // -------------------------------------------------------------------------
 
   describe('a Clean Re-Upload worker replaces the census once, after every file is stored', () => {
-    const PRIOR_MEASUREMENTS = [
-      { treeTag: 'OLD-1', stemTag: '1', speciesCode: 'ACERRU', quadratName: 'Q01', x: 1.1, y: 1.1, dbh: 11.25, hom: 1.3, date: MEASUREMENT_DATE },
-      { treeTag: 'OLD-2', stemTag: '1', speciesCode: 'QUERCO', quadratName: 'Q02', x: 2.2, y: 2.2, dbh: 22.5, hom: 1.3, date: MEASUREMENT_DATE }
-    ];
     const RESIDUE_FROM_DEAD_ATTEMPT = {
       treeTag: 'RESIDUE-1',
       stemTag: '1',
@@ -2489,11 +2480,6 @@ describe('runJobIfClaimable — integration', () => {
     beforeEach(async () => {
       await insertDirectMeasurements(connection, testData, censusID, PRIOR_MEASUREMENTS);
     });
-
-    async function censusSnapshot(): Promise<RowDataPacket[]> {
-      const [rows] = await connection.query<RowDataPacket[]>('SELECT * FROM coremeasurements WHERE CensusID = ? ORDER BY CoreMeasurementID', [censusID]);
-      return rows;
-    }
 
     function censusReplacementWrites(): string[] {
       return sharedState.statementLog.filter(entry => CENSUS_REPLACEMENT_WRITE_PATTERNS.some(pattern => pattern.test(entry.sql))).map(entry => entry.sql);

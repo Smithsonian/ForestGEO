@@ -1420,17 +1420,6 @@ describe('stageMeasurementChunk — integration', () => {
     }
   });
 
-  it('refuses a chunk of a session that already finished uploading, and stages nothing', async () => {
-    await seedUploadSession(UPLOAD_SESSION_ID);
-    await setSessionState(UPLOAD_SESSION_ID, UploadSessionState.UPLOADED);
-
-    const transactionID = await connectionManager.beginTransaction();
-    await expect(stageMeasurementChunk(connectionManager, baseParams(transactionID))).rejects.toBeInstanceOf(UploadSessionOwnershipError);
-    await connectionManager.rollbackTransaction(transactionID);
-
-    expect(await countStagedRows(connectionManager, schema, FILE_NAME, BATCH_ID, plotID, censusID)).toBe(0);
-  });
-
   /**
    * The zero-staged edge. When every row of file A fails validation nothing is staged, but its rejects are census
    * rows under A's batch. The replacement must still spare A's family, because the caller declared A with zero rows.

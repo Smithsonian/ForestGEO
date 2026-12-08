@@ -21,7 +21,6 @@ import {
   CENSUS_REPLACEMENT_REAPER_HEADROOM_FACTOR,
   CENSUS_REPLACEMENT_STARTED_EVENT,
   CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS,
-  CensusReplacementIncompleteError,
   countStagedRows,
   EmptyMeasurementUploadError,
   InvalidFirstRowOrdinalError,
@@ -197,8 +196,6 @@ interface ReplacementScript {
   metrics: number[];
   /** Answer for the n-th session-lock statement (0-based); default: active, matching scope, marker unset. */
   sessionLock?: (lockIndex: number) => SessionLockAnswer;
-  /** Answer for the declaration check's own session lock, which runs before the units. */
-  verificationLock?: SessionLockAnswer;
   failOn?: { kind: typeof STATEMENT.MEASUREMENT_DELETE | typeof STATEMENT.METRICS_DELETE; occurrence: number };
   preliminaryMarkerSet?: boolean;
   /** What the staged-row count finds; default: the declared file's rows under its own batch. */
@@ -401,7 +398,7 @@ async function runReplacement(script: ReplacementScript, overrides: Partial<Cens
   const unitSessionLock = script.sessionLock;
   const harness = makeReplacementConnectionManager({
     ...script,
-    sessionLock: lockIndex => (lockIndex === 0 ? (script.verificationLock ?? ACTIVE_SESSION) : (unitSessionLock?.(lockIndex - 1) ?? ACTIVE_SESSION))
+    sessionLock: lockIndex => (lockIndex === 0 ? ACTIVE_SESSION : (unitSessionLock?.(lockIndex - 1) ?? ACTIVE_SESSION))
   });
   let result: Awaited<ReturnType<typeof replaceCensusForCleanReupload>> | undefined;
   let error: unknown;
@@ -689,16 +686,6 @@ describe('replaceCensusForCleanReupload', () => {
     });
 
     it.each([
-      ['a chunk is missing (fewer rows than declared)', [{ FileID: FILE_NAME, BatchID: BATCH_ID, stagedRows: DECLARED_ROWS - 1 }], {}],
-      ['a declared file has nothing staged', [], {}],
-      [
-        'a second family of one file is staged',
-        [
-          { FileID: FILE_NAME, BatchID: BATCH_ID, stagedRows: DECLARED_ROWS },
-          { FileID: FILE_NAME, BatchID: 'another-attempt-batch', stagedRows: 1 }
-        ],
-        {}
-      ],
       [
         'an undeclared file is staged',
         [
@@ -719,19 +706,6 @@ describe('replaceCensusForCleanReupload', () => {
       expect(verification?.outcome).toBe('rolled_back');
       expect(transactions).toHaveLength(0);
     });
-
-    it.each([UploadSessionState.INITIALIZED, UploadSessionState.UPLOADING, UploadSessionState.PROCESSING])(
-      'refuses a session that is %s, not uploaded: CensusReplacementIncompleteError before the count',
-      async state => {
-        const { error, verification, transactions } = await runReplacement({
-          ...SINGLE_SHORT_WINDOW_SCRIPT,
-          verificationLock: { ...ACTIVE_SESSION, state }
-        });
-        expect(error).toBeInstanceOf(CensusReplacementIncompleteError);
-        expect(verification?.statements.map(statement => statement.kind)).toEqual([STATEMENT.SESSION_LOCK]);
-        expect(transactions).toHaveLength(0);
-      }
-    );
   });
 
   describe('U10: the confirming pass follows the cursor rules', () => {

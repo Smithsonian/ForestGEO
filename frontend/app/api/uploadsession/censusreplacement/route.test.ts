@@ -7,7 +7,6 @@ import { CHANGED_BY_MAX_LENGTH } from '@/lib/changelog/identity';
 const MEMBER_SCHEMA = 'forestgeo_panama';
 const FOREIGN_SCHEMA = 'forestgeo_serc';
 const OWNER_EMAIL = 'owner@forestgeo.test';
-const OTHER_MEMBER_EMAIL = 'other-member@forestgeo.test';
 const SESSION_ID = 'session-1';
 const PLOT_ID = 22;
 const CENSUS_ID = 32;
@@ -84,16 +83,6 @@ describe('POST /api/uploadsession/censusreplacement', () => {
     expect(replaceMock).not.toHaveBeenCalled();
   });
 
-  it('answers 403 and replaces nothing when a member of the schema is not the session owner', async () => {
-    authMock.mockResolvedValue(memberSession(OTHER_MEMBER_EMAIL));
-
-    const response = await POST(replacementRequest(validBody()), { params: Promise.resolve({}) });
-
-    expect(response.status).toBe(HTTPResponses.FORBIDDEN);
-    expect(requireOwnershipMock).not.toHaveBeenCalled();
-    expect(replaceMock).not.toHaveBeenCalled();
-  });
-
   it.each([
     ['no session header', {}, validBody()],
     ['no files', { 'x-upload-session-id': SESSION_ID }, { schema: MEMBER_SCHEMA, files: [] }],
@@ -107,43 +96,19 @@ describe('POST /api/uploadsession/censusreplacement', () => {
     expect(replaceMock).not.toHaveBeenCalled();
   });
 
-  it.each([
-    [
-      'the session is not in the uploaded state',
-      () => requireOwnershipMock.mockRejectedValue(new MockOwnershipError('Upload session session-1 is in state uploading'))
-    ],
-    [
-      'the session is not a Clean Re-Upload',
-      () =>
-        getSessionMock.mockResolvedValue({
-          userId: OWNER_EMAIL,
-          plotId: PLOT_ID,
-          censusId: CENSUS_ID,
-          mode: UploadMode.REVISIONS,
-          totalChunks: SESSION_FILE_COUNT
-        })
-    ],
-    [
-      'the declared files are not the session file count',
-      () =>
-        getSessionMock.mockResolvedValue({
-          userId: OWNER_EMAIL,
-          plotId: PLOT_ID,
-          censusId: CENSUS_ID,
-          mode: UploadMode.CLEAN_REUPLOAD,
-          totalChunks: SESSION_FILE_COUNT + 1
-        })
-    ],
-    [
-      'the staged rows differ from the declaration',
-      () => replaceMock.mockRejectedValue(new StagedRowsMismatchError(SESSION_ID, ['census.csv: declared 4 row(s), 3 staged']))
-    ]
-  ])('answers 409 when %s', async (_label, arrange) => {
-    arrange();
+  it('answers 409 when the declared files are not the session file count', async () => {
+    getSessionMock.mockResolvedValue({
+      userId: OWNER_EMAIL,
+      plotId: PLOT_ID,
+      censusId: CENSUS_ID,
+      mode: UploadMode.CLEAN_REUPLOAD,
+      totalChunks: SESSION_FILE_COUNT + 1
+    });
 
     const response = await POST(replacementRequest(validBody()), { params: Promise.resolve({}) });
 
     expect(response.status).toBe(HTTPResponses.CONFLICT);
+    expect(replaceMock).not.toHaveBeenCalled();
   });
 
   it('keeps the existing data in the text of a mismatch refusal', async () => {

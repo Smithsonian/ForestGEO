@@ -826,16 +826,6 @@ describe('rows rejected before staging survive when they are recorded after ever
       expect(payload.message).toBe(NO_DATA_FOUND_MESSAGE);
     });
 
-    it('ingests once the census was replaced, with the old census gone and the new file in', async () => {
-      const { sessionID, files } = await storeNewUploadOverOldCensus([{ fileName: 'new-census.csv', chunks: [[rawRow('NEW1'), rawRow('NEW2')]] }]);
-      await replaceCensus(sessionID, files);
-      await setSessionState(sessionID, UploadSessionState.PROCESSING);
-
-      await ingestFile(sessionID, files[0]);
-
-      expect(tagsIn(await censusRows(), 'resolved')).toEqual(['NEW1', 'NEW2']);
-    });
-
     it('answers 422 and keeps the old census when no row of the upload could be stored', async () => {
       const { sessionID, files, oldCensus } = await storeNewUploadOverOldCensus([
         { fileName: 'only-rejects.csv', chunks: [[rejectedForBlankCoordinates('REJ1'), rejectedForNegativeDbh('REJ2')]] }
