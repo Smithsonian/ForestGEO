@@ -67,6 +67,17 @@ export function toRejectedRowDate(value: unknown): string | null {
 }
 
 /**
+ * Rejected rows leave the server as JSON, which would turn a Date into a UTC timestamp that a browser west
+ * or east of UTC reads as another day. The day the server parsed is sent as plain YYYY-MM-DD instead.
+ */
+export function withPlainRejectedRowDates(rejectedRows: FileRow[]): FileRow[] {
+  return rejectedRows.map(row => {
+    const date: unknown = row.date;
+    return date instanceof Date ? { ...row, date: toRejectedRowDate(date) } : row;
+  });
+}
+
+/**
  * Parses an uploaded date through the format list, then flexibly. A bare number (an Excel serial, a year)
  * is not a date to the flexible parser, only compact YYYYMMDD is. A date MySQL DATE cannot hold is refused.
  */

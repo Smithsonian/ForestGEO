@@ -21,6 +21,7 @@ import { requireSession } from '@/lib/auth-helpers';
 import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
 import { assertSchemaAccess } from '@/lib/authz';
 import { isColumnMappingShape } from '@/lib/column-mapping/mapping';
+import { withPlainRejectedRowDates } from '@/lib/column-mapping/measurement-rows';
 import {
   EmptyMeasurementUploadError,
   InvalidFirstRowOrdinalError,
@@ -594,7 +595,7 @@ export async function POST(request: NextRequest) {
               stageResult.droppedCount > 0
                 ? `Bulk insert completed with ${stageResult.droppedCount} row(s) dropped - check unresolved ingestion errors`
                 : `Bulk insert to SQL completed`,
-            failingRows: stageResult.invalidRows,
+            failingRows: withPlainRejectedRowDates(stageResult.invalidRows),
             insertedCount: stageResult.insertedCount,
             expectedCount: stageResult.expectedCount,
             droppedCount: stageResult.droppedCount,
@@ -668,7 +669,7 @@ export async function POST(request: NextRequest) {
           JSON.stringify({
             responseMessage: `Error processing file ${fileName}`,
             error: INTERNAL_SERVER_ERROR_MESSAGE,
-            failingRows: resolutionInvalidRows,
+            failingRows: withPlainRejectedRowDates(resolutionInvalidRows),
             retryCount
           }),
           { status: HTTPResponses.INTERNAL_SERVER_ERROR }

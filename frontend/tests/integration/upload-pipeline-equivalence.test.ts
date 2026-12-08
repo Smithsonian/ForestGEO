@@ -600,6 +600,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       rawPlotY: 0,
       ...REJECT_ROW_STORED_PRECISION,
       rawCodes: 'A',
+      measurementDate: MEASUREMENT_DATE,
       sourceRowIndexMagnitude: 1
     });
 
