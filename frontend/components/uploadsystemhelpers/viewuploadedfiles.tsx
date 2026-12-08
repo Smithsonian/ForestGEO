@@ -20,6 +20,7 @@ import ConfirmationDialog from '@/components/client/modals/confirmationdialog';
 
 const CONTAINER_NAME_UNAVAILABLE = 'none';
 const CONTAINER_NAME_UNMAPPABLE = 'unavailable (schema cannot be mapped to a storage container)';
+const STORED_TEXT_FILE_EXTENSIONS = ['.csv', '.txt', '.tsv'];
 const DELETE_FILE_DIALOG_TITLE = 'Delete file?';
 const describeFileDeletion = (filename: string) => `Delete “${filename}”? This action cannot be undone.`;
 
@@ -253,7 +254,7 @@ export default function ViewUploadedFiles(props: Readonly<VUFProps>) {
       row.key = i;
       i++;
     });
-    const sortedFileTextCSV = sortedFileData.filter(row => row.name.toLowerCase().endsWith('.csv') || row.name.toLowerCase().endsWith('.txt'));
+    const sortedFileTextCSV = sortedFileData.filter(row => STORED_TEXT_FILE_EXTENSIONS.some(extension => row.name.toLowerCase().endsWith(extension)));
     const sortedFileArcGIS = sortedFileData.filter(row => row.name.toLowerCase().endsWith('.xlsx'));
     return (
       <>
