@@ -28,6 +28,7 @@ import { ETACalculator, formatTimeRemaining, createTransactionAwareQueue } from 
 import {
   buildUploadSessionRestartRequiredError,
   getApiErrorMessage,
+  isUploadRefusal,
   isUploadSessionRestartRequiredError,
   parseUploadSessionConflict,
   readResponsePayload
@@ -337,6 +338,10 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       if (response.status === 400 && overlapSummaries) {
         return new QuadratOverlapAcknowledgmentRequiredClientError(getApiErrorMessage(payload) ?? 'Quadrat overlaps require acknowledgment.', overlapSummaries);
       }
+      if (response.status === 409 && isUploadRefusal(payload)) {
+        return new Error(getApiErrorMessage(payload) ?? response.statusText);
+      }
+
       const uploadSessionConflict = parseUploadSessionConflict(payload);
 
       if (response.status === 409 && uploadSessionConflict?.restartRequired) {
