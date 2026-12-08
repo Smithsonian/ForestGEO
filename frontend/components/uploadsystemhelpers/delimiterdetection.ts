@@ -51,11 +51,25 @@ const LINE_BREAK = '\n';
 // Session-scoped caches with timestamps
 const delimiterCache = new Map<string, CacheEntry<DelimiterDetectionResult>>();
 
+// Name, size and modification time cannot tell apart two exports of one file (a comma and a
+// semicolon version are the same size), so each File object gets its own identity.
+const fileIdentities = new WeakMap<File, number>();
+let nextFileIdentity = 0;
+
+function fileIdentityOf(file: File): number {
+  let identity = fileIdentities.get(file);
+  if (identity === undefined) {
+    identity = nextFileIdentity++;
+    fileIdentities.set(file, identity);
+  }
+  return identity;
+}
+
 /**
  * Generate a session-aware cache key
  */
 function getCacheKey(file: File, sessionId?: string, ...extras: string[]): string {
-  const fileKey = `${file.name}-${file.size}-${file.lastModified}`;
+  const fileKey = `${file.name}-${fileIdentityOf(file)}`;
   const sessionPart = sessionId ? `-session:${sessionId}` : '';
   const extraPart = extras.length > 0 ? `-${extras.join('-')}` : '';
   return `${fileKey}${sessionPart}${extraPart}`;

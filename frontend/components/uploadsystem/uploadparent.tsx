@@ -211,6 +211,13 @@ function UploadParentInner(props: UploadParentProps) {
       return rest;
     });
   }, []);
+  const dropSelectedDelimiter = useCallback((fileName: string) => {
+    setSelectedDelimiters(prev => {
+      if (!(fileName in prev)) return prev;
+      const { [fileName]: _dropped, ...rest } = prev;
+      return rest;
+    });
+  }, []);
 
   // Track if we've already initialized reingestion to prevent re-triggering
   const reingestionInitializedRef = useRef(false);
@@ -432,6 +439,7 @@ function UploadParentInner(props: UploadParentProps) {
       uploadState.resetToStart();
       fileManagement.clearFiles();
       setColumnMappings({});
+      setSelectedDelimiters({});
       setParsedData({});
       setIsReingestionMode(false);
       setRevisionMatchResult(null);
@@ -470,6 +478,7 @@ function UploadParentInner(props: UploadParentProps) {
     uploadState.resetToStart();
     fileManagement.clearFiles();
     setColumnMappings({});
+    setSelectedDelimiters({});
     setParsedData({});
     setIsReingestionMode(false);
     setRevisionMatchResult(null);
@@ -498,7 +507,10 @@ function UploadParentInner(props: UploadParentProps) {
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
     const removed = fileManagement.files[fileIndex];
-    if (removed) dropColumnMapping(removed.name);
+    if (removed) {
+      dropColumnMapping(removed.name);
+      dropSelectedDelimiter(removed.name);
+    }
     const remainingFileCount = fileManagement.files.length - 1;
     uploadState.setDataViewActive(current => {
       const selectedFileIndex = current - FIRST_FILE_VIEW_INDEX;
@@ -513,7 +525,10 @@ function UploadParentInner(props: UploadParentProps) {
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
     const replaced = fileManagement.files[fileIndex];
-    if (replaced) dropColumnMapping(replaced.name);
+    if (replaced) {
+      dropColumnMapping(replaced.name);
+      dropSelectedDelimiter(replaced.name);
+    }
     fileManagement.replaceFile(fileIndex, newFile);
   };
 
