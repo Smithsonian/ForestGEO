@@ -492,6 +492,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
       let consecutiveFailures = 0;
       for (;;) {
         let response: Response;
+        let completed: boolean | undefined;
         try {
           response = await fetchWithTimeout(
             CENSUS_REPLACEMENT_ENDPOINT,
@@ -503,6 +504,10 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
             CENSUS_REPLACEMENT_REQUEST_TIMEOUT_MS,
             true
           );
+          if (response.ok) {
+            completed = ((await response.json()) as { completed?: boolean }).completed;
+            if (typeof completed !== 'boolean') throw new Error('The census replacement answered without saying whether it completed.');
+          }
         } catch (error: unknown) {
           if (error instanceof Error && error.name === 'AbortError') throw error;
           stopIfAttemptIsOver();
@@ -514,12 +519,13 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
           continue;
         }
         stopIfAttemptIsOver();
-        if (!response.ok) throw await buildClientResponseError(response, 'replacing the existing census data');
+        if (!response.ok) {
+          const refusal = await buildClientResponseError(response, 'replacing the existing census data');
+          stopIfAttemptIsOver();
+          throw refusal;
+        }
+        if (completed) return;
         consecutiveFailures = 0;
-        const { completed } = (await response.json()) as { completed?: boolean };
-        stopIfAttemptIsOver();
-        if (completed === true) return;
-        if (completed !== false) throw new Error('The census replacement answered without saying whether it completed.');
       }
     },
     [acceptedFiles, schema, fetchWithTimeout, buildClientResponseError, getRequiredUploadSessionId, isMountedRef]

@@ -881,7 +881,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
 
   type IngestionResponse = 'answered' | 'held' | 'monitoring-error' | 'gateway-timeout' | 'setup-unavailable';
   type RejectedRowAcknowledgement = 'confirmed' | 'http-error' | 'one-row-short';
-  type CensusReplacementAnswer = 'completed' | 'not-completed' | 'unavailable' | 'refused' | 'connection-lost-in-body';
+  type CensusReplacementAnswer = 'completed' | 'not-completed' | 'unavailable' | 'refused' | 'connection-lost-in-body' | 'cut-off-json';
 
   interface StandInServerOptions {
     failStagingOf?: string;
@@ -1041,6 +1041,7 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
 
       if (url.pathname === CENSUS_REPLACEMENT_PATH) {
         const answer = censusReplacementAnswers.shift() ?? 'completed';
+        if (answer === 'cut-off-json') return Promise.resolve(new Response('{"completed":'));
         if (answer === 'connection-lost-in-body') {
           return Promise.resolve(new Response(new ReadableStream({ start: body => body.error(new TypeError('connection dropped')) })));
         }
@@ -1749,7 +1750,8 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     it.each([
       ['repeats while the server answers completed: false', ['not-completed', 'not-completed', 'completed'] as CensusReplacementAnswer[], 3],
       ['repeats after one unavailable answer', ['unavailable', 'completed'] as CensusReplacementAnswer[], 2],
-      ['repeats when the connection drops while the answer is being read', ['connection-lost-in-body', 'completed'] as CensusReplacementAnswer[], 2]
+      ['repeats when the connection drops while the answer is being read', ['connection-lost-in-body', 'completed'] as CensusReplacementAnswer[], 2],
+      ['repeats after an answer that is cut off', ['cut-off-json', 'completed'] as CensusReplacementAnswer[], 2]
     ])('%s, then processes', async (_label, answers, expectedRequests) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       fetchMock.mockImplementation(standInServer({ censusReplacementAnswers: answers }));
