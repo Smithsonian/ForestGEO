@@ -174,10 +174,18 @@ describe('CoreAPIFunctions', () => {
    * their real prior state. Model both statement shapes: a SELECT yields rows, a
    * DELETE yields a ResultSetHeader.
    */
-  function mockDeleteCapture(rowsToRemove: Record<string, unknown>[]) {
-    mockConnectionManager.executeQuery.mockImplementation(async (sql: string) =>
-      typeof sql === 'string' && sql.trimStart().toUpperCase().startsWith('SELECT') ? rowsToRemove : { affectedRows: rowsToRemove.length }
-    );
+  function mockDeleteCapture(rowsToRemove: Record<string, unknown>[], linkedMeasurementCount = 0) {
+    mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
+      if (typeof sql !== 'string') return { affectedRows: rowsToRemove.length };
+      if (sql.includes('MeasurementCount')) return [{ MeasurementCount: linkedMeasurementCount }];
+      return sql.trimStart().toUpperCase().startsWith('SELECT') ? rowsToRemove : { affectedRows: rowsToRemove.length };
+    });
+  }
+
+  function deletedStatements(): string[] {
+    return mockConnectionManager.executeQuery.mock.calls
+      .map(([sql]: [unknown]) => String(sql))
+      .filter((sql: string) => sql.trimStart().toUpperCase().startsWith('DELETE'));
   }
 
   function mockPatchSnapshots(before: Record<string, unknown>, after: Record<string, unknown>, affectedRows = 1) {
@@ -1377,6 +1385,43 @@ describe('CoreAPIFunctions', () => {
       // so the assertion includes the threaded transaction id as the trailing arg.
       expect(mockConnectionManager.executeQuery).toHaveBeenCalledWith(`DELETE FROM \`${TEST_SCHEMA}\`.species WHERE SpeciesID = ?`, [99], 'transaction-123');
       expect(response.status).toBe(200);
+    });
+
+    describe.each([
+      { dataType: 'alltaxonomiesview', gridID: 'speciesID', demapped: { SpeciesID: 99 }, removed: { SpeciesID: 99 }, owner: 'species' },
+      { dataType: 'species', gridID: 'speciesID', demapped: { SpeciesID: 99 }, removed: { SpeciesID: 99 }, owner: 'species' },
+      { dataType: 'quadrats', gridID: 'quadratID', demapped: { QuadratID: 7 }, removed: { QuadratID: 7 }, owner: 'quadrat' }
+    ])('measurements linked to a $dataType row', ({ dataType, gridID, demapped, removed, owner }) => {
+      const LINKED_MEASUREMENTS = 4;
+
+      async function deleteRow() {
+        const request = new NextRequest('http://localhost/api/test', { method: 'DELETE', body: JSON.stringify({ newRow: demapped }) });
+        mockMapper.demapData.mockReturnValue([demapped]);
+        return DELETE(request, { params: Promise.resolve({ dataType, slugs: [TEST_SCHEMA, gridID, '1'] }) });
+      }
+
+      it('refuses with a conflict naming the count and issues no DELETE', async () => {
+        mockDeleteCapture([removed], LINKED_MEASUREMENTS);
+
+        const response = await deleteRow();
+        const body = await response.json();
+
+        expect(response.status).toBe(HTTPResponses.CONFLICT);
+        expect(body.message).toContain(`${LINKED_MEASUREMENTS} measurements`);
+        expect(body.message).toContain(owner);
+        expect(body.error).toBe(body.message);
+        expect(deletedStatements()).toEqual([]);
+        expect(changelogRows(mockConnectionManager)).toHaveLength(0);
+      });
+
+      it('deletes when no measurement is linked', async () => {
+        mockDeleteCapture([removed]);
+
+        const response = await deleteRow();
+
+        expect(response.status).toBe(HTTPResponses.OK);
+        expect(deletedStatements()).toHaveLength(1);
+      });
     });
 
     it('answers a foreign-key refusal with fixed guidance instead of a table name parsed from the MySQL message', async () => {

@@ -20,6 +20,7 @@ import type { TxExecutor } from '@/lib/db/connectionmanager';
 import { getCensusDatesError, getCensusOverlapError } from '@/config/censuswindow';
 import { loadNeighbourCensusWindows, reopenValidationOutsideCensusWindow } from '@/lib/census/censusdateedit';
 import { copyActivePersonnelFromPreviousCensus } from '@/lib/census/censuspersonnelrollover';
+import { countMeasurementsLinkedTo, describeLinkedMeasurements, MeasurementOwnerKind } from '@/lib/census/linkedmeasurements';
 import { toCalendarDayString, type CalendarDayInput } from '@/config/dateformats';
 import { FOREIGN_KEY_CONFLICT_MESSAGE } from '@/lib/errorhelpers';
 
@@ -84,6 +85,12 @@ const POST_DATA_TYPES = new Set([...MUTABLE_METADATA_DATA_TYPES, 'failedmeasurem
 const DELETE_DATA_TYPES = new Set([...MUTABLE_METADATA_DATA_TYPES, 'failedmeasurements', 'measurementssummary']);
 const MYSQL_SIGNED_INT_MAX = 2_147_483_647;
 
+// Rows whose delete cascades through trees and stems into coremeasurements.
+const MEASUREMENT_OWNER_KIND_BY_DATA_TYPE: Record<string, MeasurementOwnerKind> = {
+  species: MeasurementOwnerKind.Species,
+  quadrats: MeasurementOwnerKind.Quadrat
+};
+
 // demapData runs the grid's boolean `censusActive` through booleanToBit, so the
 // demapped flag is 1/0 rather than true/false.
 const CENSUS_ACTIVE_ENABLED = 1;
@@ -140,8 +147,15 @@ function parseOptionalPositiveInt(value: string | undefined, label: string): num
   return parsed;
 }
 
+// The grids read `message` on a failed delete and `error` elsewhere, so a refusal carries both.
 function mutationErrorResponse(error: MutationRequestError): NextResponse {
-  return NextResponse.json({ error: error.message }, { status: error.status });
+  return NextResponse.json({ error: error.message, message: error.message }, { status: error.status });
+}
+
+async function refuseDeleteWhileMeasurementsLinked(tx: TxExecutor, schema: string, kind: MeasurementOwnerKind, id: number | string): Promise<void> {
+  const owner = { kind, id };
+  const measurementCount = await countMeasurementsLinkedTo(tx, schema, owner);
+  if (measurementCount > 0) throw new MutationRequestError(describeLinkedMeasurements(owner, measurementCount), HTTPResponses.CONFLICT);
 }
 
 /**
@@ -820,6 +834,7 @@ export async function DELETE(request: NextRequest, props: { params: Promise<{ da
       if (params.dataType === 'alltaxonomiesview') {
         const { SpeciesID } = deleteRowData;
         removedRows.push(...(await captureRowsForDeletion(tx, schema, 'species', 'SpeciesID', SpeciesID)));
+        await refuseDeleteWhileMeasurementsLinked(tx, schema, MeasurementOwnerKind.Species, SpeciesID);
         await tx.query(safeFormatQuery(schema, 'DELETE FROM ??.species WHERE SpeciesID = ?'), [SpeciesID]);
       } else if (params.dataType === 'failedmeasurements') {
         // Measurement deletes bypass the edit_operations ledger: deletion is a
@@ -853,6 +868,8 @@ export async function DELETE(request: NextRequest, props: { params: Promise<{ da
         await tx.query(format('DELETE FROM ?? WHERE ?? = ?', [`${schema}.coremeasurements`, demappedGridID, gridIDKey]));
       } else {
         removedRows.push(...(await captureRowsForDeletion(tx, schema, params.dataType, demappedGridID, gridIDKey)));
+        const measurementOwnerKind = MEASUREMENT_OWNER_KIND_BY_DATA_TYPE[params.dataType];
+        if (measurementOwnerKind) await refuseDeleteWhileMeasurementsLinked(tx, schema, measurementOwnerKind, gridIDKey);
         const softDelete = format(`DELETE FROM ?? WHERE ?? = ?`, [`${schema}.${params.dataType}`, demappedGridID, gridIDKey]);
         await tx.query(softDelete);
       }
