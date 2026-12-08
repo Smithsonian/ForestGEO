@@ -120,6 +120,32 @@ async function deleteCapturedRows(
   }
 }
 
+/**
+ * cmattributes.Code has no foreign key (invalid codes stay visible for correction), so nothing stops a
+ * clean re-upload from deleting a code that measurements use. Both comparisons are left to MySQL so
+ * case and padding match the way the database treats the Code column.
+ */
+async function findInUseAttributeCodesMissingFromFile(
+  connectionManager: ConnectionManager,
+  schema: string,
+  codesInFile: string[],
+  transactionID: string
+): Promise<string[]> {
+  // The schema identifiers precede every value placeholder, because format() fills placeholders left to right.
+  const notInFileClause = codesInFile.length > 0 ? `AND a.Code NOT IN (${buildInPlaceholders(codesInFile.length)})` : '';
+  const inUseSQL = format(
+    `SELECT DISTINCT a.Code
+     FROM ??.attributes a
+     WHERE a.IsActive = 1
+       AND EXISTS (SELECT 1 FROM ??.cmattributes cma WHERE cma.Code = a.Code)
+       ${notInFileClause}
+     ORDER BY a.Code`,
+    [schema, schema]
+  );
+  const inUseRows = await connectionManager.executeQuery(inUseSQL, codesInFile, transactionID);
+  return Array.isArray(inUseRows) ? inUseRows.map((row: { Code: unknown }) => String(row.Code)) : [];
+}
+
 export async function upsertAttributeRows(
   connectionManager: ConnectionManager,
   schema: string,
@@ -144,6 +170,17 @@ export async function upsertAttributeRows(
     // FOR UPDATE: locks the active rows until commit, for deleteCapturedRows below.
     const activeRowsSQL = format(`SELECT * FROM ??.attributes WHERE IsActive = 1 FOR UPDATE`, [schema]);
     const activeRows = await connectionManager.executeQuery(activeRowsSQL, [], transactionID);
+
+    const codesInFile = rows.map(row => normalizeRequiredString(row.code || row.codes)).filter(Boolean);
+    const droppedInUseCodes = await findInUseAttributeCodesMissingFromFile(connectionManager, schema, codesInFile, transactionID);
+    if (droppedInUseCodes.length > 0) {
+      throw new UploadRefusedError(
+        `Clean re-upload refused: active attribute codes are still used by measurements but are missing from the uploaded file ` +
+          `for the following Code value(s): ${formatBlockedCleanReuploadValues(droppedInUseCodes)}. ` +
+          `Measurements link to attributes by code, so deleting them would leave those measurements pointing at undefined codes. ` +
+          `Add these codes to the file, or use Revisions Upload instead.`
+      );
+    }
 
     await deleteCapturedRows(connectionManager, schema, 'attributes', 'IsActive = 1', [], 'Code', activeRows, transactionID);
 

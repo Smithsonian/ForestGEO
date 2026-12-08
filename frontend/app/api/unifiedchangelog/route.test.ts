@@ -32,7 +32,8 @@ import { resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/
  */
 
 // ========== Mocks ==========
-vi.mock('@/lib/db/sqlsecurity', () => ({
+vi.mock('@/lib/db/sqlsecurity', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/lib/db/sqlsecurity')>()),
   validateSchemaOrThrow: vi.fn(),
   safeFormatQuery: vi.fn((schema, query) => query),
   safeEscapeId: vi.fn((identifier: string) => `\`${identifier}\``),
