@@ -212,16 +212,18 @@ const FIXTURE_CSV = [
 const STANDARD_FIXTURE: UploadFixture = { csv: FIXTURE_CSV, validRowCount: VALID_ROW_COUNT, rejectRowCount: REJECT_ROW_COUNT };
 
 const EXCEL_SERIAL_DATE = '45366';
+const HEXADECIMAL_DBH = '0x1A';
 const REJECTED_VALUES_SYNC_SESSION_ID = 'equivalence-rejected-values-sync-upload-session';
 const REJECTED_VALUES_FIXTURE: UploadFixture = {
   csv: [
     'treetag,stemtag,SpeciesCode,quadrat,lx,ly,px,py,dbh,hom,date,codes',
     `V1001,1,ACERRU,Q01,1.5,2.5,,,10.5,1.3,${MEASUREMENT_DATE},A`,
     `V1002,1,QUERCO,Q01,3.5,4.5,,,20.5,1.3,${EXCEL_SERIAL_DATE},A`,
-    `V1003,1,PINUST,Q02,5.5,6.5,,,30.5,1.3,${MEASUREMENT_DATE},A`
+    `V1003,1,PINUST,Q02,5.5,6.5,,,30.5,1.3,${MEASUREMENT_DATE},A`,
+    `V1004,1,FAGUGR,Q02,7.5,8.5,,,${HEXADECIMAL_DBH},1.3,${MEASUREMENT_DATE},A`
   ].join('\n'),
   validRowCount: 2,
-  rejectRowCount: 1
+  rejectRowCount: 2
 };
 
 // ---------------------------------------------------------------------------
@@ -608,11 +610,14 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
     expect(syncRejects).toEqual(workerRejects);
   }, 240000);
 
-  it('records a row rejected for an Excel serial date with no date, and ingests the rest, through both pipelines', async () => {
+  it('records rows rejected for an Excel serial date and a hexadecimal dbh without those values, and ingests the rest, through both pipelines', async () => {
     const syncRun = await runSyncPipeline(REJECTED_VALUES_FIXTURE, REJECTED_VALUES_SYNC_SESSION_ID);
     await runWorkerPipeline(REJECTED_VALUES_FIXTURE);
 
-    expect(syncRun.invalidRows.map(row => [row.tag, row.failureReason])).toEqual([['V1002', `Unparseable date value: ${EXCEL_SERIAL_DATE}`]]);
+    expect(syncRun.invalidRows.map(row => [row.tag, row.failureReason])).toEqual([
+      ['V1002', `Unparseable date value: ${EXCEL_SERIAL_DATE}`],
+      ['V1004', `Non-numeric value for dbh: ${HEXADECIMAL_DBH}`]
+    ]);
 
     const goodTags = ['V1001', 'V1003'];
     for (const [pipeline, censusID] of [
@@ -626,9 +631,17 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
         resolved.map(row => row.treeTag),
         `${pipeline}: the good rows of the file are ingested`
       ).toEqual(goodTags);
-      expect(rejects, `${pipeline}: only the serial-date row is rejected, with no date`).toHaveLength(1);
-      expect(rejects[0], `${pipeline}: the rejected row`).toMatchObject({ rawTreeTag: 'V1002', measurementDate: null });
+      expect(
+        rejects.map(row => [row.rawTreeTag, row.measurementDate, row.dbh]),
+        `${pipeline}: only the serial-date row and the hexadecimal-dbh row are rejected, each without the value that failed`
+      ).toEqual([
+        ['V1002', null, 20.5],
+        ['V1004', MEASUREMENT_DATE, null]
+      ]);
     }
-    expect(await fetchRejectRows(censusA), 'sync and worker store the same rejected row').toEqual(await fetchRejectRows(censusB));
+    const withoutRowIndex = ({ sourceRowIndexMagnitude, ...stored }: RejectRowSnapshot) => stored;
+    expect((await fetchRejectRows(censusA)).map(withoutRowIndex), 'sync and worker store the same rejected rows').toEqual(
+      (await fetchRejectRows(censusB)).map(withoutRowIndex)
+    );
   }, 240000);
 });

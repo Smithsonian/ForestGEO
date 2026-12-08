@@ -225,6 +225,13 @@ describe('recordInvalidRows', () => {
     expect(rows[0].date).toBeNull();
   });
 
+  it.each(['0x1A', '0b101', '0o17'])('records a rejected dbh of %s as no number, not as the value JavaScript reads it as', async text => {
+    await recordInvalidRows(makeConnectionManager(), BASE_CTX, [{ tag: 'T009', dbh: text, hom: text, lx: text, ly: text, px: text, py: text }]);
+
+    const { rows } = recordAuditedIngestionFailureRowsMock.mock.calls[0][0];
+    expect([rows[0].dbh, rows[0].hom, rows[0].x, rows[0].y, rows[0].plotX, rows[0].plotY]).toEqual([null, null, null, null, null, null]);
+  });
+
   describe('the date of a rejected row', () => {
     async function recordedDateOf(date: unknown): Promise<string | null> {
       await recordInvalidRows(makeConnectionManager(), BASE_CTX, [{ tag: 'T009', date } as unknown as FileRow]);

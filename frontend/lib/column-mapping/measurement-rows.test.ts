@@ -737,8 +737,54 @@ describe('stored-scale rounding of uploaded measurements (#612, contract 7)', ()
     expect(transformMeasurementValue(uploadedText, 'dbh', FormType.measurements)).toBe(storedValue);
   });
 
-  it('dbh: numeric text that is not base-10 decimal keeps the arithmetic result', () => {
-    expect(transformMeasurementValue('0x10', 'dbh', FormType.measurements), 'the text rounder must not see a hex literal').toBe(16);
+  describe('numeric text that is not a base-10 decimal', () => {
+    const NON_DECIMAL_TEXT = [
+      ['0x1A', 'hexadecimal'],
+      ['0b101', 'binary'],
+      ['0o17', 'octal']
+    ];
+
+    it.each(STORED_DECIMAL_FIELDS.flatMap(field => NON_DECIMAL_TEXT.map(([text, base]) => [field, text, base])))(
+      '%s: %s (%s) is returned as text, not as the number JavaScript reads it as',
+      (field, text) => {
+        expect(transformMeasurementValue(text, field, FormType.measurements)).toBe(text);
+      }
+    );
+
+    it.each(NON_DECIMAL_TEXT)('validateMeasurementRow rejects %s (%s) as a non-numeric dbh', text => {
+      const row = { tag: 'T1', spcode: 'abc', quadrat: 'q1', dbh: text };
+      const result = validateMeasurementRow(row, MEASUREMENTS_REQUIRED, DEFAULT_DELIMITER, FormType.measurements);
+      expect(result.valid, result.failureReason).toBe(false);
+      expect(result.failureReason).toBe(`Non-numeric value for dbh: ${text}`);
+    });
+
+    it.each([
+      ['1e2', 100],
+      [' 12.5 ', 12.5],
+      ['.5', 0.5],
+      ['5.', 5],
+      ['+5', 5]
+    ])('still reads %j as the base-10 number %s', (text, expected) => {
+      expect(transformMeasurementValue(text, 'dbh', FormType.measurements)).toBe(expected);
+    });
+
+    it('still accepts a numeric dbh passed as a number', () => {
+      const row = { tag: 'T1', spcode: 'abc', quadrat: 'q1', dbh: 12.5 as unknown as string };
+      expect(validateMeasurementRow(row, MEASUREMENTS_REQUIRED, DEFAULT_DELIMITER, FormType.measurements).valid).toBe(true);
+    });
+
+    it('the server staging resolver rejects a hexadecimal dbh instead of staging 26', () => {
+      const csvHeaders = ['tag', 'spcode', 'quadrat', 'dbh', 'date'];
+      const result = resolveMeasurementChunk([{ tag: 'T1', spcode: 'abc', quadrat: 'q1', dbh: '0x1A', date: '2024-06-15' }], csvHeaders.length, {
+        formType: FormType.measurements,
+        uploadMode: 'other',
+        delimiter: DEFAULT_DELIMITER,
+        requiredHeaders: MEASUREMENTS_REQUIRED,
+        csvHeaders
+      });
+      expect(result.validRows.map(row => row.dbh)).toEqual([]);
+      expect(result.invalidRows.map(row => [row.dbh, row.failureReason])).toEqual([['0x1A', 'Non-numeric value for dbh: 0x1A']]);
+    });
   });
 
   it.each([

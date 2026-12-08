@@ -1,5 +1,5 @@
 import moment from 'moment';
-import { BASE_10_NUMBER_PATTERN } from '@/config/editplan/fieldpolicy';
+import { BASE_10_NUMBER_PATTERN, parseFiniteBase10Number } from '@/config/editplan/fieldpolicy';
 import { roundDecimalTextToStoredScale, STORED_DECIMAL_SCALE } from '@/config/editplan/storedfieldcomparison';
 import { FileRow, FormType, SourceFormat } from '@/config/macros/formdetails';
 import { aliasesFor } from './fields';
@@ -95,19 +95,19 @@ function isPresentNonNumeric(value: unknown): boolean {
   if (value === null || value === undefined) return false;
   const text = String(value).trim();
   if (text === '' || NULLISH.has(text)) return false;
-  return !Number.isFinite(Number(text));
+  return parseFiniteBase10Number(text) === null;
 }
 
 /**
  * Rounds a numeric cell to the stored DECIMAL(12,6) scale the way the column itself would: from the
  * decimal text, half away from zero. Arithmetic on the parsed double cannot do this (1.0000025 * 1e6
  * is 1000002.4999999999, and Math.round takes a negative half toward zero). A non-finite parse is
- * returned as it is for validateMeasurementRow to reject; text the helper does not round (not base-10,
- * or an exponent beyond its shift cap) keeps arithmetic rounding at the same scale.
+ * returned as it is for validateMeasurementRow to reject; text the helper does not round (an exponent
+ * beyond its shift cap) keeps arithmetic rounding at the same scale.
  */
 function roundToStoredScale(decimalText: string, parsed: number): number {
   if (!Number.isFinite(parsed)) return parsed;
-  const roundedText = BASE_10_NUMBER_PATTERN.test(decimalText) ? roundDecimalTextToStoredScale(decimalText) : null;
+  const roundedText = roundDecimalTextToStoredScale(decimalText);
   return roundedText === null ? Math.round(parsed * STORED_DECIMAL_ROUNDING_FACTOR) / STORED_DECIMAL_ROUNDING_FACTOR : Number(roundedText);
 }
 
@@ -125,12 +125,11 @@ export function transformMeasurementValue(value: string, field: string, formType
     return parseMeasurementDate(trimmed) ?? value;
   }
 
-  // Strict numeric parsing: Number() rejects partially-numeric strings like '12.5abc' that
-  // Number.parseFloat would silently truncate to 12.5. A non-numeric value is returned unchanged
-  // (as a string) so validateMeasurementRow can reject the row instead of ingesting a coerced value.
-  if (formType === FormType.measurements && STORED_DECIMAL_MEASUREMENT_FIELDS.has(field)) {
-    const parsed = Number(trimmed);
-    if (!Number.isNaN(parsed)) return roundToStoredScale(trimmed, parsed);
+  // Only base-10 decimal text is a number: Number() would also read '0x1A' as 26 and '12.5abc' is not
+  // one. Anything else is returned unchanged (as a string) so validateMeasurementRow can reject the row
+  // instead of ingesting a coerced value.
+  if (formType === FormType.measurements && STORED_DECIMAL_MEASUREMENT_FIELDS.has(field) && BASE_10_NUMBER_PATTERN.test(trimmed)) {
+    return roundToStoredScale(trimmed, Number(trimmed));
   }
 
   return value;
@@ -202,8 +201,8 @@ export function validateMeasurementRow(row: FileRow, requiredHeaders: { label: s
     if (raw === null || raw === undefined) continue;
     const text = String(raw).trim();
     if (text === '' || NULLISH.has(text)) continue;
-    const num = Number(text);
-    if (!Number.isFinite(num)) continue; // already reported by the non-numeric check above
+    const num = parseFiniteBase10Number(text);
+    if (num === null) continue; // already reported by the non-numeric check above
     // Coordinates are signed, but decimal(12,6) has symmetric storage bounds.
     // Reject both sides here rather than relying on INSERT IGNORE or MySQL coercion.
     if (Math.abs(num) > MAX_DECIMAL) {
