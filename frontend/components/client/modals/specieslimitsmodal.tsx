@@ -33,6 +33,7 @@ import { readResponsePayload } from '@/components/uploadsystemhelpers/uploadsess
 
 export type SpeciesLimitsSaveOutcome = { status: 'saved' | 'failed'; message: string };
 
+const NEW_SPECIES_LIMIT_ID = 0;
 export const SPECIES_LIMITS_SAVED_MESSAGE = 'Species limits saved.';
 export const SPECIES_LIMITS_SAVE_FAILED_MESSAGE = 'Species limits could not be saved. Please try again.';
 
@@ -56,9 +57,15 @@ export default function SpeciesLimitsModal(props: {
 }) {
   const BUFFER = 10;
   const { openSpeciesLimitsModal, handleCloseSpeciesLimitsModal, incomingSpecies, allSpeciesLimits, setRefresh, onSaveOutcome } = props;
-  const defaultLower = allSpeciesLimits.reduce((min, limit) => Math.min(min, limit.lowerBound || Infinity), 10);
-  const defaultUpper = allSpeciesLimits.reduce((max, limit) => Math.max(max, limit.upperBound || -Infinity), 100);
-  const originalLimit = allSpeciesLimits.find(limit => limit.speciesID === incomingSpecies.speciesID);
+  const currentSite = useSiteContext();
+  const currentPlot = usePlotContext();
+  const currentCensus = useOrgCensusContext();
+  const currentCensusID = currentCensus?.dateRanges?.[0]?.censusID;
+  // Saving rewrites censusID and plotID to the current ones, so a limit from any other scope must never be edited.
+  const currentScopeLimits = allSpeciesLimits.filter(limit => limit.censusID === currentCensusID && limit.plotID === currentPlot?.plotID);
+  const defaultLower = currentScopeLimits.reduce((min, limit) => Math.min(min, limit.lowerBound || Infinity), 10);
+  const defaultUpper = currentScopeLimits.reduce((max, limit) => Math.max(max, limit.upperBound || -Infinity), 100);
+  const originalLimit = currentScopeLimits.find(limit => limit.speciesID === incomingSpecies.speciesID);
   const initialLowerBound = originalLimit?.lowerBound ?? defaultLower;
   const initialUpperBound = originalLimit?.upperBound ?? defaultUpper;
   const [newSpeciesLimit, setNewSpeciesLimit] = useState<SpeciesLimitsRDS | undefined>(originalLimit);
@@ -69,20 +76,17 @@ export default function SpeciesLimitsModal(props: {
   const [confirmationOpen, setConfirmationOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<'enable' | 'disable' | null>(null);
   const [isSaving, setIsSaving] = useState(false);
-  const currentSite = useSiteContext();
-  const currentPlot = usePlotContext();
-  const currentCensus = useOrgCensusContext();
 
   useEffect(() => {
     const lower = originalLimit?.lowerBound ?? defaultLower;
     const upper = originalLimit?.upperBound ?? defaultUpper;
 
     setNewSpeciesLimit(originalLimit);
-    setRange({
-      min: Math.min(range.min, lower - BUFFER),
-      max: Math.max(range.max, upper + BUFFER)
-    });
-  }, [originalLimit, defaultLower, defaultUpper, range.min, range.max]);
+    setRange(current => ({
+      min: Math.min(current.min, lower - BUFFER),
+      max: Math.max(current.max, upper + BUFFER)
+    }));
+  }, [originalLimit, defaultLower, defaultUpper]);
 
   function handleSliderChange(_: Event, newValue: number | number[]) {
     if (Array.isArray(newValue) && newValue.length === 2) {
@@ -153,12 +157,13 @@ export default function SpeciesLimitsModal(props: {
   }
 
   async function saveSpeciesLimit() {
+    if (newSpeciesLimit === undefined && originalLimit === undefined) return closeModal();
     const submittedSpeciesLimit: SpeciesLimitsRDS = {
       ...newSpeciesLimit,
       limitType: 'DBH',
-      censusID: currentCensus?.dateRanges?.[0]?.censusID,
+      censusID: currentCensusID,
       plotID: currentPlot?.plotID,
-      speciesLimitID: 0
+      speciesLimitID: originalLimit?.speciesLimitID ?? NEW_SPECIES_LIMIT_ID
     };
     const method = newSpeciesLimit !== undefined ? (originalLimit ? 'PATCH' : 'POST') : 'DELETE'; // if an original limit exists, use PATCH, otherwise use POST
     const endpoint = `/api/fixeddata/specieslimits/${currentSite?.schemaName}/speciesLimitID/${currentPlot?.plotID}/${currentCensus?.plotCensusNumber}`;
