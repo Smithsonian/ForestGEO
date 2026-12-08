@@ -21,7 +21,6 @@ const BULK_PLAN_HASH_MISMATCH_ERROR = 'plan hash mismatch';
 const SEED_DATE = '2024-01-01';
 const SEED_LOCAL_COORDINATE = '1.000000';
 const NEW_ROW_DATE = '2024-05-01';
-const EXPORT_DECIMALS = 6;
 const GRID_DECIMALS = 2;
 
 vi.mock('@/auth', () => ({
@@ -504,7 +503,6 @@ describe('Revisions compare and store six decimals (#620)', () => {
 
       expect((await analyze(12.341)).fieldChanges, `at ${GRID_DECIMALS} decimals 12.341 is the stored 12.34`).toEqual([]);
       expect((await analyze(12.346)).fieldChanges.map(change => change.field)).toEqual(['MeasuredDBH']);
-      expect(EXPORT_DECIMALS).toBeGreaterThan(GRID_DECIMALS);
     });
   });
 });
