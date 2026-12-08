@@ -119,6 +119,7 @@ const UPLOAD_COMPLETION_TIMEOUT_MS = 10_000;
 const SQL_PACKET_LOAD_PATH = '/api/sqlpacketload';
 const CENSUS_REPLACEMENT_PATH = '/api/uploadsession/censusreplacement';
 const CENSUS_REPLACED_ANSWER = { completed: true, deletedRows: 0 };
+const REPLACING_CENSUS_STATUS = 'Replacing existing census data...';
 
 /** The fetch and callbacks of the wizard that wizardProps renders, shared by the describe blocks below that use it. */
 const wizardFetch = vi.fn();
@@ -1772,6 +1773,25 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
       expect(positionsOf('request', INGEST_FILE_PATH_PREFIX), 'no file may be ingested before the census was replaced').toEqual([]);
       expect(rejectedRowRequests(), 'no rejected row may be recorded into the old census').toEqual([]);
       expectUploadReportedFailed();
+    });
+
+    it('says the census is being replaced while the replacement request runs and stops saying it afterwards', async () => {
+      let finishReplacement: () => void = () => undefined;
+      const server = standInServer();
+      fetchMock.mockImplementation((input, init) => {
+        if (new URL(String(input), 'http://localhost').pathname !== CENSUS_REPLACEMENT_PATH) return server(input, init);
+        return new Promise<Response>(resolve => {
+          finishReplacement = () => resolve(jsonResponse(CENSUS_REPLACED_ANSWER));
+        });
+      });
+      const { findByText, queryByText } = renderMeasurementUpload(oneValidFileAndOneAllRejectedFile());
+
+      await findByText(REPLACING_CENSUS_STATUS, undefined, { timeout: UPLOAD_COMPLETION_TIMEOUT_MS });
+      act(() => finishReplacement());
+      await waitForUploadToEnd('census replacement status');
+
+      expect(queryByText(REPLACING_CENSUS_STATUS), describeRequestLog()).toBeNull();
+      expectUploadReportedComplete();
     });
 
     it('is never sent by a revisions upload', async () => {

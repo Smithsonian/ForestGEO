@@ -4,6 +4,7 @@ import { auth } from '@/auth';
 import ailogger from '@/ailogger';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { getSessionUserIds } from '@/lib/auth-helpers';
+import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
 import { fromBody, withRouteAuthz } from '@/lib/route-authz';
 import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
 import { UploadMode } from '@/config/uploadmodes';
@@ -66,7 +67,8 @@ async function handler(request: NextRequest): Promise<NextResponse> {
 
   const uploadSession = await getSession(schema, sessionId);
   if (!uploadSession) return jsonResponse({ error: `Upload session ${sessionId} was not found` }, HTTPResponses.NOT_FOUND);
-  const allowedUserIds = new Set(getSessionUserIds((await auth())!));
+  const authenticatedSession = (await auth())!;
+  const allowedUserIds = new Set(getSessionUserIds(authenticatedSession));
   if (!allowedUserIds.has(uploadSession.userId)) {
     return jsonResponse({ error: 'Upload session does not belong to the authenticated user' }, HTTPResponses.FORBIDDEN);
   }
@@ -96,7 +98,7 @@ async function handler(request: NextRequest): Promise<NextResponse> {
       censusID: uploadSession.censusId,
       uploadSessionID: sessionId,
       incomingBatches: declaredFiles,
-      changedBy: uploadSession.userId,
+      changedBy: authenticatedSessionIdentity(authenticatedSession.user),
       deadlineAt: Date.now() + CENSUS_REPLACEMENT_REQUEST_BUDGET_MS
     });
     const response: CensusReplacementResponse = { completed: true, deletedRows: replacement.deletedRows };

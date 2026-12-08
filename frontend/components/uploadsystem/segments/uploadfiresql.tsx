@@ -71,7 +71,7 @@ class QuadratOverlapAcknowledgmentRequiredClientError extends Error {
 }
 
 const CENSUS_REPLACEMENT_ENDPOINT = '/api/uploadsession/censusreplacement';
-// Longer than the server's 120 s budget for one request plus one window, shorter than Azure's ~230 s cutoff.
+// Longer than Azure's ~230 s cutoff, so Azure's own 5xx answer arrives first and is retried; this only bounds a request Azure never cuts.
 const CENSUS_REPLACEMENT_REQUEST_TIMEOUT_MS = 240_000;
 const CENSUS_REPLACEMENT_MAX_CONSECUTIVE_FAILURES = 5;
 const CENSUS_REPLACEMENT_RETRY_DELAY_MS = 3_000;
@@ -187,6 +187,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
   // Per-file notices shown when upload-time mapping resolution differs from what the user reviewed.
   const [mappingWarnings, setMappingWarnings] = useState<string[]>([]);
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
+  const [isReplacingCensus, setIsReplacingCensus] = useState<boolean>(false);
   const [verificationStep, setVerificationStep] = useState<number>(0);
   const [totalVerificationSteps, setTotalVerificationSteps] = useState<number>(0);
   const { data: session } = useSession();
@@ -1854,7 +1855,12 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
 
         const attemptSessionId = getRequiredUploadSessionId();
         if (uploadMode === UploadMode.CLEAN_REUPLOAD && sourceFormat !== SourceFormat.arcgis_xlsx) {
-          await replaceCensusBeforeProcessing(attemptSessionId);
+          setIsReplacingCensus(true);
+          try {
+            await replaceCensusBeforeProcessing(attemptSessionId);
+          } finally {
+            setIsReplacingCensus(false);
+          }
         }
         // Update session state to processing
         await updateState('processing');
@@ -2649,11 +2655,13 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
               <Typography level="body-sm" color="neutral">
                 {processed
                   ? 'Processing complete!'
-                  : isVerifying
-                    ? 'Verifying data integrity...'
-                    : uploaded
-                      ? 'Processing data batches...'
-                      : 'Uploading to cloud storage...'}
+                  : isReplacingCensus
+                    ? 'Replacing existing census data...'
+                    : isVerifying
+                      ? 'Verifying data integrity...'
+                      : uploaded
+                        ? 'Processing data batches...'
+                        : 'Uploading to cloud storage...'}
               </Typography>
               <Typography level="body-xs" color="neutral" sx={{ mt: 1, opacity: 0.7 }}>
                 Please do not close this window

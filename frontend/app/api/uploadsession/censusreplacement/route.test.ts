@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { HTTPResponses } from '@/config/macros';
 import { UploadMode } from '@/config/uploadmodes';
+import { CHANGED_BY_MAX_LENGTH } from '@/lib/changelog/identity';
 
 const MEMBER_SCHEMA = 'forestgeo_panama';
 const FOREIGN_SCHEMA = 'forestgeo_serc';
@@ -167,6 +168,25 @@ describe('POST /api/uploadsession/censusreplacement', () => {
       expect.anything(),
       expect.objectContaining({ schema: MEMBER_SCHEMA, plotID: PLOT_ID, censusID: CENSUS_ID, uploadSessionID: SESSION_ID, incomingBatches: [STAGED_FILE] })
     );
+  });
+
+  it('names the caller in the change log within the 64 characters of ChangedBy, even for a longer address', async () => {
+    const longAddress = `${'a'.repeat(CHANGED_BY_MAX_LENGTH)}@forestgeo.test`;
+    authMock.mockResolvedValue(memberSession(longAddress));
+    getSessionMock.mockResolvedValue({
+      userId: longAddress,
+      plotId: PLOT_ID,
+      censusId: CENSUS_ID,
+      mode: UploadMode.CLEAN_REUPLOAD,
+      totalChunks: SESSION_FILE_COUNT
+    });
+
+    const response = await POST(replacementRequest(validBody()), { params: Promise.resolve({}) });
+
+    expect(response.status).toBe(HTTPResponses.OK);
+    const { changedBy } = replaceMock.mock.calls[0][1];
+    expect(changedBy).toBe(longAddress.slice(0, CHANGED_BY_MAX_LENGTH));
+    expect(changedBy.length).toBeLessThanOrEqual(CHANGED_BY_MAX_LENGTH);
   });
 
   it('answers a generic 500 that leaks no database text when the replacement fails unexpectedly', async () => {
