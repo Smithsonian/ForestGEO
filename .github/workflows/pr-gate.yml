@@ -71,10 +71,10 @@ jobs:
 
   integration:
     runs-on: ubuntu-latest
-    # ~10 minutes on a healthy runner. Raised from 35 after run 33019550004 was
-    # killed mid-suite at the cap on a degraded runner — 3.5x headroom was not
-    # enough to survive one bad host.
-    timeout-minutes: 50
+    # A passing run took 39 minutes on 2026-12-08. Raised from 50 after slower
+    # runners were cancelled at the cap with no failed tests (#634, twice).
+    # errors-explorer-equivalence alone takes 15 to 25 minutes.
+    timeout-minutes: 75
 
     services:
       mysql:
