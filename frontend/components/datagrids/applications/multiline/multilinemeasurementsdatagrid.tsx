@@ -104,7 +104,7 @@ export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
         '& .MuiDataGrid-editInputCell input': { px: '6px' },
         '& .MuiDataGrid-columnHeader--sorted, & .MuiDataGrid-columnHeader--filtered': {
           '& .MuiDataGrid-iconButtonContainer': { position: 'absolute', bottom: 1, right: 0, width: 'auto' },
-          '& .MuiDataGrid-iconButtonContainer:has(.MuiDataGrid-filterIcon)': { right: 'auto', left: 0 },
+          '& .MuiDataGrid-iconButtonContainer:not(:last-child)': { right: 'auto', left: 0 },
           '& .MuiDataGrid-iconButtonContainer button': { minWidth: 0, minHeight: 0, width: 14, height: 14, p: 0 },
           '& .MuiDataGrid-iconButtonContainer svg': { fontSize: 14 }
         }
