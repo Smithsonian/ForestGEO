@@ -85,7 +85,7 @@ const INSERT_COREMEASUREMENTS_AUDIT_ROWS = `INSERT INTO ??.unifiedchangelog
    AND NOT EXISTS (
      SELECT 1 FROM ??.unifiedchangelog existing_audit
      WHERE existing_audit.TableName = '${COREMEASUREMENTS_TABLE_NAME}'
-       AND existing_audit.RecordID = cm.CoreMeasurementID
+       AND existing_audit.RecordID = CONCAT(cm.CoreMeasurementID, '')
    )`;
 
 export interface RecordCommittedCoreMeasurementsAuditParams {
@@ -110,7 +110,8 @@ export interface RecordCommittedCoreMeasurementsAuditParams {
  * mismatch; on bulkingestionprocess's "already processed, skipped" noop
  * retry it is legitimately 0 — every row in scope was already audited by
  * the run that actually committed them, and that is success, not a
- * mismatch.
+ * mismatch. CONCAT, unlike CAST, yields to RecordID's own collation, so the
+ * comparison cannot raise error 1267 and keeps its index.
  */
 export async function recordCommittedCoreMeasurementsAudit(params: RecordCommittedCoreMeasurementsAuditParams): Promise<number> {
   const { tx, schema, fileID, batchID, changedBy, plotID, censusID } = params;
