@@ -17,6 +17,8 @@ import { FormType, getDataGridForForm } from '@/config/macros/formdetails';
 import { useDataValidityContext } from '@/app/contexts/datavalidityprovider';
 import Divider from '@mui/joy/Divider';
 
+const MEASUREMENTS_DIALOG_MAX_WIDTH = 'min(100vw - 2rem, 1680px)';
+
 interface MultilineModalProps {
   isManualEntryFormOpen: boolean;
   handleCloseManualEntryForm: () => void;
@@ -104,7 +106,12 @@ export default function MultilineModal(props: MultilineModalProps) {
       aria-labelledby="upload-dialog-title"
       sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}
     >
-      <ModalDialog size="lg" sx={{ width: '100%', maxHeight: '100vh', overflow: 'auto' }} role="alertdialog" variant={'plain'}>
+      <ModalDialog
+        size="lg"
+        sx={{ width: '100%', ...(formType === 'measurements' && { maxWidth: MEASUREMENTS_DIALOG_MAX_WIDTH }), maxHeight: '100vh', overflow: 'auto' }}
+        role="alertdialog"
+        variant={'plain'}
+      >
         <IconButton aria-label="close" onClick={requestCloseManualEntryForm} disabled={isSubmittingChanges} sx={{ position: 'absolute', top: 8, right: 8 }}>
           <CloseIcon />
         </IconButton>

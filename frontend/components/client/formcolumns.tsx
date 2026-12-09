@@ -375,30 +375,35 @@ export const MeasurementsFormGridColumns: GridColDef[] = standardizeGridColumns(
     field: 'tag',
     headerName: 'Tree Tag',
     flex: 0.75,
+    minWidth: 113,
     editable: true
   },
   {
     field: 'stemtag',
     headerName: 'Stem Tag',
     flex: 0.75,
+    minWidth: 67,
     editable: true
   },
   {
     field: 'spcode',
     headerName: 'Species Code',
     flex: 0.75,
+    minWidth: 118,
     editable: true
   },
   {
     field: 'quadrat',
     headerName: 'Quadrat Name',
     flex: 0.75,
+    minWidth: 96,
     editable: true
   },
   {
     field: 'lx',
     headerName: 'X',
     flex: 0.3,
+    minWidth: 74,
     type: 'number',
     editable: true
   },
@@ -406,6 +411,7 @@ export const MeasurementsFormGridColumns: GridColDef[] = standardizeGridColumns(
     field: 'ly',
     headerName: 'Y',
     flex: 0.3,
+    minWidth: 74,
     type: 'number',
     editable: true
   },
@@ -413,6 +419,7 @@ export const MeasurementsFormGridColumns: GridColDef[] = standardizeGridColumns(
     field: 'dbh',
     headerName: 'DBH',
     flex: 0.75,
+    minWidth: 76,
     type: 'number',
     editable: true
   },
@@ -420,6 +427,7 @@ export const MeasurementsFormGridColumns: GridColDef[] = standardizeGridColumns(
     field: 'hom',
     headerName: 'HOM',
     flex: 0.75,
+    minWidth: 66,
     type: 'number',
     editable: true
   },
@@ -427,18 +435,21 @@ export const MeasurementsFormGridColumns: GridColDef[] = standardizeGridColumns(
     field: 'date',
     headerName: 'Date',
     flex: 0.5,
+    minWidth: 168,
     editable: true
   },
   {
     field: 'codes',
     headerName: 'Codes',
     flex: 0.75,
+    minWidth: 78,
     editable: true
   },
   {
     field: 'description',
     headerName: 'Description',
     flex: 0.75,
+    minWidth: 124,
     editable: true
   }
 ]);

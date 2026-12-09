@@ -50,10 +50,12 @@ export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
   const gridColumns: GridColDef[] = useMemo(() => {
     return [
       ...MeasurementsFormGridColumns.map((column: GridColDef) => {
+        const hasPickList = Object.prototype.hasOwnProperty.call(selectableOpts, selectableOptionKeyForField(column.field));
+        if (!hasPickList && column.field !== 'date') return column;
         return {
           ...column,
           renderEditCell: (params: any) => {
-            if (Object.prototype.hasOwnProperty.call(selectableOpts, selectableOptionKeyForField(column.field))) {
+            if (hasPickList) {
               return (
                 <Box sx={{ display: 'flex', flex: 1, flexDirection: 'column', width: '100%', height: '100%' }}>
                   {selectableAutocomplete(params, column, selectableOpts)}
@@ -96,7 +98,18 @@ export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
   return Object.keys(selectableOpts)
     .filter(i => !['treeTag', 'stemTag'].includes(i))
     .every(key => selectableOpts[key].length > 0) ? (
-    <Box>
+    <Box
+      sx={{
+        '& .MuiDataGrid-columnHeaderTitle': { whiteSpace: 'normal', lineHeight: 1.25 },
+        '& .MuiDataGrid-editInputCell input': { px: '6px' },
+        '& .MuiDataGrid-columnHeader--sorted, & .MuiDataGrid-columnHeader--filtered': {
+          '& .MuiDataGrid-iconButtonContainer': { position: 'absolute', bottom: 1, right: 0, width: 'auto' },
+          '& .MuiDataGrid-iconButtonContainer:not(:last-child)': { right: 'auto', left: 0 },
+          '& .MuiDataGrid-iconButtonContainer button': { minWidth: 0, minHeight: 0, width: 14, height: 14, p: 0 },
+          '& .MuiDataGrid-iconButtonContainer svg': { fontSize: 14 }
+        }
+      }}
+    >
       {RenderFormExplanations(FormType.measurements)}
       <IsolatedMultilineDataGridCommons
         gridType="measurements"

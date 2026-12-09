@@ -140,7 +140,8 @@ module.exports = defineConfig({
             'next-auth/react': path.resolve(__dirname, 'cypress/mocks/nextauthmock.js'),
             'next/navigation': path.resolve(__dirname, 'cypress/mocks/nextnavmock.js'),
             '@/ailogger': path.resolve(__dirname, 'cypress/mocks/ailoggerMock.js'),
-            '@/config/utils': path.resolve(__dirname, 'cypress/mocks/utilsMock.js')
+            '@/config/utils': path.resolve(__dirname, 'cypress/mocks/utilsMock.js'),
+            '@mui/x-data-grid-generator': path.resolve(__dirname, 'cypress/mocks/datagridgeneratormock.js')
           },
           fallback: {
             process: require.resolve('process/browser')
