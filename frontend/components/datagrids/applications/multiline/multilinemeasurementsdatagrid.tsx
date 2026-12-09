@@ -50,10 +50,12 @@ export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
   const gridColumns: GridColDef[] = useMemo(() => {
     return [
       ...MeasurementsFormGridColumns.map((column: GridColDef) => {
+        const hasPickList = Object.prototype.hasOwnProperty.call(selectableOpts, selectableOptionKeyForField(column.field));
+        if (!hasPickList && column.field !== 'date') return column;
         return {
           ...column,
           renderEditCell: (params: any) => {
-            if (Object.prototype.hasOwnProperty.call(selectableOpts, selectableOptionKeyForField(column.field))) {
+            if (hasPickList) {
               return (
                 <Box sx={{ display: 'flex', flex: 1, flexDirection: 'column', width: '100%', height: '100%' }}>
                   {selectableAutocomplete(params, column, selectableOpts)}
