@@ -259,7 +259,13 @@ import {
   getBackgroundJobWithDetails,
   selectFailureContext
 } from '@/lib/background-jobs/repository';
-import { cleanupCancelledUnclaimedJobArtifacts, runJobIfClaimable, SESSION_CONFLICT_RETRY_DELAY_SECONDS, type WorkerDeps } from '@/lib/background-jobs/worker';
+import {
+  BACKGROUND_JOB_FILE_ID_PREFIX,
+  cleanupCancelledUnclaimedJobArtifacts,
+  runJobIfClaimable,
+  SESSION_CONFLICT_RETRY_DELAY_SECONDS,
+  type WorkerDeps
+} from '@/lib/background-jobs/worker';
 import { UPLOAD_JOB_MAX_RETRIES, type BackgroundJobFileRecord } from '@/lib/background-jobs/types';
 import { WorkerLeaseLostError } from '@/lib/background-jobs/errors';
 import {
@@ -2683,11 +2689,12 @@ describe('runJobIfClaimable — integration', () => {
   const JOB_EVENT_CLAIMED = 'claimed';
   const JOB_EVENT_COLLAPSING = 'collapsing';
   const JOB_EVENT_VALIDATION = 'validation';
+  const JOB_EVENT_REFRESHING_VIEWS = 'refreshing_views';
   const JOB_EVENT_COMPLETED = 'completed';
   const JOB_EVENT_CANCELLED = 'cancelled';
   const SIMULATED_CATALOG_FAILURE_MESSAGE = 'simulated catalog failure while recording the returned pipeline';
   /** The requirement: a retry of a loaded job goes straight to collapse, validation and view refresh. */
-  const RESUMED_ATTEMPT_EVENT_TYPES = [JOB_EVENT_CLAIMED, JOB_EVENT_COLLAPSING, JOB_EVENT_VALIDATION, 'refreshing_views', JOB_EVENT_COMPLETED];
+  const RESUMED_ATTEMPT_EVENT_TYPES = [JOB_EVENT_CLAIMED, JOB_EVENT_COLLAPSING, JOB_EVENT_VALIDATION, JOB_EVENT_REFRESHING_VIEWS, JOB_EVENT_COMPLETED];
   const RESUMED_ATTEMPT_PARKED_ON_VALIDATION_EVENT_TYPES = [JOB_EVENT_CLAIMED, JOB_EVENT_COLLAPSING, JOB_EVENT_VALIDATION, 'waiting_retry'];
   const PARKED_BEFORE_CONSOLIDATING_EVENT_TYPES = [JOB_EVENT_CLAIMED, 'waiting_retry'];
   const PIPELINE_EVENT_TYPES = ['staging', 'ingestion'];
@@ -3243,17 +3250,44 @@ describe('runJobIfClaimable — integration', () => {
       expect(await censusRejectTags()).toEqual(THREE_FILE_REJECT_TAGS);
     }, 300000);
 
+    it('an attempt that skips files an earlier attempt ingested and then completes reports their unresolved row and ingests nothing twice', async () => {
+      const jobID = await createThreeFileJob();
+      const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+      await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      sharedState.onSchemaQuery = null;
+      expect(death.died()).toBe(true);
+      expect(await jobEventTypes(jobID), 'the dead attempt never wrote a collapsing event, so the retry runs the pipeline').not.toContain(JOB_EVENT_COLLAPSING);
+      const ingestedAtCrash = [...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))];
+      expect(ingestedAtCrash, 'the files were ingested before the crash').not.toEqual([]);
+
+      const retry = await retryAndObserve(jobID, threeFileDeps);
+      const completedMessage = await completedEventMessage(jobID);
+      console.log(`[skipping attempt completes] fetched=${JSON.stringify(retry.fetched)} completed message=${completedMessage}`);
+      expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+      expect(retry.fetched, 'the skipped files are not downloaded; only the all-rejected file is parsed').toEqual([FILE3_NAME]);
+      expect(retry.load.ingestCalls, 'nothing is ingested again').toBe(0);
+      expect(
+        [...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))],
+        'the ingested rows are the ones from before the crash'
+      ).toEqual(ingestedAtCrash);
+      expect(retry.processedRows).toBe(THREE_FILE_PROCESSED_ROWS);
+      expect(retry.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+      expect(completedMessage, 'the unresolved row of the skipped file is reported').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+    }, 300000);
+
     it('a crash after the last ingest but before the deferred rejects are recorded: the retry still records them', async () => {
       const jobID = await createThreeFileJob();
       const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
       await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
       sharedState.onSchemaQuery = null;
       const details = await getBackgroundJobWithDetails(catalogPool, jobID);
+      const collapsingEventsAtCrash = (await jobEventTypes(jobID)).filter(type => type === JOB_EVENT_COLLAPSING).length;
       console.log(
         `[acceptance 3] at crash: file statuses=${JSON.stringify(details!.files.map(file => `${file.fileName}:${file.status}`))} ` +
-          `collapsing events=${(await jobEventTypes(jobID)).filter(type => type === JOB_EVENT_COLLAPSING).length} file 3 rejects recorded=${JSON.stringify(await censusRejectTags(FILE3_NAME))}`
+          `collapsing events=${collapsingEventsAtCrash} file 3 rejects recorded=${JSON.stringify(await censusRejectTags(FILE3_NAME))}`
       );
       expect(death.died()).toBe(true);
+      expect(collapsingEventsAtCrash, 'the pipeline never returned, so no event says that the data is in').toBe(0);
       expect(details!.status).toBe('waiting_retry');
       expect(await censusRejectTags(FILE3_NAME), 'the deferred rejects were not recorded before the crash').toEqual([]);
       const ingestedAtCrash = [...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))];
@@ -3321,11 +3355,11 @@ describe('runJobIfClaimable — integration', () => {
       await runJobIfClaimable(jobID, healthyDeps());
       sharedState.onJobStatusWrite = null;
       const job = await getBackgroundJob(catalogPool, jobID);
-      console.log(
-        `[marker retry] tries=${writeTries} status=${job?.status} retryCount=${job?.retryCount} events=${JSON.stringify(await jobEventTypes(jobID))}`
-      );
+      const eventTypes = await jobEventTypes(jobID);
+      console.log(`[marker retry] tries=${writeTries} status=${job?.status} retryCount=${job?.retryCount} events=${JSON.stringify(eventTypes)}`);
       expect(writeTries).toBe(1);
-      expect(job!.status, 'the abandoned job is left to its new owner').not.toBe('completed');
+      expect(job!.status, 'the displaced worker abandons the job silently and leaves it as it was').toBe('running');
+      expect(eventTypes, 'the abandoned attempt does not park the job').not.toContain('waiting_retry');
       expect(job!.retryCount, 'no retry was spent').toBe(0);
     }, 240000);
 
@@ -3509,6 +3543,9 @@ describe('runJobIfClaimable — integration', () => {
 
     describe('the interrupted-upload warning', () => {
       const BROWSER_FILE_ID = 'browser-upload.csv';
+      const JOB_SESSION_AGE_WHEN_BROWSER_UPLOAD_DIED_MINUTES = 10;
+      const BROWSER_UPLOAD_AGE_AFTER_JOB_SESSION_MINUTES = 5;
+      const BROWSER_UPLOAD_AGE_BEFORE_JOB_SESSION_MINUTES = 20;
 
       /** A browser Clean Re-Upload that died after it began replacing the census, created `minutesAgo`. */
       async function seedInterruptedBrowserUpload(label: string, minutesAgo: number): Promise<string> {
@@ -3540,8 +3577,11 @@ describe('runJobIfClaimable — integration', () => {
       it('a browser upload interrupted while A waits is still reported after A finishes without loading', async () => {
         const olderJobID = await createTwoFileJob();
         await loadThenPark(olderJobID, healthyDeps());
-        await connection.query(`UPDATE upload_sessions SET created_at = DATE_SUB(NOW(), INTERVAL 10 MINUTE) WHERE file_id = ?`, [`async-job-${olderJobID}`]);
-        const browserSessionID = await seedInterruptedBrowserUpload('interrupted-while-waiting', 5);
+        await connection.query(`UPDATE upload_sessions SET created_at = DATE_SUB(NOW(), INTERVAL ? MINUTE) WHERE file_id = ?`, [
+          JOB_SESSION_AGE_WHEN_BROWSER_UPLOAD_DIED_MINUTES,
+          `${BACKGROUND_JOB_FILE_ID_PREFIX}${olderJobID}`
+        ]);
+        const browserSessionID = await seedInterruptedBrowserUpload('interrupted-while-waiting', BROWSER_UPLOAD_AGE_AFTER_JOB_SESSION_MINUTES);
         const connectionManager = ConnectionManager.getInstance();
         const before = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
 
@@ -3557,7 +3597,7 @@ describe('runJobIfClaimable — integration', () => {
       }, 300000);
 
       it('a browser upload interrupted before A loaded is settled by A, also when A finishes on a later attempt', async () => {
-        const browserSessionID = await seedInterruptedBrowserUpload('interrupted-before-the-job', 20);
+        const browserSessionID = await seedInterruptedBrowserUpload('interrupted-before-the-job', BROWSER_UPLOAD_AGE_BEFORE_JOB_SESSION_MINUTES);
         const connectionManager = ConnectionManager.getInstance();
         const beforeTheJob = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
         const olderJobID = await createTwoFileJob();
@@ -3582,7 +3622,7 @@ describe('runJobIfClaimable — integration', () => {
     const FILLER_EVENT_COUNT = EVENT_WINDOW_OF_JOB_DETAILS + 50;
     const FILLER_EVENT_TYPE = 'setup_diagnostic';
 
-    it('the loaded state survives 150 later events, a second park, a death reclaimed by the sweeper and a newer upload', async () => {
+    it(`the loaded state survives ${FILLER_EVENT_COUNT} later events, a second park, a death reclaimed by the sweeper and a newer upload`, async () => {
       const olderJobID = await createTwoFileJob();
       await loadThenPark(olderJobID, healthyDeps());
       for (let filler = 0; filler < FILLER_EVENT_COUNT; filler++) {
@@ -3599,7 +3639,7 @@ describe('runJobIfClaimable — integration', () => {
       );
       expect(
         windowed!.events.some(event => event.eventType === JOB_EVENT_COLLAPSING),
-        'the collapsing event is outside the 100-event window'
+        `the collapsing event is outside the ${EVENT_WINDOW_OF_JOB_DETAILS}-event window`
       ).toBe(false);
       const newer = await completeNewerUpload();
 
