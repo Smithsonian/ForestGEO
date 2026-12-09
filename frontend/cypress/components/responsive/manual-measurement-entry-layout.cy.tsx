@@ -164,6 +164,7 @@ describe('Manual measurement entry layout (#639)', () => {
       cy.get(FILTER_PANEL).should('not.exist');
       cy.get(`[role="row"][data-id] [data-field="${field}"]`).dblclick();
       cy.get(`[role="row"][data-id] [data-field="${field}"] input`).should('exist');
+      cy.get(header).should('have.class', 'MuiDataGrid-columnHeader--filtered').and('have.attr', 'aria-sort', 'descending');
       cy.get(HEADER_TITLE).should(expectReadableHeaders);
     });
   });
