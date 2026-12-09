@@ -202,7 +202,7 @@ describe('GET /api/dashboardmetrics/all/[schema]/[plotID]/[censusID]', () => {
       const classificationCall = exec.mock.calls.find(call => String(call[0]).includes('CountMultiStems') && String(call[0]).includes('measured_stems'));
       expect(classificationCall).toBeDefined();
       expect(String(classificationCall![0])).toMatch(/GROUP BY TreeTag HAVING COUNT\(DISTINCT StemTag\) > 1/i);
-      expect(String(classificationCall![0])).not.toMatch(/previous_stems/i);
+      expect(String(classificationCall![0])).not.toMatch(/stem_history/i);
 
       // Recruits on a first census are the Total Stems result (150 above), not a second
       // count with its own filters, so the two tiles cannot drift apart.
@@ -279,7 +279,7 @@ describe('GET /api/dashboardmetrics/all/[schema]/[plotID]/[censusID]', () => {
 
       // The comparison query must derive multi-stems from the CURRENT census grouping
       // (trees with >1 distinct measured stem), not the previous-census diff formula.
-      const comparisonCall = exec.mock.calls.find(call => String(call[0]).includes('previous_stems'));
+      const comparisonCall = exec.mock.calls.find(call => String(call[0]).includes('stem_history'));
       expect(comparisonCall).toBeDefined();
       expect(String(comparisonCall![0])).toMatch(/GROUP BY TreeTag HAVING COUNT\(DISTINCT StemTag\) > 1/i);
     });
@@ -402,7 +402,7 @@ describe('GET /api/dashboardmetrics/all/[schema]/[plotID]/[censusID]', () => {
   });
 
   describe('query structure verification', () => {
-    it('uses explicit previous census ID in subsequent census query (not CTE)', async () => {
+    it('compares a subsequent census with every earlier census of the plot', async () => {
       const cm = (ConnectionManager as any).getInstance();
       const exec = vi.spyOn(cm, 'executeQuery');
       vi.spyOn(cm, 'beginTransaction').mockResolvedValue('tx123');
@@ -423,23 +423,22 @@ describe('GET /api/dashboardmetrics/all/[schema]/[plotID]/[censusID]', () => {
       await callGET('testschema', '1', '6');
 
       // Find the stem types query (should be the last one after parallel queries)
-      const stemTypesCall = exec.mock.calls.find(call => String(call[0]).includes('measured_stems') && String(call[0]).includes('previous_stems'));
+      const stemTypesCall = exec.mock.calls.find(call => String(call[0]).includes('measured_stems') && String(call[0]).includes('stem_history'));
 
       expect(stemTypesCall).toBeDefined();
 
-      // Verify it uses LEFT JOINs (optimized pattern)
-      expect(String(stemTypesCall![0])).toMatch(/LEFT JOIN previous_stems/i);
-      expect(String(stemTypesCall![0])).toMatch(/LEFT JOIN previous_trees/i);
+      // Verify it looks for the tags in every earlier census
+      expect(String(stemTypesCall![0])).toMatch(/AS StemSeenEarlier/i);
+      expect(String(stemTypesCall![0])).toMatch(/AS TreeSeenEarlier/i);
 
       // Verify COALESCE is used for NULL handling
-      expect(String(stemTypesCall![0])).toMatch(/COALESCE\(SUM\(CASE/i);
+      expect(String(stemTypesCall![0])).toMatch(/COALESCE\(SUM\(/i);
 
       // Verify multi-stems is derived from the current-census grouping, not the diff
       expect(String(stemTypesCall![0])).toMatch(/GROUP BY TreeTag HAVING COUNT\(DISTINCT StemTag\) > 1/i);
 
-      // Verify parameters include the previous census ID (5)
-      // Parameters: censusID, censusID, previousCensusID, previousCensusID, previousCensusID
-      expect(stemTypesCall![1]).toEqual([6, 6, 5, 5, 5]);
+      // Parameters: censusID, censusID, plotID, censusID, plotID, censusID
+      expect(stemTypesCall![1]).toEqual([6, 6, 1, 6, 1, 6]);
     });
 
     it('does not pass a shared transaction ID to dashboard read queries', async () => {
@@ -489,7 +488,7 @@ describe('GET /api/dashboardmetrics/all/[schema]/[plotID]/[censusID]', () => {
       // The first-census query derives multi-stems from the current census only and
       // must NOT reference the previous-census comparison CTEs.
       const firstCensusCall = exec.mock.calls.find(
-        call => String(call[0]).includes('measured_stems') && String(call[0]).includes('CountMultiStems') && !String(call[0]).includes('previous_stems')
+        call => String(call[0]).includes('measured_stems') && String(call[0]).includes('CountMultiStems') && !String(call[0]).includes('stem_history')
       );
 
       expect(firstCensusCall).toBeDefined();

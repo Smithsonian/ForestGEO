@@ -369,7 +369,7 @@ describe('GET /api/dashboardmetrics/[metric]/[schema]/[plotIDParam]/[censusIDPar
       // Second query derives multi-stem trees from the current census (grouping by TreeTag)
       const [sql2, params2] = exec.mock.calls[1];
       expect(String(sql2)).toMatch(/GROUP BY TreeTag HAVING COUNT\(DISTINCT StemTag\) > 1/i);
-      expect(String(sql2)).not.toMatch(/previous_stems/i);
+      expect(String(sql2)).not.toMatch(/stem_history/i);
       // Agreement with the CountStems/CountTrees tiles: a soft-deleted measurement,
       // stem, or tree must not inflate CountMultiStems/CountNewRecruits above them.
       expect(String(sql2)).toMatch(/cm\.IsActive = 1 AND s\.IsActive = 1 AND t\.IsActive = 1/i);
@@ -412,18 +412,18 @@ describe('GET /api/dashboardmetrics/[metric]/[schema]/[plotIDParam]/[censusIDPar
       // Verify both queries were called
       expect(exec).toHaveBeenCalledTimes(2);
 
-      // Second query should use the previous census ID
+      // The second query compares with every earlier census of the plot
       const [sql2, params2] = exec.mock.calls[1];
       expect(String(sql2)).toMatch(/WITH measured_stems AS/i);
-      expect(String(sql2)).toMatch(/LEFT JOIN previous_stems/i);
-      expect(String(sql2)).toMatch(/LEFT JOIN previous_trees/i);
-      expect(String(sql2)).toMatch(/COALESCE\(SUM\(CASE/i);
+      expect(String(sql2)).toMatch(/AS StemSeenEarlier/i);
+      expect(String(sql2)).toMatch(/AS TreeSeenEarlier/i);
+      expect(String(sql2)).toMatch(/COALESCE\(SUM\(/i);
       // Multi-stems must come from the current-census grouping, not the previous-census diff
       expect(String(sql2)).toMatch(/GROUP BY TreeTag HAVING COUNT\(DISTINCT StemTag\) > 1/i);
       // Agreement with the CountStems/CountTrees tiles for the current census.
       expect(String(sql2)).toMatch(/cm\.IsActive = 1 AND s\.IsActive = 1 AND t\.IsActive = 1/i);
-      // Parameters: censusID, censusID, previousCensusID, previousCensusID, previousCensusID
-      expect(params2).toEqual([2, 2, 1, 1, 1]);
+      // Parameters: censusID, censusID, plotID, censusID, plotID, censusID
+      expect(params2).toEqual([2, 2, 1, 2, 1, 2]);
     });
 
     it('empty measurements: returns zeros for all stem types', async () => {

@@ -20,7 +20,7 @@
  */
 
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Connection, RowDataPacket } from 'mysql2/promise';
+import type { Connection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import {
   cleanupTestMeasurements,
   createAdditionalCensus,
@@ -341,4 +341,167 @@ describe('CLEAN_REUPLOAD leftover stems and trees (#489) — integration', () =>
     console.log(`[genuine mismatch] validation7=${JSON.stringify(speciesFlags)}`);
     expect(speciesFlags).toHaveLength(2);
   }, 120000);
+
+  describe('a stem the second census missed', () => {
+    const FIRST_CENSUS_PUBLISHED_STEM_ID = 7101;
+    const THIRD_CENSUS_PUBLISHED_STEM_ID = 7102;
+    const SECOND_CENSUS = { plotCensusNumber: 2, startDate: '2025-01-01', endDate: '2025-12-31' };
+    const THIRD_CENSUS = { plotCensusNumber: 3, startDate: '2026-01-01', endDate: '2026-12-31' };
+    const FOURTH_CENSUS = { plotCensusNumber: 4, startDate: '2027-01-01', endDate: '2027-12-31' };
+    const THIRD_CENSUS_DATE = '2026-03-15';
+    const THIRD_CENSUS_SECOND_VISIT = '2026-06-15';
+    const FOURTH_CENSUS_DATE = '2027-03-15';
+    const TAG = 'RETURNED';
+
+    let secondCensusID: number;
+    let thirdCensusID: number;
+
+    /** Uploads before the look-back gave the returning stem an identity of its own. */
+    async function seedSplitIdentity(firstPublishedStemID: number | null, thirdPublishedStemID: number | null): Promise<void> {
+      secondCensusID = (await createAdditionalCensus(connection, testData, SECOND_CENSUS)).censusID;
+      thirdCensusID = (await createAdditionalCensus(connection, testData, THIRD_CENSUS)).censusID;
+      await ingest(ORIGINAL_FILE, [row(TAG, 'ACERRU', 'Q01', FIRST_CENSUS_DATE, firstPublishedStemID)]);
+      await ingest(LATER_CENSUS_FILE, [row(TAG, 'ACERRU', 'Q01', THIRD_CENSUS_DATE)], thirdCensusID);
+      await connection.query('UPDATE stems SET StemCrossID = StemGUID, PublishedStemID = ? WHERE CensusID = ?', [thirdPublishedStemID, thirdCensusID]);
+    }
+
+    async function identities(forCensusID: number): Promise<Array<[unknown, unknown]>> {
+      const stems = (await stemsByTag(forCensusID))[TAG];
+      console.log(`[returned] census ${forCensusID}: ${JSON.stringify(stems)}`);
+      return stems.map(stem => [stem.stemCrossID, stem.publishedStemID]);
+    }
+
+    it('is linked back to the first census, keeping the published ID only the replaced stem had', async () => {
+      await seedSplitIdentity(null, THIRD_CENSUS_PUBLISHED_STEM_ID);
+      const [[firstCrossID]] = await identities(censusID);
+
+      await cleanReupload([row(TAG, 'ACERRU', 'Q02', THIRD_CENSUS_DATE)], thirdCensusID);
+
+      expect(await identities(thirdCensusID)).toEqual([[firstCrossID, THIRD_CENSUS_PUBLISHED_STEM_ID]]);
+      expect(await failedRows(thirdCensusID)).toEqual([]);
+    }, 120000);
+
+    it('keeps its own identity when its published ID differs from the first census', async () => {
+      await seedSplitIdentity(FIRST_CENSUS_PUBLISHED_STEM_ID, THIRD_CENSUS_PUBLISHED_STEM_ID);
+      const before = await identities(thirdCensusID);
+
+      await cleanReupload([row(TAG, 'ACERRU', 'Q01', THIRD_CENSUS_DATE)], thirdCensusID);
+
+      expect(await identities(thirdCensusID)).toEqual(before);
+    }, 120000);
+
+    it('keeps its own identity when a later census already uses it, and rejects nothing', async () => {
+      await seedSplitIdentity(null, THIRD_CENSUS_PUBLISHED_STEM_ID);
+      const fourthCensusID = (await createAdditionalCensus(connection, testData, FOURTH_CENSUS)).censusID;
+      await ingest('fourth.csv', [row(TAG, 'ACERRU', 'Q01', FOURTH_CENSUS_DATE)], fourthCensusID);
+      const before = await identities(thirdCensusID);
+      expect(await identities(fourthCensusID)).toEqual(before);
+
+      await cleanReupload([row(TAG, 'ACERRU', 'Q01', THIRD_CENSUS_DATE, THIRD_CENSUS_PUBLISHED_STEM_ID)], thirdCensusID);
+
+      expect(await failedRows(thirdCensusID)).toEqual([]);
+      expect(await identities(thirdCensusID)).toEqual(before);
+    }, 120000);
+
+    it('does not take the first census published ID when a specimen keeps the old stem and its old identity', async () => {
+      await seedSplitIdentity(FIRST_CENSUS_PUBLISHED_STEM_ID, null);
+      const before = await identities(thirdCensusID);
+      await connection.query('INSERT INTO specimens (StemID, SpecimenNumber, IsActive) SELECT StemGUID, 1, 1 FROM stems WHERE CensusID = ?', [thirdCensusID]);
+
+      await cleanReupload([row(TAG, 'ACERRU', 'Q01', THIRD_CENSUS_DATE)], thirdCensusID);
+
+      expect(await identities(thirdCensusID)).toEqual(before);
+    }, 120000);
+
+    it('gives the first census identity to only one of two trees that share its tags', async () => {
+      secondCensusID = (await createAdditionalCensus(connection, testData, SECOND_CENSUS)).censusID;
+      thirdCensusID = (await createAdditionalCensus(connection, testData, THIRD_CENSUS)).censusID;
+      await ingest(ORIGINAL_FILE, [row(TAG, 'ACERRU', 'Q01', FIRST_CENSUS_DATE)]);
+      const [[firstCrossID]] = await identities(censusID);
+
+      await ingest(LATER_CENSUS_FILE, [row(TAG, 'ACERRU', 'Q01', THIRD_CENSUS_DATE)], thirdCensusID);
+      await ingest(LATER_CENSUS_FILE, [row(TAG, 'QUERCO', 'Q01', THIRD_CENSUS_SECOND_VISIT)], thirdCensusID);
+
+      const thirdCrossIDs = (await identities(thirdCensusID)).map(([crossID]) => crossID);
+      expect(thirdCrossIDs).toHaveLength(2);
+      expect(thirdCrossIDs.filter(crossID => crossID === firstCrossID)).toHaveLength(1);
+    }, 120000);
+
+    it('still gives the first census identity to the matching tree when another tree took over its tags first', async () => {
+      secondCensusID = (await createAdditionalCensus(connection, testData, SECOND_CENSUS)).censusID;
+      thirdCensusID = (await createAdditionalCensus(connection, testData, THIRD_CENSUS)).censusID;
+      await ingest(ORIGINAL_FILE, [row(TAG, 'ACERRU', 'Q01', FIRST_CENSUS_DATE)]);
+      const [[firstCrossID]] = await identities(censusID);
+
+      await ingest(LATER_CENSUS_FILE, [row(TAG, 'QUERCO', 'Q02', THIRD_CENSUS_DATE)], thirdCensusID);
+      await ingest(LATER_CENSUS_FILE, [row(TAG, 'ACERRU', 'Q01', THIRD_CENSUS_SECOND_VISIT)], thirdCensusID);
+
+      const crossIDBySpecies = Object.fromEntries((await stemsByTag(thirdCensusID))[TAG].map(stem => [stem.species, stem.stemCrossID]));
+      expect(crossIDBySpecies.ACERRU).toBe(firstCrossID);
+      expect(crossIDBySpecies.QUERCO).not.toBe(firstCrossID);
+    }, 120000);
+
+    describe('when the replaced census holds two stems under its tags', () => {
+      async function addSecondStem(species: string, stemCrossID: number | null, publishedStemID: number | null): Promise<number> {
+        const [tree] = await connection.query<ResultSetHeader>(
+          'INSERT INTO trees (TreeTag, SpeciesID, CensusID, IsActive) SELECT ?, SpeciesID, ?, 1 FROM species WHERE SpeciesCode = ?',
+          [TAG, thirdCensusID, species]
+        );
+        const [stem] = await connection.query<ResultSetHeader>(
+          "INSERT INTO stems (TreeID, QuadratID, CensusID, StemTag, StemCrossID, PublishedStemID, IsActive) SELECT ?, QuadratID, ?, '1', ?, ?, 1 FROM quadrats WHERE QuadratName = 'Q01'",
+          [tree.insertId, thirdCensusID, stemCrossID, publishedStemID]
+        );
+        if (stemCrossID === null) await connection.query('UPDATE stems SET StemCrossID = StemGUID WHERE StemGUID = ?', [stem.insertId]);
+        return stem.insertId;
+      }
+
+      it('is not linked back when a later census uses the identity of either one', async () => {
+        await seedSplitIdentity(null, null);
+        const [[firstCrossID]] = await identities(censusID);
+        const secondStemGUID = await addSecondStem('QUERCO', null, null);
+        const fourthCensusID = (await createAdditionalCensus(connection, testData, FOURTH_CENSUS)).censusID;
+        await ingest('fourth.csv', [row('OTHER', 'QUERCO', 'Q01', FOURTH_CENSUS_DATE)], fourthCensusID);
+        await connection.query('UPDATE stems SET StemCrossID = ? WHERE CensusID = ?', [secondStemGUID, fourthCensusID]);
+
+        await cleanReupload([row(TAG, 'QUERCO', 'Q01', THIRD_CENSUS_DATE)], thirdCensusID);
+
+        const crossIDs = (await identities(thirdCensusID)).map(([crossID]) => crossID);
+        expect(crossIDs).toHaveLength(1);
+        expect(crossIDs).not.toContain(firstCrossID);
+      }, 120000);
+
+      it('does not pass the published ID of one to the other, kept for its specimen', async () => {
+        await seedSplitIdentity(FIRST_CENSUS_PUBLISHED_STEM_ID, null);
+        const [[firstCrossID]] = await identities(censusID);
+        const [kept] = (await stemsByTag(thirdCensusID))[TAG];
+        await connection.query('INSERT INTO specimens (StemID, SpecimenNumber, IsActive) VALUES (?, 1, 1)', [kept.stemGUID]);
+        await addSecondStem('QUERCO', Number(firstCrossID), FIRST_CENSUS_PUBLISHED_STEM_ID);
+
+        await cleanReupload([row(TAG, 'ACERRU', 'Q01', THIRD_CENSUS_DATE)], thirdCensusID);
+
+        expect(await identities(thirdCensusID)).toEqual([[kept.stemCrossID, null]]);
+      }, 120000);
+    });
+
+    it('follows the second census, not the first, when the second census had the stem in a quadrat retired since', async () => {
+      secondCensusID = (await createAdditionalCensus(connection, testData, SECOND_CENSUS)).censusID;
+      thirdCensusID = (await createAdditionalCensus(connection, testData, THIRD_CENSUS)).censusID;
+      await ingest(ORIGINAL_FILE, [row(TAG, 'ACERRU', 'Q01', FIRST_CENSUS_DATE)]);
+      await ingest(LATER_CENSUS_FILE, [row(TAG, 'ACERRU', 'Q01', LATER_CENSUS_DATE)], secondCensusID);
+      await connection.query(
+        "UPDATE stems SET StemCrossID = StemGUID, QuadratID = (SELECT QuadratID FROM quadrats WHERE QuadratName = 'Q02') WHERE CensusID = ?",
+        [secondCensusID]
+      );
+      const [[secondCrossID]] = await identities(secondCensusID);
+
+      await connection.query("UPDATE quadrats SET IsActive = 0 WHERE QuadratName = 'Q02'");
+      try {
+        await ingest('third.csv', [row(TAG, 'ACERRU', 'Q01', THIRD_CENSUS_DATE)], thirdCensusID);
+      } finally {
+        await connection.query("UPDATE quadrats SET IsActive = 1 WHERE QuadratName = 'Q02'");
+      }
+
+      expect((await identities(thirdCensusID)).map(([crossID]) => crossID)).toEqual([secondCrossID]);
+    }, 120000);
+  });
 });

@@ -77,9 +77,9 @@ export const EXPORT_SKIP_REASON_ROW_LABELS: Record<ExportSkipReasonKind, string>
 export const TREES_AND_STEMS_ROWS = {
   previouslyMeasuredStems: {
     label: 'Previously measured stems',
-    description: 'Stems whose tree tag and stem tag were in the previous census'
+    description: 'Stems whose tree tag and stem tag were in an earlier census'
   },
-  newRecruitStems: { label: 'New-recruit stems', description: "Stems on trees the previous census didn't have" },
+  newRecruitStems: { label: 'New-recruit stems', description: 'Stems on trees no earlier census had' },
   multiStemTrees: { label: 'Multi-stem trees', description: 'Trees with more than one stem' }
 } as const;
 

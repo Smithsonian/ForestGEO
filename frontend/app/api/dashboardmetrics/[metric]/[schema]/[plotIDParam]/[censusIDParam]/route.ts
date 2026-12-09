@@ -6,7 +6,13 @@ import { validatedSchema, type SchemaName } from '@/lib/db/sqlsecurity';
 import { auth } from '@/auth';
 import { assertSchemaAccess } from '@/lib/authz';
 import { findUnknownSchemaResponse } from '@/lib/schema-existence';
-import { buildMeasuredStemCountSql, buildMeasuredTreeCountSql } from '@/config/dashboardmetricsqueries';
+import {
+  buildMeasuredStemCountSql,
+  buildMeasuredTreeCountSql,
+  buildPreviousCensusSql,
+  buildStemTypesComparisonSql,
+  MULTI_STEM_TREES_SUBQUERY
+} from '@/config/dashboardmetricsqueries';
 import ailogger from '@/ailogger';
 
 // Force Node.js runtime for database and Azure SDK compatibility
@@ -14,13 +20,6 @@ import ailogger from '@/ailogger';
 export const runtime = 'nodejs';
 
 const ROUTE_NAME = 'dashboardmetrics/[metric]';
-
-// A "multi-stem tree" is a tree carrying more than one distinct measured stem in the
-// CURRENT census. Requires a measured_stems CTE (TreeTag, StemTag) in scope. Shared by
-// the first-census and comparison branches so both always agree on the definition.
-const MULTI_STEM_TREES_SUBQUERY = `(SELECT COUNT(*) FROM (
-               SELECT TreeTag FROM measured_stems GROUP BY TreeTag HAVING COUNT(DISTINCT StemTag) > 1
-             ) multi)`;
 
 function parsePositiveIntegerParam(value: string): number | undefined {
   if (!/^\d+$/.test(value)) return undefined;
@@ -167,7 +166,7 @@ async function processMetrics(metric: string, schema: SchemaName, plotID: number
         return NextResponse.json({ CountStems: csResults[0]?.CountStems ?? 0 }, { status: HTTPResponses.OK });
       case 'StemTypes':
         // First check if previous census exists (fast path for first census)
-        const prevCensusQuery = `SELECT MAX(c.CensusID) as PrevCensusID FROM ${schema}.census c WHERE c.PlotID = ? AND c.CensusID < ?`;
+        const prevCensusQuery = buildPreviousCensusSql(schema);
         const prevCensusResult = await connectionManager.executeQuery(prevCensusQuery, [plotID, censusID]);
         const previousCensusID = prevCensusResult[0]?.PrevCensusID;
 
@@ -203,36 +202,7 @@ async function processMetrics(metric: string, schema: SchemaName, plotID: number
         }
 
         // Subsequent census: use optimized comparison query with explicit census ID
-        query = `
-          WITH measured_stems AS (
-            SELECT DISTINCT s.StemGUID, t.TreeTag, s.StemTag
-            FROM ${schema}.coremeasurements cm
-            JOIN ${schema}.stems s ON cm.StemGUID = s.StemGUID
-            JOIN ${schema}.trees t ON s.TreeID = t.TreeID
-            WHERE cm.CensusID = ? AND s.CensusID = ?
-              AND cm.IsActive = 1 AND s.IsActive = 1 AND t.IsActive = 1
-          ),
-          previous_stems AS (
-            SELECT t_prev.TreeTag, s_prev.StemTag
-            FROM ${schema}.trees t_prev
-            JOIN ${schema}.stems s_prev ON s_prev.TreeID = t_prev.TreeID
-            WHERE t_prev.CensusID = ? AND s_prev.CensusID = ?
-              AND t_prev.IsActive = 1 AND s_prev.IsActive = 1
-          ),
-          previous_trees AS (
-            SELECT DISTINCT t_prev.TreeTag
-            FROM ${schema}.trees t_prev
-            WHERE t_prev.CensusID = ? AND t_prev.IsActive = 1
-          )
-          SELECT
-            COALESCE(SUM(CASE WHEN ps.TreeTag IS NOT NULL THEN 1 ELSE 0 END), 0) as CountOldStems,
-            ${MULTI_STEM_TREES_SUBQUERY} as CountMultiStems,
-            COALESCE(SUM(CASE WHEN ps.TreeTag IS NULL AND pt.TreeTag IS NULL THEN 1 ELSE 0 END), 0) as CountNewRecruits
-          FROM measured_stems ms
-          LEFT JOIN previous_stems ps ON ms.TreeTag = ps.TreeTag AND ms.StemTag = ps.StemTag
-          LEFT JOIN previous_trees pt ON ms.TreeTag = pt.TreeTag
-        `;
-        const stResults = await connectionManager.executeQuery(query, [censusID, censusID, previousCensusID, previousCensusID, previousCensusID]);
+        const stResults = await connectionManager.executeQuery(buildStemTypesComparisonSql(schema), [censusID, censusID, plotID, censusID, plotID, censusID]);
         return NextResponse.json(
           {
             CountOldStems: stResults[0]?.CountOldStems ?? 0,

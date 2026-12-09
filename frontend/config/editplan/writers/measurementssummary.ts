@@ -679,7 +679,8 @@ export async function writeMeasurementsSummary(
         StemTag: merged.StemTag ?? current.StemTag,
         QuadratID: resolvedQuadratID,
         StemLocalX: changedFields.has('StemLocalX') ? toOptionalNumber(newValues.StemLocalX) : toOptionalNumber(merged.StemLocalX),
-        StemLocalY: changedFields.has('StemLocalY') ? toOptionalNumber(newValues.StemLocalY) : toOptionalNumber(merged.StemLocalY)
+        StemLocalY: changedFields.has('StemLocalY') ? toOptionalNumber(newValues.StemLocalY) : toOptionalNumber(merged.StemLocalY),
+        RawPublishedStemID: toOptionalNumber(beforeCoreRow.RawPublishedStemID)
       },
       txID
     );

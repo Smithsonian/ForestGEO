@@ -17,20 +17,19 @@ import { validateSchemaOrThrow } from '@/lib/db/sqlsecurity';
 import { auth } from '@/auth';
 import { assertSchemaAccess } from '@/lib/authz';
 import { findUnknownSchemaResponse } from '@/lib/schema-existence';
-import { buildMeasuredStemCountSql, buildMeasuredTreeCountSql } from '@/config/dashboardmetricsqueries';
+import {
+  buildMeasuredStemCountSql,
+  buildMeasuredTreeCountSql,
+  buildPreviousCensusSql,
+  buildStemTypesComparisonSql,
+  MULTI_STEM_TREES_SUBQUERY
+} from '@/config/dashboardmetricsqueries';
 import ailogger from '@/ailogger';
 
 // Force Node.js runtime for database compatibility
 export const runtime = 'nodejs';
 
 const ROUTE_NAME = 'dashboardmetrics/all';
-
-// A "multi-stem tree" is a tree carrying more than one distinct measured stem in the
-// CURRENT census. Requires a measured_stems CTE (TreeTag, StemTag) in scope. Shared by
-// the first-census and comparison branches so both always agree on the definition.
-const MULTI_STEM_TREES_SUBQUERY = `(SELECT COUNT(*) FROM (
-               SELECT TreeTag FROM measured_stems GROUP BY TreeTag HAVING COUNT(DISTINCT StemTag) > 1
-             ) multi)`;
 
 function parsePositiveIntegerParam(value: string): number | undefined {
   if (!/^\d+$/.test(value)) return undefined;
@@ -108,10 +107,7 @@ export async function GET(
   const connectionManager = ConnectionManager.getInstance();
 
   try {
-    const previousCensusPromise = connectionManager.executeQuery(
-      `SELECT MAX(c.CensusID) as PrevCensusID FROM ${schema}.census c WHERE c.PlotID = ? AND c.CensusID < ?`,
-      [plotID, censusID]
-    );
+    const previousCensusPromise = connectionManager.executeQuery(buildPreviousCensusSql(schema), [plotID, censusID]);
 
     // Start independent dashboard reads immediately. These cards are
     // informational and can tolerate eventual consistency.
@@ -188,38 +184,7 @@ export async function GET(
       );
     } else {
       // Subsequent census: use optimized comparison query with explicit census ID
-      stemTypesPromise = connectionManager.executeQuery(
-        `
-          WITH measured_stems AS (
-            SELECT DISTINCT s.StemGUID, t.TreeTag, s.StemTag
-            FROM ${schema}.coremeasurements cm
-            JOIN ${schema}.stems s ON cm.StemGUID = s.StemGUID
-            JOIN ${schema}.trees t ON s.TreeID = t.TreeID
-            WHERE cm.CensusID = ? AND s.CensusID = ?
-              AND cm.IsActive = 1 AND s.IsActive = 1 AND t.IsActive = 1
-          ),
-          previous_stems AS (
-            SELECT t_prev.TreeTag, s_prev.StemTag
-            FROM ${schema}.trees t_prev
-            JOIN ${schema}.stems s_prev ON s_prev.TreeID = t_prev.TreeID
-            WHERE t_prev.CensusID = ? AND s_prev.CensusID = ?
-              AND t_prev.IsActive = 1 AND s_prev.IsActive = 1
-          ),
-          previous_trees AS (
-            SELECT DISTINCT t_prev.TreeTag
-            FROM ${schema}.trees t_prev
-            WHERE t_prev.CensusID = ? AND t_prev.IsActive = 1
-          )
-          SELECT
-            COALESCE(SUM(CASE WHEN ps.TreeTag IS NOT NULL THEN 1 ELSE 0 END), 0) as CountOldStems,
-            ${MULTI_STEM_TREES_SUBQUERY} as CountMultiStems,
-            COALESCE(SUM(CASE WHEN ps.TreeTag IS NULL AND pt.TreeTag IS NULL THEN 1 ELSE 0 END), 0) as CountNewRecruits
-          FROM measured_stems ms
-          LEFT JOIN previous_stems ps ON ms.TreeTag = ps.TreeTag AND ms.StemTag = ps.StemTag
-          LEFT JOIN previous_trees pt ON ms.TreeTag = pt.TreeTag
-        `,
-        [censusID, censusID, previousCensusID, previousCensusID, previousCensusID]
-      );
+      stemTypesPromise = connectionManager.executeQuery(buildStemTypesComparisonSql(schema), [censusID, censusID, plotID, censusID, plotID, censusID]);
     }
 
     const [progressTachoResults, activeUsersResults, countTreesResults, countStemsResults, stemTypesResults] = await Promise.all([
@@ -247,7 +212,7 @@ export async function GET(
       stemTypes: {
         CountOldStems: isFirstCensus ? null : (stemTypesResults[0]?.CountOldStems ?? 0),
         CountMultiStems: stemTypesResults[0]?.CountMultiStems ?? 0,
-        // A first census has no lower CensusID in the plot, so every measured stem is a
+        // A first census has no earlier census in the plot, so every measured stem is a
         // recruit: reuse the Total Stems result so the two tiles are equal by construction.
         CountNewRecruits: isFirstCensus ? (countStemsResults[0]?.CountStems ?? 0) : (stemTypesResults[0]?.CountNewRecruits ?? 0),
         isFirstCensus
