@@ -3125,50 +3125,61 @@ describe('runJobIfClaimable — integration', () => {
       await setNextAttemptPast(jobID);
 
       const displacedGate = gate();
-      let displacedPausedAfterItsClaim = false;
-      sharedState.afterJobClaim = async () => {
-        sharedState.afterJobClaim = null;
-        displacedPausedAfterItsClaim = true;
-        displacedGate.markReached();
-        await displacedGate.opened;
-      };
-      const displacedAttempt = runJobIfClaimable(jobID, healthyDeps());
-      await Promise.race([displacedGate.reached, displacedAttempt]);
-      expect(displacedPausedAfterItsClaim, 'the first attempt claimed the job and stalled before doing anything else').toBe(true);
-      expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', SWEEPER_RECLAIM_REASON), 'the sweeper takes the stalled job back').toBe(true);
-      await setNextAttemptPast(jobID);
-
       const successorGate = gate();
-      let successorPaused = false;
-      sharedState.onJobStatusWrite = async update => {
-        if (update.eventType !== JOB_EVENT_COLLAPSING || successorPaused) return;
-        successorPaused = true;
-        successorGate.markReached();
-        await successorGate.opened;
-      };
-      const successorAttempt = runJobIfClaimable(jobID, healthyDeps());
-      await Promise.race([successorGate.reached, successorAttempt]);
-      expect(successorPaused, 'the successor reached its collapsing write and paused there instead of ending first').toBe(true);
-      const sessionsWhileSuccessorRuns = await sessionRows();
-      console.log(`[displaced resume] successor registered and paused before consolidating: ${JSON.stringify(sessionsWhileSuccessorRuns)}`);
-      expect(sessionsWhileSuccessorRuns.filter(isActiveSessionRow), 'the successor owns one active session').toHaveLength(1);
+      const startedAttempts: Array<Promise<unknown>> = [];
+      try {
+        let displacedPausedAfterItsClaim = false;
+        sharedState.afterJobClaim = async () => {
+          sharedState.afterJobClaim = null;
+          displacedPausedAfterItsClaim = true;
+          displacedGate.markReached();
+          await displacedGate.opened;
+        };
+        const displacedAttempt = runJobIfClaimable(jobID, healthyDeps());
+        startedAttempts.push(displacedAttempt);
+        await Promise.race([displacedGate.reached, displacedAttempt]);
+        expect(displacedPausedAfterItsClaim, 'the first attempt claimed the job and stalled before doing anything else').toBe(true);
+        expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', SWEEPER_RECLAIM_REASON), 'the sweeper takes the stalled job back').toBe(true);
+        await setNextAttemptPast(jobID);
 
-      displacedGate.open();
-      await displacedAttempt;
-      const sessionsAfterDisplaced = await sessionRows();
-      console.log(`[displaced resume] displaced attempt woke and ended: ${JSON.stringify(sessionsAfterDisplaced)}`);
-      successorGate.open();
-      await successorAttempt;
-      sharedState.onJobStatusWrite = null;
-      const sessionsAtEnd = await sessionRows();
-      const job = await getBackgroundJob(catalogPool, jobID);
-      console.log(
-        `[displaced resume] successor finished: status=${job?.status} retryCount=${job?.retryCount} lastError=${job?.lastError} sessions=${JSON.stringify(sessionsAtEnd)}`
-      );
-      expect(sessionsAfterDisplaced, 'the displaced attempt changed no session and created none').toEqual(sessionsWhileSuccessorRuns);
-      expect(job!.status, `the successor finishes: ${job?.lastError}`).toBe('completed');
-      expect(sessionsAtEnd.filter(isActiveSessionRow), 'no active session is left behind').toEqual([]);
-      expect(sessionsAtEnd, 'no session was added after the successor registered').toHaveLength(sessionsWhileSuccessorRuns.length);
+        let successorPaused = false;
+        sharedState.onJobStatusWrite = async update => {
+          if (update.eventType !== JOB_EVENT_COLLAPSING || successorPaused) return;
+          successorPaused = true;
+          successorGate.markReached();
+          await successorGate.opened;
+        };
+        const successorAttempt = runJobIfClaimable(jobID, healthyDeps());
+        startedAttempts.push(successorAttempt);
+        await Promise.race([successorGate.reached, successorAttempt]);
+        expect(successorPaused, 'the successor reached its collapsing write and paused there instead of ending first').toBe(true);
+        const sessionsWhileSuccessorRuns = await sessionRows();
+        console.log(`[displaced resume] successor registered and paused before consolidating: ${JSON.stringify(sessionsWhileSuccessorRuns)}`);
+        expect(sessionsWhileSuccessorRuns.filter(isActiveSessionRow), 'the successor owns one active session').toHaveLength(1);
+
+        displacedGate.open();
+        await displacedAttempt;
+        const sessionsAfterDisplaced = await sessionRows();
+        console.log(`[displaced resume] displaced attempt woke and ended: ${JSON.stringify(sessionsAfterDisplaced)}`);
+        successorGate.open();
+        await successorAttempt;
+        sharedState.onJobStatusWrite = null;
+        const sessionsAtEnd = await sessionRows();
+        const job = await getBackgroundJob(catalogPool, jobID);
+        console.log(
+          `[displaced resume] successor finished: status=${job?.status} retryCount=${job?.retryCount} lastError=${job?.lastError} sessions=${JSON.stringify(sessionsAtEnd)}`
+        );
+        expect(sessionsAfterDisplaced, 'the displaced attempt changed no session and created none').toEqual(sessionsWhileSuccessorRuns);
+        expect(job!.status, `the successor finishes: ${job?.lastError}`).toBe('completed');
+        expect(sessionsAtEnd.filter(isActiveSessionRow), 'no active session is left behind').toEqual([]);
+        expect(sessionsAtEnd, 'no session was added after the successor registered').toHaveLength(sessionsWhileSuccessorRuns.length);
+      } finally {
+        displacedGate.open();
+        successorGate.open();
+        sharedState.onJobStatusWrite = null;
+        sharedState.afterJobClaim = null;
+        await Promise.allSettled(startedAttempts);
+      }
     }, 300000);
 
     it("a displaced attempt whose lookup fails deletes nothing while its successor's cancel is pending", async () => {
@@ -3462,9 +3473,8 @@ describe('runJobIfClaimable — integration', () => {
       sharedState.onJobStatusWrite = async update => {
         if (update.eventType !== JOB_EVENT_COLLAPSING) return;
         writeTries += 1;
-        if (writeTries > 1) return;
-        await requestCancel(jobID);
-        throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+        if (writeTries === 1) throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+        if (writeTries === 2) await requestCancel(jobID);
       };
       await runJobIfClaimable(jobID, healthyDeps());
       sharedState.onJobStatusWrite = null;
