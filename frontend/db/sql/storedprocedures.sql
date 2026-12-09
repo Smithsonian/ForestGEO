@@ -2911,11 +2911,7 @@ BEGIN
     -- A leftover already linked to another census, or published under another ID, keeps its own identity
     -- instead of the older census's: relinking it would cut it off from the stems that share it.
     UPDATE stem_resolution_rows srr
-    INNER JOIN (
-        SELECT TreeTag, StemTag, MIN(StemCrossID) AS StemCrossID, MIN(PublishedStemID) AS PublishedStemID
-        FROM leftover_stems
-        GROUP BY TreeTag, StemTag
-    ) leftover
+    INNER JOIN leftover_stems leftover
         ON leftover.TreeTag = srr.TreeTag
         AND leftover.StemTag <=> srr.StemTag
     SET srr.EarlierStemCrossID = NULL,
@@ -2935,20 +2931,14 @@ BEGIN
       AND TreeID NOT IN (SELECT TreeID FROM stem_resolution_rows)
       AND NOT EXISTS (SELECT 1 FROM stems s WHERE s.TreeID = trees.TreeID);
 
-    -- A stem this census still holds under the same tags keeps its identity, so the older one is not handed
-    -- to a second tree, nor its PublishedStemID to a stem of another identity.
-    UPDATE stem_resolution_rows srr
-    STRAIGHT_JOIN trees t_kept
-        ON t_kept.TreeTag = srr.TreeTag
-        AND t_kept.CensusID = srr.CensusID
-    STRAIGHT_JOIN stems s_kept
-        ON s_kept.TreeID = t_kept.TreeID
-        AND s_kept.CensusID = t_kept.CensusID
-        AND s_kept.StemTag = srr.StemTag
+    -- An older identity goes to one stem per census.
+    UPDATE /*+ JOIN_INDEX(s_owner idx_stems_census_crossid) */ stem_resolution_rows srr
+    STRAIGHT_JOIN stems s_owner
+        ON s_owner.CensusID = srr.CensusID
+        AND s_owner.StemCrossID = srr.EarlierStemCrossID
     SET srr.EarlierStemCrossID = NULL,
         srr.EarlierPublishedStemID = NULL
-    WHERE srr.EarlierStemCrossID IS NOT NULL
-      AND NOT (t_kept.TreeID = srr.TreeID AND s_kept.StemCrossID <=> srr.EarlierStemCrossID);
+    WHERE NOT (s_owner.TreeID = srr.TreeID AND s_owner.StemTag <=> srr.StemTag);
 
     -- A previous-census match wins, then an older census; the leftover only fills what they cannot supply.
     UPDATE stem_resolution_rows srr
@@ -3047,6 +3037,7 @@ BEGIN
 
     -- Catch-up fill for stems that already existed in the current census (skipped by INSERT IGNORE above).
     -- Intentionally NOT batch-scoped: fills any current-census stem with an unambiguous previous-census value.
+    -- A stem kept under another StemCrossID (it holds a specimen) does not take that identity's PublishedStemID.
     UPDATE stems s
     INNER JOIN stem_insert_candidates sic
         ON sic.TreeID = s.TreeID
@@ -3054,7 +3045,8 @@ BEGIN
         AND sic.StemTag <=> s.StemTag
     SET s.PublishedStemID = sic.PublishedStemID
     WHERE s.PublishedStemID IS NULL
-      AND sic.PublishedStemID IS NOT NULL;
+      AND sic.PublishedStemID IS NOT NULL
+      AND COALESCE(s.StemCrossID = sic.StemCrossID, TRUE);
 
     -- Fill-only, per axis, lowest contributing staging id. Never overwrites a stored value:
     -- the incoming number remains visible on coremeasurements.RawPlotX/RawPlotY, and validation 19

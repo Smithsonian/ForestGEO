@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Connection, RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 
-import { setupTestDatabase, teardownTestDatabase, type TestData } from '../setup/local-db-setup';
+import { createAdditionalCensus, setupTestDatabase, teardownTestDatabase, type TestData } from '../setup/local-db-setup';
 
 // ---------------------------------------------------------------------------
 // Shared state bridge — matches the pattern used by editplan-resolvers and
@@ -354,6 +354,47 @@ describe('writeMeasurementsSummary (integration)', () => {
 
       expect(result.updatedIDs).toEqual({ CoreMeasurementID: fixture.coreMeasurementID });
     });
+
+    it.each([
+      { rawPublishedStemID: null, inherits: true },
+      { rawPublishedStemID: 8002, inherits: false }
+    ])(
+      'links the new stem to an earlier census unless the row was uploaded with another PublishedStemID: $rawPublishedStemID',
+      async ({ rawPublishedStemID, inherits }) => {
+        const EARLIER_PUBLISHED_STEM_ID = 8001;
+        const earlierCensus = await createAdditionalCensus(connection, testData, { plotCensusNumber: 0, startDate: '2019-01-01', endDate: '2019-12-31' });
+        try {
+          const [tree] = await connection.query<ResultSetHeader>('INSERT INTO trees (TreeTag, SpeciesID, CensusID, IsActive) VALUES (?, ?, ?, 1)', [
+            TREE_TAG_NEW,
+            fixture.speciesIDs[SPECIES_CODE_ACERRU],
+            earlierCensus.censusID
+          ]);
+          const [earlierStem] = await connection.query<ResultSetHeader>(
+            'INSERT INTO stems (TreeID, QuadratID, CensusID, StemTag, PublishedStemID, IsActive) VALUES (?, ?, ?, ?, ?, 1)',
+            [tree.insertId, fixture.quadratIDs[QUADRAT_NAME_A], earlierCensus.censusID, STEM_TAG_S1, EARLIER_PUBLISHED_STEM_ID]
+          );
+          await connection.query('UPDATE stems SET StemCrossID = StemGUID WHERE StemGUID = ?', [earlierStem.insertId]);
+          await connection.query('UPDATE coremeasurements SET RawPublishedStemID = ? WHERE CoreMeasurementID = ?', [
+            rawPublishedStemID,
+            fixture.coreMeasurementID
+          ]);
+
+          const plan = buildPlan([{ field: 'TreeTag', from: TREE_TAG_T1, to: TREE_TAG_NEW }], fixture.coreMeasurementID);
+          const input = buildInput(config.database, fixture.plotID, fixture.censusID, fixture.coreMeasurementID, { TreeTag: TREE_TAG_NEW });
+          const txID = await cm.beginTransaction();
+          await writeMeasurementsSummary(cm, { ...input, transactionID: txID }, plan, txID);
+          await cm.commitTransaction(txID);
+
+          const { StemGUID } = await loadCoreMeasurement(connection, fixture.coreMeasurementID);
+          const newStem = await loadStem(connection, Number(StemGUID));
+          expect([newStem?.StemCrossID, newStem?.PublishedStemID]).toEqual(inherits ? [earlierStem.insertId, EARLIER_PUBLISHED_STEM_ID] : [StemGUID, null]);
+        } finally {
+          await connection.query('DELETE FROM stems WHERE CensusID = ?', [earlierCensus.censusID]);
+          await connection.query('DELETE FROM trees WHERE CensusID = ?', [earlierCensus.censusID]);
+          await connection.query('DELETE FROM census WHERE CensusID = ?', [earlierCensus.censusID]);
+        }
+      }
+    );
 
     it('reuses an existing tree row when a row already matches (TreeTag + SpeciesID + CensusID)', async () => {
       // Insert an extra tree so T2 with SpeciesID ACERRU already exists in this

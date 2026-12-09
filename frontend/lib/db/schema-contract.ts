@@ -101,7 +101,7 @@ export const REQUIRED_INDEXES_BY_TABLE: Record<string, readonly string[]> = {
   // ux_measure_unique and idx_cm_* — the first is the collision check's third
   // STRAIGHT_JOIN lookup, the rest carry batch-scoped upload verification.
   coremeasurements: ['ux_cm_uploadbatch_rowindex', 'idx_cm_uploadbatch_census', 'idx_cm_uploadfile_batch_census_stem', 'ux_measure_unique'],
-  stems: ['idx_stems_publishedstemid', 'ux_stems_treeid_stemtag_census'],
+  stems: ['idx_stems_publishedstemid', 'ux_stems_treeid_stemtag_census', 'idx_stems_census_crossid'],
   // STRAIGHT_JOIN pins the JOIN ORDER of the collision check
   // (existing_tag_stemtag_collision_failures, storedprocedures.sql STAGE 8) but
   // not the ACCESS PATH. Each of the three joined tables must still be reachable
