@@ -106,7 +106,9 @@ const sharedState = vi.hoisted(() => ({
   // While true the worker never learns that an earlier attempt loaded the job: it runs as the code before the fix did.
   runsAsBeforeTheFix: false,
   // Test hook: awaited after a worker's claim succeeded, before that worker does anything else.
-  afterJobClaim: null as null | (() => Promise<void> | void)
+  afterJobClaim: null as null | (() => Promise<void> | void),
+  // Test hook: awaited before a worker asks the catalog whether an earlier attempt loaded the job's data.
+  beforeLoadedDataLookup: null as null | (() => Promise<void> | void)
 }));
 
 // ConnectionManager mock — mirrors the ingest-batch/collapse-census pattern.
@@ -239,8 +241,10 @@ vi.mock('@/lib/background-jobs/repository', async importOriginal => {
       if (claimedJob) await sharedState.afterJobClaim?.();
       return claimedJob;
     },
-    hasBackgroundJobLoadedItsData: async (...args: Parameters<typeof actual.hasBackgroundJobLoadedItsData>) =>
-      sharedState.runsAsBeforeTheFix ? false : actual.hasBackgroundJobLoadedItsData(...args),
+    hasBackgroundJobLoadedItsData: async (...args: Parameters<typeof actual.hasBackgroundJobLoadedItsData>) => {
+      await sharedState.beforeLoadedDataLookup?.();
+      return sharedState.runsAsBeforeTheFix ? false : actual.hasBackgroundJobLoadedItsData(...args);
+    },
     heartbeatBackgroundJob: (...args: Parameters<typeof actual.heartbeatBackgroundJob>) => {
       const [, , workerID] = args;
       return sharedState.suppressedHeartbeatWorkers.has(workerID) ? Promise.resolve(true) : actual.heartbeatBackgroundJob(...args);
@@ -430,6 +434,7 @@ describe('runJobIfClaimable — integration', () => {
     sharedState.logEntries.length = 0;
     sharedState.runsAsBeforeTheFix = false;
     sharedState.afterJobClaim = null;
+    sharedState.beforeLoadedDataLookup = null;
     if (sharedState.activeTransactionID) {
       await connection.rollback();
       sharedState.activeTransactionID = null;
@@ -2729,6 +2734,7 @@ describe('runJobIfClaimable — integration', () => {
   const COLLAPSER_CALL = /^\s*CALL\s+\S+\.bulkingestioncollapser/i;
   const MEASUREMENTS_SUMMARY_REFRESH = /DELETE FROM\s+\S+\.measurementssummary WHERE PlotID = \? AND CensusID = \?/i;
   const VIEW_FULL_TABLE_REFRESH = /DELETE FROM\s+\S+\.viewfulltable WHERE PlotID = \? AND CensusID = \?/i;
+  const SITE_SCHEMA_DELETE = /^\s*DELETE\s/i;
 
   function fixtureDeps(texts: Record<string, string>, callLog?: string[]): WorkerDeps {
     return {
@@ -3031,6 +3037,15 @@ describe('runJobIfClaimable — integration', () => {
     await catalogPool.query(`DELETE FROM catalog.background_jobs`);
   }
 
+  /** A worker parks at `await gate.opened` after calling `markReached`; the test waits on `reached` and calls `open` to let it go. */
+  const gate = (): { reached: Promise<void>; markReached: () => void; opened: Promise<void>; open: () => void } => {
+    let markReached!: () => void;
+    let open!: () => void;
+    const reached = new Promise<void>(resolve => (markReached = resolve));
+    const opened = new Promise<void>(resolve => (open = resolve));
+    return { reached, markReached, opened, open };
+  };
+
   describe('retry of a job whose data is already in', () => {
     it('A loads and parks on a busy validation run, newer Clean Re-Upload B completes, A retries: every row of B is unchanged and A finishes', async () => {
       const olderJobID = await createTwoFileJob();
@@ -3104,13 +3119,6 @@ describe('runJobIfClaimable — integration', () => {
         return rows.map(row => `${row.session_id}:${row.state}:marker=${row.markerSet}`);
       };
       const isActiveSessionRow = (sessionRow: string) => ACTIVE_UPLOAD_SESSION_STATES.some(state => sessionRow.includes(`:${state}:`));
-      const gate = (): { reached: Promise<void>; markReached: () => void; opened: Promise<void>; open: () => void } => {
-        let markReached!: () => void;
-        let open!: () => void;
-        const reached = new Promise<void>(resolve => (markReached = resolve));
-        const opened = new Promise<void>(resolve => (open = resolve));
-        return { reached, markReached, opened, open };
-      };
 
       const jobID = await createTwoFileJob();
       await loadThenPark(jobID, healthyDeps());
@@ -3161,6 +3169,89 @@ describe('runJobIfClaimable — integration', () => {
       expect(job!.status, `the successor finishes: ${job?.lastError}`).toBe('completed');
       expect(sessionsAtEnd.filter(isActiveSessionRow), 'no active session is left behind').toEqual([]);
       expect(sessionsAtEnd, 'no session was added after the successor registered').toHaveLength(sessionsWhileSuccessorRuns.length);
+    }, 300000);
+
+    it("a displaced attempt whose lookup fails deletes nothing while its successor's cancel is pending", async () => {
+      const jobID = await createThreeFileJob();
+      await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      await setNextAttemptPast(jobID);
+      expect(await censusRejectTags(), 'every reject is recorded when the job parks').toEqual(THREE_FILE_REJECT_TAGS);
+
+      const displacedGate = gate();
+      const successorGate = gate();
+      const startedAttempts: Array<Promise<unknown>> = [];
+      try {
+        let displacedPausedAfterItsClaim = false;
+        sharedState.afterJobClaim = async () => {
+          sharedState.afterJobClaim = null;
+          displacedPausedAfterItsClaim = true;
+          displacedGate.markReached();
+          await displacedGate.opened;
+        };
+        const displacedAttempt = runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        startedAttempts.push(displacedAttempt);
+        await Promise.race([displacedGate.reached, displacedAttempt]);
+        expect(displacedPausedAfterItsClaim, 'the first attempt claimed the job and stalled before doing anything else').toBe(true);
+        expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', SWEEPER_RECLAIM_REASON), 'the sweeper takes the stalled job back').toBe(true);
+        await setNextAttemptPast(jobID);
+
+        let successorPaused = false;
+        sharedState.onJobStatusWrite = async update => {
+          if (update.eventType !== JOB_EVENT_COLLAPSING || successorPaused) return;
+          successorPaused = true;
+          successorGate.markReached();
+          await successorGate.opened;
+        };
+        const successorAttempt = runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        startedAttempts.push(successorAttempt);
+        await Promise.race([successorGate.reached, successorAttempt]);
+        expect(successorPaused, 'the successor reached its collapsing write and paused there instead of ending first').toBe(true);
+
+        await requestCancel(jobID);
+        const jobWhileSuccessorRuns = await getBackgroundJob(catalogPool, jobID);
+        const rejectTagsWhileSuccessorRuns = await censusRejectTags();
+        expect(jobWhileSuccessorRuns!.status, "the cancel is pending on the successor's job").toBe('cancel_requested');
+        expect(jobWhileSuccessorRuns!.workerID, 'the successor owns the job').not.toBeNull();
+        expect(rejectTagsWhileSuccessorRuns, 'the successor has not touched the rejects').toEqual(THREE_FILE_REJECT_TAGS);
+
+        let lookupFailures = 0;
+        sharedState.beforeLoadedDataLookup = () => {
+          sharedState.beforeLoadedDataLookup = null;
+          lookupFailures += 1;
+          throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+        };
+        sharedState.statementLog = [];
+        displacedGate.open();
+        await displacedAttempt;
+        const siteSchemaDeletes = sharedState.statementLog
+          .filter(entry => SITE_SCHEMA_DELETE.test(entry.sql))
+          .map(entry => entry.sql.replace(/\s+/g, ' ').trim());
+        const jobAfterDisplaced = await getBackgroundJob(catalogPool, jobID);
+        const rejectTagsAfterDisplaced = await censusRejectTags();
+        console.log(
+          `[displaced cancel] lookup failures=${lookupFailures} site deletes=${JSON.stringify(siteSchemaDeletes)} ` +
+            `status=${jobAfterDisplaced?.status} worker=${jobAfterDisplaced?.workerID} rejects before=${JSON.stringify(rejectTagsWhileSuccessorRuns)} after=${JSON.stringify(rejectTagsAfterDisplaced)}`
+        );
+        expect(lookupFailures, 'the displaced attempt hit the failing lookup').toBe(1);
+        expect(siteSchemaDeletes, 'the displaced attempt deleted nothing from the site schema').toEqual([]);
+        expect(rejectTagsAfterDisplaced, "the displaced attempt left the census's rejects as they were").toEqual(rejectTagsWhileSuccessorRuns);
+        expect(jobAfterDisplaced!.status, "the successor's cancel is still pending").toBe('cancel_requested');
+        expect(jobAfterDisplaced!.workerID, 'the successor still owns the job').toBe(jobWhileSuccessorRuns!.workerID);
+
+        successorGate.open();
+        await successorAttempt;
+        sharedState.onJobStatusWrite = null;
+        const jobAtEnd = await getBackgroundJob(catalogPool, jobID);
+        expect(jobAtEnd!.status, `the successor ends the cancelled job: ${jobAtEnd?.lastError}`).toBe('cancelled');
+        expect(await censusRejectTags(), 'the rejects a cancel leaves').toEqual(REJECT_TAGS_LEFT_BY_CANCEL);
+      } finally {
+        displacedGate.open();
+        successorGate.open();
+        sharedState.onJobStatusWrite = null;
+        sharedState.afterJobClaim = null;
+        sharedState.beforeLoadedDataLookup = null;
+        await Promise.allSettled(startedAttempts);
+      }
     }, 300000);
 
     it('with no newer upload, a retry after parking ingests nothing twice, keeps rejected rows and reports the counts of a run that never parked', async () => {

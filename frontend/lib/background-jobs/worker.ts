@@ -460,9 +460,11 @@ function collectCancellationCleanupTargets(ctx: WorkerRunContext): Array<{ fileN
 /**
  * Cleans every non-completed batch across all attempts and writes the fenced
  * terminal 'cancelled' state. Shared by the stage-boundary probe and by
- * handleRunFailure's cancel-wins-over-park path.
+ * handleRunFailure's cancel-wins-over-park path. The lease is confirmed first because the cleanup deletes site rows
+ * before the fenced terminal write could notice that another worker owns the job.
  */
 async function finalizeCancelledJob(ctx: WorkerRunContext): Promise<void> {
+  if (!(await heartbeatBackgroundJob(ctx.catalogPool, ctx.job.jobID, ctx.workerID))) throw new WorkerLeaseLostError(ctx.job.jobID, ctx.workerID);
   for (const { fileName, batchID } of collectCancellationCleanupTargets(ctx)) {
     if (await isBatchCompleted(ctx, fileName, batchID)) {
       // A family can LOOK completed (a metric completed, nothing processing,
