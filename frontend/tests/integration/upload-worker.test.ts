@@ -3208,6 +3208,36 @@ describe('runJobIfClaimable — integration', () => {
       expect.soft(retried, 'everything reported matches a run that never parked').toEqual(control);
     }, 300000);
 
+    it('a file ingested by an attempt that later died keeps its unresolved count through a skipping attempt and a resumed one', async () => {
+      const jobID = await createThreeFileJob();
+      const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+      await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      sharedState.onSchemaQuery = null;
+      expect(death.died()).toBe(true);
+      const [file2AfterDeath] = (await getBackgroundJobWithDetails(catalogPool, jobID))!.files.filter(file => file.fileName === FILE2_NAME);
+      console.log(`[counts across attempts] after the death: ${JSON.stringify(await fileRowsOfJob(jobID))}`);
+      expect(file2AfterDeath.errorMessage, 'file two says it kept an unresolved row').not.toBeNull();
+
+      await setNextAttemptPast(jobID);
+      const fetchedBySkippingAttempt: string[] = [];
+      const retryCountAfterDeath = (await getBackgroundJob(catalogPool, jobID))!.retryCount;
+      await finishForeignValidationRun(await parkOnBusyValidation(jobID, fixtureDeps(THREE_FILE_TEXTS, fetchedBySkippingAttempt), retryCountAfterDeath));
+      console.log(
+        `[counts across attempts] after the skipping attempt parked: fetched=${JSON.stringify(fetchedBySkippingAttempt)} ${JSON.stringify(await fileRowsOfJob(jobID))}`
+      );
+      expect(fetchedBySkippingAttempt, 'the second attempt skips the two ingested files and parses only the all-rejected one').toEqual([FILE3_NAME]);
+
+      const resumed = await retryAndObserve(jobID, threeFileDeps);
+      const [file2AtEnd] = (await getBackgroundJobWithDetails(catalogPool, jobID))!.files.filter(file => file.fileName === FILE2_NAME);
+      expect(resumed.status, `the third attempt finishes: ${resumed.lastError}`).toBe('completed');
+      expect(resumed.eventTypes).toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+      expect(resumed.processedRows).toBe(THREE_FILE_PROCESSED_ROWS);
+      expect(resumed.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+      expect(await completedEventMessage(jobID), 'the unresolved row is still reported').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+      expect(file2AtEnd.errorMessage, "file two's own note is not erased by the skip").toBe(file2AfterDeath.errorMessage);
+      expect(await censusRejectTags()).toEqual(THREE_FILE_REJECT_TAGS);
+    }, 300000);
+
     it('a crash after the last ingest but before the deferred rejects are recorded: the retry still records them', async () => {
       const jobID = await createThreeFileJob();
       const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
@@ -3315,6 +3345,42 @@ describe('runJobIfClaimable — integration', () => {
         expect(await censusRejectTags()).toEqual(THREE_FILE_REJECT_TAGS);
         expect([...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))], 'nothing is ingested again').toEqual(ingestedWhenParked);
         expect(retry.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+      }, 300000);
+
+      it('after a retry by the old code that loaded nothing new and parked again, the job resumes and still reports its unresolved row', async () => {
+        const jobID = await createThreeFileJob();
+        await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        const rowsWhenParked = await censusRowIdentities();
+
+        await setNextAttemptPast(jobID);
+        const foreignRun = occupyValidationWhenReached();
+        await runAttemptAsBeforeTheFix(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        sharedState.onJobStatusWrite = null;
+        await finishForeignValidationRun(foreignRun.runID());
+        // The skip path without the resume rule cleared the file's note and kept its counts.
+        await catalogPool.query(`UPDATE catalog.background_job_files SET ErrorMessage = NULL WHERE JobID = ? AND FileName = ?`, [jobID, FILE2_NAME]);
+        console.log(
+          `[old-code retry: parked again] status=${(await getBackgroundJob(catalogPool, jobID))?.status} events since the newest collapsing=${JSON.stringify(await eventTypesSinceThePipelineReturned(jobID))} ` +
+            `files=${JSON.stringify(await fileRowsOfJob(jobID))}`
+        );
+        expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('waiting_retry');
+        const rowsAfterOldRetry = await censusRowIdentities();
+
+        const retry = await retryAndObserve(jobID, threeFileDeps);
+        expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+        expect(retry.eventTypes).toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+        expect(retry.fetched).toEqual([]);
+        expect(retry.load).toEqual(NO_LOAD_ACTIVITY);
+        expect(await censusRowIdentities(), 'the resumed attempt changes no row').toEqual(rowsAfterOldRetry);
+        expect(
+          rowsAfterOldRetry.filter(row => row.StemGUID !== null),
+          'ingested rows are the ones loaded first'
+        ).toEqual(rowsWhenParked.filter(row => row.StemGUID !== null));
+        expect(retry.processedRows).toBe(THREE_FILE_PROCESSED_ROWS);
+        expect(retry.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+        expect(await completedEventMessage(jobID), 'the unresolved count is read from the file counts, not from the cleared note').toBe(
+          completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS)
+        );
       }, 300000);
 
       it('after a retry by the old code that died while staging again, the job goes through the pipeline and its stranded staged rows are removed', async () => {

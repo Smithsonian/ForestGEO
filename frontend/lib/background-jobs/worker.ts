@@ -491,10 +491,23 @@ function resumesOnceLoaded(job: BackgroundJobWithDetails): boolean {
   return job.sourceFormat !== SourceFormat.arcgis_xlsx;
 }
 
+const unresolvedRowsPreservedMessage = (unresolvedRows: number) => `${unresolvedRows} row(s) preserved as unresolved failures during ingestion`;
+
+/**
+ * Rows of an ingested file that ingestion kept as unresolved failures. The file row holds them only inside FailedRows,
+ * beside the rows rejected or dropped before staging, and every parsed row is exactly one of staged, rejected or dropped.
+ */
+function unresolvedRowsRecordedOnFile(file: BackgroundJobFileRecord): number {
+  if (file.expectedRows === null) return 0;
+  const rowsNeverStaged = Math.max(0, file.expectedRows - file.processedRows);
+  return Math.max(0, file.failedRows - rowsNeverStaged);
+}
+
 function restoreCountsOfLoadedFiles(ctx: WorkerRunContext): void {
   for (const file of ctx.job.files) {
     ctx.processedRows += file.processedRows;
     ctx.failedRows += file.failedRows;
+    ctx.unresolvedIngestRows += unresolvedRowsRecordedOnFile(file);
   }
 }
 
@@ -973,9 +986,14 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
       // Recovery skip — the batch already completed on a previous attempt.
       // No cleanup, no staging, no ingest: see module docs.
       ailogger.info(`[UploadWorker] Skipping ${file.fileName} (batch ${batchID}): uploadmetrics already 'completed'`);
+      const unresolvedRows = unresolvedRowsRecordedOnFile(file);
       ctx.processedRows += file.processedRows;
       ctx.failedRows += file.failedRows;
-      await updateBackgroundJobFileStatus(ctx.catalogPool, job.jobID, ctx.workerID, file.jobFileID, { status: 'processed', errorMessage: null });
+      ctx.unresolvedIngestRows += unresolvedRows;
+      await updateBackgroundJobFileStatus(ctx.catalogPool, job.jobID, ctx.workerID, file.jobFileID, {
+        status: 'processed',
+        errorMessage: unresolvedRows > 0 ? unresolvedRowsPreservedMessage(unresolvedRows) : null
+      });
       return null;
     }
 
@@ -1189,7 +1207,7 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
         fileInsertedRows === 0 && fileInvalidRows.length + fileDroppedRows > 0
           ? `No rows could be staged: ${fileInvalidRows.length} row(s) rejected during parsing, ${fileDroppedRows} row(s) dropped during column resolution`
           : fileUnresolvedRows > 0
-            ? `${fileUnresolvedRows} row(s) preserved as unresolved failures during ingestion`
+            ? unresolvedRowsPreservedMessage(fileUnresolvedRows)
             : null
     });
   };
