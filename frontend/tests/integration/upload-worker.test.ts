@@ -103,6 +103,8 @@ const sharedState = vi.hoisted(() => ({
   suppressedHeartbeatWorkers: new Set<string>(),
   // Every ailogger call in order, so a test can prove what a worker did and did not do after a point in time.
   logEntries: [] as Array<{ level: string; message: string; details: unknown[] }>,
+  // While true the worker never learns that an earlier attempt loaded the job: it runs as the code before the fix did.
+  runsAsBeforeTheFix: false,
   // Test hook: awaited after a worker's claim succeeded, before that worker does anything else.
   afterJobClaim: null as null | (() => Promise<void> | void)
 }));
@@ -237,6 +239,8 @@ vi.mock('@/lib/background-jobs/repository', async importOriginal => {
       if (claimedJob) await sharedState.afterJobClaim?.();
       return claimedJob;
     },
+    hasBackgroundJobLoadedItsData: async (...args: Parameters<typeof actual.hasBackgroundJobLoadedItsData>) =>
+      sharedState.runsAsBeforeTheFix ? false : actual.hasBackgroundJobLoadedItsData(...args),
     heartbeatBackgroundJob: (...args: Parameters<typeof actual.heartbeatBackgroundJob>) => {
       const [, , workerID] = args;
       return sharedState.suppressedHeartbeatWorkers.has(workerID) ? Promise.resolve(true) : actual.heartbeatBackgroundJob(...args);
@@ -414,6 +418,7 @@ describe('runJobIfClaimable — integration', () => {
     sharedState.parkedStarts.length = 0;
     sharedState.suppressedHeartbeatWorkers.clear();
     sharedState.logEntries.length = 0;
+    sharedState.runsAsBeforeTheFix = false;
     sharedState.afterJobClaim = null;
     if (sharedState.activeTransactionID) {
       await connection.rollback();
@@ -2800,6 +2805,16 @@ describe('runJobIfClaimable — integration', () => {
     await finishForeignValidationRun(await parkOnBusyValidation(jobID, deps));
   }
 
+  /** One attempt as the code before the fix ran it: the pipeline runs whatever an earlier attempt loaded. */
+  async function runAttemptAsBeforeTheFix(jobID: number, deps: WorkerDeps): Promise<void> {
+    sharedState.runsAsBeforeTheFix = true;
+    try {
+      await runJobIfClaimable(jobID, deps);
+    } finally {
+      sharedState.runsAsBeforeTheFix = false;
+    }
+  }
+
   /** The worker dies at the statement `diesAt` picks: the sweeper takes the job back and the dead attempt writes nothing more. */
   function killWorkerAtSchemaStatement(jobID: number, diesAt: (sql: string, params: unknown[]) => boolean): { died: () => boolean } {
     let died = false;
@@ -2874,6 +2889,11 @@ describe('runJobIfClaimable — integration', () => {
     return { measurementssummary: await readView('measurementssummary'), viewfulltable: await readView('viewfulltable') };
   }
 
+  async function stagedRowCountOfJobFiles(fileNames: string[]): Promise<number> {
+    const [rows] = await connection.query<RowDataPacket[]>(`SELECT COUNT(*) AS total FROM temporarymeasurements WHERE FileID IN (?)`, [fileNames]);
+    return Number(rows[0].total);
+  }
+
   async function newestEventID(jobID: number): Promise<number> {
     const [rows] = await catalogPool.query<RowDataPacket[]>(`SELECT MAX(EventID) AS newest FROM catalog.background_job_events WHERE JobID = ?`, [jobID]);
     return Number(rows[0].newest);
@@ -2885,6 +2905,16 @@ describe('runJobIfClaimable — integration', () => {
       [jobID, afterEventID]
     );
     return rows.map(row => String(row.EventType));
+  }
+
+  /** Event types written after the job's newest collapsing event: what the worker reads to tell a pipeline ran since. */
+  async function eventTypesSinceThePipelineReturned(jobID: number): Promise<string[]> {
+    const [rows] = await catalogPool.query<RowDataPacket[]>(
+      `SELECT MAX(EventID) AS newest FROM catalog.background_job_events WHERE JobID = ? AND EventType = ?`,
+      [jobID, JOB_EVENT_COLLAPSING]
+    );
+    if (rows[0].newest === null) throw new Error(`job ${jobID} has no ${JOB_EVENT_COLLAPSING} event`);
+    return jobEventTypes(jobID, Number(rows[0].newest));
   }
 
   async function completedEventMessage(jobID: number): Promise<string | null> {
@@ -3253,6 +3283,78 @@ describe('runJobIfClaimable — integration', () => {
       expect(retry.load).toEqual(NO_LOAD_ACTIVITY);
       expect(retry.eventTypes).toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
     }, 240000);
+
+    describe('jobs parked or retried by the code that had no resume rule', () => {
+      it('after a retry by the old code that died while recording the rejects again, the job goes through the pipeline and the rejects are recorded', async () => {
+        const jobID = await createThreeFileJob();
+        await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        const ingestedWhenParked = [...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))];
+
+        await setNextAttemptPast(jobID);
+        const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+        await runAttemptAsBeforeTheFix(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        sharedState.onSchemaQuery = null;
+        const leftByOldCode = {
+          files: (await getBackgroundJobWithDetails(catalogPool, jobID))!.files.map(file => `${file.fileName}:${file.status}`),
+          eventTypesSinceThePipelineReturned: await eventTypesSinceThePipelineReturned(jobID),
+          file3Rejects: await censusRejectTags(FILE3_NAME)
+        };
+        console.log(`[old-code retry: rejects] died=${death.died()} left=${JSON.stringify(leftByOldCode)}`);
+        expect(death.died()).toBe(true);
+        expect(leftByOldCode.files, 'every file still looks final').toEqual([`${FILE1_NAME}:processed`, `${FILE2_NAME}:processed`, `${FILE3_NAME}:failed`]);
+        expect(leftByOldCode.file3Rejects, 'the old retry deleted the rejects and died before recording them again').toEqual([]);
+        expect(
+          leftByOldCode.eventTypesSinceThePipelineReturned.filter(type => PIPELINE_EVENT_TYPES.includes(type)),
+          'the old retry left staging events newer than the collapsing event and no ingestion event'
+        ).toEqual(['staging', 'staging', 'staging']);
+
+        const retry = await retryAndObserve(jobID, threeFileDeps);
+        expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+        expect(retry.fetched, 'it runs the pipeline: the all-rejected file is parsed again').toEqual([FILE3_NAME]);
+        expect(await censusRejectTags(FILE3_NAME), 'the rejects are back').toEqual(FILE3_REJECT_TAGS);
+        expect(await censusRejectTags()).toEqual(THREE_FILE_REJECT_TAGS);
+        expect([...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))], 'nothing is ingested again').toEqual(ingestedWhenParked);
+        expect(retry.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+      }, 300000);
+
+      it('after a retry by the old code that died while staging again, the job goes through the pipeline and its stranded staged rows are removed', async () => {
+        const olderJobID = await createTwoFileJob();
+        await loadThenPark(olderJobID, healthyDeps());
+        await completeNewerUpload();
+
+        const originalChunkRows = process.env.BACKGROUND_UPLOAD_CHUNK_ROWS;
+        process.env.BACKGROUND_UPLOAD_CHUNK_ROWS = String(CANCEL_PROBE_CHUNK_ROWS);
+        let stagingInserts = 0;
+        const death = killWorkerAtSchemaStatement(olderJobID, sql => TEMPORARY_MEASUREMENTS_INSERT.test(sql) && ++stagingInserts === 2);
+        try {
+          await setNextAttemptPast(olderJobID);
+          await runAttemptAsBeforeTheFix(olderJobID, healthyDeps());
+        } finally {
+          sharedState.onSchemaQuery = null;
+          if (originalChunkRows === undefined) delete process.env.BACKGROUND_UPLOAD_CHUNK_ROWS;
+          else process.env.BACKGROUND_UPLOAD_CHUNK_ROWS = originalChunkRows;
+        }
+        const leftByOldCode = {
+          files: (await getBackgroundJobWithDetails(catalogPool, olderJobID))!.files.map(file => `${file.fileName}:${file.status}`),
+          eventTypesSinceThePipelineReturned: await eventTypesSinceThePipelineReturned(olderJobID),
+          stagedRows: await stagedRowCountOfJobFiles([FILE1_NAME, FILE2_NAME]),
+          censusTags: await censusTags()
+        };
+        console.log(`[old-code retry: staging] died=${death.died()} left=${JSON.stringify(leftByOldCode)}`);
+        expect(death.died()).toBe(true);
+        expect(leftByOldCode.files, 'every file still looks final').toEqual([`${FILE1_NAME}:processed`, `${FILE2_NAME}:processed`]);
+        expect(leftByOldCode.stagedRows, 'one committed chunk of file one is stranded in staging').toBe(CANCEL_PROBE_CHUNK_ROWS);
+        expect(leftByOldCode.eventTypesSinceThePipelineReturned.filter(type => PIPELINE_EVENT_TYPES.includes(type))).toEqual(['staging', 'staging']);
+        expect(leftByOldCode.censusTags, 'B is still whole at this point').toEqual(NEWER_TAGS);
+
+        const retry = await retryAndObserve(olderJobID, twoFileDeps);
+        expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+        expect(retry.fetched, 'it runs the pipeline, whose cleanup removes the stranded rows').toEqual([FILE1_NAME, FILE2_NAME]);
+        expect(await stagedRowCountOfJobFiles([FILE1_NAME, FILE2_NAME]), 'no staged row of A is left behind').toBe(0);
+        expect(await countTempRows()).toBe(0);
+        expect(await censusTags(), 'the old code had begun loading A again, so A is loaded over B as it was before the resume rule').toEqual(OLDER_JOB_TAGS);
+      }, 300000);
+    });
 
     const EVENT_WINDOW_OF_JOB_DETAILS = 100;
     const FILLER_EVENT_COUNT = EVENT_WINDOW_OF_JOB_DETAILS + 50;
