@@ -66,10 +66,12 @@ import {
   assignFileBatchID,
   claimBackgroundJobForWorker,
   getBackgroundJob,
+  hasBackgroundJobLoadedItsData,
   heartbeatBackgroundJob,
   markBackgroundJobCompleted,
   markBackgroundJobFailed,
   markBackgroundJobWaitingRetryAsWorker,
+  PIPELINE_RETURNED_EVENT_TYPE,
   setBackgroundJobStatus,
   updateBackgroundJobFileStatus,
   updateBackgroundJobFileExpectedRows,
@@ -110,6 +112,10 @@ const MAX_PENDING_SETUP_DIAGNOSTIC_WRITES = 8;
  * NOT consume retry budget — the job did nothing wrong.
  */
 export const SESSION_CONFLICT_RETRY_DELAY_SECONDS = 120;
+
+/** Total tries, and the pause between them, for the catalog write that records a returned pipeline (recordPipelineReturned). */
+const PIPELINE_RETURNED_WRITE_ATTEMPTS = 3;
+const PIPELINE_RETURNED_WRITE_RETRY_DELAY_MS = 500;
 
 /**
  * Job EVENT rows are only written for every Nth staged chunk; percent and
@@ -177,13 +183,23 @@ export async function runJobIfClaimable(jobID: number, deps?: WorkerDeps): Promi
   startHeartbeat(ctx);
   let completed = false;
   try {
-    await setProgress(ctx, 'staging', UPLOAD_JOB_PHASE_PROGRESS.claimed, `Worker ${workerID} started processing`);
+    // Decided before the first progress write: an attempt that resumes writes no staging or ingestion event, so every
+    // later attempt of the job resumes too.
+    const dataAlreadyLoaded = resumesOnceLoaded(job) && (await hasBackgroundJobLoadedItsData(catalogPool, jobID));
+    if (dataAlreadyLoaded) {
+      ailogger.info(`[UploadWorker] Job ${jobID} loaded its data on an earlier attempt; resuming at consolidation`);
+      restoreCountsOfLoadedFiles(ctx);
+      // Stands in for the fenced start write below: a worker that lost its lease must not reach session registration.
+      if (!(await heartbeatBackgroundJob(catalogPool, jobID, workerID))) throw new WorkerLeaseLostError(jobID, workerID);
+    } else {
+      await setProgress(ctx, 'staging', UPLOAD_JOB_PHASE_PROGRESS.claimed, `Worker ${workerID} started processing`);
+    }
     ctx.sessionID = await registerUploadSession(ctx);
 
-    const pipeline = resolveJobPipeline(job);
+    const pipeline = dataAlreadyLoaded ? null : resolveJobPipeline(job);
     if (pipeline === 'arcgis_xlsx') {
       await runArcgisPipeline(ctx);
-    } else {
+    } else if (pipeline === 'measurements_csv') {
       await runMeasurementsPipeline(ctx);
     }
     await runPostIngestionPhases(ctx);
@@ -444,9 +460,11 @@ function collectCancellationCleanupTargets(ctx: WorkerRunContext): Array<{ fileN
 /**
  * Cleans every non-completed batch across all attempts and writes the fenced
  * terminal 'cancelled' state. Shared by the stage-boundary probe and by
- * handleRunFailure's cancel-wins-over-park path.
+ * handleRunFailure's cancel-wins-over-park path. The lease is confirmed first because the cleanup deletes site rows
+ * before the fenced terminal write could notice that another worker owns the job.
  */
 async function finalizeCancelledJob(ctx: WorkerRunContext): Promise<void> {
+  if (!(await heartbeatBackgroundJob(ctx.catalogPool, ctx.job.jobID, ctx.workerID))) throw new WorkerLeaseLostError(ctx.job.jobID, ctx.workerID);
   for (const { fileName, batchID } of collectCancellationCleanupTargets(ctx)) {
     if (await isBatchCompleted(ctx, fileName, batchID)) {
       // A family can LOOK completed (a metric completed, nothing processing,
@@ -469,6 +487,44 @@ async function finalizeCancelledJob(ctx: WorkerRunContext): Promise<void> {
     attemptID: ctx.workerID,
     eventMessage: 'Upload job cancelled while running; non-completed batches cleaned'
   });
+}
+
+/**
+ * An ArcGIS job never resumes: its retry replays the committed import without staging or replacing (commitArcgisImport),
+ * so it cannot overwrite a newer upload, and it must keep failing when its import session is gone.
+ */
+function resumesOnceLoaded(job: BackgroundJobWithDetails): boolean {
+  return job.sourceFormat !== SourceFormat.arcgis_xlsx;
+}
+
+const unresolvedRowsPreservedMessage = (unresolvedRows: number) => `${unresolvedRows} row(s) preserved as unresolved failures during ingestion`;
+
+function unresolvedRowsRecordedInNote(note: string | null): number | null {
+  if (note === null) return null;
+  const countInNote = Number.parseInt(note, 10);
+  return Number.isInteger(countInNote) && note === unresolvedRowsPreservedMessage(countInNote) ? countInNote : null;
+}
+
+/**
+ * Rows of an ingested file that ingestion kept as unresolved failures. The note the file's own ingest wrote is that count;
+ * it comes first because a file row written before the worker stored parsed row counts holds an estimate in ExpectedRows.
+ * Where the note is gone, the count is derived: the file row holds it only inside FailedRows, beside the rows rejected or
+ * dropped before staging, and every parsed row is exactly one of staged, rejected or dropped.
+ */
+function unresolvedRowsRecordedOnFile(file: BackgroundJobFileRecord): number {
+  const countInNote = unresolvedRowsRecordedInNote(file.errorMessage);
+  if (countInNote !== null) return countInNote;
+  if (file.expectedRows === null) return 0;
+  const rowsNeverStaged = Math.max(0, file.expectedRows - file.processedRows);
+  return Math.max(0, file.failedRows - rowsNeverStaged);
+}
+
+function restoreCountsOfLoadedFiles(ctx: WorkerRunContext): void {
+  for (const file of ctx.job.files) {
+    ctx.processedRows += file.processedRows;
+    ctx.failedRows += file.failedRows;
+    ctx.unresolvedIngestRows += unresolvedRowsRecordedOnFile(file);
+  }
 }
 
 async function handleRunFailure(ctx: WorkerRunContext, error: unknown): Promise<void> {
@@ -946,9 +1002,14 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
       // Recovery skip — the batch already completed on a previous attempt.
       // No cleanup, no staging, no ingest: see module docs.
       ailogger.info(`[UploadWorker] Skipping ${file.fileName} (batch ${batchID}): uploadmetrics already 'completed'`);
+      const unresolvedRows = unresolvedRowsRecordedOnFile(file);
       ctx.processedRows += file.processedRows;
       ctx.failedRows += file.failedRows;
-      await updateBackgroundJobFileStatus(ctx.catalogPool, job.jobID, ctx.workerID, file.jobFileID, { status: 'processed', errorMessage: null });
+      ctx.unresolvedIngestRows += unresolvedRows;
+      await updateBackgroundJobFileStatus(ctx.catalogPool, job.jobID, ctx.workerID, file.jobFileID, {
+        status: 'processed',
+        errorMessage: unresolvedRows > 0 ? unresolvedRowsPreservedMessage(unresolvedRows) : null
+      });
       return null;
     }
 
@@ -1162,7 +1223,7 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
         fileInsertedRows === 0 && fileInvalidRows.length + fileDroppedRows > 0
           ? `No rows could be staged: ${fileInvalidRows.length} row(s) rejected during parsing, ${fileDroppedRows} row(s) dropped during column resolution`
           : fileUnresolvedRows > 0
-            ? `${fileUnresolvedRows} row(s) preserved as unresolved failures during ingestion`
+            ? unresolvedRowsPreservedMessage(fileUnresolvedRows)
             : null
     });
   };
@@ -1347,11 +1408,34 @@ async function runArcgisPipeline(ctx: WorkerRunContext): Promise<void> {
 // Shared post-ingestion phases: collapse → validations → view refresh
 // ---------------------------------------------------------------------------
 
+/**
+ * Writes the event a later attempt reads to learn that this job's data is in (hasBackgroundJobLoadedItsData). The data is
+ * already committed in the site schema, so a failed catalog write is tried again before the attempt gives up: without the
+ * event a retry loads every file again, over whatever was uploaded in the meantime. Never after a lost lease, and once
+ * for a job that never reads the event.
+ */
+async function recordPipelineReturned(ctx: WorkerRunContext): Promise<void> {
+  const writeAttempts = resumesOnceLoaded(ctx.job) ? PIPELINE_RETURNED_WRITE_ATTEMPTS : 1;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await setProgress(ctx, PIPELINE_RETURNED_EVENT_TYPE, UPLOAD_JOB_PHASE_PROGRESS.collapsing, 'Consolidating ingested measurements');
+      return;
+    } catch (error) {
+      if (error instanceof WorkerLeaseLostError || attempt >= writeAttempts) throw error;
+      ailogger.warn(
+        `[UploadWorker] Recording the returned pipeline of job ${ctx.job.jobID} failed (try ${attempt}/${writeAttempts}): ` +
+          `${error instanceof Error ? error.message : String(error)}`
+      );
+      await new Promise(resolve => setTimeout(resolve, PIPELINE_RETURNED_WRITE_RETRY_DELAY_MS));
+    }
+  }
+}
+
 async function runPostIngestionPhases(ctx: WorkerRunContext): Promise<void> {
   const { job, connectionManager } = ctx;
 
   await assertStillOwned(ctx);
-  await setProgress(ctx, 'collapsing', UPLOAD_JOB_PHASE_PROGRESS.collapsing, 'Consolidating ingested measurements');
+  await recordPipelineReturned(ctx);
   await transitionSessionState(ctx, UploadSessionState.COLLAPSING);
   await collapseCensus(connectionManager, { schema: job.schemaName, censusID: job.censusID });
 

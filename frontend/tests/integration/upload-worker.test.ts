@@ -50,7 +50,7 @@
  *   npx vitest run --config vitest.integration.config.mts tests/integration/upload-worker.test.ts
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import mysql, { type Connection, type Pool, type RowDataPacket } from 'mysql2/promise';
+import mysql, { type Connection, type Pool, type ResultSetHeader, type RowDataPacket } from 'mysql2/promise';
 import {
   cleanupTestMeasurements,
   createAdditionalCensus,
@@ -96,13 +96,19 @@ const sharedState = vi.hoisted(() => ({
   // Transaction starts a test parks before BEGIN (see parkNextTransactionStart); checked by withTransaction.
   parkedStarts: [] as import('../setup/single-connection-manager-mock').ParkedTransactionStart[],
   // Test hook: awaited before a worker's progress write reaches the catalog, to change the job's state at that exact moment.
-  onJobStatusWrite: null as null | ((update: { eventMessage?: string }) => Promise<void> | void),
+  onJobStatusWrite: null as null | ((update: { eventType?: string; eventMessage?: string }) => Promise<void> | void),
   // Test hook: awaited after that write committed.
-  afterJobStatusWrite: null as null | ((update: { eventMessage?: string }) => Promise<void> | void),
+  afterJobStatusWrite: null as null | ((update: { eventType?: string; eventMessage?: string }) => Promise<void> | void),
   // Workers whose lease heartbeat is held back: the tick neither touches the catalog nor ever learns of a lost lease.
   suppressedHeartbeatWorkers: new Set<string>(),
   // Every ailogger call in order, so a test can prove what a worker did and did not do after a point in time.
-  logEntries: [] as Array<{ level: string; message: string; details: unknown[] }>
+  logEntries: [] as Array<{ level: string; message: string; details: unknown[] }>,
+  // While true the worker never learns that an earlier attempt loaded the job: it runs as the code before the fix did.
+  runsAsBeforeTheFix: false,
+  // Test hook: awaited after a worker's claim succeeded, before that worker does anything else.
+  afterJobClaim: null as null | (() => Promise<void> | void),
+  // Test hook: awaited before a worker asks the catalog whether an earlier attempt loaded the job's data.
+  beforeLoadedDataLookup: null as null | (() => Promise<void> | void)
 }));
 
 // ConnectionManager mock — mirrors the ingest-batch/collapse-census pattern.
@@ -230,6 +236,15 @@ vi.mock('@/lib/background-jobs/repository', async importOriginal => {
       await actual.setBackgroundJobStatus(...args);
       await sharedState.afterJobStatusWrite?.(args[3]);
     },
+    claimBackgroundJobForWorker: async (...args: Parameters<typeof actual.claimBackgroundJobForWorker>) => {
+      const claimedJob = await actual.claimBackgroundJobForWorker(...args);
+      if (claimedJob) await sharedState.afterJobClaim?.();
+      return claimedJob;
+    },
+    hasBackgroundJobLoadedItsData: async (...args: Parameters<typeof actual.hasBackgroundJobLoadedItsData>) => {
+      await sharedState.beforeLoadedDataLookup?.();
+      return sharedState.runsAsBeforeTheFix ? false : actual.hasBackgroundJobLoadedItsData(...args);
+    },
     heartbeatBackgroundJob: (...args: Parameters<typeof actual.heartbeatBackgroundJob>) => {
       const [, , workerID] = args;
       return sharedState.suppressedHeartbeatWorkers.has(workerID) ? Promise.resolve(true) : actual.heartbeatBackgroundJob(...args);
@@ -240,6 +255,7 @@ vi.mock('@/lib/background-jobs/repository', async importOriginal => {
 import { applyCatalogMigrationsForTests } from '../setup/catalog-migrations';
 import { seedCatalogTables } from './admin-provision/_shared';
 import {
+  cancelBackgroundJob,
   claimBackgroundJobForWorker,
   createUploadBackgroundJob,
   finalizeJobAsSystem,
@@ -247,9 +263,25 @@ import {
   getBackgroundJobWithDetails,
   selectFailureContext
 } from '@/lib/background-jobs/repository';
-import { cleanupCancelledUnclaimedJobArtifacts, runJobIfClaimable, SESSION_CONFLICT_RETRY_DELAY_SECONDS, type WorkerDeps } from '@/lib/background-jobs/worker';
+import {
+  BACKGROUND_JOB_FILE_ID_PREFIX,
+  cleanupCancelledUnclaimedJobArtifacts,
+  runJobIfClaimable,
+  SESSION_CONFLICT_RETRY_DELAY_SECONDS,
+  type WorkerDeps
+} from '@/lib/background-jobs/worker';
 import { UPLOAD_JOB_MAX_RETRIES, type BackgroundJobFileRecord } from '@/lib/background-jobs/types';
-import { createUploadSession, ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
+import { WorkerLeaseLostError } from '@/lib/background-jobs/errors';
+import {
+  ACTIVE_UPLOAD_SESSION_STATES,
+  createUploadSession,
+  ensureUploadSessionsTable,
+  MEASUREMENT_UPLOAD_IDEMPOTENCY_KEY_PREFIX,
+  updateSessionState,
+  UploadSessionState
+} from '@/config/uploadsessiontracker';
+import { findInterruptedUpload } from '@/lib/uploads/interrupted-upload';
+import { INTERRUPTED_UPLOAD_STATUS } from '@/lib/uploads/interrupted-upload-result';
 import { FormType, SourceFormat, type FileRow } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
 import ConnectionManager from '@/lib/db/connectionmanager';
@@ -400,6 +432,9 @@ describe('runJobIfClaimable — integration', () => {
     sharedState.parkedStarts.length = 0;
     sharedState.suppressedHeartbeatWorkers.clear();
     sharedState.logEntries.length = 0;
+    sharedState.runsAsBeforeTheFix = false;
+    sharedState.afterJobClaim = null;
+    sharedState.beforeLoadedDataLookup = null;
     if (sharedState.activeTransactionID) {
       await connection.rollback();
       sharedState.activeTransactionID = null;
@@ -1745,6 +1780,25 @@ describe('runJobIfClaimable — integration', () => {
       );
     }
 
+    /**
+     * Runs the job until its pipeline has returned and kills the worker there. Every sub-batch is ingested,
+     * no post-ingestion phase has run and the catalog does not yet say the data is in, which is the latest point a
+     * recycled worker can leave a job that still has to go through the pipeline's own recovery.
+     */
+    async function loadUntilThePipelineReturnsThenDie(jobID: number): Promise<void> {
+      const death = killWorkerAtProgressWrite(jobID, JOB_EVENT_COLLAPSING);
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      expect(death.died(), 'the worker died as its pipeline returned').toBe(true);
+      expect(await jobEventTypes(jobID), 'nothing in the catalog says the data is in').not.toContain(JOB_EVENT_COLLAPSING);
+    }
+
+    /** An attempt that died while ingesting leaves its file in 'staged'. */
+    async function requeueJobThatDiedWhileIngesting(jobID: number): Promise<void> {
+      await catalogPool.query(`UPDATE catalog.background_job_files SET Status = 'staged' WHERE JobID = ?`, [jobID]);
+      await requeueJob(jobID);
+    }
+
     async function fetchIngestedTags(): Promise<string[]> {
       const [rows] = await connection.query<RowDataPacket[]>(
         `SELECT t.TreeTag FROM coremeasurements cm
@@ -1777,7 +1831,7 @@ describe('runJobIfClaimable — integration', () => {
 
     it('recycled mid-family: resumes the staged sub-batches without duplicating the completed one', async () => {
       const jobID = await createSingleFileJob();
-      await runJobIfClaimable(jobID, healthyDeps());
+      await loadUntilThePipelineReturnsThenDie(jobID);
       const batchID = await batchIDForFile(jobID, FILE1_NAME);
 
       const subBatchIDs = Object.keys(await fetchFamilyMetrics(batchID)).sort();
@@ -1806,7 +1860,7 @@ describe('runJobIfClaimable — integration', () => {
       await insertStagedTempRow(FILE1_NAME, remainingSubBatches[0], STRANDED_TAGS[0], 'Q02', 30.1);
       await insertStagedTempRow(FILE1_NAME, remainingSubBatches[0], STRANDED_TAGS[1], 'Q02', 15.2);
       await insertStagedTempRow(FILE1_NAME, remainingSubBatches[1] ?? remainingSubBatches[0], STRANDED_TAGS[2], 'Q03', 25.8);
-      await requeueJob(jobID);
+      await requeueJobThatDiedWhileIngesting(jobID);
       console.log(
         `[split-recycle] simulated death after ${firstSubBatch}; ${remainingSubBatches.length} sub-batch(es) left staged ` +
           `(${await countFamilyTempRows(batchID)} temp rows), ingestedBefore=${JSON.stringify(ingestedBefore)}`
@@ -1842,7 +1896,7 @@ describe('runJobIfClaimable — integration', () => {
 
     it('recycled after every sub-batch completed: recognizes family completion and does not re-ingest', async () => {
       const jobID = await createSingleFileJob();
-      await runJobIfClaimable(jobID, healthyDeps());
+      await loadUntilThePipelineReturnsThenDie(jobID);
       const batchID = await batchIDForFile(jobID, FILE1_NAME);
 
       const ingestedIDsBefore = await fetchIngestedIDs(FILE1_NAME);
@@ -1855,17 +1909,24 @@ describe('runJobIfClaimable — integration', () => {
       // family already complete.
       await requeueJob(jobID);
 
+      const eventIDBeforeRetry = await newestEventID(jobID);
+      sharedState.statementLog = [];
       const fetchedFiles: string[] = [];
       await runJobIfClaimable(jobID, healthyDeps(fetchedFiles));
 
       const job = await getBackgroundJob(catalogPool, jobID);
       const ingestedIDsAfter = await fetchIngestedIDs(FILE1_NAME);
+      const retryEventTypes = await jobEventTypes(jobID, eventIDBeforeRetry);
       console.log(
-        `[split-complete-recycle] status=${job?.status} refetchedFiles=${JSON.stringify(fetchedFiles)} ` +
+        `[split-complete-recycle] status=${job?.status} refetchedFiles=${JSON.stringify(fetchedFiles)} retryEvents=${JSON.stringify(retryEventTypes)} ` +
           `idsBefore=${JSON.stringify(ingestedIDsBefore)} idsAfter=${JSON.stringify(ingestedIDsAfter)}`
       );
 
       expect(job!.status).toBe('completed');
+      // The retry went through the pipeline and recognised the completed family there: it neither fetched nor ingested.
+      expect(retryEventTypes, 'the retry ran the pipeline').toContain('staging');
+      expect(fetchedFiles).toEqual([]);
+      expect(loadActivity().ingestCalls).toBe(0);
       // Identical CoreMeasurementIDs prove the rows were never deleted and
       // re-inserted — the completed family was skipped, not redone.
       expect(ingestedIDsAfter).toEqual(ingestedIDsBefore);
@@ -1896,7 +1957,7 @@ describe('runJobIfClaimable — integration', () => {
       const PRESERVED_FAILURE_REASON = 'Planted proc-recorded failure: must survive family retry cleanup';
 
       const jobID = await createSingleFileJob();
-      await runJobIfClaimable(jobID, healthyDeps());
+      await loadUntilThePipelineReturnsThenDie(jobID);
       const batchID = await batchIDForFile(jobID, FILE1_NAME);
 
       const subBatchIDs = Object.keys(await fetchFamilyMetrics(batchID)).sort();
@@ -1923,7 +1984,7 @@ describe('runJobIfClaimable — integration', () => {
         [FILE1_NAME, censusID]
       );
       await insertStagedTempRow(FILE1_NAME, remainingSubBatches[0], 'W1003', 'Q02', 30.1);
-      await requeueJob(jobID);
+      await requeueJobThatDiedWhileIngesting(jobID);
 
       await runJobIfClaimable(jobID, healthyDeps());
 
@@ -2625,6 +2686,1164 @@ describe('runJobIfClaimable — integration', () => {
     }, 180000);
   });
 
+  // ---------------------------------------------------------------------------
+  // A retried job whose data is already in
+  // ---------------------------------------------------------------------------
+
+  const VALIDATION_BUSY_ERROR_TEXT = 'A validation run is already in progress';
+  const JOB_EVENT_CLAIMED = 'claimed';
+  const JOB_EVENT_COLLAPSING = 'collapsing';
+  const JOB_EVENT_VALIDATION = 'validation';
+  const JOB_EVENT_REFRESHING_VIEWS = 'refreshing_views';
+  const JOB_EVENT_COMPLETED = 'completed';
+  const JOB_EVENT_CANCELLED = 'cancelled';
+  const SIMULATED_CATALOG_FAILURE_MESSAGE = 'simulated catalog failure while recording the returned pipeline';
+  /** The requirement: a retry of a loaded job goes straight to collapse, validation and view refresh. */
+  const RESUMED_ATTEMPT_EVENT_TYPES = [JOB_EVENT_CLAIMED, JOB_EVENT_COLLAPSING, JOB_EVENT_VALIDATION, JOB_EVENT_REFRESHING_VIEWS, JOB_EVENT_COMPLETED];
+  const RESUMED_ATTEMPT_PARKED_ON_VALIDATION_EVENT_TYPES = [JOB_EVENT_CLAIMED, JOB_EVENT_COLLAPSING, JOB_EVENT_VALIDATION, 'waiting_retry'];
+  const PARKED_BEFORE_CONSOLIDATING_EVENT_TYPES = [JOB_EVENT_CLAIMED, 'waiting_retry'];
+  const PIPELINE_EVENT_TYPES = ['staging', 'ingestion'];
+  const OLDER_JOB_TAGS = ['W1001', 'W1002', 'W1003', 'W1004', 'W1005', 'W2001', 'W2002', 'W2003', 'W2004'];
+  const TWO_FILE_PROCESSED_ROWS = FILE1_VALID_ROW_COUNT + FILE2_VALID_ROW_COUNT;
+  const TWO_FILE_FAILED_ROWS = FILE1_REJECT_ROW_COUNT;
+  const NEWER_FILE_NAME = 'newer-upload.csv';
+  const NEWER_TAGS = ['N3001', 'N3002', 'N3003'];
+  const NEWER_CSV = [CSV_HEADER, ...NEWER_TAGS.map((tag, index) => `${tag},1,ACERRU,Q01,${index + 1}.5,2.5,${40 + index}.5,1.3,${MEASUREMENT_DATE},A`)].join(
+    '\n'
+  );
+  /** Every row is rejected at parsing, so the file never ingests and its rejects are recorded after the last ingest. */
+  const FILE3_NAME = 'worker-file-three.csv';
+  const FILE3_REJECT_TAGS = ['D3001', 'D3002'];
+  const FILE3_CSV = [CSV_HEADER, ...FILE3_REJECT_TAGS.map(tag => `${tag},1,ACERRU,,1.5,2.5,10.5,1.3,${MEASUREMENT_DATE},A`)].join('\n');
+  const FILE1_REJECT_TAG = 'W1006';
+  /** A species code the site does not have: bulkingestionprocess records the row as an unresolved failure. */
+  const UNKNOWN_SPECIES_TAG = 'W2005';
+  const FILE2_WITH_UNKNOWN_SPECIES_CSV = `${FILE2_CSV}\n${UNKNOWN_SPECIES_TAG},1,NOSUCH,Q01,8.5,3.5,19.9,1.3,${MEASUREMENT_DATE},A`;
+  const THREE_FILE_TEXTS: Record<string, string> = { [FILE1_NAME]: FILE1_CSV, [FILE2_NAME]: FILE2_WITH_UNKNOWN_SPECIES_CSV, [FILE3_NAME]: FILE3_CSV };
+  /** Fixture arithmetic: file two stages its four valid rows and the unknown-species row, which ingestion then keeps as unresolved. */
+  const THREE_FILE_UNRESOLVED_ROWS = 1;
+  const THREE_FILE_PROCESSED_ROWS = FILE1_VALID_ROW_COUNT + FILE2_VALID_ROW_COUNT + THREE_FILE_UNRESOLVED_ROWS;
+  const THREE_FILE_FAILED_ROWS = FILE1_REJECT_ROW_COUNT + THREE_FILE_UNRESOLVED_ROWS + FILE3_REJECT_TAGS.length;
+  const THREE_FILE_REJECT_TAGS = [...FILE3_REJECT_TAGS, FILE1_REJECT_TAG, UNKNOWN_SPECIES_TAG];
+  /** Cancelling a waiting job removes the rejects of a file that never ingested and keeps the others. */
+  const REJECT_TAGS_LEFT_BY_CANCEL = [FILE1_REJECT_TAG, UNKNOWN_SPECIES_TAG];
+  const completedWithUnresolvedMessage = (unresolvedRows: number) =>
+    `Upload job completed with ${unresolvedRows} row(s) preserved as unresolved failures for review`;
+  const SIMULATED_CRASH_MESSAGE = 'simulated worker death';
+  const SWEEPER_RECLAIM_REASON = 'sweeper: heartbeat expired';
+  const COLLAPSER_CALL = /^\s*CALL\s+\S+\.bulkingestioncollapser/i;
+  const MEASUREMENTS_SUMMARY_REFRESH = /DELETE FROM\s+\S+\.measurementssummary WHERE PlotID = \? AND CensusID = \?/i;
+  const VIEW_FULL_TABLE_REFRESH = /DELETE FROM\s+\S+\.viewfulltable WHERE PlotID = \? AND CensusID = \?/i;
+  const SITE_SCHEMA_DELETE = /^\s*DELETE\s/i;
+
+  function fixtureDeps(texts: Record<string, string>, callLog?: string[]): WorkerDeps {
+    return {
+      fetchFileText: async (file: BackgroundJobFileRecord) => {
+        callLog?.push(file.fileName);
+        const text = texts[file.fileName];
+        if (text === undefined) throw new Error(`[test deps] no fixture text for ${file.fileName}`);
+        return text;
+      }
+    };
+  }
+
+  async function createCsvJob(files: Array<{ fileName: string; expectedRows: number }>, uploadMode: UploadMode = UploadMode.CLEAN_REUPLOAD): Promise<number> {
+    const job = await createUploadBackgroundJob(
+      catalogPool,
+      {
+        schema,
+        plotID,
+        censusID,
+        uploadMode,
+        sourceFormat: SourceFormat.csv,
+        formType: FormType.measurements,
+        payload: { selectedDelimiters: Object.fromEntries(files.map(file => [file.fileName, ','])) },
+        files: files.map(file => ({ ...file, blobContainer: BLOB_CONTAINER, blobName: `uploads/${file.fileName}` }))
+      },
+      TEST_USER
+    );
+    return job.jobID;
+  }
+
+  const createThreeFileJob = () =>
+    createCsvJob([
+      { fileName: FILE1_NAME, expectedRows: 6 },
+      { fileName: FILE2_NAME, expectedRows: 5 },
+      { fileName: FILE3_NAME, expectedRows: FILE3_REJECT_TAGS.length }
+    ]);
+
+  /** Newer Clean Re-Upload B runs to completion while an older job waits; returns B's rows as they stand. */
+  async function completeNewerUpload(): Promise<{ rowIdentities: RowDataPacket[]; snapshot: RowDataPacket[] }> {
+    const newerJobID = await createCsvJob([{ fileName: NEWER_FILE_NAME, expectedRows: NEWER_TAGS.length }]);
+    await runJobIfClaimable(newerJobID, fixtureDeps({ [NEWER_FILE_NAME]: NEWER_CSV }));
+    const newerJob = await getBackgroundJob(catalogPool, newerJobID);
+    expect(newerJob!.status, `the newer upload is accepted and completes while the older job waits: ${newerJob?.lastError}`).toBe('completed');
+    expect(await censusTags(), 'the census holds the newer upload').toEqual(NEWER_TAGS);
+    return { rowIdentities: await censusRowIdentities(), snapshot: await censusSnapshot() };
+  }
+
+  /** Someone else's live validation run appears at the moment the worker enters its validation phase. */
+  function occupyValidationWhenReached(): { runID: () => number } {
+    let runID: number | null = null;
+    sharedState.onJobStatusWrite = async update => {
+      if (update.eventType !== JOB_EVENT_VALIDATION || runID !== null) return;
+      const [result] = await catalogPool.query<ResultSetHeader>(
+        `INSERT INTO \`${schema}\`.validation_runs (PlotID, CensusID, TotalSteps, Status, LastHeartbeatAt) VALUES (?, ?, 1, 'running', NOW())`,
+        [plotID, censusID]
+      );
+      runID = result.insertId;
+      console.log(`[helper] foreign validation run ${runID} now owns plot ${plotID}, census ${censusID}`);
+    };
+    return {
+      runID: () => {
+        if (runID === null) throw new Error('the worker never reached its validation phase');
+        return runID;
+      }
+    };
+  }
+
+  async function finishForeignValidationRun(runID: number): Promise<void> {
+    await catalogPool.query(`UPDATE \`${schema}\`.validation_runs SET Status = 'completed', CompletedAt = NOW() WHERE RunID = ?`, [runID]);
+  }
+
+  /** Runs one attempt that loads (or resumes) and then finds the validation busy. A busy validation uses no retry budget. */
+  async function parkOnBusyValidation(jobID: number, deps: WorkerDeps, retryCountBefore = 0): Promise<number> {
+    const foreignRun = occupyValidationWhenReached();
+    await runJobIfClaimable(jobID, deps);
+    sharedState.onJobStatusWrite = null;
+    const parked = await getBackgroundJob(catalogPool, jobID);
+    expect(parked!.status, `job ${jobID} parked: ${parked?.lastError}`).toBe('waiting_retry');
+    expect(parked!.lastError).toContain(VALIDATION_BUSY_ERROR_TEXT);
+    expect(parked!.retryCount, 'a busy validation run uses no retry budget').toBe(retryCountBefore);
+    return foreignRun.runID();
+  }
+
+  /** Loads the job, parks it on a busy validation run and frees the validation again: the state the bug starts from. */
+  async function loadThenPark(jobID: number, deps: WorkerDeps): Promise<void> {
+    await finishForeignValidationRun(await parkOnBusyValidation(jobID, deps));
+  }
+
+  /** One attempt as the code before the fix ran it: the pipeline runs whatever an earlier attempt loaded. */
+  async function runAttemptAsBeforeTheFix(jobID: number, deps: WorkerDeps): Promise<void> {
+    sharedState.runsAsBeforeTheFix = true;
+    try {
+      await runJobIfClaimable(jobID, deps);
+    } finally {
+      sharedState.runsAsBeforeTheFix = false;
+    }
+  }
+
+  /** The worker dies at the statement `diesAt` picks: the sweeper takes the job back and the dead attempt writes nothing more. */
+  function killWorkerAtSchemaStatement(jobID: number, diesAt: (sql: string, params: unknown[]) => boolean): { died: () => boolean } {
+    let died = false;
+    sharedState.onSchemaQuery = async (sql, params) => {
+      if (died || !diesAt(sql, params)) return;
+      died = true;
+      expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', SWEEPER_RECLAIM_REASON)).toBe(true);
+      throw new Error(SIMULATED_CRASH_MESSAGE);
+    };
+    return { died: () => died };
+  }
+
+  /** The worker dies as it is about to write its first progress event of type `eventType`. */
+  function killWorkerAtProgressWrite(jobID: number, eventType: string): { died: () => boolean } {
+    let died = false;
+    sharedState.onJobStatusWrite = async update => {
+      if (died || update.eventType !== eventType) return;
+      died = true;
+      expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', SWEEPER_RECLAIM_REASON)).toBe(true);
+      throw new Error(SIMULATED_CRASH_MESSAGE);
+    };
+    return { died: () => died };
+  }
+
+  /** The change-log insert of a rejected row with one of `tags`: the first statement that records that reject. */
+  const recordsRejectOf =
+    (tags: string[]) =>
+    (sql: string, params: unknown[]): boolean => {
+      if (!sql.includes('INSERT INTO') || !sql.includes('unifiedchangelog') || params[0] !== 'coremeasurements' || params[2] !== 'INSERT') return false;
+      const state = typeof params[4] === 'string' ? JSON.parse(params[4]) : null;
+      return Boolean(state) && tags.includes(state.RawTreeTag);
+    };
+
+  async function censusTags(): Promise<string[]> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT t.TreeTag FROM coremeasurements cm JOIN stems s ON s.StemGUID = cm.StemGUID JOIN trees t ON t.TreeID = s.TreeID
+       WHERE cm.CensusID = ? ORDER BY t.TreeTag`,
+      [censusID]
+    );
+    return rows.map(row => String(row.TreeTag));
+  }
+
+  async function censusRejectTags(fileName?: string): Promise<string[]> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT RawTreeTag FROM coremeasurements WHERE CensusID = ? AND StemGUID IS NULL AND (? IS NULL OR UploadFileID = ?) ORDER BY RawTreeTag`,
+      [censusID, fileName ?? null, fileName ?? null]
+    );
+    return rows.map(row => String(row.RawTreeTag));
+  }
+
+  /** The columns that say which measurement a row is: unchanged means the row was neither deleted nor ingested again. */
+  async function censusRowIdentities(): Promise<RowDataPacket[]> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT CoreMeasurementID, StemGUID, MeasurementDate, MeasuredDBH, MeasuredHOM, UploadFileID, UploadBatchID, RawTreeTag, SourceRowIndex, IsActive
+       FROM coremeasurements WHERE CensusID = ? ORDER BY CoreMeasurementID`,
+      [censusID]
+    );
+    return rows;
+  }
+
+  const MEASUREMENT_VIEW_TABLES = ['measurementssummary', 'viewfulltable'] as const;
+
+  /** What each measurement view shows for the census: the measurement rows it holds and their tree tags. */
+  async function measurementViewRows(): Promise<Record<(typeof MEASUREMENT_VIEW_TABLES)[number], { measurementIDs: number[]; tags: string[] }>> {
+    const readView = async (viewTable: (typeof MEASUREMENT_VIEW_TABLES)[number]) => {
+      const [rows] = await connection.query<RowDataPacket[]>(
+        `SELECT CoreMeasurementID, TreeTag FROM ${viewTable} WHERE PlotID = ? AND CensusID = ? ORDER BY CoreMeasurementID`,
+        [plotID, censusID]
+      );
+      return { measurementIDs: rows.map(row => Number(row.CoreMeasurementID)), tags: rows.map(row => String(row.TreeTag)).sort() };
+    };
+    return { measurementssummary: await readView('measurementssummary'), viewfulltable: await readView('viewfulltable') };
+  }
+
+  async function stagedRowCountOfJobFiles(fileNames: string[]): Promise<number> {
+    const [rows] = await connection.query<RowDataPacket[]>(`SELECT COUNT(*) AS total FROM temporarymeasurements WHERE FileID IN (?)`, [fileNames]);
+    return Number(rows[0].total);
+  }
+
+  async function newestEventID(jobID: number): Promise<number> {
+    const [rows] = await catalogPool.query<RowDataPacket[]>(`SELECT MAX(EventID) AS newest FROM catalog.background_job_events WHERE JobID = ?`, [jobID]);
+    return Number(rows[0].newest);
+  }
+
+  async function jobEventTypes(jobID: number, afterEventID = 0): Promise<string[]> {
+    const [rows] = await catalogPool.query<RowDataPacket[]>(
+      `SELECT EventType FROM catalog.background_job_events WHERE JobID = ? AND EventID > ? ORDER BY EventID`,
+      [jobID, afterEventID]
+    );
+    return rows.map(row => String(row.EventType));
+  }
+
+  /** Event types written after the job's newest collapsing event: what the worker reads to tell a pipeline ran since. */
+  async function eventTypesSinceThePipelineReturned(jobID: number): Promise<string[]> {
+    const [rows] = await catalogPool.query<RowDataPacket[]>(
+      `SELECT MAX(EventID) AS newest FROM catalog.background_job_events WHERE JobID = ? AND EventType = ?`,
+      [jobID, JOB_EVENT_COLLAPSING]
+    );
+    if (rows[0].newest === null) throw new Error(`job ${jobID} has no ${JOB_EVENT_COLLAPSING} event`);
+    return jobEventTypes(jobID, Number(rows[0].newest));
+  }
+
+  async function completedEventMessage(jobID: number): Promise<string | null> {
+    const [rows] = await catalogPool.query<RowDataPacket[]>(
+      `SELECT Message FROM catalog.background_job_events WHERE JobID = ? AND EventType = ? ORDER BY EventID DESC LIMIT 1`,
+      [jobID, JOB_EVENT_COMPLETED]
+    );
+    return rows.length > 0 ? String(rows[0].Message) : null;
+  }
+
+  async function fileRowsOfJob(jobID: number): Promise<string[]> {
+    const details = await getBackgroundJobWithDetails(catalogPool, jobID);
+    return details!.files.map(
+      file =>
+        `${file.fileName}:${file.status}(expected=${file.expectedRows},processed=${file.processedRows},failed=${file.failedRows},err=${file.errorMessage})`
+    );
+  }
+
+  async function completedValidationRunIDs(): Promise<number[]> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT RunID FROM validation_runs WHERE PlotID = ? AND CensusID = ? AND Status = 'completed' ORDER BY RunID`,
+      [plotID, censusID]
+    );
+    return rows.map(row => Number(row.RunID));
+  }
+
+  const countLogged = (pattern: RegExp) => sharedState.statementLog.filter(entry => pattern.test(entry.sql)).length;
+
+  /** What the statements issued since the log was last cleared loaded into, or deleted from, the site schema. */
+  function loadActivity(): { stagingInserts: number; measurementDeletes: number; metricsDeletes: number; ingestCalls: number } {
+    return {
+      stagingInserts: countLogged(TEMPORARY_MEASUREMENTS_INSERT),
+      measurementDeletes: countLogged(CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE),
+      metricsDeletes: countLogged(CENSUS_REPLACEMENT_STATEMENT.METRICS_DELETE),
+      ingestCalls: countLogged(BULK_INGESTION_CALL)
+    };
+  }
+
+  const NO_LOAD_ACTIVITY = { stagingInserts: 0, measurementDeletes: 0, metricsDeletes: 0, ingestCalls: 0 };
+
+  /** The post-ingestion steps issued since the log was last cleared: the collapser call and the two view refreshes. */
+  function postIngestionActivity(): { collapserCalls: number; measurementsSummaryRefreshes: number; viewFullTableRefreshes: number } {
+    return {
+      collapserCalls: countLogged(COLLAPSER_CALL),
+      measurementsSummaryRefreshes: countLogged(MEASUREMENTS_SUMMARY_REFRESH),
+      viewFullTableRefreshes: countLogged(VIEW_FULL_TABLE_REFRESH)
+    };
+  }
+
+  const ONE_POST_INGESTION_PASS = { collapserCalls: 1, measurementsSummaryRefreshes: 1, viewFullTableRefreshes: 1 };
+  const NO_POST_INGESTION_ACTIVITY = { collapserCalls: 0, measurementsSummaryRefreshes: 0, viewFullTableRefreshes: 0 };
+
+  /** One attempt of a waiting job, with everything it did captured: files fetched, statements issued, events written, validation runs completed. */
+  async function retryAndObserve(
+    jobID: number,
+    deps: (callLog: string[]) => WorkerDeps
+  ): Promise<{
+    status: string;
+    lastError: string | null;
+    retryCount: number;
+    processedRows: number;
+    failedRows: number;
+    fetched: string[];
+    load: ReturnType<typeof loadActivity>;
+    postIngestion: ReturnType<typeof postIngestionActivity>;
+    eventTypes: string[];
+    newlyCompletedValidationRuns: number[];
+  }> {
+    const eventIDBefore = await newestEventID(jobID);
+    const validationRunsBefore = await completedValidationRunIDs();
+    await setNextAttemptPast(jobID);
+    sharedState.statementLog = [];
+    const fetched: string[] = [];
+    await runJobIfClaimable(jobID, deps(fetched));
+    const job = await getBackgroundJob(catalogPool, jobID);
+    const observed = {
+      status: job!.status,
+      lastError: job!.lastError,
+      retryCount: job!.retryCount,
+      processedRows: job!.processedRows,
+      failedRows: job!.failedRows,
+      fetched,
+      load: loadActivity(),
+      postIngestion: postIngestionActivity(),
+      eventTypes: await jobEventTypes(jobID, eventIDBefore),
+      newlyCompletedValidationRuns: (await completedValidationRunIDs()).filter(runID => !validationRunsBefore.includes(runID))
+    };
+    console.log(
+      `[attempt of job ${jobID}] ${JSON.stringify(observed)}\n  census tags=${JSON.stringify(await censusTags())} rejects=${JSON.stringify(await censusRejectTags())}\n` +
+        `  files=${JSON.stringify(await fileRowsOfJob(jobID))}`
+    );
+    return observed;
+  }
+
+  const twoFileDeps = (callLog: string[]) => healthyDeps(callLog);
+  const threeFileDeps = (callLog: string[]) => fixtureDeps(THREE_FILE_TEXTS, callLog);
+
+  async function resetScenarioState(): Promise<void> {
+    await cleanupTestMeasurements(connection, testData, { additionalTables: ['unifiedchangelog', 'upload_sessions', 'validation_runs'] });
+    await catalogPool.query(`DELETE FROM catalog.background_job_events`);
+    await catalogPool.query(`DELETE FROM catalog.background_job_files`);
+    await catalogPool.query(`DELETE FROM catalog.background_jobs`);
+  }
+
+  /** A worker parks at `await gate.opened` after calling `markReached`; the test waits on `reached` and calls `open` to let it go. */
+  const gate = (): { reached: Promise<void>; markReached: () => void; opened: Promise<void>; open: () => void } => {
+    let markReached!: () => void;
+    let open!: () => void;
+    const reached = new Promise<void>(resolve => (markReached = resolve));
+    const opened = new Promise<void>(resolve => (open = resolve));
+    return { reached, markReached, opened, open };
+  };
+
+  describe('retry of a job whose data is already in', () => {
+    it('A loads and parks on a busy validation run, newer Clean Re-Upload B completes, A retries: every row of B is unchanged and A finishes', async () => {
+      const olderJobID = await createTwoFileJob();
+      const foreignRunID = await parkOnBusyValidation(olderJobID, healthyDeps());
+      expect(await censusTags(), "A's data is fully in when it parks").toEqual(OLDER_JOB_TAGS);
+      const olderBatch1 = await batchIDForFile(olderJobID, FILE1_NAME);
+      expect(await fetchUploadMetricsStatus(olderBatch1)).toEqual([UPLOADMETRICS_STATUS_COMPLETED]);
+
+      await finishForeignValidationRun(foreignRunID);
+      const newer = await completeNewerUpload();
+      console.log(`[newer upload kept] A's uploadmetrics after B replaced the census: ${JSON.stringify(await fetchUploadMetricsStatus(olderBatch1))}`);
+
+      const retry = await retryAndObserve(olderJobID, twoFileDeps);
+      console.log(`[newer upload kept] census tags now: ${JSON.stringify(await censusTags())}\n  expected (B's): ${JSON.stringify(NEWER_TAGS)}`);
+
+      expect(await censusTags(), "the census still holds B's rows, not A's").toEqual(NEWER_TAGS);
+      expect(await censusRowIdentities(), 'every row of B is unchanged').toEqual(newer.rowIdentities);
+      expect.soft(await censusSnapshot(), 'every column of every row of B is unchanged').toEqual(newer.snapshot);
+      expect(retry.fetched, 'the retry downloads no file').toEqual([]);
+      expect(retry.load, 'the retry stages, replaces and ingests nothing').toEqual(NO_LOAD_ACTIVITY);
+      expect(retry.status, `A finishes: ${retry.lastError}`).toBe('completed');
+      expect(retry.postIngestion, "A's retry consolidates the census once and refreshes both views once").toEqual(ONE_POST_INGESTION_PASS);
+      const newerMeasurementIDs = newer.rowIdentities.map(row => Number(row.CoreMeasurementID));
+      const viewsAfterRetry = await measurementViewRows();
+      console.log(
+        `[newer upload kept] views after A's retry: ${JSON.stringify(viewsAfterRetry)}\n  B's measurement rows: ${JSON.stringify(newerMeasurementIDs)}`
+      );
+      expect(newerMeasurementIDs, "B's upload holds one measurement per tag").toHaveLength(NEWER_TAGS.length);
+      for (const viewTable of MEASUREMENT_VIEW_TABLES) {
+        expect(viewsAfterRetry[viewTable].measurementIDs, `${viewTable} is refilled by A's retry with exactly B's measurement rows`).toEqual(
+          newerMeasurementIDs
+        );
+        expect(viewsAfterRetry[viewTable].tags, `${viewTable} shows B's trees`).toEqual(NEWER_TAGS);
+      }
+      expect(retry.newlyCompletedValidationRuns, "A's retry completes a validation run of its own").toHaveLength(1);
+      expect(retry.eventTypes, "A's retry goes straight to collapse, validation and view refresh").toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+      expect.soft(retry.processedRows, 'A reports the rows of its own files').toBe(TWO_FILE_PROCESSED_ROWS);
+      expect.soft(retry.failedRows).toBe(TWO_FILE_FAILED_ROWS);
+    }, 240000);
+
+    it('a loaded job whose retry finds another upload session on the census waits before consolidating, then finishes after the release', async () => {
+      const olderJobID = await createTwoFileJob();
+      await loadThenPark(olderJobID, healthyDeps());
+      const newer = await completeNewerUpload();
+      const owner = await createUploadSession(schema, plotID, censusID, INTERACTIVE_USER, 'interactive-upload.csv', 3);
+
+      const refused = await retryAndObserve(olderJobID, twoFileDeps);
+      expect(refused.status, 'the retry waits').toBe('waiting_retry');
+      expect(refused.lastError, 'because of the session that owns the census').toContain(owner.sessionId);
+      expect(refused.retryCount, 'waiting for another upload uses no retry budget').toBe(0);
+      expect(refused.eventTypes, 'it stops before any phase').toEqual(PARKED_BEFORE_CONSOLIDATING_EVENT_TYPES);
+      expect(refused.postIngestion, 'nothing is consolidated or refreshed while the other session owns the census').toEqual(NO_POST_INGESTION_ACTIVITY);
+      expect(refused.load).toEqual(NO_LOAD_ACTIVITY);
+      expect(await censusSnapshot(), "B's rows while A waits").toEqual(newer.snapshot);
+
+      await updateSessionState(schema, owner.sessionId, UploadSessionState.COMPLETED);
+      const resumed = await retryAndObserve(olderJobID, twoFileDeps);
+      expect(resumed.status, `A finishes after the release: ${resumed.lastError}`).toBe('completed');
+      expect(resumed.eventTypes, 'the refused attempt did not make the job load again').toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+      expect(resumed.fetched).toEqual([]);
+      expect(resumed.load).toEqual(NO_LOAD_ACTIVITY);
+      expect(resumed.postIngestion).toEqual(ONE_POST_INGESTION_PASS);
+      expect(resumed.newlyCompletedValidationRuns).toHaveLength(1);
+      expect(await censusRowIdentities(), "B's rows at the end").toEqual(newer.rowIdentities);
+    }, 300000);
+
+    it('an attempt of a loaded job that lost its lease before registering its upload session changes no session and leaves none active', async () => {
+      const SESSION_ROWS_SQL = `SELECT session_id, state, census_replacement_completed_at IS NOT NULL AS markerSet FROM upload_sessions ORDER BY created_at, session_id`;
+      const sessionRows = async (): Promise<string[]> => {
+        const [rows] = await connection.query<RowDataPacket[]>(SESSION_ROWS_SQL);
+        return rows.map(row => `${row.session_id}:${row.state}:marker=${row.markerSet}`);
+      };
+      const isActiveSessionRow = (sessionRow: string) => ACTIVE_UPLOAD_SESSION_STATES.some(state => sessionRow.includes(`:${state}:`));
+
+      const jobID = await createTwoFileJob();
+      await loadThenPark(jobID, healthyDeps());
+      await setNextAttemptPast(jobID);
+
+      const displacedGate = gate();
+      const successorGate = gate();
+      const startedAttempts: Array<Promise<unknown>> = [];
+      try {
+        let displacedPausedAfterItsClaim = false;
+        sharedState.afterJobClaim = async () => {
+          sharedState.afterJobClaim = null;
+          displacedPausedAfterItsClaim = true;
+          displacedGate.markReached();
+          await displacedGate.opened;
+        };
+        const displacedAttempt = runJobIfClaimable(jobID, healthyDeps());
+        startedAttempts.push(displacedAttempt);
+        await Promise.race([displacedGate.reached, displacedAttempt]);
+        expect(displacedPausedAfterItsClaim, 'the first attempt claimed the job and stalled before doing anything else').toBe(true);
+        expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', SWEEPER_RECLAIM_REASON), 'the sweeper takes the stalled job back').toBe(true);
+        await setNextAttemptPast(jobID);
+
+        let successorPaused = false;
+        sharedState.onJobStatusWrite = async update => {
+          if (update.eventType !== JOB_EVENT_COLLAPSING || successorPaused) return;
+          successorPaused = true;
+          successorGate.markReached();
+          await successorGate.opened;
+        };
+        const successorAttempt = runJobIfClaimable(jobID, healthyDeps());
+        startedAttempts.push(successorAttempt);
+        await Promise.race([successorGate.reached, successorAttempt]);
+        expect(successorPaused, 'the successor reached its collapsing write and paused there instead of ending first').toBe(true);
+        const sessionsWhileSuccessorRuns = await sessionRows();
+        console.log(`[displaced resume] successor registered and paused before consolidating: ${JSON.stringify(sessionsWhileSuccessorRuns)}`);
+        expect(sessionsWhileSuccessorRuns.filter(isActiveSessionRow), 'the successor owns one active session').toHaveLength(1);
+
+        displacedGate.open();
+        await displacedAttempt;
+        const sessionsAfterDisplaced = await sessionRows();
+        console.log(`[displaced resume] displaced attempt woke and ended: ${JSON.stringify(sessionsAfterDisplaced)}`);
+        successorGate.open();
+        await successorAttempt;
+        sharedState.onJobStatusWrite = null;
+        const sessionsAtEnd = await sessionRows();
+        const job = await getBackgroundJob(catalogPool, jobID);
+        console.log(
+          `[displaced resume] successor finished: status=${job?.status} retryCount=${job?.retryCount} lastError=${job?.lastError} sessions=${JSON.stringify(sessionsAtEnd)}`
+        );
+        expect(sessionsAfterDisplaced, 'the displaced attempt changed no session and created none').toEqual(sessionsWhileSuccessorRuns);
+        expect(job!.status, `the successor finishes: ${job?.lastError}`).toBe('completed');
+        expect(sessionsAtEnd.filter(isActiveSessionRow), 'no active session is left behind').toEqual([]);
+        expect(sessionsAtEnd, 'no session was added after the successor registered').toHaveLength(sessionsWhileSuccessorRuns.length);
+      } finally {
+        displacedGate.open();
+        successorGate.open();
+        sharedState.onJobStatusWrite = null;
+        sharedState.afterJobClaim = null;
+        await Promise.allSettled(startedAttempts);
+      }
+    }, 300000);
+
+    it("a displaced attempt whose lookup fails deletes nothing while its successor's cancel is pending", async () => {
+      const jobID = await createThreeFileJob();
+      await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      await setNextAttemptPast(jobID);
+      expect(await censusRejectTags(), 'every reject is recorded when the job parks').toEqual(THREE_FILE_REJECT_TAGS);
+
+      const displacedGate = gate();
+      const successorGate = gate();
+      const startedAttempts: Array<Promise<unknown>> = [];
+      try {
+        let displacedPausedAfterItsClaim = false;
+        sharedState.afterJobClaim = async () => {
+          sharedState.afterJobClaim = null;
+          displacedPausedAfterItsClaim = true;
+          displacedGate.markReached();
+          await displacedGate.opened;
+        };
+        const displacedAttempt = runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        startedAttempts.push(displacedAttempt);
+        await Promise.race([displacedGate.reached, displacedAttempt]);
+        expect(displacedPausedAfterItsClaim, 'the first attempt claimed the job and stalled before doing anything else').toBe(true);
+        expect(await finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', SWEEPER_RECLAIM_REASON), 'the sweeper takes the stalled job back').toBe(true);
+        await setNextAttemptPast(jobID);
+
+        let successorPaused = false;
+        sharedState.onJobStatusWrite = async update => {
+          if (update.eventType !== JOB_EVENT_COLLAPSING || successorPaused) return;
+          successorPaused = true;
+          successorGate.markReached();
+          await successorGate.opened;
+        };
+        const successorAttempt = runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        startedAttempts.push(successorAttempt);
+        await Promise.race([successorGate.reached, successorAttempt]);
+        expect(successorPaused, 'the successor reached its collapsing write and paused there instead of ending first').toBe(true);
+
+        await requestCancel(jobID);
+        const jobWhileSuccessorRuns = await getBackgroundJob(catalogPool, jobID);
+        const rejectTagsWhileSuccessorRuns = await censusRejectTags();
+        expect(jobWhileSuccessorRuns!.status, "the cancel is pending on the successor's job").toBe('cancel_requested');
+        expect(jobWhileSuccessorRuns!.workerID, 'the successor owns the job').not.toBeNull();
+        expect(rejectTagsWhileSuccessorRuns, 'the successor has not touched the rejects').toEqual(THREE_FILE_REJECT_TAGS);
+
+        let lookupFailures = 0;
+        sharedState.beforeLoadedDataLookup = () => {
+          sharedState.beforeLoadedDataLookup = null;
+          lookupFailures += 1;
+          throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+        };
+        sharedState.statementLog = [];
+        displacedGate.open();
+        await displacedAttempt;
+        const siteSchemaDeletes = sharedState.statementLog
+          .filter(entry => SITE_SCHEMA_DELETE.test(entry.sql))
+          .map(entry => entry.sql.replace(/\s+/g, ' ').trim());
+        const jobAfterDisplaced = await getBackgroundJob(catalogPool, jobID);
+        const rejectTagsAfterDisplaced = await censusRejectTags();
+        console.log(
+          `[displaced cancel] lookup failures=${lookupFailures} site deletes=${JSON.stringify(siteSchemaDeletes)} ` +
+            `status=${jobAfterDisplaced?.status} worker=${jobAfterDisplaced?.workerID} rejects before=${JSON.stringify(rejectTagsWhileSuccessorRuns)} after=${JSON.stringify(rejectTagsAfterDisplaced)}`
+        );
+        expect(lookupFailures, 'the displaced attempt hit the failing lookup').toBe(1);
+        expect(siteSchemaDeletes, 'the displaced attempt deleted nothing from the site schema').toEqual([]);
+        expect(rejectTagsAfterDisplaced, "the displaced attempt left the census's rejects as they were").toEqual(rejectTagsWhileSuccessorRuns);
+        expect(jobAfterDisplaced!.status, "the successor's cancel is still pending").toBe('cancel_requested');
+        expect(jobAfterDisplaced!.workerID, 'the successor still owns the job').toBe(jobWhileSuccessorRuns!.workerID);
+
+        successorGate.open();
+        await successorAttempt;
+        sharedState.onJobStatusWrite = null;
+        const jobAtEnd = await getBackgroundJob(catalogPool, jobID);
+        expect(jobAtEnd!.status, `the successor ends the cancelled job: ${jobAtEnd?.lastError}`).toBe('cancelled');
+        expect(await censusRejectTags(), 'the rejects a cancel leaves').toEqual(REJECT_TAGS_LEFT_BY_CANCEL);
+      } finally {
+        displacedGate.open();
+        successorGate.open();
+        sharedState.onJobStatusWrite = null;
+        sharedState.afterJobClaim = null;
+        sharedState.beforeLoadedDataLookup = null;
+        await Promise.allSettled(startedAttempts);
+      }
+    }, 300000);
+
+    it('with no newer upload, a retry after parking ingests nothing twice, keeps rejected rows and reports the counts of a run that never parked', async () => {
+      const controlJobID = await createThreeFileJob();
+      await runJobIfClaimable(controlJobID, fixtureDeps(THREE_FILE_TEXTS));
+      const controlJob = await getBackgroundJob(catalogPool, controlJobID);
+      const control = {
+        status: controlJob!.status,
+        processedRows: controlJob!.processedRows,
+        failedRows: controlJob!.failedRows,
+        completedMessage: await completedEventMessage(controlJobID),
+        tags: await censusTags(),
+        rejects: await censusRejectTags()
+      };
+      console.log(`[retry vs never parked] control=${JSON.stringify(control)}`);
+      expect(control, 'the run that never parked reports what the fixture holds').toEqual({
+        status: 'completed',
+        processedRows: THREE_FILE_PROCESSED_ROWS,
+        failedRows: THREE_FILE_FAILED_ROWS,
+        completedMessage: completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS),
+        tags: [...OLDER_JOB_TAGS],
+        rejects: THREE_FILE_REJECT_TAGS
+      });
+
+      await resetScenarioState();
+      const jobID = await createThreeFileJob();
+      await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      const rowsWhenParked = await censusRowIdentities();
+      const [auditsWhenParked] = await connection.query<RowDataPacket[]>(
+        `SELECT Operation, COUNT(*) AS total FROM unifiedchangelog WHERE TableName = 'coremeasurements' GROUP BY Operation ORDER BY Operation`
+      );
+
+      const retry = await retryAndObserve(jobID, threeFileDeps);
+      const retried = {
+        status: retry.status,
+        processedRows: retry.processedRows,
+        failedRows: retry.failedRows,
+        completedMessage: await completedEventMessage(jobID),
+        tags: await censusTags(),
+        rejects: await censusRejectTags()
+      };
+      const [auditsAfterRetry] = await connection.query<RowDataPacket[]>(
+        `SELECT Operation, COUNT(*) AS total FROM unifiedchangelog WHERE TableName = 'coremeasurements' GROUP BY Operation ORDER BY Operation`
+      );
+      const rowsAfterRetry = await censusRowIdentities();
+      console.log(
+        `[retry vs never parked] retried=${JSON.stringify(retried)}\n  control=${JSON.stringify(control)}\n` +
+          `  row ids when parked=${JSON.stringify(rowsWhenParked.map(row => row.CoreMeasurementID))}\n  row ids after retry=${JSON.stringify(rowsAfterRetry.map(row => row.CoreMeasurementID))}\n` +
+          `  coremeasurements audit rows when parked=${JSON.stringify(auditsWhenParked)} after retry=${JSON.stringify(auditsAfterRetry)}`
+      );
+      expect.soft(retried.status, 'the retry finishes').toBe('completed');
+      expect.soft(retry.fetched, 'the retry downloads no file').toEqual([]);
+      expect.soft(retry.load, 'the retry stages, replaces and ingests nothing').toEqual(NO_LOAD_ACTIVITY);
+      expect.soft(rowsAfterRetry, 'no row was deleted, added or ingested again; rejected rows are the same rows').toEqual(rowsWhenParked);
+      expect.soft(auditsAfterRetry, 'the retry records no row insert or delete').toEqual(auditsWhenParked);
+      expect.soft(retried.processedRows, 'processed count from the fixture').toBe(THREE_FILE_PROCESSED_ROWS);
+      expect.soft(retried.failedRows, 'failed count from the fixture').toBe(THREE_FILE_FAILED_ROWS);
+      expect.soft(retried.completedMessage, 'unresolved count from the fixture').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+      expect.soft(retried, 'everything reported matches a run that never parked').toEqual(control);
+    }, 300000);
+
+    /** A file row written before the worker stored parsed row counts holds the caller's estimate in ExpectedRows; this estimate is one above the parsed count. */
+    const ESTIMATE_EXCESS_OVER_PARSED_ROWS = 1;
+    const unresolvedRowsNote = (unresolvedRows: number) => `${unresolvedRows} row(s) preserved as unresolved failures during ingestion`;
+
+    async function fileTwoOf(jobID: number): Promise<BackgroundJobFileRecord> {
+      const [fileTwo] = (await getBackgroundJobWithDetails(catalogPool, jobID))!.files.filter(file => file.fileName === FILE2_NAME);
+      return fileTwo;
+    }
+
+    /** Turns file two's row, the one that carries the unresolved note, into what the earlier worker code left: the note stays, ExpectedRows holds an estimate. */
+    async function raiseExpectedRowsOfFileTwoToAnEstimate(jobID: number): Promise<void> {
+      const fileTwoBefore = await fileTwoOf(jobID);
+      console.log(`[estimate above parsed count] file rows before: ${JSON.stringify(await fileRowsOfJob(jobID))}`);
+      expect(fileTwoBefore.errorMessage, 'file two carries the unresolved note the fixture produces').toBe(unresolvedRowsNote(THREE_FILE_UNRESOLVED_ROWS));
+      await catalogPool.query(`UPDATE catalog.background_job_files SET ExpectedRows = ExpectedRows + ? WHERE JobFileID = ?`, [
+        ESTIMATE_EXCESS_OVER_PARSED_ROWS,
+        fileTwoBefore.jobFileID
+      ]);
+      console.log(`[estimate above parsed count] file rows after: ${JSON.stringify(await fileRowsOfJob(jobID))}`);
+      expect((await fileTwoOf(jobID)).expectedRows, 'file two now holds an estimate above its parsed row count').toBe(
+        fileTwoBefore.expectedRows! + ESTIMATE_EXCESS_OVER_PARSED_ROWS
+      );
+    }
+
+    it('a resumed job whose file row holds a row estimate above the parsed count still reports the unresolved row its note records', async () => {
+      const jobID = await createThreeFileJob();
+      await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      await raiseExpectedRowsOfFileTwoToAnEstimate(jobID);
+      const noteBeforeResume = (await fileTwoOf(jobID)).errorMessage;
+
+      const resumed = await retryAndObserve(jobID, threeFileDeps);
+      const completedMessage = await completedEventMessage(jobID);
+      console.log(`[estimate above parsed count] resumed: completed message=${completedMessage} file two note=${(await fileTwoOf(jobID)).errorMessage}`);
+      expect(resumed.status, `the resumed attempt finishes: ${resumed.lastError}`).toBe('completed');
+      expect(resumed.eventTypes, 'the attempt resumes past the files').toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+      expect(completedMessage, 'the unresolved row the note records is reported').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+      expect((await fileTwoOf(jobID)).errorMessage, "file two's note is unchanged").toBe(noteBeforeResume);
+    }, 300000);
+
+    it('a skipping attempt whose file row holds a row estimate above the parsed count still reports the unresolved row its note records', async () => {
+      const jobID = await createThreeFileJob();
+      const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+      await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      sharedState.onSchemaQuery = null;
+      expect(death.died(), 'the first attempt dies after its files ingested, before the pipeline returned').toBe(true);
+      await raiseExpectedRowsOfFileTwoToAnEstimate(jobID);
+      const noteBeforeSkip = (await fileTwoOf(jobID)).errorMessage;
+
+      const retry = await retryAndObserve(jobID, threeFileDeps);
+      const completedMessage = await completedEventMessage(jobID);
+      console.log(
+        `[estimate above parsed count] skipping attempt: completed message=${completedMessage} file two note=${(await fileTwoOf(jobID)).errorMessage}`
+      );
+      expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+      expect(retry.load.ingestCalls, 'the retry skips the ingested files').toBe(0);
+      expect(completedMessage, 'the unresolved row the note records is reported').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+      expect((await fileTwoOf(jobID)).errorMessage, "file two's note is unchanged by the skip").toBe(noteBeforeSkip);
+    }, 300000);
+
+    it('a file ingested by an attempt that later died keeps its unresolved count through a skipping attempt and a resumed one', async () => {
+      const jobID = await createThreeFileJob();
+      const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+      await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      sharedState.onSchemaQuery = null;
+      expect(death.died()).toBe(true);
+      const [file2AfterDeath] = (await getBackgroundJobWithDetails(catalogPool, jobID))!.files.filter(file => file.fileName === FILE2_NAME);
+      console.log(`[counts across attempts] after the death: ${JSON.stringify(await fileRowsOfJob(jobID))}`);
+      expect(file2AfterDeath.errorMessage, 'file two says it kept an unresolved row').not.toBeNull();
+
+      await setNextAttemptPast(jobID);
+      const fetchedBySkippingAttempt: string[] = [];
+      const retryCountAfterDeath = (await getBackgroundJob(catalogPool, jobID))!.retryCount;
+      await finishForeignValidationRun(await parkOnBusyValidation(jobID, fixtureDeps(THREE_FILE_TEXTS, fetchedBySkippingAttempt), retryCountAfterDeath));
+      console.log(
+        `[counts across attempts] after the skipping attempt parked: fetched=${JSON.stringify(fetchedBySkippingAttempt)} ${JSON.stringify(await fileRowsOfJob(jobID))}`
+      );
+      expect(fetchedBySkippingAttempt, 'the second attempt skips the two ingested files and parses only the all-rejected one').toEqual([FILE3_NAME]);
+
+      const resumed = await retryAndObserve(jobID, threeFileDeps);
+      const [file2AtEnd] = (await getBackgroundJobWithDetails(catalogPool, jobID))!.files.filter(file => file.fileName === FILE2_NAME);
+      expect(resumed.status, `the third attempt finishes: ${resumed.lastError}`).toBe('completed');
+      expect(resumed.eventTypes).toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+      expect(resumed.processedRows).toBe(THREE_FILE_PROCESSED_ROWS);
+      expect(resumed.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+      expect(await completedEventMessage(jobID), 'the unresolved row is still reported').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+      expect(file2AtEnd.errorMessage, "file two's own note is not erased by the skip").toBe(file2AfterDeath.errorMessage);
+      expect(await censusRejectTags()).toEqual(THREE_FILE_REJECT_TAGS);
+    }, 300000);
+
+    it('an attempt that skips files an earlier attempt ingested and then completes reports their unresolved row and ingests nothing twice', async () => {
+      const jobID = await createThreeFileJob();
+      const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+      await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      sharedState.onSchemaQuery = null;
+      expect(death.died()).toBe(true);
+      expect(await jobEventTypes(jobID), 'the dead attempt never wrote a collapsing event, so the retry runs the pipeline').not.toContain(JOB_EVENT_COLLAPSING);
+      const ingestedAtCrash = [...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))];
+      expect(ingestedAtCrash, 'the files were ingested before the crash').not.toEqual([]);
+
+      const retry = await retryAndObserve(jobID, threeFileDeps);
+      const completedMessage = await completedEventMessage(jobID);
+      console.log(`[skipping attempt completes] fetched=${JSON.stringify(retry.fetched)} completed message=${completedMessage}`);
+      expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+      expect(retry.fetched, 'the skipped files are not downloaded; only the all-rejected file is parsed').toEqual([FILE3_NAME]);
+      expect(retry.load.ingestCalls, 'nothing is ingested again').toBe(0);
+      expect(
+        [...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))],
+        'the ingested rows are the ones from before the crash'
+      ).toEqual(ingestedAtCrash);
+      expect(retry.processedRows).toBe(THREE_FILE_PROCESSED_ROWS);
+      expect(retry.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+      expect(completedMessage, 'the unresolved row of the skipped file is reported').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+    }, 300000);
+
+    it('a crash after the last ingest but before the deferred rejects are recorded: the retry still records them', async () => {
+      const jobID = await createThreeFileJob();
+      const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+      await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      sharedState.onSchemaQuery = null;
+      const details = await getBackgroundJobWithDetails(catalogPool, jobID);
+      const collapsingEventsAtCrash = (await jobEventTypes(jobID)).filter(type => type === JOB_EVENT_COLLAPSING).length;
+      console.log(
+        `[crash before rejects recorded] at crash: file statuses=${JSON.stringify(details!.files.map(file => `${file.fileName}:${file.status}`))} ` +
+          `collapsing events=${collapsingEventsAtCrash} file 3 rejects recorded=${JSON.stringify(await censusRejectTags(FILE3_NAME))}`
+      );
+      expect(death.died()).toBe(true);
+      expect(collapsingEventsAtCrash, 'the pipeline never returned, so no event says that the data is in').toBe(0);
+      expect(details!.status).toBe('waiting_retry');
+      expect(await censusRejectTags(FILE3_NAME), 'the deferred rejects were not recorded before the crash').toEqual([]);
+      const ingestedAtCrash = [...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))];
+
+      const retry = await retryAndObserve(jobID, threeFileDeps);
+      expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+      expect(await censusRejectTags(FILE3_NAME), 'the retry records the deferred rejects, each once').toEqual(FILE3_REJECT_TAGS);
+      expect(await censusRejectTags(), 'and keeps the rejects recorded before the crash').toEqual(THREE_FILE_REJECT_TAGS);
+      expect([...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))], 'the ingested rows are not ingested again').toEqual(
+        ingestedAtCrash
+      );
+      expect(retry.load.ingestCalls).toBe(0);
+    }, 240000);
+
+    it('a failed catalog write of the collapsing event is tried again, so the attempt still records that its data is in', async () => {
+      const jobID = await createTwoFileJob();
+      let failures = 0;
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventType !== JOB_EVENT_COLLAPSING || failures > 0) return;
+        failures += 1;
+        throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+      };
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      const eventTypes = await jobEventTypes(jobID);
+      const job = await getBackgroundJob(catalogPool, jobID);
+      console.log(`[marker retry] failures=${failures} status=${job?.status} retryCount=${job?.retryCount} events=${JSON.stringify(eventTypes)}`);
+      expect(failures).toBe(1);
+      expect(job!.status, 'the same attempt goes on and finishes').toBe('completed');
+      expect(job!.retryCount).toBe(0);
+      expect(eventTypes.filter(type => type === JOB_EVENT_CLAIMED)).toHaveLength(1);
+      expect(eventTypes.filter(type => type === JOB_EVENT_COLLAPSING)).toHaveLength(1);
+    }, 240000);
+
+    it('when every try of the collapsing write fails, the job parks on the last error after exactly the allowed tries', async () => {
+      const jobID = await createTwoFileJob();
+      let writeTries = 0;
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventType !== JOB_EVENT_COLLAPSING) return;
+        writeTries += 1;
+        throw new Error(`${SIMULATED_CATALOG_FAILURE_MESSAGE} (try ${writeTries})`);
+      };
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      const job = await getBackgroundJob(catalogPool, jobID);
+      const eventTypes = await jobEventTypes(jobID);
+      console.log(
+        `[marker retry] tries=${writeTries} status=${job?.status} retryCount=${job?.retryCount} lastError=${job?.lastError} events=${JSON.stringify(eventTypes)}`
+      );
+      expect(writeTries, 'the write is tried three times and no more').toBe(3);
+      expect(job!.status, 'the job parks as it would have before').toBe('waiting_retry');
+      expect(job!.retryCount).toBe(1);
+      expect(job!.lastError, 'the last error is the one that is reported').toContain(`${SIMULATED_CATALOG_FAILURE_MESSAGE} (try 3)`);
+      expect(eventTypes, 'no event says that the data is in').not.toContain(JOB_EVENT_COLLAPSING);
+    }, 240000);
+
+    it('a lost lease during the collapsing write ends the attempt at once: the write is not tried again', async () => {
+      const jobID = await createTwoFileJob();
+      let writeTries = 0;
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventType !== JOB_EVENT_COLLAPSING) return;
+        writeTries += 1;
+        throw new WorkerLeaseLostError(jobID, 'the worker whose lease was lost');
+      };
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      const job = await getBackgroundJob(catalogPool, jobID);
+      const eventTypes = await jobEventTypes(jobID);
+      console.log(`[marker retry] tries=${writeTries} status=${job?.status} retryCount=${job?.retryCount} events=${JSON.stringify(eventTypes)}`);
+      expect(writeTries).toBe(1);
+      expect(job!.status, 'the displaced worker abandons the job silently and leaves it as it was').toBe('running');
+      expect(eventTypes, 'the abandoned attempt does not park the job').not.toContain('waiting_retry');
+      expect(job!.retryCount, 'no retry was spent').toBe(0);
+    }, 240000);
+
+    it('a cancel requested while the collapsing write waits to be tried again still ends the job as cancelled', async () => {
+      const jobID = await createTwoFileJob();
+      let writeTries = 0;
+      sharedState.onJobStatusWrite = async update => {
+        if (update.eventType !== JOB_EVENT_COLLAPSING) return;
+        writeTries += 1;
+        if (writeTries === 1) throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+        if (writeTries === 2) await requestCancel(jobID);
+      };
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      const job = await getBackgroundJob(catalogPool, jobID);
+      const eventTypes = await jobEventTypes(jobID);
+      console.log(`[marker retry] tries=${writeTries} status=${job?.status} phase=${job?.phase} events=${JSON.stringify(eventTypes)}`);
+      expect(writeTries, 'the write is tried again while the cancel is pending').toBe(2);
+      expect(job!.status, 'the cancel is not lost to the retried write').toBe('cancelled');
+      expect(eventTypes[eventTypes.length - 1]).toBe(JOB_EVENT_CANCELLED);
+    }, 240000);
+
+    it('cancelling a loaded job that waits to retry keeps its ingested rows and never runs it again', async () => {
+      const jobID = await createThreeFileJob();
+      await parkOnBusyValidation(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      const tagsWhenParked = await censusTags();
+      const rejectsWhenParked = await censusRejectTags();
+      const waitingJob = await getBackgroundJobWithDetails(catalogPool, jobID);
+
+      expect(await cancelBackgroundJob(catalogPool, jobID, TEST_USER)).toBe(true);
+      await cleanupCancelledUnclaimedJobArtifacts(ConnectionManager.getInstance(), waitingJob!);
+      const cancelled = await getBackgroundJob(catalogPool, jobID);
+      const eventsAfterCancel = await jobEventTypes(jobID);
+      console.log(
+        `[cancel while waiting] status=${cancelled?.status} phase=${cancelled?.phase} tags before=${JSON.stringify(tagsWhenParked)} after=${JSON.stringify(await censusTags())} ` +
+          `rejects before=${JSON.stringify(rejectsWhenParked)} after=${JSON.stringify(await censusRejectTags())} events=${JSON.stringify(eventsAfterCancel)}`
+      );
+      expect(cancelled!.status).toBe('cancelled');
+      expect(cancelled!.phase).toBe('cancelled');
+      expect(eventsAfterCancel[eventsAfterCancel.length - 1], 'the cancel is the last thing recorded').toBe(JOB_EVENT_CANCELLED);
+      expect(eventsAfterCancel, 'a cancel deletes no event').toContain(JOB_EVENT_COLLAPSING);
+      expect(rejectsWhenParked).toEqual(THREE_FILE_REJECT_TAGS);
+      expect(await censusTags(), 'completed batches are left alone by a cancel').toEqual(tagsWhenParked);
+      expect(await censusRejectTags(), 'the rejects that survive a cancel').toEqual(REJECT_TAGS_LEFT_BY_CANCEL);
+
+      await setNextAttemptPast(jobID);
+      sharedState.statementLog = [];
+      await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      expect((await getBackgroundJob(catalogPool, jobID))!.status, 'a cancelled job is never run again').toBe('cancelled');
+      expect(sharedState.statementLog, 'no statement reaches the site schema').toEqual([]);
+    }, 240000);
+
+    it('a Revisions Upload job A loads and parks, Clean Re-Upload B completes, A retries: B is unchanged and A adds nothing', async () => {
+      const olderJobID = await createCsvJob(
+        [
+          { fileName: FILE1_NAME, expectedRows: 6 },
+          { fileName: FILE2_NAME, expectedRows: 4 }
+        ],
+        UploadMode.REVISIONS
+      );
+      await loadThenPark(olderJobID, healthyDeps());
+      expect(await censusTags(), "A's rows are in when it parks").toEqual(OLDER_JOB_TAGS);
+      const newer = await completeNewerUpload();
+
+      const retry = await retryAndObserve(olderJobID, twoFileDeps);
+      expect(retry.status, `A finishes: ${retry.lastError}`).toBe('completed');
+      expect(await censusTags(), "A's rows are not added on top of B's").toEqual(NEWER_TAGS);
+      expect(await censusRowIdentities()).toEqual(newer.rowIdentities);
+      expect(retry.fetched).toEqual([]);
+      expect(retry.load).toEqual(NO_LOAD_ACTIVITY);
+      expect(retry.eventTypes).toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+    }, 240000);
+
+    describe('jobs parked or retried by the code that had no resume rule', () => {
+      it('after a retry by the old code that died while recording the rejects again, the job goes through the pipeline and the rejects are recorded', async () => {
+        const jobID = await createThreeFileJob();
+        await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        const ingestedWhenParked = [...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))];
+
+        await setNextAttemptPast(jobID);
+        const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+        await runAttemptAsBeforeTheFix(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        sharedState.onSchemaQuery = null;
+        const leftByOldCode = {
+          files: (await getBackgroundJobWithDetails(catalogPool, jobID))!.files.map(file => `${file.fileName}:${file.status}`),
+          eventTypesSinceThePipelineReturned: await eventTypesSinceThePipelineReturned(jobID),
+          file3Rejects: await censusRejectTags(FILE3_NAME)
+        };
+        console.log(`[old-code retry: rejects] died=${death.died()} left=${JSON.stringify(leftByOldCode)}`);
+        expect(death.died()).toBe(true);
+        expect(leftByOldCode.files, 'every file still looks final').toEqual([`${FILE1_NAME}:processed`, `${FILE2_NAME}:processed`, `${FILE3_NAME}:failed`]);
+        expect(leftByOldCode.file3Rejects, 'the old retry deleted the rejects and died before recording them again').toEqual([]);
+        expect(
+          leftByOldCode.eventTypesSinceThePipelineReturned.filter(type => PIPELINE_EVENT_TYPES.includes(type)),
+          'the old retry left staging events newer than the collapsing event and no ingestion event'
+        ).toEqual(['staging', 'staging', 'staging']);
+
+        const retry = await retryAndObserve(jobID, threeFileDeps);
+        expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+        expect(retry.fetched, 'it runs the pipeline: the all-rejected file is parsed again').toEqual([FILE3_NAME]);
+        expect(await censusRejectTags(FILE3_NAME), 'the rejects are back').toEqual(FILE3_REJECT_TAGS);
+        expect(await censusRejectTags()).toEqual(THREE_FILE_REJECT_TAGS);
+        expect([...(await fetchIngestedIDs(FILE1_NAME)), ...(await fetchIngestedIDs(FILE2_NAME))], 'nothing is ingested again').toEqual(ingestedWhenParked);
+        expect(retry.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+      }, 300000);
+
+      it('after a retry by the old code that loaded nothing new and parked again, the job resumes and still reports its unresolved row', async () => {
+        const jobID = await createThreeFileJob();
+        await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        const rowsWhenParked = await censusRowIdentities();
+
+        await setNextAttemptPast(jobID);
+        const foreignRun = occupyValidationWhenReached();
+        await runAttemptAsBeforeTheFix(jobID, fixtureDeps(THREE_FILE_TEXTS));
+        sharedState.onJobStatusWrite = null;
+        await finishForeignValidationRun(foreignRun.runID());
+        // The skip path without the resume rule cleared the file's note and kept its counts.
+        await catalogPool.query(`UPDATE catalog.background_job_files SET ErrorMessage = NULL WHERE JobID = ? AND FileName = ?`, [jobID, FILE2_NAME]);
+        console.log(
+          `[old-code retry: parked again] status=${(await getBackgroundJob(catalogPool, jobID))?.status} events since the newest collapsing=${JSON.stringify(await eventTypesSinceThePipelineReturned(jobID))} ` +
+            `files=${JSON.stringify(await fileRowsOfJob(jobID))}`
+        );
+        expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('waiting_retry');
+        const rowsAfterOldRetry = await censusRowIdentities();
+
+        const retry = await retryAndObserve(jobID, threeFileDeps);
+        expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+        expect(retry.eventTypes).toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+        expect(retry.fetched).toEqual([]);
+        expect(retry.load).toEqual(NO_LOAD_ACTIVITY);
+        expect(await censusRowIdentities(), 'the resumed attempt changes no row').toEqual(rowsAfterOldRetry);
+        expect(
+          rowsAfterOldRetry.filter(row => row.StemGUID !== null),
+          'ingested rows are the ones loaded first'
+        ).toEqual(rowsWhenParked.filter(row => row.StemGUID !== null));
+        expect(retry.processedRows).toBe(THREE_FILE_PROCESSED_ROWS);
+        expect(retry.failedRows).toBe(THREE_FILE_FAILED_ROWS);
+        expect(await completedEventMessage(jobID), 'the unresolved count is read from the file counts, not from the cleared note').toBe(
+          completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS)
+        );
+      }, 300000);
+
+      it('after a retry by the old code that died while staging again, the job goes through the pipeline and its stranded staged rows are removed', async () => {
+        const olderJobID = await createTwoFileJob();
+        await loadThenPark(olderJobID, healthyDeps());
+        await completeNewerUpload();
+
+        const originalChunkRows = process.env.BACKGROUND_UPLOAD_CHUNK_ROWS;
+        process.env.BACKGROUND_UPLOAD_CHUNK_ROWS = String(CANCEL_PROBE_CHUNK_ROWS);
+        let stagingInserts = 0;
+        const death = killWorkerAtSchemaStatement(olderJobID, sql => TEMPORARY_MEASUREMENTS_INSERT.test(sql) && ++stagingInserts === 2);
+        try {
+          await setNextAttemptPast(olderJobID);
+          await runAttemptAsBeforeTheFix(olderJobID, healthyDeps());
+        } finally {
+          sharedState.onSchemaQuery = null;
+          if (originalChunkRows === undefined) delete process.env.BACKGROUND_UPLOAD_CHUNK_ROWS;
+          else process.env.BACKGROUND_UPLOAD_CHUNK_ROWS = originalChunkRows;
+        }
+        const leftByOldCode = {
+          files: (await getBackgroundJobWithDetails(catalogPool, olderJobID))!.files.map(file => `${file.fileName}:${file.status}`),
+          eventTypesSinceThePipelineReturned: await eventTypesSinceThePipelineReturned(olderJobID),
+          stagedRows: await stagedRowCountOfJobFiles([FILE1_NAME, FILE2_NAME]),
+          censusTags: await censusTags()
+        };
+        console.log(`[old-code retry: staging] died=${death.died()} left=${JSON.stringify(leftByOldCode)}`);
+        expect(death.died()).toBe(true);
+        expect(leftByOldCode.files, 'every file still looks final').toEqual([`${FILE1_NAME}:processed`, `${FILE2_NAME}:processed`]);
+        expect(leftByOldCode.stagedRows, 'one committed chunk of file one is stranded in staging').toBe(CANCEL_PROBE_CHUNK_ROWS);
+        expect(leftByOldCode.eventTypesSinceThePipelineReturned.filter(type => PIPELINE_EVENT_TYPES.includes(type))).toEqual(['staging', 'staging']);
+        expect(leftByOldCode.censusTags, 'B is still whole at this point').toEqual(NEWER_TAGS);
+
+        const retry = await retryAndObserve(olderJobID, twoFileDeps);
+        expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+        expect(retry.fetched, 'it runs the pipeline, whose cleanup removes the stranded rows').toEqual([FILE1_NAME, FILE2_NAME]);
+        expect(await stagedRowCountOfJobFiles([FILE1_NAME, FILE2_NAME]), 'no staged row of A is left behind').toBe(0);
+        expect(await countTempRows()).toBe(0);
+        expect(await censusTags(), 'the old code had begun loading A again, so A is loaded over B as it was before the resume rule').toEqual(OLDER_JOB_TAGS);
+      }, 300000);
+    });
+
+    describe('the interrupted-upload warning', () => {
+      const BROWSER_FILE_ID = 'browser-upload.csv';
+      const JOB_SESSION_AGE_WHEN_BROWSER_UPLOAD_DIED_MINUTES = 10;
+      const BROWSER_UPLOAD_AGE_AFTER_JOB_SESSION_MINUTES = 5;
+      const BROWSER_UPLOAD_AGE_BEFORE_JOB_SESSION_MINUTES = 20;
+
+      /** A browser Clean Re-Upload that died after it began replacing the census, created `minutesAgo`. */
+      async function seedInterruptedBrowserUpload(label: string, minutesAgo: number): Promise<string> {
+        const browserSession = await createUploadSession(
+          schema,
+          plotID,
+          censusID,
+          INTERACTIVE_USER,
+          BROWSER_FILE_ID,
+          3,
+          `${MEASUREMENT_UPLOAD_IDEMPOTENCY_KEY_PREFIX}${label}`,
+          UploadMode.CLEAN_REUPLOAD
+        );
+        await updateSessionState(schema, browserSession.sessionId, UploadSessionState.ABANDONED, 'the browser upload died');
+        await connection.query(
+          `UPDATE upload_sessions SET created_at = DATE_SUB(NOW(), INTERVAL ? MINUTE), census_replacement_completed_at = NOW() WHERE session_id = ?`,
+          [minutesAgo, browserSession.sessionId]
+        );
+        return browserSession.sessionId;
+      }
+
+      async function sessionsOldestFirst(): Promise<string[]> {
+        const [rows] = await connection.query<RowDataPacket[]>(
+          `SELECT file_id, state, mode, census_replacement_completed_at IS NOT NULL AS markerSet FROM upload_sessions ORDER BY created_at, session_id`
+        );
+        return rows.map(row => `${row.file_id}:${row.state}:${row.mode}:marker=${row.markerSet}`);
+      }
+
+      it('a browser upload interrupted while A waits is still reported after A finishes without loading', async () => {
+        const olderJobID = await createTwoFileJob();
+        await loadThenPark(olderJobID, healthyDeps());
+        await connection.query(`UPDATE upload_sessions SET created_at = DATE_SUB(NOW(), INTERVAL ? MINUTE) WHERE file_id = ?`, [
+          JOB_SESSION_AGE_WHEN_BROWSER_UPLOAD_DIED_MINUTES,
+          `${BACKGROUND_JOB_FILE_ID_PREFIX}${olderJobID}`
+        ]);
+        const browserSessionID = await seedInterruptedBrowserUpload('interrupted-while-waiting', BROWSER_UPLOAD_AGE_AFTER_JOB_SESSION_MINUTES);
+        const connectionManager = ConnectionManager.getInstance();
+        const before = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+
+        const retry = await retryAndObserve(olderJobID, twoFileDeps);
+        const after = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+        console.log(
+          `[interrupted while waiting] before=${JSON.stringify(before)} after=${JSON.stringify(after)} sessions=${JSON.stringify(await sessionsOldestFirst())}`
+        );
+        expect(before).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: browserSessionID, censusMayBeIncomplete: true });
+        expect(retry.status).toBe('completed');
+        expect(retry.load, 'A replaced nothing on this attempt').toEqual(NO_LOAD_ACTIVITY);
+        expect(after, 'the interrupted browser upload is still reported').toEqual(before);
+      }, 300000);
+
+      it('a browser upload interrupted before A loaded is settled by A, also when A finishes on a later attempt', async () => {
+        const browserSessionID = await seedInterruptedBrowserUpload('interrupted-before-the-job', BROWSER_UPLOAD_AGE_BEFORE_JOB_SESSION_MINUTES);
+        const connectionManager = ConnectionManager.getInstance();
+        const beforeTheJob = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+        const olderJobID = await createTwoFileJob();
+        await loadThenPark(olderJobID, healthyDeps());
+        const whileWaiting = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+
+        const retry = await retryAndObserve(olderJobID, twoFileDeps);
+        const after = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+        console.log(
+          `[interrupted before the job] before=${JSON.stringify(beforeTheJob)} while A waits=${JSON.stringify(whileWaiting)} after=${JSON.stringify(after)} sessions=${JSON.stringify(await sessionsOldestFirst())}`
+        );
+        expect(beforeTheJob).toMatchObject({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: browserSessionID });
+        expect(retry.status).toBe('completed');
+        expect(retry.load).toEqual(NO_LOAD_ACTIVITY);
+        expect(after, "A's first attempt replaced the census after that upload, so nothing is left to report").toEqual({
+          status: INTERRUPTED_UPLOAD_STATUS.none
+        });
+      }, 300000);
+    });
+
+    const EVENT_WINDOW_OF_JOB_DETAILS = 100;
+    const FILLER_EVENT_COUNT = EVENT_WINDOW_OF_JOB_DETAILS + 50;
+    const FILLER_EVENT_TYPE = 'setup_diagnostic';
+
+    it(`the loaded state survives ${FILLER_EVENT_COUNT} later events, a second park, a death reclaimed by the sweeper and a newer upload`, async () => {
+      const olderJobID = await createTwoFileJob();
+      await loadThenPark(olderJobID, healthyDeps());
+      for (let filler = 0; filler < FILLER_EVENT_COUNT; filler++) {
+        await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message) VALUES (?, ?, ?)`, [
+          olderJobID,
+          FILLER_EVENT_TYPE,
+          `filler ${filler}`
+        ]);
+      }
+      const windowed = await getBackgroundJobWithDetails(catalogPool, olderJobID);
+      console.log(
+        `[durability] events returned with the job=${windowed!.events.length}; collapsing among them=${windowed!.events.some(event => event.eventType === JOB_EVENT_COLLAPSING)}; ` +
+          `collapsing rows in the table=${(await jobEventTypes(olderJobID)).filter(type => type === JOB_EVENT_COLLAPSING).length}`
+      );
+      expect(
+        windowed!.events.some(event => event.eventType === JOB_EVENT_COLLAPSING),
+        `the collapsing event is outside the ${EVENT_WINDOW_OF_JOB_DETAILS}-event window`
+      ).toBe(false);
+      const newer = await completeNewerUpload();
+
+      const eventIDBeforeSecondPark = await newestEventID(olderJobID);
+      await setNextAttemptPast(olderJobID);
+      sharedState.statementLog = [];
+      const fetches: string[] = [];
+      const secondForeignRunID = await parkOnBusyValidation(olderJobID, healthyDeps(fetches));
+      expect(await jobEventTypes(olderJobID, eventIDBeforeSecondPark), 'the second attempt resumes and parks again').toEqual(
+        RESUMED_ATTEMPT_PARKED_ON_VALIDATION_EVENT_TYPES
+      );
+      expect(loadActivity()).toEqual(NO_LOAD_ACTIVITY);
+      expect(await censusSnapshot(), "B's rows after A parked a second time").toEqual(newer.snapshot);
+      await finishForeignValidationRun(secondForeignRunID);
+
+      await setNextAttemptPast(olderJobID);
+      const death = killWorkerAtProgressWrite(olderJobID, JOB_EVENT_COLLAPSING);
+      await runJobIfClaimable(olderJobID, healthyDeps(fetches));
+      sharedState.onJobStatusWrite = null;
+      const reclaimed = await getBackgroundJob(catalogPool, olderJobID);
+      console.log(
+        `[durability] after death + sweeper reclaim: status=${reclaimed?.status} retryCount=${reclaimed?.retryCount} lastError=${reclaimed?.lastError}`
+      );
+      expect(death.died()).toBe(true);
+      expect(reclaimed!.status).toBe('waiting_retry');
+      expect(reclaimed!.retryCount, 'a reclaim uses one retry').toBe(1);
+      expect(await censusSnapshot(), "B's rows after the death").toEqual(newer.snapshot);
+
+      const lastAttempt = await retryAndObserve(olderJobID, () => healthyDeps(fetches));
+      expect(lastAttempt.status, `A finishes: ${lastAttempt.lastError}`).toBe('completed');
+      expect(lastAttempt.eventTypes).toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+      expect(fetches, 'no attempt after the first downloaded a file').toEqual([]);
+      expect(lastAttempt.load).toEqual(NO_LOAD_ACTIVITY);
+      expect(
+        (await jobEventTypes(olderJobID, eventIDBeforeSecondPark)).filter(type => PIPELINE_EVENT_TYPES.includes(type)),
+        'no attempt after the first wrote a staging or ingestion event'
+      ).toEqual([]);
+      expect(await censusSnapshot(), "B's rows at the end").toEqual(newer.snapshot);
+    }, 300000);
+  });
+
   // -------------------------------------------------------------------------
   // Issue #561 — ArcGIS jobs commit as restartable units and a stale worker never touches the winner's session
   // -------------------------------------------------------------------------
@@ -3022,6 +4241,67 @@ describe('runJobIfClaimable — integration', () => {
         expect(sessionAfterW1.state).not.toBe(SESSION_STATE_FAILED);
         expect(jobAfterW1, 'W1 wrote nothing to the job row').toEqual(jobAfterW2);
         expect(await countRealImportRows(), 'W1 added no rows').toBe(rowsAfterW2);
+      },
+      TEST_TIMEOUT_MS
+    );
+
+    it(
+      'an ArcGIS job loads and parks on a busy validation run, a newer CSV Clean Re-Upload completes, the ArcGIS job retries: the newer rows are unchanged and the job finishes',
+      async () => {
+        const seeded = await seedArcgisImport(arcgisScope, ARCGIS_FILE_NAME, ARCGIS_IMPORT_ROW_COUNT, ARCGIS_TAG_PREFIX, TEST_USER);
+        const arcgisJobID = await createArcgisJob(seeded, UploadMode.CLEAN_REUPLOAD);
+        const foreignRun = occupyValidationWhenReached();
+        await startWorker(arcgisJobID);
+        sharedState.onJobStatusWrite = null;
+        const parked = await getBackgroundJob(catalogPool, arcgisJobID);
+        expect(parked!.status).toBe(JOB_STATUS_WAITING_RETRY);
+        expect(parked!.lastError).toContain(VALIDATION_BUSY_ERROR_TEXT);
+        expect(await countRealImportRows(), 'the ArcGIS rows are fully in when the job parks').toBe(ARCGIS_IMPORT_ROW_COUNT);
+
+        await finishForeignValidationRun(foreignRun.runID());
+        const newer = await completeNewerUpload();
+
+        const logIndexBeforeRetry = sharedState.logEntries.length;
+        const retry = await retryAndObserve(arcgisJobID, () => ({
+          fetchFileText: async file => {
+            throw new Error(`[test deps] an ArcGIS job must not download or parse ${file.fileName}`);
+          }
+        }));
+        const commitOutcomesOfRetry = sharedState.logEntries
+          .slice(logIndexBeforeRetry)
+          .filter(entry => entry.message === ARCGIS_COMMIT_COMPLETED_EVENT)
+          .map(entry => entry.details[0]);
+        console.log(`[arcgis retry] commit outcomes of the retry=${JSON.stringify(commitOutcomesOfRetry)}`);
+        expect(await censusTags(), "the census still holds the newer upload's rows").toEqual(NEWER_TAGS);
+        expect(await censusRowIdentities(), 'every row of the newer upload is unchanged').toEqual(newer.rowIdentities);
+        expect(retry.load, 'the retry stages, replaces and ingests nothing').toEqual(NO_LOAD_ACTIVITY);
+        expect(commitOutcomesOfRetry, 'the retry replays the committed import instead of loading it again').toEqual([
+          expect.objectContaining({ alreadyCommitted: true })
+        ]);
+        expect(retry.status, `the ArcGIS job finishes: ${retry.lastError}`).toBe(JOB_STATUS_COMPLETED);
+        expect(retry.processedRows).toBe(ARCGIS_IMPORT_ROW_COUNT);
+      },
+      TEST_TIMEOUT_MS
+    );
+
+    it(
+      'an ArcGIS job writes the collapsing event once: a failed write is not tried again',
+      async () => {
+        const seeded = await seedArcgisImport(arcgisScope, ARCGIS_FILE_NAME, ARCGIS_IMPORT_ROW_COUNT, ARCGIS_TAG_PREFIX, TEST_USER);
+        const arcgisJobID = await createArcgisJob(seeded, UploadMode.CLEAN_REUPLOAD);
+        let writeTries = 0;
+        sharedState.onJobStatusWrite = update => {
+          if (update.eventType !== JOB_EVENT_COLLAPSING) return;
+          writeTries += 1;
+          throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+        };
+        await startWorker(arcgisJobID);
+        sharedState.onJobStatusWrite = null;
+        const job = await getBackgroundJob(catalogPool, arcgisJobID);
+        console.log(`[marker retry] ArcGIS tries=${writeTries} status=${job?.status} lastError=${job?.lastError}`);
+        expect(writeTries, 'no ArcGIS attempt reads the event, so its write is tried once').toBe(1);
+        expect(job!.status).toBe(JOB_STATUS_WAITING_RETRY);
+        expect(job!.lastError).toContain(SIMULATED_CATALOG_FAILURE_MESSAGE);
       },
       TEST_TIMEOUT_MS
     );

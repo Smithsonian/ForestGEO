@@ -51,6 +51,8 @@ vi.mock('@/lib/db/connectionmanager', () => ({
 vi.mock('@/config/macros/azurestorage', () => ({ getContainerClient: vi.fn() }));
 vi.mock('@/ailogger', () => ({ default: mocks.logger }));
 vi.mock('@/lib/background-jobs/repository', () => ({
+  PIPELINE_RETURNED_EVENT_TYPE: 'collapsing',
+  hasBackgroundJobLoadedItsData: async () => false,
   getBackgroundJob: mocks.getBackgroundJob,
   claimBackgroundJobForWorker: mocks.claim,
   setBackgroundJobStatus: mocks.setStatus,
