@@ -5,9 +5,9 @@
  * precondition checks 1-8). Must pass before a CTFS SQL artifact is generated.
  *
  * Each check runs as a parameterized query against the app schema (schema-qualified
- * identifiers via `quoteSchema`; CensusID bound via `?` placeholder). Schema names
- * are validated against a strict regex before being backtick-quoted, preventing
- * SQL injection through schema name interpolation.
+ * identifiers via `??` placeholders resolved by `safeFormatQuery`; PlotID and CensusID
+ * bound via `?`). checkFinishedCensus also rejects a schema name that is not a plain
+ * identifier before running any SQL.
  *
  * Task 10C (ratified interim 2026-07-20 — IMPLEMENTED): publish preconditions are split
  * into WARNING vs BLOCKING kinds (see WARNING_PRECONDITION_KINDS below). Data-quality
@@ -20,11 +20,23 @@
  * server-side so stale UI cannot bypass it. Until that exists, the blocking kinds are a
  * hard stop — do NOT reclassify any of them to a warning to work around a stuck publish,
  * because a warning-only export of those kinds ships broken data to the on-prem CTFS MySQL.
+ *
+ * #545 (2026-11-29) moved insufficient-exportable-rows to the warnings on purpose: a partial
+ * census loads cleanly, and whether it is worth publishing is the researchers' call. That is
+ * a policy change, not a workaround, and the note above still holds for every blocking kind.
  */
 
-import type { Connection } from 'mysql2/promise';
-import { exportableMeasurementBaseWhere } from './exportable-measurement';
+import type { Connection, RowDataPacket } from 'mysql2/promise';
+import {
+  ALL_MEASUREMENT_LINK_ALIASES,
+  EXPORTABLE_IN_MEASUREMENT_GRAPH,
+  exportableMeasurementIdSelect,
+  joinMeasurementLinks,
+  measurementLinksMatched,
+  type MeasurementLinkAlias
+} from './exportable-measurement';
 import { TREE_TAG_MAX_WIDTH } from '../csv-to-sql-v2';
+import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -33,12 +45,10 @@ import { TREE_TAG_MAX_WIDTH } from '../csv-to-sql-v2';
 export const MAX_DISPLAY_FAILURES = 50;
 
 /**
- * Minimum fraction of a census's active measurements that must be exportable for a
- * real publish to proceed. Below this, the publish blocks with
- * `insufficient-exportable-rows` instead of silently shipping a sliver of the census
- * as an apparent success (e.g. a census that is 99.7% unvalidated would otherwise
- * publish 0.3% of its rows and report success). Quality warnings still cover smaller
- * shortfalls — this gate only catches the "most of the census is missing" case.
+ * Below this fraction of a census's active measurements being exportable, the gate
+ * reports `insufficient-exportable-rows` (e.g. a census that is 99.7% unvalidated would
+ * publish 0.3% of its rows). Since #545 that is a warning, not a block: the export route
+ * makes a real publish confirm the shortfall explicitly instead, so it can never be silent.
  */
 export const MIN_EXPORTABLE_FRACTION = 0.5;
 
@@ -69,13 +79,44 @@ const CTFS_LIMITS = {
 export type PreconditionFailureKind =
   | 'not-validated'
   | 'unresolved-error'
+  | 'exported-with-unresolved-error'
   | 'no-stem-guid'
   | 'inactive-join'
+  | 'missing-link'
   | 'unknown-attribute-code'
   | 'missing-taxonomy-fields'
   | 'string-too-long'
   | 'zero-exportable-rows'
   | 'insufficient-exportable-rows';
+
+const WARNING_PRECONDITION_KIND_LIST = [
+  'not-validated',
+  'unresolved-error',
+  'exported-with-unresolved-error',
+  'no-stem-guid',
+  'inactive-join',
+  'missing-link',
+  'insufficient-exportable-rows'
+] as const;
+
+export type WarningPreconditionKind = (typeof WARNING_PRECONDITION_KIND_LIST)[number];
+export type BlockingPreconditionKind = Exclude<PreconditionFailureKind, WarningPreconditionKind>;
+export type ExportableShortfallKind = Extract<PreconditionFailureKind, 'zero-exportable-rows' | 'insufficient-exportable-rows'>;
+
+/** Check 2's predicate: a `measurement_error_log` row (alias `mel`) that is still open. */
+export const UNRESOLVED_ERROR_LOG_CONDITION = 'COALESCE(mel.IsResolved, FALSE) = FALSE';
+
+/** Check 1's predicate, never NULL; the export preview's not-validated skip reason reuses it. */
+export const NOT_VALIDATED_CONDITION = 'cm.IsValidated IS NULL OR cm.IsValidated = FALSE';
+
+/** Check 3's predicate, never NULL; the export preview's no-stem-guid and missing-link skip reasons reuse it. */
+export const NO_STEM_GUID_CONDITION = 'cm.StemGUID IS NULL';
+
+/**
+ * A measurement with a stem whose tree, quadrat, species, genus or family link is missing, which the
+ * export's inner joins drop. Never NULL once every link is LEFT JOINed; the overview's missing-link skip reason reuses it.
+ */
+export const MISSING_LINK_CONDITION = `NOT (${NO_STEM_GUID_CONDITION}) AND NOT (${measurementLinksMatched(ALL_MEASUREMENT_LINK_ALIASES)})`;
 
 export interface PreconditionFailure {
   kind: PreconditionFailureKind;
@@ -101,34 +142,47 @@ export type PreconditionResult =
   | { ok: false; reasons: PreconditionFailure[]; count: number; totalActiveCount: number };
 
 /**
+ * Classifier injected into countPublishPreconditions (export-preview.ts). It also
+ * narrows the kind, so a caller can swap the policy without casts. Production
+ * passes isBlockingPreconditionKind.
+ */
+export type BlockingKindClassifier = (kind: PreconditionFailureKind) => kind is BlockingPreconditionKind;
+
+export interface PublishBlockerCount {
+  kind: BlockingPreconditionKind;
+  /** Distinct flagged measurements; null for the census-level shortfall kind. */
+  count: number | null;
+}
+
+/**
  * Publish-gate policy (Task 10C, ratified 2026-07-20: "warn on quality, keep structural
- * blocking"). Two kinds of precondition failure:
+ * blocking"; #545 and #546, 2026-11-29). Two kinds of precondition failure:
  *
- *  - WARNING kinds are data-quality notices about rows the export ALREADY excludes via
- *    exportableMeasurementBaseWhere (IsValidated=TRUE, StemGUID NOT NULL, active joins).
- *    Surfacing them and letting the publish proceed drops nothing the artifact would have
- *    carried — the operator is simply told which rows won't be exported.
+ *  - WARNING kinds are data-quality notices. Surfacing them and letting the publish
+ *    proceed ships nothing the artifact would not have carried anyway:
+ *      • not-validated, unresolved-error, no-stem-guid, inactive-join, missing-link — rows the export
+ *        excludes (exportableMeasurementBaseWhere plus the inner-joined links), so the
+ *        operator is told which rows won't be exported. Each condition is true only of
+ *        rows the export really drops (#546). missing-link states its exact count in the
+ *        message, because the ID list is capped;
+ *      • exported-with-unresolved-error — the opposite case: rows the export DOES ship
+ *        although they still carry an open measurement_error_log entry;
+ *      • insufficient-exportable-rows — less than MIN_EXPORTABLE_FRACTION of the census's
+ *        active rows is exportable. The artifact still loads; the export route makes a
+ *        real publish acknowledge the shortfall instead of blocking it (#545).
  *  - BLOCKING kinds are destination-integrity constraints. An artifact that violates them
  *    fails to load into, or silently truncates data in, the on-prem CTFS MySQL:
  *      • unknown-attribute-code — the row IS exported (base WHERE does not filter on
  *        attributes) carrying a code the destination's TSMAttributes cannot resolve;
  *      • missing-taxonomy-fields — the destination mnemonic lookup cannot run;
  *      • string-too-long — a value overflows a narrower CTFS column;
- *      • zero-exportable-rows — an empty/meaningless artifact;
- *      • insufficient-exportable-rows — quality exclusions leave less than
- *        MIN_EXPORTABLE_FRACTION of the census's active rows, so a "successful" publish
- *        would silently omit most of the census.
+ *      • zero-exportable-rows — an empty/meaningless artifact.
  *    These stay blocking so the "warn, don't block" relaxation can never ship broken data
  *    to CTFS.
  */
-export const WARNING_PRECONDITION_KINDS: ReadonlySet<PreconditionFailureKind> = new Set<PreconditionFailureKind>([
-  'not-validated',
-  'unresolved-error',
-  'no-stem-guid',
-  'inactive-join'
-]);
+export const WARNING_PRECONDITION_KINDS: ReadonlySet<PreconditionFailureKind> = new Set<PreconditionFailureKind>(WARNING_PRECONDITION_KIND_LIST);
 
-export function isBlockingPreconditionKind(kind: PreconditionFailureKind): boolean {
+export function isBlockingPreconditionKind(kind: PreconditionFailureKind): kind is BlockingPreconditionKind {
   return !WARNING_PRECONDITION_KINDS.has(kind);
 }
 
@@ -153,14 +207,13 @@ export function partitionPreconditionFailures(reasons: PreconditionFailure[]): {
 // ---------------------------------------------------------------------------
 
 /**
- * Validate and backtick-quote a MySQL schema name for use as a SQL identifier.
- * Throws on names that contain non-identifier characters to prevent injection.
+ * Reject a schema name that is not a plain identifier, before any SQL runs.
+ * safeFormatQuery validates every query again against the app's schema whitelist.
  */
-function quoteSchema(schema: string): string {
+function assertPlainSchemaName(schema: string): void {
   if (!SCHEMA_NAME_RE.test(schema)) {
     throw new Error(`Invalid schema name: ${schema}`);
   }
-  return `\`${schema}\``;
 }
 
 /**
@@ -170,6 +223,222 @@ function quoteSchema(schema: string): string {
 async function gatherIds(conn: Connection, sql: string, params: unknown[]): Promise<number[]> {
   const [rows] = await conn.query<any[]>(sql, params);
   return (rows as Array<{ CoreMeasurementID: number }>).slice(0, MAX_DISPLAY_FAILURES).map(r => Number(r.CoreMeasurementID));
+}
+
+interface RowCheckDeclaration {
+  kind: PreconditionFailureKind;
+  /** A function words the message with the exact number of flagged measurements, which the capped ID list cannot give. */
+  message: string | ((flaggedCount: number) => string);
+  /** Every column alias-qualified: the overview's single pass joins every link, where a bare name can be ambiguous. */
+  condition: string;
+}
+
+/** A check over the measurement's one-row-per-measurement links (exportable-measurement.ts). */
+export interface MeasurementGraphRowCheck extends RowCheckDeclaration {
+  joinShape: 'measurement-graph';
+  /** Inner-joined by the gate; guarded with measurementLinksMatched in the overview's single pass. */
+  links: readonly MeasurementLinkAlias[];
+}
+
+/** A check that joins a table holding many rows per measurement, so it is counted with DISTINCT in its own statement. */
+export interface RelatedRowsRowCheck extends RowCheckDeclaration {
+  joinShape: 'related-rows';
+  relatedRowsJoin: string;
+}
+
+export type PreconditionRowCheck = MeasurementGraphRowCheck | RelatedRowsRowCheck;
+
+/** Checks 2 and 2b: the error log, then every link LEFT JOINed so the condition can tell exported rows from skipped ones. */
+const UNRESOLVED_ERROR_LOG_JOIN = `JOIN ??.measurement_error_log mel ON mel.MeasurementID = cm.CoreMeasurementID
+       ${joinMeasurementLinks(ALL_MEASUREMENT_LINK_ALIASES, 'LEFT JOIN')}`;
+
+function missingLinkMessage(flaggedCount: number): string {
+  const [noun, possessive] = flaggedCount === 1 ? ['measurement is', 'its'] : ['measurements are', 'their'];
+  return `${flaggedCount} ${noun} left out because ${possessive} tree, quadrat, species, genus or family link is missing`;
+}
+
+/** The census's measurements every row check starts from; the WHERE is bound [plotId, censusId]. */
+export const MEASUREMENT_SCOPE_FROM = `FROM ??.coremeasurements cm
+       JOIN ??.census c ON c.CensusID = cm.CensusID`;
+export const MEASUREMENT_SCOPE_WHERE = 'c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1';
+
+/**
+ * Row-level precondition checks 1-7b, one declaration each. checkFinishedCensus
+ * renders each through rowCheckFromWhere as a capped ID query. The overview
+ * (countPublishPreconditions, export-preview.ts) counts the measurement-graph
+ * checks in one LEFT JOIN pass and each related-rows check through
+ * rowCheckFromWhere. Both embed the same `condition`, which is what keeps the
+ * two from drifting.
+ */
+export const PRECONDITION_ROW_CHECKS: readonly PreconditionRowCheck[] = [
+  // Check 1: IsValidated IS NOT TRUE
+  // Must use `IS NULL OR = FALSE` rather than `<> TRUE` — SQL three-valued logic
+  // would silently pass NULL through a <> comparison.
+  {
+    kind: 'not-validated',
+    message: 'Measurements not validated (IsValidated is FALSE or NULL)',
+    joinShape: 'measurement-graph',
+    links: [],
+    condition: NOT_VALIDATED_CONDITION
+  },
+  // Check 2: Unresolved measurement_error_log row on a measurement the export leaves out.
+  {
+    kind: 'unresolved-error',
+    message: 'Measurements left out of the export have unresolved measurement_error_log rows',
+    joinShape: 'related-rows',
+    relatedRowsJoin: UNRESOLVED_ERROR_LOG_JOIN,
+    condition: `${UNRESOLVED_ERROR_LOG_CONDITION} AND (${EXPORTABLE_IN_MEASUREMENT_GRAPH}) IS NOT TRUE`
+  },
+  // Check 2b: Unresolved measurement_error_log row on a measurement the export still ships.
+  {
+    kind: 'exported-with-unresolved-error',
+    message: 'Exported measurements still have unresolved measurement_error_log rows',
+    joinShape: 'related-rows',
+    relatedRowsJoin: UNRESOLVED_ERROR_LOG_JOIN,
+    condition: `${UNRESOLVED_ERROR_LOG_CONDITION} AND (${EXPORTABLE_IN_MEASUREMENT_GRAPH})`
+  },
+  // Check 3: StemGUID IS NULL (app-side failure marker).
+  {
+    kind: 'no-stem-guid',
+    message: 'Measurements lack StemGUID (app-side failure marker)',
+    joinShape: 'measurement-graph',
+    links: [],
+    condition: NO_STEM_GUID_CONDITION
+  },
+  // Check 4: Joined stem or tree is inactive. DeletedAt is not checked because the export
+  // does not check it (#546).
+  {
+    kind: 'inactive-join',
+    message: 'Joined stems or trees are inactive',
+    joinShape: 'measurement-graph',
+    links: ['s', 't'],
+    condition: 's.IsActive = 0 OR t.IsActive = 0'
+  },
+  // Check 5: cmattributes.Code does not resolve to an active app attributes row.
+  // The app has no FK from cmattributes.Code to attributes.Code (by design, to allow
+  // display of invalid codes for correction), so this must be checked explicitly.
+  // attributes PK is (Code, IsActive), so require IsActive = 1 on the join.
+  {
+    kind: 'unknown-attribute-code',
+    message: 'cmattributes.Code does not resolve to an active app attributes row',
+    joinShape: 'related-rows',
+    relatedRowsJoin: `JOIN ??.cmattributes cma ON cma.CoreMeasurementID = cm.CoreMeasurementID
+       LEFT JOIN ??.attributes a ON a.Code = cma.Code AND a.IsActive = 1`,
+    condition: 'a.Code IS NULL'
+  },
+  // Check 6: Missing mnemonic needed for destination taxonomy lookup.
+  // SpeciesName, Genus, and Family are descriptive context only: the Smithsonian
+  // contract confirmed by Suzanne resolves current Species/SubSpecies on Mnemonic.
+  {
+    kind: 'missing-taxonomy-fields',
+    message: 'Species row is missing SpeciesCode required for destination mnemonic lookup',
+    joinShape: 'measurement-graph',
+    links: ['s', 't', 'sp', 'gn', 'fam'],
+    condition: "sp.SpeciesCode IS NULL OR sp.SpeciesCode = ''"
+  },
+  // Check 7: Destination-bound value exceeds CTFS legacy column width.
+  // Source column widths in the app schema may be larger than CTFS column widths.
+  // Specific limits (from spec):
+  //   Tree.Tag 20, Stem.StemTag 32, Quadrat.QuadratName 8, TSMAttributes.TSMCode 10,
+  //   DBH.Comments 128, Species.Mnemonic / SubSpecies.Mnemonic 10,
+  //   taxonomy names 64, taxonomy authorities 128.
+  // App coremeasurements.Description maps to CTFS DBH.Comments (128 char limit).
+  // App species.SpeciesCode maps to CTFS Mnemonic (10 char limit).
+  {
+    kind: 'string-too-long',
+    message: 'Destination-bound value exceeds CTFS legacy column width',
+    joinShape: 'measurement-graph',
+    links: ['s', 't', 'q', 'sp', 'gn', 'fam'],
+    condition: `CHAR_LENGTH(t.TreeTag)                        > ${CTFS_LIMITS.treeTag}
+          OR CHAR_LENGTH(s.StemTag)                     > ${CTFS_LIMITS.stemTag}
+          OR CHAR_LENGTH(q.QuadratName)                 > ${CTFS_LIMITS.quadratName}
+          OR CHAR_LENGTH(COALESCE(cm.Description, ''))  > ${CTFS_LIMITS.dbhComments}
+          OR CHAR_LENGTH(COALESCE(sp.SpeciesCode, ''))  > ${CTFS_LIMITS.speciesMnemonic}
+          OR CHAR_LENGTH(COALESCE(sp.SpeciesName, ''))  > ${CTFS_LIMITS.taxonomyName}
+          OR CHAR_LENGTH(COALESCE(sp.SubspeciesName, '')) > ${CTFS_LIMITS.taxonomyName}
+          OR CHAR_LENGTH(COALESCE(gn.Genus, ''))        > ${CTFS_LIMITS.taxonomyName}
+          OR CHAR_LENGTH(COALESCE(fam.Family, ''))      > ${CTFS_LIMITS.taxonomyName}
+          OR CHAR_LENGTH(COALESCE(sp.SpeciesAuthority, ''))    > ${CTFS_LIMITS.taxonomyAuthority}
+          OR CHAR_LENGTH(COALESCE(sp.SubspeciesAuthority, '')) > ${CTFS_LIMITS.taxonomyAuthority}
+          OR CHAR_LENGTH(COALESCE(gn.GenusAuthority, ''))      > ${CTFS_LIMITS.taxonomyAuthority}
+          OR EXISTS (
+            SELECT 1
+              FROM ??.cmattributes cma
+             WHERE cma.CoreMeasurementID = cm.CoreMeasurementID
+               AND CHAR_LENGTH(COALESCE(cma.Code, '')) > ${CTFS_LIMITS.tsmCode}
+          )`
+  },
+  // Check 7b: a stem link the export inner-joins is missing. Every link is LEFT JOINed so the condition can see the gap.
+  {
+    kind: 'missing-link',
+    message: missingLinkMessage,
+    joinShape: 'related-rows',
+    relatedRowsJoin: joinMeasurementLinks(ALL_MEASUREMENT_LINK_ALIASES, 'LEFT JOIN'),
+    condition: MISSING_LINK_CONDITION
+  }
+];
+
+/**
+ * The gate's `FROM … WHERE …` for one check: the census scope, the check's inner
+ * joins, then its condition. Bound [plotId, censusId]; `??` resolved by safeFormatQuery.
+ */
+export function rowCheckFromWhere(check: PreconditionRowCheck): string {
+  const joins = check.joinShape === 'measurement-graph' ? joinMeasurementLinks(check.links, 'JOIN') : check.relatedRowsJoin;
+  return `${MEASUREMENT_SCOPE_FROM}
+       ${joins}
+      WHERE ${MEASUREMENT_SCOPE_WHERE}
+        AND (${check.condition})`;
+}
+
+/** Distinct measurements a check flags, uncapped. Bound [plotId, censusId]; the overview and the gate's count-bearing messages use it. */
+export async function countFlaggedMeasurements(conn: Connection, input: PreconditionInput, check: PreconditionRowCheck): Promise<number> {
+  const [rows] = await conn.query<RowDataPacket[]>(
+    safeFormatQuery(input.schema, `SELECT COUNT(DISTINCT cm.CoreMeasurementID) AS n ${rowCheckFromWhere(check)}`),
+    [input.plotId, input.censusId]
+  );
+  return Number(rows[0].n);
+}
+
+/**
+ * Check 8's two counts: exportable measurements (the shared exportable-ID
+ * subquery, i.e. the same full join graph and WHERE clause as selectMeasurements)
+ * and active measurements in the census, exportable or not.
+ */
+async function countExportableAndActiveMeasurements(conn: Connection, input: PreconditionInput): Promise<{ count: number; totalActiveCount: number }> {
+  const [exportableRows] = await conn.query<RowDataPacket[]>(
+    safeFormatQuery(input.schema, `SELECT COUNT(*) AS n FROM (${exportableMeasurementIdSelect()}) AS exportable`),
+    [input.censusId, input.plotId]
+  );
+  const [activeRows] = await conn.query<RowDataPacket[]>(
+    safeFormatQuery(
+      input.schema,
+      `SELECT COUNT(*) AS n
+       ${MEASUREMENT_SCOPE_FROM}
+      WHERE ${MEASUREMENT_SCOPE_WHERE}`
+    ),
+    [input.plotId, input.censusId]
+  );
+  return { count: Number(exportableRows[0].n), totalActiveCount: Number(activeRows[0].n) };
+}
+
+/**
+ * Detects the census-level shortfall: nothing exportable, or less than
+ * MIN_EXPORTABLE_FRACTION of the active rows. Whether that blocks a publish is
+ * the classifier's call (isBlockingPreconditionKind), not this function's.
+ */
+export function exportableShortfallKind(count: number, totalActiveCount: number): ExportableShortfallKind | null {
+  if (count === 0) return 'zero-exportable-rows';
+  if (count < totalActiveCount * MIN_EXPORTABLE_FRACTION) return 'insufficient-exportable-rows';
+  return null;
+}
+
+function insufficientExportableRowsMessage(count: number, totalActiveCount: number): string {
+  const omitted = totalActiveCount - count;
+  const percent = ((count / totalActiveCount) * 100).toFixed(1);
+  return (
+    `Only ${count} of ${totalActiveCount} active measurements are exportable (${percent}%); ` +
+    `publishing will omit ${omitted} rows, which is more than ${(1 - MIN_EXPORTABLE_FRACTION) * 100}% of the census.`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -184,199 +453,33 @@ async function gatherIds(conn: Connection, sql: string, params: unknown[]): Prom
  * number of active measurements in the census. Returns `{ ok: false, reasons }` with
  * one `PreconditionFailure` per triggered check (plus both counts when check 8 ran).
  *
- * All queries use parameterized `?` for the censusId and backtick-quoted schema
- * names (validated by regex). No raw string concatenation of user-supplied values.
+ * All queries bind PlotID and CensusID with `?` and resolve the schema through
+ * `safeFormatQuery`. No raw string concatenation of user-supplied values.
  */
 export async function checkFinishedCensus(conn: Connection, input: PreconditionInput): Promise<PreconditionResult> {
-  const s = quoteSchema(input.schema);
+  assertPlainSchemaName(input.schema);
   const reasons: PreconditionFailure[] = [];
   // Fetch one extra row beyond the display cap so we can detect overflow without
   // fetching an unbounded result set.
   const fetchLimit = MAX_DISPLAY_FAILURES + 1;
 
-  // Check 1: IsValidated IS NOT TRUE
-  // Must use `IS NULL OR = FALSE` rather than `<> TRUE` — SQL three-valued logic
-  // would silently pass NULL through a <> comparison.
-  const notValidatedIds = await gatherIds(
-    conn,
-    `SELECT CoreMeasurementID
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-      WHERE c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1
-        AND (IsValidated IS NULL OR IsValidated = FALSE)
-      LIMIT ?`,
-    [input.plotId, input.censusId, fetchLimit]
-  );
-  if (notValidatedIds.length > 0) {
-    reasons.push({
-      kind: 'not-validated',
-      message: 'Measurements not validated (IsValidated is FALSE or NULL)',
-      coreMeasurementIds: notValidatedIds
-    });
-  }
-
-  // Check 2: Unresolved measurement_error_log row.
-  const unresolvedIds = await gatherIds(
-    conn,
-    `SELECT DISTINCT cm.CoreMeasurementID
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-       JOIN ${s}.measurement_error_log mel ON mel.MeasurementID = cm.CoreMeasurementID
-      WHERE c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1
-        AND COALESCE(mel.IsResolved, FALSE) = FALSE
-      LIMIT ?`,
-    [input.plotId, input.censusId, fetchLimit]
-  );
-  if (unresolvedIds.length > 0) {
-    reasons.push({
-      kind: 'unresolved-error',
-      message: 'Unresolved measurement_error_log rows exist',
-      coreMeasurementIds: unresolvedIds
-    });
-  }
-
-  // Check 3: StemGUID IS NULL (app-side failure marker).
-  const noStemIds = await gatherIds(
-    conn,
-    `SELECT CoreMeasurementID
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-      WHERE c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1
-        AND StemGUID IS NULL
-      LIMIT ?`,
-    [input.plotId, input.censusId, fetchLimit]
-  );
-  if (noStemIds.length > 0) {
-    reasons.push({
-      kind: 'no-stem-guid',
-      message: 'Measurements lack StemGUID (app-side failure marker)',
-      coreMeasurementIds: noStemIds
-    });
-  }
-
-  // Check 4: Joined stems or trees is inactive or soft-deleted.
-  const inactiveIds = await gatherIds(
-    conn,
-    `SELECT cm.CoreMeasurementID
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-       JOIN ${s}.stems st ON st.StemGUID = cm.StemGUID
-       JOIN ${s}.trees t  ON t.TreeID    = st.TreeID
-      WHERE c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1
-        AND (
-          st.IsActive = 0 OR st.DeletedAt IS NOT NULL
-          OR t.IsActive = 0 OR t.DeletedAt IS NOT NULL
-        )
-      LIMIT ?`,
-    [input.plotId, input.censusId, fetchLimit]
-  );
-  if (inactiveIds.length > 0) {
-    reasons.push({
-      kind: 'inactive-join',
-      message: 'Joined stems or trees are inactive or soft-deleted',
-      coreMeasurementIds: inactiveIds
-    });
-  }
-
-  // Check 5: cmattributes.Code does not resolve to an active app attributes row.
-  // The app has no FK from cmattributes.Code to attributes.Code (by design, to allow
-  // display of invalid codes for correction), so this must be checked explicitly.
-  // attributes PK is (Code, IsActive), so require IsActive = 1 on the join.
-  const unknownAttrIds = await gatherIds(
-    conn,
-    `SELECT DISTINCT cm.CoreMeasurementID
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-       JOIN ${s}.cmattributes cma ON cma.CoreMeasurementID = cm.CoreMeasurementID
-       LEFT JOIN ${s}.attributes a ON a.Code = cma.Code AND a.IsActive = 1
-      WHERE c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1
-        AND a.Code IS NULL
-      LIMIT ?`,
-    [input.plotId, input.censusId, fetchLimit]
-  );
-  if (unknownAttrIds.length > 0) {
-    reasons.push({
-      kind: 'unknown-attribute-code',
-      message: 'cmattributes.Code does not resolve to an active app attributes row',
-      coreMeasurementIds: unknownAttrIds
-    });
-  }
-
-  // Check 6: Missing mnemonic needed for destination taxonomy lookup.
-  // SpeciesName, Genus, and Family are descriptive context only: the Smithsonian
-  // contract confirmed by Suzanne resolves current Species/SubSpecies on Mnemonic.
-  const missingTaxonomyIds = await gatherIds(
-    conn,
-    `SELECT cm.CoreMeasurementID
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-       JOIN ${s}.stems   st  ON st.StemGUID  = cm.StemGUID
-       JOIN ${s}.trees   t   ON t.TreeID     = st.TreeID
-       JOIN ${s}.species sp  ON sp.SpeciesID = t.SpeciesID
-       JOIN ${s}.genus   gn  ON gn.GenusID   = sp.GenusID
-       JOIN ${s}.family  fam ON fam.FamilyID = gn.FamilyID
-      WHERE c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1
-        AND (sp.SpeciesCode IS NULL OR sp.SpeciesCode = '')
-      LIMIT ?`,
-    [input.plotId, input.censusId, fetchLimit]
-  );
-  if (missingTaxonomyIds.length > 0) {
-    reasons.push({
-      kind: 'missing-taxonomy-fields',
-      message: 'Species row is missing SpeciesCode required for destination mnemonic lookup',
-      coreMeasurementIds: missingTaxonomyIds
-    });
-  }
-
-  // Check 7: Destination-bound value exceeds CTFS legacy column width.
-  // Source column widths in the app schema may be larger than CTFS column widths.
-  // Specific limits (from spec):
-  //   Tree.Tag 20, Stem.StemTag 32, Quadrat.QuadratName 8, TSMAttributes.TSMCode 10,
-  //   DBH.Comments 128, Species.Mnemonic / SubSpecies.Mnemonic 10,
-  //   taxonomy names 64, taxonomy authorities 128.
-  // App coremeasurements.Description maps to CTFS DBH.Comments (128 char limit).
-  // App species.SpeciesCode maps to CTFS Mnemonic (10 char limit).
-  const tooLongIds = await gatherIds(
-    conn,
-    `SELECT cm.CoreMeasurementID
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-       JOIN ${s}.stems   st  ON st.StemGUID  = cm.StemGUID
-       JOIN ${s}.trees   t   ON t.TreeID     = st.TreeID
-       JOIN ${s}.quadrats q  ON q.QuadratID  = st.QuadratID
-       JOIN ${s}.species sp  ON sp.SpeciesID = t.SpeciesID
-       JOIN ${s}.genus   gn  ON gn.GenusID   = sp.GenusID
-       JOIN ${s}.family  fam ON fam.FamilyID = gn.FamilyID
-      WHERE c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1
-        AND (
-          CHAR_LENGTH(t.TreeTag)                        > ${CTFS_LIMITS.treeTag}
-          OR CHAR_LENGTH(st.StemTag)                    > ${CTFS_LIMITS.stemTag}
-          OR CHAR_LENGTH(q.QuadratName)                 > ${CTFS_LIMITS.quadratName}
-          OR CHAR_LENGTH(COALESCE(cm.Description, ''))  > ${CTFS_LIMITS.dbhComments}
-          OR CHAR_LENGTH(COALESCE(sp.SpeciesCode, ''))  > ${CTFS_LIMITS.speciesMnemonic}
-          OR CHAR_LENGTH(COALESCE(sp.SpeciesName, ''))  > ${CTFS_LIMITS.taxonomyName}
-          OR CHAR_LENGTH(COALESCE(sp.SubspeciesName, '')) > ${CTFS_LIMITS.taxonomyName}
-          OR CHAR_LENGTH(COALESCE(gn.Genus, ''))        > ${CTFS_LIMITS.taxonomyName}
-          OR CHAR_LENGTH(COALESCE(fam.Family, ''))      > ${CTFS_LIMITS.taxonomyName}
-          OR CHAR_LENGTH(COALESCE(sp.SpeciesAuthority, ''))    > ${CTFS_LIMITS.taxonomyAuthority}
-          OR CHAR_LENGTH(COALESCE(sp.SubspeciesAuthority, '')) > ${CTFS_LIMITS.taxonomyAuthority}
-          OR CHAR_LENGTH(COALESCE(gn.GenusAuthority, ''))      > ${CTFS_LIMITS.taxonomyAuthority}
-          OR EXISTS (
-            SELECT 1
-              FROM ${s}.cmattributes cma
-             WHERE cma.CoreMeasurementID = cm.CoreMeasurementID
-               AND CHAR_LENGTH(COALESCE(cma.Code, '')) > ${CTFS_LIMITS.tsmCode}
-          )
-        )
-      LIMIT ?`,
-    [input.plotId, input.censusId, fetchLimit]
-  );
-  if (tooLongIds.length > 0) {
-    reasons.push({
-      kind: 'string-too-long',
-      message: 'Destination-bound value exceeds CTFS legacy column width',
-      coreMeasurementIds: tooLongIds
-    });
+  for (const check of PRECONDITION_ROW_CHECKS) {
+    // A related-rows join can repeat a measurement, so its ID query needs DISTINCT.
+    const distinct = check.joinShape === 'related-rows' ? 'DISTINCT ' : '';
+    const ids = await gatherIds(
+      conn,
+      safeFormatQuery(
+        input.schema,
+        `SELECT ${distinct}cm.CoreMeasurementID
+       ${rowCheckFromWhere(check)}
+      LIMIT ?`
+      ),
+      [input.plotId, input.censusId, fetchLimit]
+    );
+    if (ids.length > 0) {
+      const message = typeof check.message === 'string' ? check.message : check.message(await countFlaggedMeasurements(conn, input, check));
+      reasons.push({ kind: check.kind, message, coreMeasurementIds: ids });
+    }
   }
 
   // Check 8: Zero (or too few) exportable rows remain after all filters. Uses the
@@ -384,32 +487,10 @@ export async function checkFinishedCensus(conn: Connection, input: PreconditionI
   // beyond stems/trees matter because their foreign keys are nullable: counting a
   // validated row with no quadrat/species/taxonomy join would otherwise let the gate
   // pass even though the actual export silently drops that row.
-  // Bound params: [censusId, plotId].
-  const [countRows] = await conn.query<any[]>(
-    `SELECT COUNT(*) AS n
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-       JOIN ${s}.stems s  ON s.StemGUID = cm.StemGUID
-       JOIN ${s}.trees t  ON t.TreeID   = s.TreeID
-       JOIN ${s}.quadrats q  ON q.QuadratID = s.QuadratID
-       JOIN ${s}.species sp  ON sp.SpeciesID = t.SpeciesID
-       JOIN ${s}.genus gn    ON gn.GenusID = sp.GenusID
-       JOIN ${s}.family fam  ON fam.FamilyID = gn.FamilyID
-      WHERE ${exportableMeasurementBaseWhere}`,
-    [input.censusId, input.plotId]
-  );
-  const count = Number((countRows as Array<{ n: number }>)[0].n);
+  const { count, totalActiveCount } = await countExportableAndActiveMeasurements(conn, input);
+  const shortfallKind = exportableShortfallKind(count, totalActiveCount);
 
-  const [totalRows] = await conn.query<any[]>(
-    `SELECT COUNT(*) AS n
-       FROM ${s}.coremeasurements cm
-       JOIN ${s}.census c ON c.CensusID = cm.CensusID
-      WHERE c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1`,
-    [input.plotId, input.censusId]
-  );
-  const totalActiveCount = Number((totalRows as Array<{ n: number }>)[0].n);
-
-  if (count === 0) {
+  if (shortfallKind === 'zero-exportable-rows') {
     // Preserve any accumulated WARNING reasons alongside the blocking zero-rows
     // failure so the operator sees the full picture (what's wrong AND that nothing
     // is left to export).
@@ -421,23 +502,12 @@ export async function checkFinishedCensus(conn: Connection, input: PreconditionI
     return { ok: false, reasons, count, totalActiveCount };
   }
 
-  // A census where quality exclusions eat the majority of the rows must not publish
-  // as an apparent success — the WARNING kinds above only describe what the export
-  // excludes, and on a real publish they surface in a dismissible header. Blocking
-  // here forces the operator to resolve the exclusions (or consciously dry-run)
-  // instead of shipping a fraction of the census.
-  if (count < totalActiveCount * MIN_EXPORTABLE_FRACTION) {
-    const excluded = totalActiveCount - count;
-    const percent = ((count / totalActiveCount) * 100).toFixed(1);
+  if (shortfallKind === 'insufficient-exportable-rows') {
     reasons.push({
       kind: 'insufficient-exportable-rows',
-      message:
-        `Only ${count} of ${totalActiveCount} active measurements are exportable (${percent}%); ` +
-        `publishing would silently omit ${excluded} rows. A real publish requires at least ` +
-        `${MIN_EXPORTABLE_FRACTION * 100}% of the census to be exportable.`,
+      message: insufficientExportableRowsMessage(count, totalActiveCount),
       coreMeasurementIds: []
     });
-    return { ok: false, reasons, count, totalActiveCount };
   }
 
   // Rows exist. If only WARNING reasons accumulated, the census is not perfectly

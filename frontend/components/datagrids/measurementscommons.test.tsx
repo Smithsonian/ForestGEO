@@ -1,24 +1,37 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GridLogicOperator } from '@mui/x-data-grid';
 import { getMeasurementCsvErrorValue } from './measurementsexportutils';
 import {
   ALL_VALID_SNACKBAR_MESSAGE,
+  areExtendedFilterModelsEqual,
   areGridSortModelsEqual,
   buildEditableFieldsDiff,
   buildEditableFieldsDiffWithMetaForSurface,
   buildMeasurementTssFilters,
   buildMeasurementVisibleFilters,
-  createResetValidationErrorsQuery,
-  createResetValidationStatesQuery,
+  describeMeasurementRow,
+  EDIT_REVERTED_REFRESH_FAILED_SNACKBAR_MESSAGE,
+  EDIT_REVERTED_SNACKBAR_MESSAGE,
+  findPlotCensusNumberForCensusID,
   mergeMeasurementFilterModel,
   PENDING_VALIDATION_SNACKBAR_MESSAGE,
+  resolveEnterNavigationTarget,
   RESET_THEN_VALIDATE_SNACKBAR_MESSAGE,
+  revertMeasurementEdit,
   selectMeasurementStateSnackbar,
   shouldRefreshMeasurementsAfterValidationTransition,
   shouldUseAutoMeasurementRowHeight,
   toServerMeasurementFilterModel,
-  UNRESOLVED_ERRORS_SNACKBAR_MESSAGE
+  toUnpaginatedExportQuery,
+  UNDO_FAILED_SNACKBAR_MESSAGE,
+  UNRESOLVED_ERRORS_SNACKBAR_MESSAGE,
+  type MeasurementEditRevertEffects,
+  type MeasurementEditRevertNotification
 } from './measurementscommonsutils';
+import { UNCONFIRMED_OUTCOME_MESSAGE, type EditRevertRequest } from '@/lib/editplan/requestrevert';
+import type { ApplyResult, EditPlan } from '@/config/editplan/types';
+import { HTTPResponses } from '@/config/macros';
+import { buildMeasurementsSummaryPageQueries } from '@/lib/viewdata/measurementssummaryquery';
 
 describe('MeasurementsCommons - Bug Fix Tests', () => {
   beforeEach(() => {
@@ -176,6 +189,12 @@ describe('MeasurementsCommons - Bug Fix Tests', () => {
       expect(shouldRefreshMeasurementsAfterValidationTransition('running', 'failed')).toBe(true);
       expect(shouldRefreshMeasurementsAfterValidationTransition('completed', 'completed')).toBe(false);
       expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'running')).toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('waiting', 'completed')).toBe(true);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('not_started', 'failed')).toBe(true);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('waiting', 'running')).toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'completed'), 'idle to completed: nothing was awaited, so no new verdicts').toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('idle', 'failed'), 'idle to failed: nothing was awaited, so no new verdicts').toBe(false);
+      expect(shouldRefreshMeasurementsAfterValidationTransition('completed', 'failed'), 'completed to failed: the result was already showing').toBe(false);
     });
   });
 
@@ -192,24 +211,6 @@ describe('MeasurementsCommons - Bug Fix Tests', () => {
       // format('DELETE FROM ??.coremeasurements WHERE CoreMeasurementID = ? AND StemGUID IS NULL', [...])
       // See coreapifunctions.ts DELETE handler
       expect(true).toBe(true);
-    });
-  });
-
-  describe('Bug Fix: reset validation states should resolve errors for the active census', () => {
-    it('builds a parameterized query that resolves validation errors instead of deleting rows', () => {
-      expect(createResetValidationErrorsQuery('forestgeo_testing_mason', 22, 6)).toEqual({
-        query: expect.stringContaining('SET mel.IsResolved = TRUE'),
-        params: ['forestgeo_testing_mason', 'forestgeo_testing_mason', 'forestgeo_testing_mason', 'forestgeo_testing_mason', 6, 22],
-        format: true
-      });
-    });
-
-    it('builds a parameterized query that resets IsValidated to NULL for the active census', () => {
-      expect(createResetValidationStatesQuery('forestgeo_testing_mason', 22, 6)).toEqual({
-        query: expect.stringContaining('SET cm.IsValidated = NULL'),
-        params: ['forestgeo_testing_mason', 'forestgeo_testing_mason', 6, 22],
-        format: true
-      });
     });
   });
 
@@ -431,5 +432,427 @@ describe('MeasurementsCommons - Bug Fix Tests', () => {
       // See multilinemodal.tsx:61-63
       expect(true).toBe(true);
     });
+  });
+});
+
+describe('revertMeasurementEdit: undo refresh orchestration (U3)', () => {
+  const REVERT_SCOPE: EditRevertRequest = { schema: 'testschema', plotID: 1, censusID: 1, editOperationID: 55 };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function jsonResponse(status: number, body: unknown): Response {
+    return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  }
+
+  // Mirrors the real ApplyResult contract (frontend/config/editplan/types.ts)
+  // produced by revertEdit and returned by POST /api/edits/revert — every
+  // field present and typed exactly as the server emits it, matching what
+  // requestEditRevert's 200-body validation requires (a positive integer
+  // editOperationID). A `{ ok: true }` body is NOT this contract — it is the
+  // 'unconfirmed' fixture below.
+  function makeApplyResult(overrides: Partial<ApplyResult> = {}): ApplyResult {
+    return {
+      updatedIDs: { CoreMeasurementID: 909 },
+      applyErrors: [],
+      editOperationID: REVERT_SCOPE.editOperationID,
+      validationPending: false,
+      ...overrides
+    };
+  }
+
+  function makeFreshPlan(overrides: Partial<EditPlan> = {}): EditPlan {
+    return {
+      dataType: 'measurementssummary',
+      targetID: 909,
+      fieldChanges: [],
+      effects: [],
+      maxSeverity: 'warn',
+      planHash: 'f'.repeat(64),
+      generatedAt: '2026-04-20T12:00:00Z',
+      ...overrides
+    };
+  }
+
+  // Builds a typed MeasurementEditRevertEffects whose members record their
+  // call order into a shared array, so tests can assert both "was this
+  // called" and "did the success/warning snackbar come after the refresh
+  // work it claims to have done" in one assertion. `failingStep` makes one
+  // refresh step reject (after recording its call) to exercise the
+  // reverted-but-refresh-failed path.
+  function makeRecordedEffects(options: { includeInfinite?: boolean; failingStep?: 'paginated' | 'counts' | 'infinite' } = {}) {
+    const calls: string[] = [];
+    const notifyMock = vi.fn((notification: MeasurementEditRevertNotification) => {
+      calls.push(`notify:${notification.severity}`);
+    });
+    const logErrorMock = vi.fn();
+
+    const invalidateQueries = vi.fn(async () => {
+      calls.push('invalidate');
+    });
+    const refreshPaginated = vi.fn(async () => {
+      calls.push('paginated');
+      if (options.failingStep === 'paginated') throw new Error('paginated refresh exploded');
+    });
+    const refreshCounts = vi.fn(async () => {
+      calls.push('counts');
+      if (options.failingStep === 'counts') throw new Error('counts refresh exploded');
+    });
+    const refreshInfinite = options.includeInfinite
+      ? vi.fn(async () => {
+          calls.push('infinite');
+          if (options.failingStep === 'infinite') throw new Error('infinite refresh exploded');
+        })
+      : undefined;
+
+    const effects: MeasurementEditRevertEffects = {
+      invalidateQueries,
+      refreshPaginated,
+      refreshCounts,
+      refreshInfinite: refreshInfinite ?? null,
+      notify: notifyMock,
+      logError: logErrorMock
+    };
+
+    return { effects, calls, notifyMock, logErrorMock, invalidateQueries, refreshPaginated, refreshCounts, refreshInfinite };
+  }
+
+  it('runs invalidate -> paginated+counts+infinite refresh -> success snackbar, in that order, on a real reverted ApplyResult', async () => {
+    const applyResult = makeApplyResult();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(HTTPResponses.OK, applyResult));
+    const { effects, calls, notifyMock, logErrorMock, invalidateQueries, refreshPaginated, refreshCounts, refreshInfinite } = makeRecordedEffects({
+      includeInfinite: true
+    });
+
+    const outcome = await revertMeasurementEdit(REVERT_SCOPE, effects);
+
+    expect(outcome).toEqual({ status: 'reverted' });
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+    expect(refreshPaginated).toHaveBeenCalledTimes(1);
+    expect(refreshCounts).toHaveBeenCalledTimes(1);
+    expect(refreshInfinite).toHaveBeenCalledTimes(1);
+    // The success snackbar must be the LAST thing that happens — it must
+    // never be shown before the refresh work it claims to have done.
+    expect(calls).toEqual(['invalidate', 'paginated', 'counts', 'infinite', 'notify:success']);
+    expect(notifyMock).toHaveBeenCalledWith({ message: EDIT_REVERTED_SNACKBAR_MESSAGE, severity: 'success' });
+    expect(logErrorMock).not.toHaveBeenCalled();
+  });
+
+  it('never calls refreshInfinite in paginated mode (refreshInfinite omitted), but still runs invalidate/paginated/counts and shows success', async () => {
+    const applyResult = makeApplyResult();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(HTTPResponses.OK, applyResult));
+    const { effects, calls, notifyMock, invalidateQueries, refreshPaginated, refreshCounts } = makeRecordedEffects({ includeInfinite: false });
+
+    const outcome = await revertMeasurementEdit(REVERT_SCOPE, effects);
+
+    expect(outcome).toEqual({ status: 'reverted' });
+    expect(effects.refreshInfinite).toBeNull();
+    expect(invalidateQueries).toHaveBeenCalledTimes(1);
+    expect(refreshPaginated).toHaveBeenCalledTimes(1);
+    expect(refreshCounts).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['invalidate', 'paginated', 'counts', 'notify:success']);
+    expect(notifyMock).toHaveBeenCalledWith({ message: EDIT_REVERTED_SNACKBAR_MESSAGE, severity: 'success' });
+  });
+
+  it('returns confirmation-required unchanged on a 409 with a usable fresh plan, performing zero refresh calls and zero snackbars', async () => {
+    const freshPlan = makeFreshPlan();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(HTTPResponses.CONFLICT, { freshPlan }));
+    const { effects, calls, notifyMock, logErrorMock } = makeRecordedEffects({ includeInfinite: true });
+
+    const outcome = await revertMeasurementEdit(REVERT_SCOPE, effects);
+
+    expect(outcome).toEqual({ status: 'confirmation-required', freshPlan });
+    expect(calls).toEqual([]);
+    expect(notifyMock).not.toHaveBeenCalled();
+    expect(logErrorMock).not.toHaveBeenCalled();
+  });
+
+  it('shows an error snackbar carrying the server message on a 500 failure, performing zero refresh calls and zero success wording', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(HTTPResponses.INTERNAL_SERVER_ERROR, { error: 'revert rule exploded' }));
+    const { effects, calls, notifyMock } = makeRecordedEffects({ includeInfinite: true });
+
+    const outcome = await revertMeasurementEdit(REVERT_SCOPE, effects);
+
+    expect(outcome).toEqual({ status: 'failed' });
+    expect(calls).toEqual(['notify:error']);
+    expect(notifyMock).toHaveBeenCalledWith({ message: UNDO_FAILED_SNACKBAR_MESSAGE('revert rule exploded'), severity: 'error' });
+  });
+
+  it('surfaces the could-not-confirm warning on a malformed 200 body, with no success wording and zero refresh calls', async () => {
+    // { ok: true } is not a real ApplyResult (no editOperationID) — this is
+    // the genuine 'unconfirmed' contract, not a stand-in for success.
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(HTTPResponses.OK, { ok: true }));
+    const { effects, calls, notifyMock } = makeRecordedEffects({ includeInfinite: true });
+
+    const outcome = await revertMeasurementEdit(REVERT_SCOPE, effects);
+
+    expect(outcome).toEqual({ status: 'unconfirmed' });
+    expect(calls).toEqual(['notify:warning']);
+    expect(notifyMock).toHaveBeenCalledWith({ message: UNCONFIRMED_OUTCOME_MESSAGE, severity: 'warning' });
+    expect(UNCONFIRMED_OUTCOME_MESSAGE.toLowerCase()).not.toContain('reverted');
+  });
+
+  it('reports "reverted, but refresh failed" and still resolves reverted when a refresh step throws after the write already committed', async () => {
+    const applyResult = makeApplyResult();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(HTTPResponses.OK, applyResult));
+    const { effects, calls, notifyMock, logErrorMock, refreshPaginated, refreshCounts, refreshInfinite } = makeRecordedEffects({
+      includeInfinite: true,
+      failingStep: 'counts'
+    });
+
+    const outcome = await revertMeasurementEdit(REVERT_SCOPE, effects);
+
+    // The server already committed the revert (a real ApplyResult was
+    // returned) — a refresh failure must never be reported as a failed undo,
+    // or the toast would let the user retry and double-revert the same edit.
+    expect(outcome).toEqual({ status: 'reverted' });
+    expect(refreshPaginated).toHaveBeenCalledTimes(1);
+    expect(refreshCounts).toHaveBeenCalledTimes(1);
+    expect(refreshInfinite).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['invalidate', 'paginated', 'counts', 'infinite', 'notify:warning']);
+    expect(notifyMock).toHaveBeenCalledWith({ message: EDIT_REVERTED_REFRESH_FAILED_SNACKBAR_MESSAGE, severity: 'warning' });
+    expect(logErrorMock).toHaveBeenCalledTimes(1);
+    const [, loggedError] = logErrorMock.mock.calls[0];
+    expect(loggedError).toBeInstanceOf(Error);
+    expect((loggedError as Error).message).toBe('counts refresh exploded');
+  });
+
+  // U10 regression: refreshCounts' own internal "success"-style snackbar
+  // (selectMeasurementStateSnackbar) runs on the SAME setSnackbar state as
+  // the warning this function notifies on failure. With a plain Promise.all,
+  // the warning fired as soon as refreshInfinite rejected — before a slower
+  // refreshCounts resolved and overwrote it with success. Promise.allSettled
+  // must make the warning the final call regardless of that race.
+  it('keeps the refresh-failed warning as the final notification when a slower refresh step succeeds after an earlier step rejects', async () => {
+    const applyResult = makeApplyResult();
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(jsonResponse(HTTPResponses.OK, applyResult));
+
+    const calls: string[] = [];
+    const notifyMock = vi.fn((notification: MeasurementEditRevertNotification) => calls.push(`notify:${notification.severity}`));
+    const logErrorMock = vi.fn();
+    const invalidateQueries = vi.fn(async () => {
+      calls.push('invalidate');
+    });
+    const refreshPaginated = vi.fn(async () => {
+      calls.push('paginated');
+    });
+    const refreshInfinite = vi.fn(async () => {
+      calls.push('infinite:reject');
+      throw new Error('infinite refresh exploded');
+    });
+
+    let resolveCounts!: () => void;
+    const refreshCounts = vi.fn(() => {
+      calls.push('counts:start');
+      return new Promise<void>(resolve => {
+        resolveCounts = () => {
+          // Simulates refreshCounts' own setSnackbar success call, which
+          // writes to the same visible state as effects.notify.
+          calls.push('counts:internal-success');
+          notifyMock({ message: 'All rows passed validation.', severity: 'success' });
+          resolve();
+        };
+      });
+    });
+
+    const effects: MeasurementEditRevertEffects = {
+      invalidateQueries,
+      refreshPaginated,
+      refreshCounts,
+      refreshInfinite,
+      notify: notifyMock,
+      logError: logErrorMock
+    };
+
+    const outcomePromise = revertMeasurementEdit(REVERT_SCOPE, effects);
+
+    // Flush pending microtasks/macrotasks: invalidateQueries resolves, all
+    // three refresh tasks are kicked off, and refreshInfinite rejects — but
+    // refreshCounts stays pending until resolveCounts() is called below.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+
+    // The fix must still be waiting for refreshCounts to settle here — the
+    // buggy Promise.all would have already called notify:warning by now.
+    expect(notifyMock).not.toHaveBeenCalled();
+    expect(calls).toEqual(['invalidate', 'paginated', 'counts:start', 'infinite:reject']);
+
+    resolveCounts();
+    const outcome = await outcomePromise;
+
+    expect(outcome).toEqual({ status: 'reverted' });
+    // counts:internal-success' own notifyMock call records 'notify:success'
+    // before the function's warning fires - that success must never be last.
+    expect(calls).toEqual(['invalidate', 'paginated', 'counts:start', 'infinite:reject', 'counts:internal-success', 'notify:success', 'notify:warning']);
+    expect(notifyMock.mock.calls.map(([notification]) => notification.severity)).toEqual(['success', 'warning']);
+    expect(notifyMock).toHaveBeenLastCalledWith({ message: EDIT_REVERTED_REFRESH_FAILED_SNACKBAR_MESSAGE, severity: 'warning' });
+  });
+});
+
+describe('describeMeasurementRow: delete-confirmation wording (#524 item 6)', () => {
+  it.each([
+    ['a mysql2 DECIMAL string with trailing zeros', '120.000000', 'tree T1, stem S1 (DBH 120.00)'],
+    ['a value with one significant decimal', '12.300000', 'tree T1, stem S1 (DBH 12.30)'],
+    ['a value that rounds at two decimals', '12.345000', 'tree T1, stem S1 (DBH 12.35)'],
+    ['a six-decimal stored value', '12.345679', 'tree T1, stem S1 (DBH 12.35)'],
+    ['a missing DBH', undefined, 'tree T1, stem S1'],
+    ['a non-numeric DBH (returned unchanged)', 'n/a', 'tree T1, stem S1 (DBH n/a)']
+  ])('formats %s like the grid column', (_label, measuredDBH, expected) => {
+    const description = describeMeasurementRow({ treeTag: 'T1', stemTag: 'S1', measuredDBH });
+    console.log(`[describeMeasurementRow] measuredDBH=${JSON.stringify(measuredDBH)} -> ${JSON.stringify(description)}`);
+    expect(description).toBe(expected);
+  });
+
+  it('describes a null row generically', () => {
+    expect(describeMeasurementRow(null)).toBe('this measurement');
+  });
+});
+
+describe('toServerMeasurementFilterModel: View Data stem state and stem status translation', () => {
+  const ALL_VISIBLE = ['errors', 'valid', 'pending'] as ('errors' | 'valid' | 'pending')[];
+  const ALL_TSS = ['old tree', 'multi stem', 'new recruit'] as ('old tree' | 'multi stem' | 'new recruit')[];
+
+  it('moves a stemState item into tss and out of items', () => {
+    const server = toServerMeasurementFilterModel({
+      items: [{ id: 1, field: 'stemState', operator: 'is', value: 'old tree' }],
+      quickFilterValues: [],
+      visible: ALL_VISIBLE,
+      tss: ALL_TSS
+    });
+    console.log('[translation] stemState', JSON.stringify(server));
+    expect(server.items).toEqual([]);
+    expect(server.tss).toEqual(['old tree']);
+    expect(server).not.toHaveProperty('stemStatus');
+  });
+
+  it('sends all three states when the stemState item has no value', () => {
+    const server = toServerMeasurementFilterModel({
+      items: [{ id: 1, field: 'stemState', operator: 'is', value: '' }],
+      quickFilterValues: [],
+      visible: ALL_VISIBLE,
+      tss: ALL_TSS
+    });
+    console.log('[translation] stemState empty', JSON.stringify(server));
+    expect(server.items).toEqual([]);
+    expect(server.tss).toEqual(ALL_TSS);
+  });
+
+  it('moves a stemStatus item into stemStatus and keeps other items', () => {
+    const server = toServerMeasurementFilterModel({
+      items: [
+        { id: 1, field: 'stemStatus', operator: 'is', value: 'dead' },
+        { id: 2, field: 'speciesCode', operator: 'equals', value: 'ACRU' }
+      ],
+      logicOperator: GridLogicOperator.And,
+      quickFilterValues: [],
+      visible: ALL_VISIBLE,
+      tss: ALL_TSS
+    });
+    console.log('[translation] stemStatus', JSON.stringify(server));
+    expect(server.items).toEqual([{ field: 'speciesCode', operator: 'equals', value: 'ACRU' }]);
+    expect(server.stemStatus).toEqual(['dead']);
+    expect(server).not.toHaveProperty('logicOperator');
+  });
+
+  it('treats models that differ only in stemStatus as different', () => {
+    const base = { items: [], quickFilterValues: [], visible: ALL_VISIBLE, tss: ALL_TSS };
+    expect(areExtendedFilterModelsEqual({ ...base, stemStatus: ['dead'] }, { ...base, stemStatus: ['alive'] })).toBe(false);
+    expect(areExtendedFilterModelsEqual({ ...base, stemStatus: ['dead'] }, { ...base, stemStatus: ['dead'] })).toBe(true);
+  });
+});
+
+describe('findPlotCensusNumberForCensusID (DBH fact line, A10)', () => {
+  const CENSUS_LIST = [undefined, { plotCensusNumber: 3, censusIDs: [68, 69] }, { plotCensusNumber: 4, censusIDs: [70] }] as unknown as Parameters<
+    typeof findPlotCensusNumberForCensusID
+  >[0];
+
+  it.each([
+    [70, 4],
+    [69, 3],
+    [999, null]
+  ])('maps CensusID %s to plot census number %s, skipping missing entries', (censusID, expected) => {
+    const observed = findPlotCensusNumberForCensusID(CENSUS_LIST, censusID);
+    console.log('[findPlotCensusNumberForCensusID]', censusID, observed);
+    expect(observed).toBe(expected);
+  });
+
+  it('returns null when the census list has not loaded', () => {
+    expect(findPlotCensusNumberForCensusID(undefined, 70)).toBeNull();
+  });
+});
+
+describe('resolveEnterNavigationTarget (Actions is now the first column)', () => {
+  const VISIBLE = ['actions', 'measurementStatus', 'stemState', 'treeTag', 'stemTag', 'speciesCode', 'quadratName', 'measuredDBH'];
+  const EDITABLE_FOR_FIELD_CREW = new Set(['treeTag', 'stemTag', 'quadratName', 'measuredDBH']);
+  const isEditable = (field: string) => EDITABLE_FOR_FIELD_CREW.has(field);
+
+  it.each([
+    ['treeTag', { kind: 'focusField', field: 'stemTag' }],
+    ['stemTag', { kind: 'focusField', field: 'quadratName' }],
+    ['quadratName', { kind: 'focusField', field: 'measuredDBH' }],
+    ['measuredDBH', { kind: 'highlightSave' }],
+    ['measurementStatus', { kind: 'focusField', field: 'treeTag' }]
+  ])('from %s → %j', (current, expected) => {
+    const observed = resolveEnterNavigationTarget(VISIBLE, current, isEditable);
+    console.log('[enter navigation]', current, JSON.stringify(observed));
+    expect(observed).toEqual(expected);
+  });
+
+  it('never targets the actions column even if it reports editable', () => {
+    expect(resolveEnterNavigationTarget(['treeTag', 'actions'], 'treeTag', () => true)).toEqual({ kind: 'highlightSave' });
+  });
+});
+
+describe('toUnpaginatedExportQuery (the export strips only the page LIMIT the server appended)', () => {
+  const EXPORT_SCHEMA = 'forestgeo_testing';
+  const EXPORT_PAGE = 3;
+  const EXPORT_PAGE_SIZE = 25;
+  const PAGE_LIMIT = `LIMIT ${EXPORT_PAGE * EXPORT_PAGE_SIZE}, ${EXPORT_PAGE_SIZE}`;
+  const LIMIT_LOOKING_SEARCH = 'LIMIT 1, 2';
+  const exportQueryFor = (searchValue: string) =>
+    buildMeasurementsSummaryPageQueries({
+      schema: EXPORT_SCHEMA,
+      columns: ['treeTag', 'stemTag'],
+      filterModel: { items: [], quickFilterValues: [searchValue], visible: [], tss: [] },
+      sortModel: [],
+      plotID: 1,
+      plotCensusNumber: 1,
+      page: EXPORT_PAGE,
+      pageSize: EXPORT_PAGE_SIZE
+    }).exportQuery;
+
+  it('removes the trailing page LIMIT from the real export query', () => {
+    const exportQuery = exportQueryFor('010203');
+    const observed = toUnpaginatedExportQuery(exportQuery);
+    console.log('[export query] before', JSON.stringify(exportQuery.slice(-120)), 'after', JSON.stringify(observed.slice(-120)));
+    expect(exportQuery).toContain(PAGE_LIMIT);
+    expect(observed).not.toContain(PAGE_LIMIT);
+    expect(observed).toContain('ORDER BY');
+  });
+
+  it('keeps a search value that reads like a LIMIT clause, and still removes the page LIMIT', () => {
+    const exportQuery = exportQueryFor(LIMIT_LOOKING_SEARCH);
+    const observed = toUnpaginatedExportQuery(exportQuery);
+    console.log(
+      '[export query] search literal case',
+      JSON.stringify({
+        literalBefore: exportQuery.includes(LIMIT_LOOKING_SEARCH),
+        literalAfter: observed.includes(LIMIT_LOOKING_SEARCH),
+        pageLimitAfter: observed.includes(PAGE_LIMIT)
+      })
+    );
+    expect(exportQuery).toContain(LIMIT_LOOKING_SEARCH);
+    expect(observed).toContain(LIMIT_LOOKING_SEARCH);
+    expect(observed).not.toContain(PAGE_LIMIT);
+  });
+
+  it('keeps a search value that reads like SQL_CALC_FOUND_ROWS', () => {
+    const observed = toUnpaginatedExportQuery(exportQueryFor('SQL_CALC_FOUND_ROWS '));
+    expect(observed).toContain('SQL_CALC_FOUND_ROWS ');
+  });
+
+  it('removes a leading SQL_CALC_FOUND_ROWS from a legacy paginated query', () => {
+    expect(toUnpaginatedExportQuery('SELECT SQL_CALC_FOUND_ROWS * FROM t ORDER BY a LIMIT 0, 10;')).toBe('SELECT * FROM t ORDER BY a ;');
   });
 });

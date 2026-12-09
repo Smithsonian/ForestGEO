@@ -111,6 +111,9 @@ create index idx_measurementdate
 create index idx_mss_dup_detect
     on measurementssummary (CensusID, QuadratName, StemGUID, MeasurementDate, MeasuredDBH, MeasuredHOM, Attributes);
 
+create index idx_mss_plot_census_scope
+    on measurementssummary (PlotID, CensusID, MeasurementDate, StemGUID, IsValidated);
+
 create index idx_plotid
     on measurementssummary (PlotID);
 
@@ -694,7 +697,11 @@ create table if not exists arcgis_import_sessions
     committed_row_count         int                                 null,
     committed_at                timestamp                           null,
     created_at                  timestamp default CURRENT_TIMESTAMP not null,
-    updated_at                  timestamp default CURRENT_TIMESTAMP not null on update CURRENT_TIMESTAMP
+    updated_at                  timestamp default CURRENT_TIMESTAMP not null on update CURRENT_TIMESTAMP,
+    committed_upload_mode           varchar(32)                         null,
+    commit_attempt_id               varchar(64)                         null,
+    census_replacement_completed_at timestamp default null              null,
+    staging_next_row_index          int       default 0                 not null
 );
 
 create index idx_arcgis_import_scope
@@ -1100,8 +1107,8 @@ create table if not exists viewfulltable
     CoreMeasurementID          int auto_increment
         primary key,
     MeasurementDate            date                                                                null,
-    MeasuredDBH                decimal(10, 6)                                                      null,
-    MeasuredHOM                decimal(10, 6)                                                      null,
+    MeasuredDBH                decimal(12, 6)                                                      null,
+    MeasuredHOM                decimal(12, 6)                                                      null,
     Description                varchar(255)                                                        null,
     IsValidated                bit                                                    default b'0' null,
     PlotID                     int                                                                 null,
@@ -1110,7 +1117,7 @@ create table if not exists viewfulltable
     CountryName                varchar(255)                                                        null,
     DimensionX                 int                                                                 null,
     DimensionY                 int                                                                 null,
-    PlotArea                   decimal(10, 6)                                                      null,
+    PlotArea                   decimal(12, 6)                                                      null,
     PlotGlobalX                decimal(15, 6)                                                      null,
     PlotGlobalY                decimal(15, 6)                                                      null,
     PlotGlobalZ                decimal(15, 6)                                                      null,
@@ -1131,16 +1138,16 @@ create table if not exists viewfulltable
     QuadratName                varchar(255)                                                        null,
     QuadratDimensionX          int                                                                 null,
     QuadratDimensionY          int                                                                 null,
-    QuadratArea                decimal(10, 6)                                                      null,
-    QuadratStartX              decimal(10, 6)                                                      null,
-    QuadratStartY              decimal(10, 6)                                                      null,
+    QuadratArea                decimal(12, 6)                                                      null,
+    QuadratStartX              decimal(12, 6)                                                      null,
+    QuadratStartY              decimal(12, 6)                                                      null,
     QuadratShape               varchar(255)                                                        null,
     TreeID                     int                                                                 null,
     TreeTag                    varchar(20)                                                         null,
     StemGUID                   int                                                                 null,
     StemTag                    varchar(10)                                                         null,
-    StemLocalX                 decimal(10, 6)                                                      null,
-    StemLocalY                 decimal(10, 6)                                                      null,
+    StemLocalX                 decimal(12, 6)                                                      null,
+    StemLocalY                 decimal(12, 6)                                                      null,
     StemPlotX                  decimal(12, 6)                                                      null,
     StemPlotY                  decimal(12, 6)                                                      null,
     SpeciesID                  int                                                                 null,
@@ -1182,8 +1189,9 @@ create table if not exists upload_sessions
     error_message     text                                                                                                                                       null,
     idempotency_key   varchar(255)                                                                                                                               null,
     mode              varchar(32)                                                                                                                                null,
-    -- Set once, in the same transaction as the census-wide cleanup, so a second
-    -- file in the same session never re-runs a replacement that already happened.
+    -- Set once, in its own final transaction after every census-cleanup window has
+    -- committed, so a second file in the same session never re-runs a replacement
+    -- that already happened. NULL after an interrupted cleanup: re-running finishes it.
     census_replacement_completed_at timestamp                                                                                                     default null  null,
     -- Reference-table twin of the marker above: set once, in the same transaction
     -- as the species/attributes/personnel reset, so a second file in the same
@@ -1312,6 +1320,7 @@ create table if not exists validation_runs
     CurrentStep    varchar(100)                                             null,
     ErrorMessages  json                                                     null,
     StartedAt      datetime                                                 default CURRENT_TIMESTAMP not null,
+    LastHeartbeatAt datetime                                                null,
     CompletedAt    datetime                                                 null
 );
 

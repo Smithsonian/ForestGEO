@@ -8,6 +8,13 @@ import { fromPath, withRouteAuthz, type RouteContext } from '@/lib/route-authz';
 import ailogger from '@/ailogger';
 import { checkFinishedCensus, partitionPreconditionFailures, selectMeasurements, renderArtifact, type PreconditionFailure } from '@/lib/ctfs-export';
 import { userCanExportSchema, userIsAdmin } from '@/lib/ctfs-export/export-permissions';
+import {
+  SHORTFALL_ACKNOWLEDGED_PARAM,
+  SHORTFALL_ACKNOWLEDGED_VALUE,
+  SHORTFALL_CONFIRMATION_REQUIRED_ERROR,
+  SHORTFALL_KIND,
+  type ShortfallConfirmationBody
+} from '@/config/publishcensus';
 import type { Session } from 'next-auth';
 
 // Force Node.js runtime — mysql2 and the ctfs-export renderer are not compatible
@@ -98,6 +105,7 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
   if ((allowReload || reloadDryRun) && !userCanReload(session!)) {
     return NextResponse.json({ error: 'Reload export requires elevated permission' }, { status: HTTPResponses.FORBIDDEN });
   }
+  const shortfallAcknowledged = request.nextUrl.searchParams.get(SHORTFALL_ACKNOWLEDGED_PARAM) === SHORTFALL_ACKNOWLEDGED_VALUE;
 
   // Single timestamp covers both the artifact header (passed to renderArtifact)
   // and the download filename — they used to be two distinct `Date.now()` calls
@@ -153,6 +161,31 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
         });
         return NextResponse.json({ error: 'Census cannot be published', reasons: blocking }, { status: HTTPResponses.BAD_REQUEST });
       }
+      // #545: the 50% rule warns instead of blocking, but a real publish must not ship a
+      // fraction of the census silently, so it waits for the operator to acknowledge it.
+      const shortfall = warnings.find(reason => reason.kind === SHORTFALL_KIND);
+      if (shortfall && !reloadDryRun && !shortfallAcknowledged) {
+        ailogger.warn('ctfs-sql export awaiting shortfall acknowledgement', {
+          userId,
+          schema,
+          appPlotId,
+          destinationPlotId,
+          appCensusId,
+          plotCensusNumber,
+          exportableMeasurementCount: precondition.count,
+          totalActiveMeasurements: precondition.totalActiveCount,
+          preconditionWarningKinds: warnings.map(reason => reason.kind),
+          allowReload
+        });
+        const body: ShortfallConfirmationBody = {
+          error: SHORTFALL_CONFIRMATION_REQUIRED_ERROR,
+          confirmationRequired: SHORTFALL_KIND,
+          exportableCount: precondition.count,
+          totalActiveCount: precondition.totalActiveCount,
+          reasons: [shortfall]
+        };
+        return NextResponse.json(body, { status: HTTPResponses.CONFLICT });
+      }
       // Non-dry real publish with only quality warnings → surface those warnings and
       // proceed. Dry run → surface every reason (blockers included) as a preview.
       preconditionWarnings = reloadDryRun ? precondition.reasons : warnings;
@@ -201,6 +234,7 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
       measurementCount: measurementRows.length,
       totalActiveMeasurements: precondition.totalActiveCount,
       preconditionWarningKinds: preconditionWarnings.map(w => w.kind),
+      shortfallAcknowledged,
       attributeCount: attributeRows.length,
       allowReload,
       reloadDryRun,
@@ -216,8 +250,8 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
     };
     if (preconditionWarnings.length > 0) {
       // JSON-encoded so the modal can render a non-blocking warning panel
-      // without a second request. Exact totals are intentionally NOT reported —
-      // checkFinishedCensus returns capped CoreMeasurementID samples only.
+      // without a second request. The ID lists are capped samples; a kind that
+      // needs an exact total (missing-link) carries it in its message.
       responseHeaders['X-CTFS-Precondition-Warnings'] = JSON.stringify(
         preconditionWarnings.map(w => ({ kind: w.kind, message: w.message, coreMeasurementIds: w.coreMeasurementIds }))
       );
@@ -227,7 +261,7 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
   } catch (err: unknown) {
     const error = err instanceof Error ? err : new Error(String(err));
     ailogger.error('ctfs-sql export failed', error, { schema, appPlotId, appCensusId });
-    return NextResponse.json({ error: error.message || 'Export failed' }, { status: HTTPResponses.INTERNAL_SERVER_ERROR });
+    return NextResponse.json({ error: 'Export failed' }, { status: HTTPResponses.INTERNAL_SERVER_ERROR });
   } finally {
     if (transactionActive) {
       try {

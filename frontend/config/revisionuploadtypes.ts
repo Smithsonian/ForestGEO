@@ -1,5 +1,5 @@
 import { FileRow } from '@/config/macros/formdetails';
-import { BulkEditPlan } from '@/config/editplan/types';
+import { AppliedSpeciesCorrectionBatchSummary, BulkEditPlan } from '@/config/editplan/types';
 
 export interface RevisionMatchedRow {
   /**
@@ -55,11 +55,42 @@ export interface RevisionInvalidRow {
   reason: string;
 }
 
+/**
+ * A later row that shares a match key (stemid, or tag+stemtag) with an
+ * earlier row in the same upload and stores the same values: a number written
+ * differently (`11.50` and `11.5`), or a difference beyond the stored
+ * precision of coremeasurements' DECIMAL(12,6) measurement/coordinate
+ * columns (frontend/db/sql/tablestructures.sql), e.g. export-tool float
+ * rounding in the 7th decimal of DBH. Collapsing the row into the earlier
+ * occurrence is accounting-only (no DB write at apply time): it is neither a
+ * failure nor a silent drop, it is the same stored measurement counted once.
+ */
+export interface RevisionCollapsedRow {
+  csvRow: FileRow;
+  csvIndex: number;
+  /** csvIndex of the first occurrence this row collapsed into. */
+  collapsedIntoCsvIndex: number;
+}
+
+/**
+ * A row with a blank stem ID that equals, field for field, a failed measurement
+ * (coremeasurements.StemGUID NULL) of this census: the unchanged export of a failed
+ * row. Accounting only: it is neither matched, new nor invalid, and apply never
+ * receives it.
+ */
+export interface RevisionUnchangedFailedRow {
+  csvRow: FileRow;
+  csvIndex: number;
+  coreMeasurementID: number;
+}
+
 export interface RevisionMatchCounts {
   matched: number;
   matchedWithChanges: number;
   new: number;
   invalid: number;
+  collapsed: number;
+  unchangedFailed: number;
   total: number;
 }
 
@@ -67,6 +98,10 @@ export interface RevisionUploadResponse {
   matchedRows: RevisionMatchedRow[];
   newRows: RevisionNewRowCandidate[];
   invalidRows: RevisionInvalidRow[];
+  /** Rows collapsed into an earlier same-key occurrence; see RevisionCollapsedRow. */
+  collapsedRows: RevisionCollapsedRow[];
+  /** Failed rows re-uploaded unchanged; see RevisionUnchangedFailedRow. */
+  unchangedFailedRows: RevisionUnchangedFailedRow[];
   counts: RevisionMatchCounts;
   /**
    * Bulk edit plan for this revision match, surfacing downstream effects
@@ -76,6 +111,19 @@ export interface RevisionUploadResponse {
    * scope (attributes + duplicates only).
    */
   bulkPlan: BulkEditPlan;
+  /**
+   * Per-attempt identity minted by this match call (UUID v4), echoed back
+   * unchanged on /apply. Derives the failed-row batchID and scopes
+   * invalidRowsIntegrityHash — see shared/invalidrowintegrity.ts.
+   */
+  uploadAttemptID: string;
+  /**
+   * Authenticated HMAC (computeInvalidRowsIntegrityHash) over this
+   * response's invalidRows. Apply recomputes it and 409s on mismatch
+   * before persisting anything, so a client can't edit a rejected row's
+   * content after review without invalidating the plan.
+   */
+  invalidRowsIntegrityHash: string;
 }
 
 export interface RevisionApplyMatchedRow {
@@ -107,10 +155,22 @@ export interface RevisionApplyError {
 export interface RevisionApplyResponse {
   updatedCount: number;
   skippedCount: number;
+  /** New rows that ingestion turned into measurements with a stem; a new row that failed ingestion is counted in failedRowCount instead. */
   insertedCount: number;
   deletedDuplicateCount: number;
+  /**
+   * Number of rows persisted as failed measurements (StemGUID=NULL
+   * coremeasurements rows tagged via measurement_errors/measurement_error_log,
+   * e.g. DUPLICATE_ENTRY) during this apply: the request's invalidRows plus
+   * the confirmed new rows that failed ingestion. Every row submitted in the
+   * request's invalidRows is accounted for here or in applyErrors — none are
+   * silently dropped.
+   */
+  failedRowCount: number;
   applyErrors: RevisionApplyError[];
   validationPending: boolean;
+  /** Present only when this batch applied #427 tree-wide species corrections. Not revertable. */
+  speciesCorrections?: AppliedSpeciesCorrectionBatchSummary;
 }
 
 export const EMPTY_REVISION_MATCH_COUNTS: RevisionMatchCounts = {
@@ -118,5 +178,7 @@ export const EMPTY_REVISION_MATCH_COUNTS: RevisionMatchCounts = {
   matchedWithChanges: 0,
   new: 0,
   invalid: 0,
+  collapsed: 0,
+  unchangedFailed: 0,
   total: 0
 };

@@ -56,6 +56,7 @@ export function useFilePreviewAnalysis({
 
   // Auto-detect delimiter on component mount
   useEffect(() => {
+    let fileNoLongerAnalyzed = false;
     const analyzeFile = async () => {
       // ArcGIS .xlsx uploads are binary workbooks; CSV delimiter/header validation
       // does not apply. Report a valid result so the flow can reach pre-flight,
@@ -72,6 +73,7 @@ export function useFilePreviewAnalysis({
       setIsAnalyzing(true);
       try {
         const detection = await detectDelimiter(file);
+        if (fileNoLongerAnalyzed) return;
         setDetectionResult(detection);
 
         // Use detected delimiter if confidence is high enough and no initial delimiter provided
@@ -80,6 +82,7 @@ export function useFilePreviewAnalysis({
 
         // Validate with the chosen delimiter
         const validation = await validateDelimiter(file, delimiterToUse, expectedHeaders);
+        if (fileNoLongerAnalyzed) return;
         setValidationResult(validation);
         setPreviewData(validation.preview);
 
@@ -91,11 +94,14 @@ export function useFilePreviewAnalysis({
       } catch (error) {
         console.error('Error analyzing file:', error);
       } finally {
-        setIsAnalyzing(false);
+        if (!fileNoLongerAnalyzed) setIsAnalyzing(false);
       }
     };
 
     analyzeFile();
+    return () => {
+      fileNoLongerAnalyzed = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [file, initialDelimiter, isArcgisWorkbook]);
 
@@ -126,9 +132,11 @@ export function useFilePreviewAnalysis({
     if (isAnalyzing) return; // Skip during initial analysis
     if (previousDelimiterRef.current === selectedDelimiter) return; // Skip if delimiter hasn't actually changed
 
+    let fileOrDelimiterChanged = false;
     const validateCurrentDelimiter = async () => {
       try {
         const validation = await validateDelimiter(file, selectedDelimiter, expectedHeaders);
+        if (fileOrDelimiterChanged) return;
         setValidationResult(validation);
         setPreviewData(validation.preview);
 
@@ -141,6 +149,9 @@ export function useFilePreviewAnalysis({
     };
 
     validateCurrentDelimiter();
+    return () => {
+      fileOrDelimiterChanged = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDelimiter, file, isAnalyzing]);
 

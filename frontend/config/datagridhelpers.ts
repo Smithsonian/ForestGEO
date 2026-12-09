@@ -150,6 +150,7 @@ export type TSSFilter = 'multi stem' | 'old tree' | 'new recruit';
 export interface ExtendedGridFilterModel extends GridFilterModel {
   visible: VisibleFilter[];
   tss: TSSFilter[];
+  stemStatus?: string[];
 }
 
 export interface RowControlBreakdown {
@@ -190,6 +191,20 @@ export interface EditToolbarCustomProps {
   setHidingEmpty?: Dispatch<SetStateAction<boolean>>;
 }
 
+// Return contract for `editFlowOverride`. An override (e.g. the failed-measurements
+// preview/apply flow) is the only production path that bypasses the standard PATCH -
+// it must therefore report `changed` explicitly rather than leaving persistRow to
+// guess, or a save that did nothing (empty diff, remaining failures) would report the
+// same "Row successfully updated!" toast as a real save (#481 follow-up, finding A1).
+// `infoMessage`, when present, is surfaced by describeSaveOutcome ahead of (a no-op) or
+// appended to (a real save) the standard toast text - e.g. explaining that a typed edit
+// rounded to the existing value at server precision and was not itself persisted.
+export interface EditFlowPersistResult {
+  row: GridRowModel;
+  changed: boolean;
+  infoMessage?: string;
+}
+
 export interface IsolatedDataGridCommonProps {
   gridType: string;
   gridColumns: GridColDef[];
@@ -207,7 +222,7 @@ export interface IsolatedDataGridCommonProps {
   defaultHideEmpty?: boolean;
   apiRef?: RefObject<GridApiCommunity>;
   adminEmail?: string;
-  editFlowOverride?: (newRow: GridRowModel, oldRow: GridRowModel) => Promise<GridRowModel>;
+  editFlowOverride?: (newRow: GridRowModel, oldRow: GridRowModel) => Promise<EditFlowPersistResult>;
   enablePageJump?: boolean;
   enableInfiniteScroll?: boolean;
 }
@@ -273,7 +288,6 @@ export interface MeasurementsCommonsProps {
   gridType: string;
   gridColumns: GridColDef[];
   initialVisibleFilters?: VisibleFilter[];
-  showToolbarActions?: boolean;
   rows: GridRowsProp;
   setRows: Dispatch<SetStateAction<GridRowsProp>>;
   rowCount: number;
@@ -291,7 +305,6 @@ export interface MeasurementsCommonsProps {
   shouldAddRowAfterFetch: boolean;
   setShouldAddRowAfterFetch: Dispatch<SetStateAction<boolean>>;
   addNewRowToGrid: () => void;
-  dynamicButtons: DynamicButton[];
   handleSelectQuadrat?: (quadratID: number | null) => void;
   locked?: boolean;
   enablePageJump?: boolean;
@@ -316,6 +329,19 @@ export const failureErrorMapping: Record<string, string[]> = {
   'Missing required field: SpeciesCode': ['spCode'],
   'Missing required field: QuadratName': ['quadrat'],
   'Missing required field: MeasurementDate': ['date'],
+  'Missing required field: LocalX': ['x'],
+  'Missing required field: LocalY': ['y'],
+  'Missing required coordinate fields (lx, ly)': ['x', 'y'],
+  'Quadrat name resolves to multiple active quadrats in the same plot': ['quadrat'],
+  'Species code resolves to multiple active species records': ['spCode'],
+  'DBH value is not numeric': ['dbh'],
+  'HOM value is not numeric': ['hom'],
+  'Coordinate value is not numeric': ['x', 'y'],
+  'Measurement date could not be parsed': ['date'],
+  'Row appears mis-parsed': ['tag', 'stemTag'],
+  'Duplicate TreeTag/StemTag within upload batch': ['tag', 'stemTag'],
+  'Conflicting duplicate TreeTag/StemTag rows detected in upload batch': ['tag', 'stemTag'],
+  'Conflicting TreeTag/StemTag matches existing census measurement': ['tag', 'stemTag'],
   'TreeTag exceeds maximum length': ['tag'],
   'StemTag exceeds maximum length': ['stemTag'],
   'SpeciesCode exceeds maximum length': ['spCode'],

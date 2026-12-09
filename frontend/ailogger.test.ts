@@ -56,3 +56,38 @@ describe('ailogger late-initialization binding', () => {
     expect(() => ailogger.warn('still logs to console')).not.toThrow();
   });
 });
+
+// The web SDK's SeverityLevel enum is Verbose 0, Information 1, Warning 2, Error 3, Critical 4. The
+// logger once sent each level one step too high, so warnings were stored as errors, errors as
+// critical, and critical as an out-of-range 5 (#433).
+describe('ailogger severity levels', () => {
+  const mockGetAppInsights = getAppInsights as Mock;
+  const APP_INSIGHTS_SEVERITY = { verbose: 0, information: 1, warning: 2, error: 3, critical: 4 } as const;
+
+  it('sends each log level with the matching Application Insights severity', () => {
+    const trackTrace = vi.fn();
+    const trackException = vi.fn();
+    mockGetAppInsights.mockReturnValue({ trackEvent: vi.fn(), trackTrace, trackException });
+
+    ailogger.debug('debug message');
+    ailogger.info('info message');
+    ailogger.warn('warn message');
+    ailogger.error('error message', new Error('error cause'));
+    ailogger.critical('critical message', new Error('critical cause'));
+
+    const traceSeverities = Object.fromEntries(trackTrace.mock.calls.map(([trace]) => [trace.message, trace.severityLevel]));
+    const exceptionSeverities = trackException.mock.calls.map(([exception]) => [exception.exception.message, exception.severityLevel]);
+    console.log('[#433 severity] traces:', JSON.stringify(traceSeverities), 'exceptions:', JSON.stringify(exceptionSeverities));
+    expect(traceSeverities).toEqual({
+      'debug message': APP_INSIGHTS_SEVERITY.verbose,
+      'info message': APP_INSIGHTS_SEVERITY.information,
+      'warn message': APP_INSIGHTS_SEVERITY.warning,
+      'error message': APP_INSIGHTS_SEVERITY.error,
+      'critical message': APP_INSIGHTS_SEVERITY.critical
+    });
+    expect(exceptionSeverities).toEqual([
+      ['error cause', APP_INSIGHTS_SEVERITY.error],
+      ['critical cause', APP_INSIGHTS_SEVERITY.critical]
+    ]);
+  });
+});

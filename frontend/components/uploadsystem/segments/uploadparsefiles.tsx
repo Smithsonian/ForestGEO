@@ -43,6 +43,7 @@ import { ColumnMapping, CsvSourceMetadata } from '@/lib/column-mapping/types';
 import { DelimiterIssue, DelimiterIssueCode } from '@/components/uploadsystemhelpers/delimiterdetection';
 import Papa from 'papaparse';
 import { usePlotContext } from '@/app/contexts/compat-hooks';
+import { toFiniteNumberOrNull } from '@/config/errorsexplorer';
 import { makeLegacyCsvHeaderKey } from '@/lib/column-mapping/fields';
 import { transformMeasurementValue } from '@/lib/column-mapping/measurement-rows';
 import { validateQuadratsRow } from '@/lib/db/definitions/zones';
@@ -58,6 +59,7 @@ import {
 import type { QuadratCsvRow } from '@/lib/provisioning/types';
 import { MAX_GENERATED_QUADRATS } from '@/lib/provisioning/grid-generator';
 import { MAX_REFERENCE_UPLOAD_ROWS } from '@/lib/uploads/reference-upload-limits';
+import { MAX_UPLOAD_FILE_BYTES, uploadFileSizeSelectionIssue } from '@/lib/uploads/upload-request-limits';
 
 export interface FileValidationStatus {
   fileName: string;
@@ -183,8 +185,8 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
 
   const isQuadratsForm = uploadForm === FormType.quadrats;
   const currentPlot = usePlotContext();
-  const plotDimensionX = currentPlot?.dimensionX;
-  const plotDimensionY = currentPlot?.dimensionY;
+  const plotDimensionX = toFiniteNumberOrNull(currentPlot?.dimensionX);
+  const plotDimensionY = toFiniteNumberOrNull(currentPlot?.dimensionY);
 
   const [quadratPreflightIssuesByFile, setQuadratPreflightIssuesByFile] = useState<Record<string, QuadratPreflightIssue[]>>({});
   // Overlap findings are kept separate from blocking issues: overlapping footprints can be
@@ -279,7 +281,7 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
         }
       }
 
-      const plotBoundsUsable = typeof plotDimensionX === 'number' && plotDimensionX > 0 && typeof plotDimensionY === 'number' && plotDimensionY > 0;
+      const plotBoundsUsable = plotDimensionX !== null && plotDimensionX > 0 && plotDimensionY !== null && plotDimensionY > 0;
       if (parsedGeometry && !plotBoundsUsable) {
         dimensionsUnvalidated = true;
       }
@@ -372,6 +374,9 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
 
   const handleDelimiterChange = useCallback(
     (fileName: string, delimiter: string) => {
+      // The file preview re-reports the selected delimiter every time it mounts, including when
+      // the server's overlap refusal returns the uploader to this step (#512).
+      if (selectedDelimiters[fileName] === delimiter) return;
       setQuadratOverlapAcknowledgment(null);
       clearServerQuadratOverlapSummaries();
       setSelectedDelimiters(prev => ({
@@ -379,7 +384,7 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
         [fileName]: delimiter
       }));
     },
-    [clearServerQuadratOverlapSummaries, setQuadratOverlapAcknowledgment, setSelectedDelimiters]
+    [clearServerQuadratOverlapSummaries, selectedDelimiters, setQuadratOverlapAcknowledgment, setSelectedDelimiters]
   );
 
   const handleValidationStatusChange = useCallback((fileName: string, isValid: boolean, issues: DelimiterIssue[], detectedHeaders: string[]) => {
@@ -490,6 +495,15 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
       }));
   }, [acceptedFiles, uploadForm]);
 
+  // Measurement files are bounded server-side at MAX_UPLOAD_FILE_BYTES (413); block them here
+  // instead of letting the uploader wait for a rejected upload.
+  const uploadFileSizeIssues = useMemo(() => {
+    if (uploadForm !== FormType.measurements) return [];
+    return acceptedFiles
+      .filter(file => file.size > MAX_UPLOAD_FILE_BYTES)
+      .map(file => ({ fileName: file.name, issues: [uploadFileSizeSelectionIssue(file.size, sourceFormat ?? null)] }));
+  }, [acceptedFiles, sourceFormat, uploadForm]);
+
   // A file passes when its own header validation succeeded, or when a confirmed column mapping
   // covers its header-coverage gaps (structural issues like inconsistent column counts still block).
   const fileEffectivelyValid = useCallback(
@@ -507,10 +521,19 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
     if (acceptedFiles.length === 0) return false;
     if (fileNameLengthIssues.length > 0) return false;
     if (singleRequestFileSizeIssues.length > 0) return false;
+    if (uploadFileSizeIssues.length > 0) return false;
     // ArcGIS .xlsx uploads bypass CSV header validation; the workbook contents are validated at pre-flight.
     if (sourceFormat === SourceFormat.arcgis_xlsx) return arcgisValidationIssues.length === 0;
     return acceptedFiles.every(file => fileEffectivelyValid(file.name));
-  }, [acceptedFiles, arcgisValidationIssues.length, fileEffectivelyValid, fileNameLengthIssues.length, singleRequestFileSizeIssues.length, sourceFormat]);
+  }, [
+    acceptedFiles,
+    arcgisValidationIssues.length,
+    fileEffectivelyValid,
+    fileNameLengthIssues.length,
+    singleRequestFileSizeIssues.length,
+    sourceFormat,
+    uploadFileSizeIssues.length
+  ]);
 
   // Get all validation issues across all files
   const allValidationIssues = useMemo(() => {
@@ -527,7 +550,7 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
       }
     });
     const base = sourceFormat === SourceFormat.arcgis_xlsx ? [...arcgisValidationIssues, ...issues] : issues;
-    return [...fileNameLengthIssues, ...singleRequestFileSizeIssues, ...base];
+    return [...fileNameLengthIssues, ...singleRequestFileSizeIssues, ...uploadFileSizeIssues, ...base];
   }, [
     acceptedFiles,
     arcgisValidationIssues,
@@ -536,7 +559,8 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
     fileValidationStatuses,
     mappingValidForFile,
     singleRequestFileSizeIssues,
-    sourceFormat
+    sourceFormat,
+    uploadFileSizeIssues
   ]);
 
   // Check if any file is still being analyzed (no validation status yet)
@@ -619,10 +643,12 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
           <Box
             sx={{
               flex: { xs: '1', md: '0 0 40%' },
-              minWidth: { xs: 'auto', md: '300px' }
+              minWidth: { xs: 'auto', md: '300px' },
+              minHeight: 0,
+              overflowY: 'auto'
             }}
           >
-            <Stack spacing={3} sx={{ height: '100%' }}>
+            <Stack spacing={3} sx={{ minHeight: '100%' }}>
               {uploadForm && uploadsWholeFileInOneRequest(uploadForm) && (
                 <Typography level="body-sm">
                   Each file is saved together. Maximum {MAX_SINGLE_REQUEST_FILE_SIZE_MB} MB and {MAX_REFERENCE_UPLOAD_ROWS.toLocaleString('en-US')} rows per
@@ -756,6 +782,12 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
                               </Box>
                             );
                           })}
+                          {serverQuadratOverlapSummaries.length > 0 && (
+                            <Typography level="body-xs" sx={{ mt: 1 }}>
+                              The server checked this file against the quadrats already recorded for this plot, so the pairs below can name quadrats that are
+                              not in your file.
+                            </Typography>
+                          )}
                           {serverQuadratOverlapSummaries.map(summary => (
                             <Box key={summary.layoutSignature} sx={{ mt: 1 }}>
                               <Typography level="body-sm" sx={{ fontWeight: 'bold' }}>

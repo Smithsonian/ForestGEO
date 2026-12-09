@@ -6,13 +6,13 @@
  * - Review state progression
  * - Personnel recording
  * - Data unsaved warning
- * - Upload completion tracking
+ * - Upload outcome (reconciled counts) tracking
  *
  * Centralizes upload state management to reduce component complexity
  */
 
 import React, { useCallback, useReducer, Dispatch } from 'react';
-import { ReviewStates } from '@/config/macros/uploadsystemmacros';
+import { ReviewStates, type UploadOutcome } from '@/config/macros/uploadsystemmacros';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
 
@@ -23,7 +23,8 @@ export interface UploadStateType {
   reviewState: ReviewStates;
   personnelRecording: string;
   isDataUnsaved: boolean;
-  uploadCompleteMessage: string;
+  uploadOutcome?: UploadOutcome;
+  validationRequested: boolean;
   dataViewActive: number;
 }
 
@@ -35,9 +36,10 @@ type UploadStateAction =
   | { type: 'SET_REVIEW_STATE'; payload: ReviewStates }
   | { type: 'SET_PERSONNEL'; payload: string }
   | { type: 'SET_DATA_UNSAVED'; payload: boolean }
-  | { type: 'SET_COMPLETE_MESSAGE'; payload: string }
+  | { type: 'SET_UPLOAD_OUTCOME'; payload: UploadOutcome | undefined }
+  | { type: 'SET_VALIDATION_REQUESTED'; payload: boolean }
   | { type: 'SET_DATA_VIEW_ACTIVE'; payload: number }
-  | { type: 'RESET_TO_START' }
+  | { type: 'RESET_TO_START'; payload: Pick<UploadStateType, 'uploadForm' | 'uploadMode' | 'sourceFormat'> }
   | { type: 'INITIALIZE'; payload: { uploadForm?: FormType; uploadMode?: UploadMode; reviewState?: ReviewStates } };
 
 // Initial state
@@ -48,9 +50,15 @@ const initialState: UploadStateType = {
   reviewState: ReviewStates.START,
   personnelRecording: '',
   isDataUnsaved: false,
-  uploadCompleteMessage: '',
+  uploadOutcome: undefined,
+  validationRequested: false,
   dataViewActive: 1
 };
+
+/** A caller that already chose the form has nothing to pick on the START step, so its upload begins at file selection. */
+function firstReviewStateFor(uploadForm: FormType | undefined): ReviewStates {
+  return uploadForm ? ReviewStates.UPLOAD_FILES : ReviewStates.START;
+}
 
 // Reducer for complex state management
 function uploadStateReducer(state: UploadStateType, action: UploadStateAction): UploadStateType {
@@ -73,8 +81,11 @@ function uploadStateReducer(state: UploadStateType, action: UploadStateAction): 
     case 'SET_DATA_UNSAVED':
       return { ...state, isDataUnsaved: action.payload };
 
-    case 'SET_COMPLETE_MESSAGE':
-      return { ...state, uploadCompleteMessage: action.payload };
+    case 'SET_UPLOAD_OUTCOME':
+      return { ...state, uploadOutcome: action.payload };
+
+    case 'SET_VALIDATION_REQUESTED':
+      return { ...state, validationRequested: action.payload };
 
     case 'SET_DATA_VIEW_ACTIVE':
       return { ...state, dataViewActive: action.payload };
@@ -82,9 +93,8 @@ function uploadStateReducer(state: UploadStateType, action: UploadStateAction): 
     case 'RESET_TO_START':
       return {
         ...initialState,
-        uploadForm: undefined,
-        sourceFormat: SourceFormat.csv,
-        reviewState: ReviewStates.START
+        ...action.payload,
+        reviewState: firstReviewStateFor(action.payload.uploadForm)
       };
 
     case 'INITIALIZE':
@@ -112,7 +122,8 @@ export interface UseUploadStateReturn {
   setReviewState: Dispatch<React.SetStateAction<ReviewStates>>;
   setPersonnelRecording: Dispatch<React.SetStateAction<string>>;
   setIsDataUnsaved: Dispatch<React.SetStateAction<boolean>>;
-  setUploadCompleteMessage: Dispatch<React.SetStateAction<string>>;
+  setUploadOutcome: Dispatch<React.SetStateAction<UploadOutcome | undefined>>;
+  setValidationRequested: Dispatch<React.SetStateAction<boolean>>;
   setDataViewActive: Dispatch<React.SetStateAction<number>>;
 
   // Complex actions
@@ -165,8 +176,7 @@ export function useUploadState(
   // 3. Otherwise, start at START state
   const getInitialReviewState = (): ReviewStates => {
     if (skipToProcessing) return ReviewStates.UPLOAD_SQL;
-    if (overrideUploadForm) return ReviewStates.UPLOAD_FILES;
-    return ReviewStates.START;
+    return firstReviewStateFor(overrideUploadForm);
   };
 
   // Use reducer for complex state management
@@ -214,9 +224,14 @@ export function useUploadState(
     dispatch({ type: 'SET_DATA_UNSAVED', payload: unsaved });
   }, []);
 
-  const setUploadCompleteMessage = useCallback((value: React.SetStateAction<string>) => {
-    const message = typeof value === 'function' ? value(stateRef.current.uploadCompleteMessage) : value;
-    dispatch({ type: 'SET_COMPLETE_MESSAGE', payload: message });
+  const setUploadOutcome = useCallback((value: React.SetStateAction<UploadOutcome | undefined>) => {
+    const outcome = typeof value === 'function' ? value(stateRef.current.uploadOutcome) : value;
+    dispatch({ type: 'SET_UPLOAD_OUTCOME', payload: outcome });
+  }, []);
+
+  const setValidationRequested = useCallback((value: React.SetStateAction<boolean>) => {
+    const requested = typeof value === 'function' ? value(stateRef.current.validationRequested) : value;
+    dispatch({ type: 'SET_VALIDATION_REQUESTED', payload: requested });
   }, []);
 
   const setDataViewActive = useCallback((value: React.SetStateAction<number>) => {
@@ -225,9 +240,14 @@ export function useUploadState(
   }, []);
 
   // Complex actions
+  // Returns to the beginning of the upload the caller opened: its form, mode and source format are kept, because the
+  // START step cannot choose them (#515).
   const resetToStart = useCallback(() => {
-    dispatch({ type: 'RESET_TO_START' });
-  }, []);
+    dispatch({
+      type: 'RESET_TO_START',
+      payload: { uploadForm: overrideUploadForm, uploadMode: overrideUploadMode, sourceFormat: overrideSourceFormat ?? SourceFormat.csv }
+    });
+  }, [overrideUploadForm, overrideUploadMode, overrideSourceFormat]);
 
   const initialize = useCallback((uploadForm?: FormType, reviewState?: ReviewStates, uploadMode?: UploadMode) => {
     dispatch({ type: 'INITIALIZE', payload: { uploadForm, uploadMode, reviewState } });
@@ -252,7 +272,8 @@ export function useUploadState(
     setReviewState,
     setPersonnelRecording,
     setIsDataUnsaved,
-    setUploadCompleteMessage,
+    setUploadOutcome,
+    setValidationRequested,
     setDataViewActive,
 
     // Complex actions

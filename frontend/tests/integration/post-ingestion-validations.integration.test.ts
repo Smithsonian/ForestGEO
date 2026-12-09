@@ -11,7 +11,7 @@
  * - cmattributes entries may be required for certain validations
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import {
   setupTestDatabase,
   teardownTestDatabase,
@@ -29,6 +29,8 @@ import {
   type CensusInfo
 } from '../setup/local-db-setup';
 import type { Connection, RowDataPacket } from 'mysql2/promise';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const VALIDATION_IDS = {
   DBH_GROWTH_EXCEEDS_MAX: 1,
@@ -555,6 +557,120 @@ describe('Post-Ingestion Validation Tests', () => {
     });
   });
 
+  describe('#425: a NULL-Status attribute code does not grant a growth/shrinkage exemption', () => {
+    /**
+     * REGRESSION (#425): RunSharedDBHChangeValidations' growth/shrinkage
+     * exemption (ValidationID 1 and 2) keys ONLY off attributes.Status IN
+     * ('dead', 'stem dead', 'broken below', 'missing', 'omitted'). Status is
+     * NULL ("unspecified") for a neutral/mixed-use code until someone
+     * explicitly assigns it -- Code and Description must never be read as a
+     * stand-in for Status, even when the Description reads like a
+     * biological state. Rule 12/13 stay disabled; this does not touch them.
+     */
+    const MISLEADING_DESCRIPTION = 'Broken below 1.3m';
+    const EXPLICIT_EXEMPT_STATUS = 'broken below';
+
+    const GROWTH_CENSUS1_DBH = 100;
+    const GROWTH_CENSUS2_DBH = 200; // 100mm growth, exceeds the 65mm threshold
+    const SHRINK_CENSUS1_DBH = 200;
+    const SHRINK_CENSUS2_DBH = 100; // 50% shrinkage, exceeds the 5% threshold
+
+    interface NullStatusExemptionCase {
+      label: string;
+      validationID: number;
+      attributeCode: string;
+      treeTag: string;
+      // Growth checks the PRESENT (census2) measurement's attributes; shrinkage
+      // checks the PAST (census1) measurement's attributes -- see the dead
+      // controls above (GROWTHDEAD01 attaches to census2, SHRINKDEAD01 to census1).
+      exemptMeasurement: 'past' | 'present';
+      census1DBH: number;
+      census2DBH: number;
+    }
+
+    const cases: NullStatusExemptionCase[] = [
+      {
+        label: 'growth',
+        validationID: VALIDATION_IDS.DBH_GROWTH_EXCEEDS_MAX,
+        attributeCode: 'BBG',
+        treeTag: 'NULLSTATUSGROWTH01',
+        exemptMeasurement: 'present',
+        census1DBH: GROWTH_CENSUS1_DBH,
+        census2DBH: GROWTH_CENSUS2_DBH
+      },
+      {
+        label: 'shrinkage',
+        validationID: VALIDATION_IDS.DBH_SHRINKAGE_EXCEEDS_MAX,
+        attributeCode: 'BBS',
+        treeTag: 'NULLSTATUSSHRINK01',
+        exemptMeasurement: 'past',
+        census1DBH: SHRINK_CENSUS1_DBH,
+        census2DBH: SHRINK_CENSUS2_DBH
+      }
+    ];
+
+    it.each(cases)(
+      '$label: a NULL-Status code with a misleading Description does not exempt; the SAME code with an explicit Status does',
+      async ({ validationID, attributeCode, treeTag, exemptMeasurement, census1DBH, census2DBH }) => {
+        const speciesCode = testData.species[0]?.SpeciesCode || testData.species[0]?.Mnemonic;
+        const quadratName = testData.quadrats[0]?.QuadratName || testData.quadrats[0]?.Quadrat;
+
+        if (!speciesCode || !quadratName) {
+          throw new Error('Test setup failed: missing species or quadrat data');
+        }
+
+        // A neutral/mixed-use code, active, Status unspecified (NULL). Reset
+        // explicitly in case a prior run of this file left Status set below.
+        await connection.query(
+          `INSERT INTO attributes (Code, Description, Status, IsActive)
+           VALUES (?, ?, NULL, 1)
+           ON DUPLICATE KEY UPDATE Description = VALUES(Description), Status = NULL`,
+          [attributeCode, MISLEADING_DESCRIPTION]
+        );
+
+        const inserted = await insertCrossCensusMeasurements(connection, testData, census1.censusID, census2.censusID, [
+          {
+            treeTag,
+            stemTag: 'S001',
+            speciesCode,
+            quadratName,
+            x: 20.0,
+            y: 20.0,
+            census1DBH,
+            census2DBH,
+            hom: 1.3,
+            census1Date: '2024-06-15',
+            census2Date: '2025-06-15',
+            codes: 'A'
+          }
+        ]);
+
+        const exemptMeasurementID = exemptMeasurement === 'present' ? inserted.census2MeasurementIDs[0] : inserted.census1MeasurementIDs[0];
+        await connection.query('INSERT INTO cmattributes (CoreMeasurementID, Code) VALUES (?, ?)', [exemptMeasurementID, attributeCode]);
+
+        expect(
+          await runValidationForTest(connection, validationID, { censusID: census2.censusID, plotID }),
+          `runValidationForTest must execute cleanly (NULL-Status run) for ${treeTag}, not merely leave stale errors absent`
+        ).toBe(true);
+
+        const unexemptedErrors = await getValidationErrors(connection, { validationID, treeTag });
+        expect(unexemptedErrors.length, `a NULL-Status code ("${MISLEADING_DESCRIPTION}") must not exempt ${treeTag}`).toBeGreaterThan(0);
+        expect(unexemptedErrors[0].ValidationErrorID).toBe(validationID);
+
+        // Same Code, same Description -- only the explicit Status column moves.
+        await connection.query(`UPDATE attributes SET Status = ? WHERE Code = ? AND IsActive = 1`, [EXPLICIT_EXEMPT_STATUS, attributeCode]);
+
+        expect(
+          await runValidationForTest(connection, validationID, { censusID: census2.censusID, plotID }),
+          `runValidationForTest must execute cleanly (explicit-Status re-run) for ${treeTag}, not merely leave stale errors absent`
+        ).toBe(true);
+
+        const exemptedErrors = await getValidationErrors(connection, { validationID, treeTag });
+        expect(exemptedErrors.length, `an explicit Status of '${EXPLICIT_EXEMPT_STATUS}' must supply the existing exemption for ${treeTag}`).toBe(0);
+      }
+    );
+  });
+
   describe('ValidationID 6: Measurements Outside Census Date Bounds', () => {
     it('should flag measurements with dates outside census bounds', async () => {
       const speciesCode = testData.species[0]?.SpeciesCode || testData.species[0]?.Mnemonic;
@@ -1010,6 +1126,136 @@ describe('Post-Ingestion Validation Tests', () => {
       });
 
       expect(errors.length).toBe(0);
+    });
+
+    describe('the plot origin does not decide whether a stem is inside the plot', () => {
+      const STEMS_OUTSIDE_PLOTS_ANCHOR = "VALUES (8, 'ValidateFindStemsOutsidePlots'";
+      const DESCRIPTION_CRITERIA_DEFINITION_LITERAL_COUNT = 3;
+      const PLOT_ORIGINS = [
+        { name: 'origin 0,0', globalX: 0, globalY: 0 },
+        { name: 'negative GlobalX', globalX: -120.5, globalY: 0 },
+        { name: 'negative GlobalY', globalX: 0, globalY: -80.25 },
+        { name: 'negative GlobalX and GlobalY', globalX: -120.5, globalY: -80.25 }
+      ];
+      const OUT_OF_BOUNDS_TREE_TAGS = ['NEGATIVE_X', 'BEYOND_PLOT'];
+      const NEGATIVE_COORDINATE = -50;
+      const BEYOND_PLOT_COORDINATE = 600;
+      const IN_BOUNDS_COORDINATE = 5;
+      const DEAD_STEM_CODE = 'D';
+
+      async function seedStemsAroundTheBoundary(): Promise<void> {
+        const speciesCode = testData.species[0].SpeciesCode ?? testData.species[0].Mnemonic!;
+        const quadratName = testData.quadrats[0].QuadratName;
+        const stem = (treeTag: string, x: number, codes: string) => ({
+          treeTag,
+          stemTag: 'S001',
+          speciesCode,
+          quadratName,
+          x,
+          y: IN_BOUNDS_COORDINATE,
+          dbh: 100,
+          hom: 1.3,
+          date: '2024-06-15',
+          codes
+        });
+        await insertDirectMeasurements(connection, testData, census1.censusID, [
+          stem('INSIDE', IN_BOUNDS_COORDINATE, 'A'),
+          stem('NEGATIVE_X', NEGATIVE_COORDINATE, 'A'),
+          stem('BEYOND_PLOT', BEYOND_PLOT_COORDINATE, 'A'),
+          stem('DEAD_NEGATIVE_X', NEGATIVE_COORDINATE, DEAD_STEM_CODE)
+        ]);
+        await connection.query('UPDATE coremeasurements SET IsValidated = NULL');
+      }
+
+      async function flaggedTreeTags(): Promise<string[]> {
+        const ran = await runValidationForTest(connection, VALIDATION_IDS.STEMS_OUTSIDE_PLOTS, { censusID: census1.censusID, plotID });
+        expect(ran, 'validation 8 ran without a SQL error').toBe(true);
+        const [rows] = await connection.query<RowDataPacket[]>(
+          `SELECT t.TreeTag FROM measurement_error_log mel
+           JOIN measurement_errors me ON me.ErrorID = mel.ErrorID AND me.ErrorSource = 'validation' AND me.ErrorCode = CAST(? AS CHAR)
+           JOIN coremeasurements cm ON cm.CoreMeasurementID = mel.MeasurementID
+           JOIN stems s ON s.StemGUID = cm.StemGUID
+           JOIN trees t ON t.TreeID = s.TreeID
+           ORDER BY t.TreeTag`,
+          [VALIDATION_IDS.STEMS_OUTSIDE_PLOTS]
+        );
+        return rows.map(row => row.TreeTag);
+      }
+
+      async function setPlotOrigin(globalX: number | null, globalY: number | null): Promise<void> {
+        await connection.query('UPDATE plots SET GlobalX = ?, GlobalY = ? WHERE PlotID = ?', [globalX, globalY, plotID]);
+      }
+
+      afterEach(async () => {
+        await setPlotOrigin(0, 0);
+      });
+
+      it.each(PLOT_ORIGINS)('flags the same stems at $name, and still exempts the dead stem', async ({ globalX, globalY }) => {
+        await setPlotOrigin(globalX, globalY);
+        await seedStemsAroundTheBoundary();
+
+        const flagged = await flaggedTreeTags();
+
+        console.log(`[validation 8] plot origin (${globalX}, ${globalY}) flagged: ${JSON.stringify(flagged)}`);
+        expect(flagged, 'out-of-bounds stems are flagged whatever the plot origin; INSIDE and the dead stem are not').toEqual(
+          [...OUT_OF_BOUNDS_TREE_TAGS].sort()
+        );
+      });
+
+      it.each([
+        { name: 'GlobalX', globalX: null, globalY: 0 },
+        { name: 'GlobalY', globalX: 0, globalY: null }
+      ])('still skips a plot whose $name is NULL', async ({ globalX, globalY }) => {
+        await setPlotOrigin(globalX, globalY);
+        await seedStemsAroundTheBoundary();
+
+        expect(await flaggedTreeTags()).toEqual([]);
+      });
+
+      it('selects the same rows in corequeries.sql (as deployed) and in reinsertdefaultvalidations', async () => {
+        const [rows] = await connection.query<RowDataPacket[]>('SELECT Definition FROM sitespecificvalidations WHERE ValidationID = ?', [
+          VALIDATION_IDS.STEMS_OUTSIDE_PLOTS
+        ]);
+        const deployedDefinition = String(rows[0].Definition);
+        const procedureDefinition = readDefinitionLiteralFromProcedureFile();
+
+        expect(deployedDefinition, 'the seeded definition is the one corequeries.sql carries').not.toMatch(/GlobalX\s*>=\s*0/);
+        expect(collapseWhitespace(procedureDefinition)).toBe(collapseWhitespace(deployedDefinition));
+      });
+
+      /** Whitespace, SQL comments and the trailing ON DUPLICATE KEY UPDATE clause (only corequeries.sql carries it) do not change which rows are selected. */
+      function collapseWhitespace(sql: string): string {
+        return sql
+          .replace(/--[^\n]*/g, '')
+          .replace(/\s+on duplicate key update[^;]*/i, '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .join(' ');
+      }
+
+      /** Reads the third quoted literal after the anchor (description, criteria, definition), honouring '' escapes. */
+      function readDefinitionLiteralFromProcedureFile(): string {
+        const sql = readFileSync(join(process.cwd(), 'db/sql', 'storedprocedures.sql'), 'utf-8');
+        let cursor = sql.indexOf(STEMS_OUTSIDE_PLOTS_ANCHOR);
+        expect(cursor, 'validation 8 must be inserted by reinsertdefaultvalidations').toBeGreaterThan(-1);
+        cursor += STEMS_OUTSIDE_PLOTS_ANCHOR.length;
+        let literal = '';
+        for (let index = 0; index < DESCRIPTION_CRITERIA_DEFINITION_LITERAL_COUNT; index++) {
+          literal = '';
+          cursor = sql.indexOf("'", cursor) + 1;
+          for (;;) {
+            const quote = sql.indexOf("'", cursor);
+            literal += sql.slice(cursor, quote);
+            if (sql[quote + 1] !== "'") {
+              cursor = quote + 1;
+              break;
+            }
+            literal += "'";
+            cursor = quote + 2;
+          }
+        }
+        return literal;
+      }
     });
   });
 

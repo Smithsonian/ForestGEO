@@ -26,7 +26,8 @@ import { fileURLToPath } from 'node:url';
 import { createTestDatabase, teardownTestDatabase, DEFAULT_TEST_CONFIG } from '../setup/local-db-setup';
 import { splitSqlFile } from '../../lib/provisioning/sql-runner';
 import { checkFinishedCensus, selectMeasurements, renderArtifact, renderRebuildViewFullTableArtifact } from '../../lib/ctfs-export';
-import { MISSING_PLOT_COORDINATE_SCOPE } from '../../lib/csv-to-sql-v2';
+import { MISSING_PLOT_COORDINATE_SCOPE, DESTINATION_PLOT_COORDINATE_TYPE_SCOPE } from '../../lib/csv-to-sql-v2';
+import { testDbServerOptions } from '../setup/test-db-connection';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -63,6 +64,39 @@ const EXPECTED_STEM_QX = SEED_STEM_LOCAL_X.toFixed(5);
 const EXPECTED_STEM_QY = SEED_STEM_LOCAL_Y.toFixed(5);
 const EXPECTED_STEM_PX = (SEED_QUADRAT_START_X + SEED_STEM_LOCAL_X).toFixed(5);
 const EXPECTED_STEM_PY = (SEED_QUADRAT_START_Y + SEED_STEM_LOCAL_Y).toFixed(5);
+
+// Destination Stem.PX/PY storage types the Stage 0a probe reports. The
+// canonical DDL's DBCHANGES2014f section widens them to decimal(16,5); a
+// destination that never ran that ALTER is still on the original float.
+const CANONICAL_PLOT_COORDINATE_COLUMN_TYPE = 'decimal(16,5)';
+const LEGACY_PLOT_COORDINATE_COLUMN_TYPE = 'float';
+
+// A quadrat origin chosen so that StartX + LocalX (= 992.34567) has more
+// significant digits than a single-precision FLOAT column can hold. The
+// staging table stores it exactly as DECIMAL(16,5); a FLOAT destination
+// rounds it on INSERT, which is the silent degradation the probe exists to
+// surface. The drift bounds are loose on purpose: the exact float32
+// neighbour depends on the server's float-to-text formatting, and the test
+// only needs to prove the stored value is no longer the staged one.
+const FLOAT_LOSSY_QUADRAT_START_X = 991.09567;
+const FLOAT_ROUNDING_MIN_DRIFT = 1e-6;
+const FLOAT_ROUNDING_MAX_DRIFT = 1e-3;
+
+// #577 reproduction: app-db-seed.sql's stem (tree tag '1', species FOO, quadrat A1)
+// published as census 2 against a destination whose matching tree holds one
+// historical stem with a NULL StemTag.
+const APP_SEED_STEM_GUID = 1;
+const UNTAGGED_APP_STEM_TAG = '';
+const SECOND_PLOT_CENSUS_NUMBER = '2';
+const DESTINATION_CENSUS_2_ID = 2;
+const DESTINATION_CENSUS_1_ID = 1;
+const DESTINATION_QUADRAT_A1_ID = 1;
+const DESTINATION_FOO_SPECIES_ID = 1;
+const HISTORICAL_TREE_ID = 101;
+const HISTORICAL_TREE_TAG = '1';
+const HISTORICAL_NULL_TAG_STEM_ID = 201;
+const HISTORICAL_CENSUS_1_DBH = 10;
+const DESTINATION_LIVING_TSM_ID = 3;
 
 // ---------------------------------------------------------------------------
 // CTFS DDL + app schema helpers
@@ -112,6 +146,13 @@ async function installCtfswebStub(conn: mysql.Connection): Promise<void> {
   for (const stmt of splitSqlFile(content)) {
     if (!stmt.sql.trim()) continue;
     await conn.query(stmt.sql);
+  }
+}
+
+async function seedCtfsCensus(conn: mysql.Connection): Promise<void> {
+  const content = readFileSync(path.resolve(__dirname, '../fixtures/csv-to-sql-v2/seed-census-1.sql'), 'utf8');
+  for (const stmt of splitSqlFile(content)) {
+    if (stmt.sql.trim()) await conn.query(stmt.sql);
   }
 }
 
@@ -256,10 +297,7 @@ const createdDatabases: string[] = [];
 afterAll(async () => {
   if (createdDatabases.length === 0) return;
   const conn = await mysql.createConnection({
-    host: DEFAULT_TEST_CONFIG.host,
-    user: DEFAULT_TEST_CONFIG.user,
-    password: DEFAULT_TEST_CONFIG.password,
-    port: DEFAULT_TEST_CONFIG.port
+    ...testDbServerOptions()
   });
   try {
     const [rows] = await conn.query<mysql.RowDataPacket[]>('SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME IN (?)', [createdDatabases]);
@@ -527,6 +565,58 @@ describe('ctfs-export E2E: library pipeline → CTFS DB', () => {
   });
 
   // -------------------------------------------------------------------------
+  // #577: an untagged app stem keeps the identity of a historical NULL-tag stem
+  // -------------------------------------------------------------------------
+
+  it('#577: an untagged app stem published as census 2 attaches its measurement and attribute to the historical NULL-tag stem', async () => {
+    await seedCtfsCensus(ctfsConn);
+    await appConn.query(`UPDATE \`${appSchema}\`.stems SET StemTag = ? WHERE StemGUID = ?`, [UNTAGGED_APP_STEM_TAG, APP_SEED_STEM_GUID]);
+    await appConn.query(`UPDATE \`${appSchema}\`.census SET PlotCensusNumber = ? WHERE CensusID = ?`, [SECOND_PLOT_CENSUS_NUMBER, APP_CENSUS_ID]);
+    await ctfsConn.query("INSERT INTO Census (CensusID, PlotID, PlotCensusNumber, StartDate, EndDate) VALUES (?, ?, ?, '2025-01-01', '2025-12-31')", [
+      DESTINATION_CENSUS_2_ID,
+      DESTINATION_PLOT_ID,
+      SECOND_PLOT_CENSUS_NUMBER
+    ]);
+    await ctfsConn.query('INSERT INTO Tree (TreeID, Tag, SpeciesID, SubSpeciesID) VALUES (?, ?, ?, NULL)', [
+      HISTORICAL_TREE_ID,
+      HISTORICAL_TREE_TAG,
+      DESTINATION_FOO_SPECIES_ID
+    ]);
+    await ctfsConn.query('INSERT INTO Stem (StemID, TreeID, StemTag, QuadratID, StemNumber) VALUES (?, ?, NULL, ?, 0)', [
+      HISTORICAL_NULL_TAG_STEM_ID,
+      HISTORICAL_TREE_ID,
+      DESTINATION_QUADRAT_A1_ID
+    ]);
+    await ctfsConn.query("INSERT INTO DBH (MeasureID, CensusID, StemID, DBH, HOM, ExactDate) VALUES (0, ?, ?, ?, '1.3', '2024-01-15')", [
+      DESTINATION_CENSUS_1_ID,
+      HISTORICAL_NULL_TAG_STEM_ID,
+      HISTORICAL_CENSUS_1_DBH
+    ]);
+    const before = await captureCtfsCounts(ctfsConn);
+
+    const artifact = await runExportPipeline(appConn, appSchema, { plotCensusNumber: SECOND_PLOT_CENSUS_NUMBER });
+    await executeCtfsSql(ctfsConn, artifact.sql);
+
+    const after = await captureCtfsCounts(ctfsConn);
+    expect(after, `no tree or stem may be created; before ${JSON.stringify(before)}`).toEqual({
+      tree: before.tree,
+      stem: before.stem,
+      dbh: before.dbh + 1,
+      dbhAttributes: before.dbhAttributes + 1
+    });
+    const [census2Dbh] = await ctfsConn.query<mysql.RowDataPacket[]>('SELECT DBHID, StemID FROM DBH WHERE CensusID = ?', [DESTINATION_CENSUS_2_ID]);
+    expect(
+      census2Dbh.map(row => Number(row.StemID)),
+      `census-2 DBH must attach to the historical NULL-tag stem; ${JSON.stringify(census2Dbh)}`
+    ).toEqual([HISTORICAL_NULL_TAG_STEM_ID]);
+    const [attributes] = await ctfsConn.query<mysql.RowDataPacket[]>('SELECT TSMID FROM DBHAttributes WHERE DBHID = ?', [census2Dbh[0].DBHID]);
+    expect(
+      attributes.map(row => Number(row.TSMID)),
+      'the LI attribute must follow the census-2 measurement'
+    ).toEqual([DESTINATION_LIVING_TSM_ID]);
+  });
+
+  // -------------------------------------------------------------------------
   // Error branches (lighter than unit tests — just one hit each)
   // -------------------------------------------------------------------------
 
@@ -678,6 +768,77 @@ describe('ctfs-export E2E: library pipeline → CTFS DB', () => {
     const dryRunArtifact = await runExportPipeline(appConn, appSchema, { plotCensusNumber: '1', reloadDryRun: true });
     expect(dryRunArtifact.sql).not.toMatch(/Stage 1:/);
     await expect(executeCtfsSql(ctfsConn, dryRunArtifact.sql)).rejects.toThrow(/Tree\.Tag is missing or narrower than 20 chars/);
+  });
+
+  // -------------------------------------------------------------------------
+  // Stem.PX/PY column-type probe (#475)
+  // -------------------------------------------------------------------------
+
+  it('Stage 0a reports decimal(16,5) for destination Stem.PX and Stem.PY on the canonical DBCHANGES2014f destination', async () => {
+    await seedCtfsCensus(ctfsConn);
+
+    const artifact = await runExportPipeline(appConn, appSchema, { plotCensusNumber: '1' });
+    const resultSets = await executeCtfsSql(ctfsConn, artifact.sql);
+
+    const probe = resultSets.find(rs => rs.length > 0 && rs[0].scope === DESTINATION_PLOT_COORDINATE_TYPE_SCOPE);
+    expect(probe, 'Stage 0a must always emit the Stem.PX/PY column-type row').toBeDefined();
+    expect(probe, 'the probe reports both axes in one row').toHaveLength(1);
+    expect(probe![0].px_column_type, 'canonical destination stores Stem.PX as decimal(16,5)').toBe(CANONICAL_PLOT_COORDINATE_COLUMN_TYPE);
+    expect(probe![0].py_column_type, 'canonical destination stores Stem.PY as decimal(16,5)').toBe(CANONICAL_PLOT_COORDINATE_COLUMN_TYPE);
+  });
+
+  it('Stage 0a fails a dry run when either required Stem plot-coordinate column is missing', async () => {
+    await seedCtfsCensus(ctfsConn);
+    await ctfsConn.query('ALTER TABLE Stem DROP COLUMN PY');
+
+    const dryRunArtifact = await runExportPipeline(appConn, appSchema, { plotCensusNumber: '1', reloadDryRun: true });
+    expect(dryRunArtifact.sql).not.toMatch(/Stage 1:/);
+    await expect(executeCtfsSql(ctfsConn, dryRunArtifact.sql)).rejects.toThrow(/Destination Stem\.PX or Stem\.PY is missing/);
+  });
+
+  it('Stage 0a reports mixed Stem.PX/PY types independently in a dry run', async () => {
+    await seedCtfsCensus(ctfsConn);
+    await ctfsConn.query('ALTER TABLE Stem MODIFY COLUMN PX float');
+
+    const dryRunArtifact = await runExportPipeline(appConn, appSchema, { plotCensusNumber: '1', reloadDryRun: true });
+    const resultSets = await executeCtfsSql(ctfsConn, dryRunArtifact.sql);
+    const probe = resultSets.find(rs => rs.length > 0 && rs[0].scope === DESTINATION_PLOT_COORDINATE_TYPE_SCOPE);
+
+    expect(probe, 'the dry run must emit the Stem.PX/PY column-type row').toBeDefined();
+    expect(probe![0].px_column_type, 'PX reports its legacy type').toBe(LEGACY_PLOT_COORDINATE_COLUMN_TYPE);
+    expect(probe![0].py_column_type, 'PY independently retains the migrated type').toBe(CANONICAL_PLOT_COORDINATE_COLUMN_TYPE);
+  });
+
+  it('a FLOAT-column destination remains publishable and stores PX at float precision', async () => {
+    await seedCtfsCensus(ctfsConn);
+
+    // Simulate a destination that never applied the decimal(16,5) widen from
+    // DBCHANGES2014f (the DDL's own comment says "Have Taiwan run the update").
+    await ctfsConn.query('ALTER TABLE Stem MODIFY COLUMN PX float, MODIFY COLUMN PY float');
+    await appConn.query(`UPDATE \`${appSchema}\`.quadrats SET StartX = ? WHERE QuadratID = 1`, [FLOAT_LOSSY_QUADRAT_START_X]);
+
+    const before = await captureCtfsCounts(ctfsConn);
+    const artifact = await runExportPipeline(appConn, appSchema, { plotCensusNumber: '1' });
+    const resultSets = await executeCtfsSql(ctfsConn, artifact.sql);
+    const after = await captureCtfsCounts(ctfsConn);
+    expect(after.stem, 'a FLOAT destination must still receive the new Stem row — the probe is non-blocking').toBe(before.stem + 1);
+
+    const publishProbe = resultSets.find(rs => rs.length > 0 && rs[0].scope === DESTINATION_PLOT_COORDINATE_TYPE_SCOPE);
+    expect(publishProbe, 'the real publish emits the same column-type row').toBeDefined();
+    expect(publishProbe![0].px_column_type).toBe(LEGACY_PLOT_COORDINATE_COLUMN_TYPE);
+    expect(publishProbe![0].py_column_type).toBe(LEGACY_PLOT_COORDINATE_COLUMN_TYPE);
+
+    // This is the degradation the probe makes visible: the staged DECIMAL(16,5)
+    // value does not survive a FLOAT column intact.
+    const [stemRows] = await ctfsConn.query<mysql.RowDataPacket[]>('SELECT PX FROM Stem');
+    expect(stemRows).toHaveLength(1);
+    const storedPx = Number(stemRows[0].PX);
+    const stagedPx = FLOAT_LOSSY_QUADRAT_START_X + SEED_STEM_LOCAL_X;
+    const drift = Math.abs(storedPx - stagedPx);
+    expect(drift, `FLOAT storage must have rounded the staged PX ${stagedPx} (stored ${storedPx})`).toBeGreaterThan(FLOAT_ROUNDING_MIN_DRIFT);
+    expect(drift, `the rounded PX ${storedPx} must still be the float32 neighbour of ${stagedPx}, not a different value`).toBeLessThan(
+      FLOAT_ROUNDING_MAX_DRIFT
+    );
   });
 });
 

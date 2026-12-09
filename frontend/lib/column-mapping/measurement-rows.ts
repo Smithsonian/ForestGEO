@@ -1,4 +1,6 @@
 import moment from 'moment';
+import { BASE_10_NUMBER_PATTERN, parseFiniteBase10Number } from '@/config/editplan/fieldpolicy';
+import { roundDecimalTextToStoredScale, STORED_DECIMAL_SCALE } from '@/config/editplan/storedfieldcomparison';
 import { FileRow, FormType, SourceFormat } from '@/config/macros/formdetails';
 import { aliasesFor } from './fields';
 import { ColumnMapping } from './types';
@@ -31,6 +33,19 @@ const DATE_FORMATS = [
   'YYYY-MM-DDTHH:mm:ss.SSSZ'
 ] as const;
 
+const COMPACT_DATE_FORMAT = 'YYYYMMDD';
+const CALENDAR_DATE_FORMAT = 'YYYY-MM-DD';
+// The flexible parser moves a year such as 0001 into this century.
+const YEAR_WITH_LEADING_ZERO = /(^|[^\dT])0\d{3}(\D|$)/;
+const TIME_WITH_UTC_OFFSET = /([T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?) ?(?:Z|[+-]\d{2}:?\d{2})$/i;
+const MYSQL_DATE_FIRST_YEAR = 1000;
+const MYSQL_DATE_LAST_YEAR = 9999;
+
+export const TREE_TAG_MAX_LENGTH = 20;
+export const STEM_TAG_MAX_LENGTH = 10;
+const LONGEST_PLAUSIBLE_TAG_LENGTH = 50;
+const TRAILING_SPACES = / +$/;
+
 const NULLISH = new Set(['NA', 'NULL', '']);
 const MAX_DECIMAL = 999999.999999;
 // papaparse parks the leftover cells of an over-wide row under this synthetic key (an array value).
@@ -42,46 +57,103 @@ const NUMERIC_MEASUREMENT_FIELDS = ['dbh', 'hom', 'lx', 'ly', 'px', 'py'] as con
 // a stem mapped just outside its quadrat, or west of the plot origin, has a negative offset.
 // Coordinate sign is a data-quality question, handled post-ingest by validation 8.
 const NON_NEGATIVE_MEASUREMENT_FIELDS = new Set<string>(['dbh', 'hom']);
+// All six are DECIMAL(12,6) columns in temporarymeasurements and coremeasurements.
+const STORED_DECIMAL_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(NUMERIC_MEASUREMENT_FIELDS);
+const STORED_DECIMAL_ROUNDING_FACTOR = 10 ** STORED_DECIMAL_SCALE;
+
+// Stored identifiers are compared with spaces counted, so a stray one would make a known species, quadrat or tree look new.
+const TRIMMED_MEASUREMENT_FIELDS: ReadonlySet<string> = new Set(['tag', 'stemtag', 'spcode', 'quadrat']);
+
+/** Whether MySQL would have to cut `text` to fit a varchar(maxLength): it counts code points and drops excess trailing spaces without loss. */
+export function exceedsColumnLength(text: string, maxLength: number): boolean {
+  return Array.from(text.replace(TRAILING_SPACES, '')).length > maxLength;
+}
+
+function isStorableDate(date: moment.Moment): boolean {
+  return date.isValid() && date.year() >= MYSQL_DATE_FIRST_YEAR && date.year() <= MYSQL_DATE_LAST_YEAR;
+}
+
+/**
+ * The date of a rejected row as the YYYY-MM-DD text its column stores, or null when the value is not a
+ * storable calendar date: a Date keeps the day it shows in its own zone, text must already be YYYY-MM-DD.
+ */
+export function toRejectedRowDate(value: unknown): string | null {
+  const date = value instanceof Date ? moment(value) : typeof value === 'string' ? moment(value.trim(), CALENDAR_DATE_FORMAT, true) : null;
+  return date && isStorableDate(date) ? date.format(CALENDAR_DATE_FORMAT) : null;
+}
+
+/**
+ * Rejected rows leave the server as JSON, which would turn a Date into a UTC timestamp that a browser west
+ * or east of UTC reads as another day. The day the server parsed is sent as plain YYYY-MM-DD instead.
+ */
+export function withPlainRejectedRowDates(rejectedRows: FileRow[]): FileRow[] {
+  return rejectedRows.map(row => {
+    const date: unknown = row.date;
+    return date instanceof Date ? { ...row, date: toRejectedRowDate(date) } : row;
+  });
+}
+
+/**
+ * Parses an uploaded date through the format list, then flexibly. A bare number (an Excel serial, a year)
+ * is not a date to the flexible parser, only compact YYYYMMDD is. A date MySQL DATE cannot hold is refused.
+ * The field day is the day as written, so a UTC offset is dropped rather than converted to the server's zone.
+ */
+function parseMeasurementDate(uploadedText: string): Date | null {
+  const text = uploadedText.replace(TIME_WITH_UTC_OFFSET, '$1');
+  for (const fmt of DATE_FORMATS) {
+    const parsed = moment(text, fmt, true);
+    if (parsed.isValid()) return isStorableDate(parsed) ? parsed.toDate() : null;
+  }
+  const [textBeforeTime] = text.split(':');
+  if (YEAR_WITH_LEADING_ZERO.test(textBeforeTime)) return null;
+  const flexible = BASE_10_NUMBER_PATTERN.test(text) ? moment(text, COMPACT_DATE_FORMAT, true) : moment(text);
+  return isStorableDate(flexible) ? flexible.toDate() : null;
+}
 
 /** A value that is present (non-nullish) but does not strictly parse as a finite number. */
 function isPresentNonNumeric(value: unknown): boolean {
   if (value === null || value === undefined) return false;
   const text = String(value).trim();
   if (text === '' || NULLISH.has(text)) return false;
-  return !Number.isFinite(Number(text));
+  return parseFiniteBase10Number(text) === null;
 }
 
 /**
- * Per-cell transform for a measurement upload. Pure port of the client's inline `transform`:
- * NA/NULL/'' collapse to null; measurement dates parse through the format list then fall back to
- * flexible parsing (returning the original string when nothing parses); lx/ly round to 6 decimals;
- * dbh/hom round to 2 decimals; everything else passes through unchanged.
+ * Rounds a numeric cell to the stored DECIMAL(12,6) scale the way the column itself would: from the
+ * decimal text, half away from zero. Arithmetic on the parsed double cannot do this (1.0000025 * 1e6
+ * is 1000002.4999999999, and Math.round takes a negative half toward zero). A non-finite parse is
+ * returned as it is for validateMeasurementRow to reject; text the helper does not round (an exponent
+ * beyond its shift cap) keeps arithmetic rounding at the same scale.
+ */
+function roundToStoredScale(decimalText: string, parsed: number): number {
+  if (!Number.isFinite(parsed)) return parsed;
+  const roundedText = roundDecimalTextToStoredScale(decimalText);
+  return roundedText === null ? Math.round(parsed * STORED_DECIMAL_ROUNDING_FACTOR) / STORED_DECIMAL_ROUNDING_FACTOR : Number(roundedText);
+}
+
+/**
+ * Per-cell transform for a measurement upload: NA/NULL/'' collapse to null; measurement dates parse
+ * through the format list then fall back to flexible parsing (returning the original string when
+ * nothing parses); dbh, hom, lx, ly, px and py round to the six decimals their columns store;
+ * tag, stemtag, spcode and quadrat lose the spaces around them;
+ * everything else passes through unchanged.
  */
 export function transformMeasurementValue(value: string, field: string, formType: FormType): unknown {
   const trimmed = value.trim();
   if (NULLISH.has(trimmed)) return null;
 
   if (formType === FormType.measurements && field === 'date') {
-    for (const fmt of DATE_FORMATS) {
-      const parsed = moment(trimmed, fmt, true);
-      if (parsed.isValid()) return parsed.toDate();
-    }
-    const flexible = moment(trimmed);
-    return flexible.isValid() ? flexible.toDate() : value;
+    return parseMeasurementDate(trimmed) ?? value;
   }
 
-  // Strict numeric parsing: Number() rejects partially-numeric strings like '12.5abc' that
-  // Number.parseFloat would silently truncate to 12.5. A non-numeric value is returned unchanged
-  // (as a string) so validateMeasurementRow can reject the row instead of ingesting a coerced value.
-  if (formType === FormType.measurements && (field === 'lx' || field === 'ly' || field === 'px' || field === 'py')) {
-    const n = Number(trimmed);
-    if (!Number.isNaN(n)) return Math.round(n * 1000000) / 1000000;
+  // Only base-10 decimal text is a number: Number() would also read '0x1A' as 26 and '12.5abc' is not
+  // one. Anything else is returned unchanged (as a string) so validateMeasurementRow can reject the row
+  // instead of ingesting a coerced value.
+  if (formType === FormType.measurements && STORED_DECIMAL_MEASUREMENT_FIELDS.has(field) && BASE_10_NUMBER_PATTERN.test(trimmed)) {
+    return roundToStoredScale(trimmed, Number(trimmed));
   }
 
-  if (formType === FormType.measurements && (field === 'dbh' || field === 'hom')) {
-    const n = Number(trimmed);
-    if (!Number.isNaN(n)) return Math.round(n * 100) / 100;
-  }
+  if (formType === FormType.measurements && TRIMMED_MEASUREMENT_FIELDS.has(field)) return trimmed;
 
   return value;
 }
@@ -111,19 +183,25 @@ export function validateMeasurementRow(row: FileRow, requiredHeaders: { label: s
   const hasExtraColumns = row['__parsed_extra'] !== undefined;
 
   if (formType === FormType.measurements) {
-    const tag = row.tag;
-    const stemtag = row.stemtag;
-    if (tag && stemtag) {
-      const tagText = String(tag);
-      const stemTagText = String(stemtag);
+    const tagText = row.tag ? String(row.tag) : '';
+    const stemTagText = row.stemtag ? String(row.stemtag) : '';
+    let tagsLookConcatenated = false;
+    if (tagText && stemTagText) {
       if (tagText.includes(delimiter) || stemTagText.includes(delimiter)) {
         errors.push(`Tag values contain delimiter character "${delimiter}": tag="${tagText}", stemtag="${stemTagText}". This suggests parsing error.`);
       }
-      if (tagText.length > 50 || stemTagText.length > 50) {
+      tagsLookConcatenated = tagText.length > LONGEST_PLAUSIBLE_TAG_LENGTH || stemTagText.length > LONGEST_PLAUSIBLE_TAG_LENGTH;
+      if (tagsLookConcatenated) {
         errors.push(
           `Unusually long tag values detected: tag="${tagText.slice(0, 30)}...", stemtag="${stemTagText.slice(0, 30)}...". This may indicate concatenated fields due to parsing error.`
         );
       }
+    }
+    if (!tagsLookConcatenated && exceedsColumnLength(tagText, TREE_TAG_MAX_LENGTH)) {
+      errors.push(`TreeTag exceeds maximum length of ${TREE_TAG_MAX_LENGTH} characters: "${tagText}"`);
+    }
+    if (!tagsLookConcatenated && exceedsColumnLength(stemTagText, STEM_TAG_MAX_LENGTH)) {
+      errors.push(`StemTag exceeds maximum length of ${STEM_TAG_MAX_LENGTH} characters: "${stemTagText}"`);
     }
 
     // A numeric measurement field that is present but not strictly numeric must reject the row.
@@ -152,8 +230,8 @@ export function validateMeasurementRow(row: FileRow, requiredHeaders: { label: s
     if (raw === null || raw === undefined) continue;
     const text = String(raw).trim();
     if (text === '' || NULLISH.has(text)) continue;
-    const num = Number(text);
-    if (!Number.isFinite(num)) continue; // already reported by the non-numeric check above
+    const num = parseFiniteBase10Number(text);
+    if (num === null) continue; // already reported by the non-numeric check above
     // Coordinates are signed, but decimal(12,6) has symmetric storage bounds.
     // Reject both sides here rather than relying on INSERT IGNORE or MySQL coercion.
     if (Math.abs(num) > MAX_DECIMAL) {
@@ -169,6 +247,8 @@ export function validateMeasurementRow(row: FileRow, requiredHeaders: { label: s
 
 export interface MeasurementChunkResult {
   validRows: FileRow[];
+  /** Chunk-relative index in `rawRows` of each entry of `validRows`, in the same order. */
+  validRowSourceIndexes: number[];
   invalidRows: FileRow[];
   plan: HeaderResolutionPlan | null;
   columnCountMismatch: boolean;
@@ -201,11 +281,19 @@ export function resolveMeasurementChunk(rawRows: Record<string, string>[], parse
   const ignoredColumnCount = plan ? plan.ignoredKeys.size : 0;
 
   if (plan && !planColumnCountMatches(plan, parsedFieldCount)) {
-    return { validRows: [], invalidRows: [], plan, columnCountMismatch: true, diagnostics: { invalidDateValues: [], extraColumnRows: 0, ignoredColumnCount } };
+    return {
+      validRows: [],
+      validRowSourceIndexes: [],
+      invalidRows: [],
+      plan,
+      columnCountMismatch: true,
+      diagnostics: { invalidDateValues: [], extraColumnRows: 0, ignoredColumnCount }
+    };
   }
 
   const keyOf = plan ? transformHeaderFromPlan(plan) : (h: string) => h;
   const validRows: FileRow[] = [];
+  const validRowSourceIndexes: number[] = [];
   const invalidRows: FileRow[] = [];
   const invalidDateValues: string[] = [];
   let extraColumnRows = 0;
@@ -225,7 +313,7 @@ export function resolveMeasurementChunk(rawRows: Record<string, string>[], parse
     return keyed;
   };
 
-  for (const rawRow of rawRows) {
+  for (const [sourceIndex, rawRow] of rawRows.entries()) {
     const allEntries = Object.entries(rawRow) as [string, string][];
 
     if (plan) {
@@ -248,8 +336,10 @@ export function resolveMeasurementChunk(rawRows: Record<string, string>[], parse
       }
 
       const result = validateMeasurementRow(collapsed, requiredHeaders, delimiter, formType);
-      if (result.valid) validRows.push(collapsed);
-      else invalidRows.push({ ...collapsed, failureReason: result.failureReason ?? 'Unknown error' });
+      if (result.valid) {
+        validRows.push(collapsed);
+        validRowSourceIndexes.push(sourceIndex);
+      } else invalidRows.push({ ...collapsed, failureReason: result.failureReason ?? 'Unknown error' });
       continue;
     }
 
@@ -257,9 +347,18 @@ export function resolveMeasurementChunk(rawRows: Record<string, string>[], parse
     const keyed = keyEntries(allEntries);
     const result = validateMeasurementRow(keyed, requiredHeaders, delimiter, formType);
     if (result.hasExtraColumns) extraColumnRows += 1;
-    if (result.valid) validRows.push(keyed);
-    else invalidRows.push({ ...keyed, failureReason: result.failureReason ?? 'Unknown error' });
+    if (result.valid) {
+      validRows.push(keyed);
+      validRowSourceIndexes.push(sourceIndex);
+    } else invalidRows.push({ ...keyed, failureReason: result.failureReason ?? 'Unknown error' });
   }
 
-  return { validRows, invalidRows, plan, columnCountMismatch: false, diagnostics: { invalidDateValues, extraColumnRows, ignoredColumnCount } };
+  return {
+    validRows,
+    validRowSourceIndexes,
+    invalidRows,
+    plan,
+    columnCountMismatch: false,
+    diagnostics: { invalidDateValues, extraColumnRows, ignoredColumnCount }
+  };
 }

@@ -1,117 +1,89 @@
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Badge, Chip, CircularProgress, IconButton, Stack, Typography, Modal, ModalClose, Sheet } from '@mui/joy';
 import CheckCircleOutlined from '@mui/icons-material/CheckCircleOutlined';
 import ErrorOutline from '@mui/icons-material/ErrorOutline';
 import ScienceOutlined from '@mui/icons-material/ScienceOutlined';
 import { useBackgroundValidationState } from '@/config/store/appstore';
 import { ValidationRunner } from '@/config/validation-runner';
+import type { ReconcileTrigger } from '@/config/validation-run-decision';
+import type { ValidationRunScope } from '@/config/validation-runner-utils';
+import { VALIDATION_RUN_MESSAGES } from '@/config/validationrunmessages';
+import ValidationRunNotice from '@/components/client/validationrunnotice';
+import { toError } from '@/lib/errorhelpers';
 import ailogger from '@/ailogger';
 
 const DB_POLL_INTERVAL_MS = 10_000;
+const VISIBILITY_CHANGE_EVENT = 'visibilitychange';
+const STATUS_BUTTON_LABEL = 'Validation status';
+
+async function reconcileAndLog(scope: ValidationRunScope, trigger: ReconcileTrigger): Promise<void> {
+  try {
+    await ValidationRunner.reconcile(scope, trigger);
+  } catch (error: unknown) {
+    ailogger.error(`[ValidationStatusBadge] Could not read the validation run (${trigger}):`, toError(error));
+  }
+}
 
 /**
- * Persistent badge that shows background validation progress.
+ * Persistent badge that shows the validation state of the selected census.
  *
- * Mount this in a long-lived component (sidebar).  On mount it checks the DB
- * for an existing run and restores state into Zustand, handling hard-refresh
- * recovery.  While running, it polls the DB as a fallback and writes the
- * fetched status back into Zustand so the UI stays in sync even if the
- * module-level runner was lost (e.g. full page reload).
+ * Mount this in a long-lived component (sidebar).  It renders the store and asks the runner to reconcile with the
+ * database on mount, when the tab becomes visible, and on a timer while this tab watches a run it does not drive or
+ * owes one that has not started.
  */
 export default function ValidationStatusBadge({ schema, plotID, censusID }: { schema?: string; plotID?: number; censusID?: number }) {
-  const { status, progress, errors, startValidationRun, updateValidationProgress, completeValidationRun } = useBackgroundValidationState();
+  const { status, progress, errors, scope: shownScope, drivenByThisTab, hasPendingRequest } = useBackgroundValidationState();
   const [detailOpen, setDetailOpen] = useState(false);
-  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const hasResumedRef = useRef(false);
+  const scope = useMemo<ValidationRunScope | null>(() => (schema && plotID && censusID ? { schema, plotID, censusID } : null), [schema, plotID, censusID]);
 
-  // On mount (or when context changes), check DB for an existing run and
-  // restore its state into Zustand.  This handles hard-refresh recovery.
+  const showsThisCensus =
+    scope !== null && shownScope !== null && shownScope.schema === scope.schema && shownScope.plotID === scope.plotID && shownScope.censusID === scope.censusID;
+  const watchesOrOwesARun = !drivenByThisTab && (status === 'running' || status === 'waiting' || status === 'not_started' || hasPendingRequest);
+  const shouldPoll = showsThisCensus && watchesOrOwesARun;
+
   useEffect(() => {
-    if (!schema || !plotID || !censusID) return;
-    if (hasResumedRef.current) return;
-    // Don't resume if the module-level runner is already active
-    if (ValidationRunner.isRunning()) return;
+    if (!scope) return;
+    void reconcileAndLog(scope, 'page-load');
+  }, [scope]);
 
-    hasResumedRef.current = true;
-    ValidationRunner.resume({ schema, plotID, censusID }).catch((err: any) => {
-      ailogger.error('[ValidationStatusBadge] Resume check failed:', err);
-    });
-  }, [schema, plotID, censusID]);
-
-  // Reset resume flag when plot/census changes
   useEffect(() => {
-    hasResumedRef.current = false;
-  }, [plotID, censusID]);
+    if (!scope || !shouldPoll) return;
+    const pollTimer = setInterval(() => void reconcileAndLog(scope, 'poll'), DB_POLL_INTERVAL_MS);
+    return () => clearInterval(pollTimer);
+  }, [scope, shouldPoll]);
 
-  // Poll DB as a fallback while status is 'running' but the module-level
-  // runner is NOT active (i.e. the page was hard-refreshed and the runner
-  // died).  Writes the fetched state back into Zustand so the badge stays
-  // accurate.
   useEffect(() => {
-    if (status !== 'running' || !schema || !plotID || !censusID) {
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-      return;
-    }
-
-    // If the runner is active in this tab, Zustand is already being updated
-    // directly — no need to poll.
-    if (ValidationRunner.isRunning()) return;
-
-    pollTimerRef.current = setInterval(async () => {
-      try {
-        const response = await fetch(`/api/validations/run?schema=${schema}&plotID=${plotID}&censusID=${censusID}`);
-        const { run } = await response.json();
-        if (!run) return;
-
-        // Write DB state back into Zustand
-        if (run.Status === 'running') {
-          updateValidationProgress({
-            completed: run.CompletedSteps,
-            total: run.TotalSteps,
-            current: run.CurrentStep,
-            errors: run.ErrorMessages ?? undefined
-          });
-        } else if (run.Status === 'completed' || run.Status === 'failed') {
-          startValidationRun(run.RunID, run.TotalSteps);
-          updateValidationProgress({
-            completed: run.CompletedSteps,
-            errors: run.ErrorMessages ?? undefined
-          });
-          completeValidationRun(run.Status, run.ErrorMessages ?? undefined);
-          clearInterval(pollTimerRef.current!);
-          pollTimerRef.current = null;
-        }
-      } catch {
-        // Swallow polling errors
-      }
-    }, DB_POLL_INTERVAL_MS);
-
-    return () => {
-      if (pollTimerRef.current) {
-        clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
+    if (!scope) return;
+    const reconcileWhenVisible = () => {
+      if (!document.hidden) void reconcileAndLog(scope, 'visible');
     };
-  }, [status, schema, plotID, censusID, startValidationRun, updateValidationProgress, completeValidationRun]);
+    document.addEventListener(VISIBILITY_CHANGE_EVENT, reconcileWhenVisible);
+    return () => document.removeEventListener(VISIBILITY_CHANGE_EVENT, reconcileWhenVisible);
+  }, [scope]);
 
-  if (status === 'idle') return null;
+  if (!scope || !showsThisCensus || status === 'idle') return null;
+  const awaitsStart = status === 'waiting' || status === 'not_started';
 
   return (
     <>
-      <IconButton size="sm" variant="plain" onClick={() => setDetailOpen(true)} aria-label="Validation status" sx={{ position: 'relative' }}>
-        {status === 'running' && (
-          <Badge badgeContent={`${progress.completed}/${progress.total}`} size="sm" color="primary">
-            <CircularProgress size="sm" />
-          </Badge>
-        )}
-        {status === 'completed' && <CheckCircleOutlined color="success" />}
-        {status === 'failed' && <ErrorOutline color="warning" />}
-      </IconButton>
+      {awaitsStart ? (
+        // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- Joy Chip routes a top-level onClick to its internal action <button>, which supplies native keyboard activation.
+        <Chip size="sm" variant="soft" color="warning" onClick={() => setDetailOpen(true)} sx={{ minWidth: 0, maxWidth: '100%' }}>
+          {status === 'waiting' ? VALIDATION_RUN_MESSAGES.waitingChip : VALIDATION_RUN_MESSAGES.notStartedChip}
+        </Chip>
+      ) : (
+        <IconButton size="sm" variant="plain" onClick={() => setDetailOpen(true)} aria-label={STATUS_BUTTON_LABEL} sx={{ position: 'relative' }}>
+          {status === 'running' && (
+            <Badge badgeContent={`${progress.completed}/${progress.total}`} size="sm" color="primary">
+              <CircularProgress size="sm" />
+            </Badge>
+          )}
+          {status === 'completed' && <CheckCircleOutlined color="success" />}
+          {status === 'failed' && <ErrorOutline color="warning" />}
+        </IconButton>
+      )}
 
       <Modal open={detailOpen} onClose={() => setDetailOpen(false)}>
         <Sheet
@@ -140,7 +112,7 @@ export default function ValidationStatusBadge({ schema, plotID, censusID }: { sc
                 <Chip variant="soft" color="primary" size="sm">
                   {progress.completed} of {progress.total} steps complete
                 </Chip>
-                {progress.current && (
+                {drivenByThisTab && progress.current && (
                   <Typography level="body-xs" color="neutral">
                     Running: {progress.current}
                   </Typography>
@@ -171,6 +143,8 @@ export default function ValidationStatusBadge({ schema, plotID, censusID }: { sc
                 )}
               </>
             )}
+
+            <ValidationRunNotice scope={scope} surface="badge" />
           </Stack>
         </Sheet>
       </Modal>

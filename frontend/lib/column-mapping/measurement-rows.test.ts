@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { FileRow, FormType, RequiredTableHeadersByFormType, SourceFormat } from '@/config/macros/formdetails';
 import { ColumnMapping } from './types';
 import { headerSignature } from './mapping';
-import { resolveMeasurementChunk, transformMeasurementValue, validateMeasurementRow } from './measurement-rows';
+import { inferAllIngestionErrorCodes } from '@/config/measurementerrors';
+import { resolveMeasurementChunk, toRejectedRowDate, transformMeasurementValue, validateMeasurementRow } from './measurement-rows';
 
 const MEASUREMENTS_REQUIRED = [{ label: 'tag' }, { label: 'spcode' }, { label: 'quadrat' }];
 const DEFAULT_DELIMITER = ',';
@@ -39,6 +40,14 @@ describe('transformMeasurementValue', () => {
     expect(transformMeasurementValue('', 'dbh', FormType.measurements)).toBeNull();
   });
 
+  it.each(['tag', 'stemtag', 'spcode', 'quadrat'])('trims the spaces around a %s but keeps those inside it', field => {
+    expect(transformMeasurementValue(' A 1\t', field, FormType.measurements)).toBe('A 1');
+  });
+
+  it.each(['comments', 'codes'])('leaves %s exactly as written', field => {
+    expect(transformMeasurementValue(' A 1 ', field, FormType.measurements)).toBe(' A 1 ');
+  });
+
   it('parses a recognized measurement date string into a Date', () => {
     const result = transformMeasurementValue('2023-05-17', 'date', FormType.measurements);
     expect(result).toBeInstanceOf(Date);
@@ -59,14 +68,83 @@ describe('transformMeasurementValue', () => {
     expect(transformMeasurementValue(garbage, 'date', FormType.measurements)).toBe(garbage);
   });
 
+  it.each(['0001-1-1', '1/1/0001', '0024-6-15', 'Jan 1, 0001'])('refuses %s instead of moving its year into this century', text => {
+    expect(transformMeasurementValue(text, 'date', FormType.measurements)).toBe(text);
+  });
+
+  it.each([
+    '2024-06-15T00:30:00.000+14:00',
+    '2024-06-15T23:30:00-11:00',
+    '2024-06-15 00:30:00+0800',
+    '2024-06-15T23:30-0800',
+    '2024-06-15T00:30:00.000Z',
+    '2024-06-15T23:30:00Z'
+  ])('keeps the day written in %s, whatever zone the server runs in', text => {
+    const parsed = transformMeasurementValue(text, 'date', FormType.measurements);
+    expect(parsed, `parsed from ${text}`).toBeInstanceOf(Date);
+    expect(toRejectedRowDate(parsed), `day of ${String(parsed)}`).toBe('2024-06-15');
+  });
+
+  describe('measurement dates the flexible fallback must not invent', () => {
+    const transformDate = (text: string) => transformMeasurementValue(text, 'date', FormType.measurements);
+
+    it.each([
+      ['45366', 'an Excel serial date'],
+      ['45366.5', 'an Excel serial date with a time of day'],
+      ['2024', 'a bare year'],
+      ['202406', 'a year and month with no separator'],
+      ['2024166', 'a year and day of year with no separator'],
+      ['-45366', 'a negative serial'],
+      ['4.5e4', 'a number in exponent form']
+    ])('returns %s (%s) as the original text, so the row is reported as an unparseable date', (text, description) => {
+      expect(transformDate(text), `${description} must not become a date`).toBe(text);
+    });
+
+    it('still parses compact YYYYMMDD when it is a real calendar date', () => {
+      const parsed = transformDate('20240615') as Date;
+      expect(parsed, 'a Date for 20240615').toBeInstanceOf(Date);
+      expect([parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate()]).toEqual([2024, 6, 15]);
+    });
+
+    it('returns compact YYYYMMDD as text when it is not a calendar date', () => {
+      expect(transformDate('20241345')).toBe('20241345');
+    });
+
+    it.each([
+      ['0001-01-01', 'a year MySQL DATE cannot hold'],
+      ['01/01/0999', 'a three-digit year from the format list'],
+      ['10000-01-01', 'a five-digit year']
+    ])('returns %s (%s) as the original text', (text, description) => {
+      expect(transformDate(text), description).toBe(text);
+    });
+
+    it('keeps accepting the day-first and two-digit-year text the fallback parsed before', () => {
+      const parsed = transformDate('6/5/24') as Date;
+      expect(parsed, 'a Date for 6/5/24').toBeInstanceOf(Date);
+      expect(parsed.getFullYear()).toBe(2024);
+    });
+
+    it('reports a rejected serial date through the server staging resolver', () => {
+      const csvHeaders = ['tag', 'spcode', 'quadrat', 'dbh', 'date'];
+      const result = resolveMeasurementChunk(
+        [
+          { tag: 'T1', spcode: 'abc', quadrat: 'q1', dbh: '12.5', date: '45366' },
+          { tag: 'T2', spcode: 'abc', quadrat: 'q1', dbh: '12.5', date: '2024-06-15' }
+        ],
+        csvHeaders.length,
+        { formType: FormType.measurements, uploadMode: 'other', delimiter: DEFAULT_DELIMITER, requiredHeaders: MEASUREMENTS_REQUIRED, csvHeaders }
+      );
+      expect(
+        result.validRows.map(row => row.tag),
+        'only the good row is staged'
+      ).toEqual(['T2']);
+      expect(result.invalidRows.map(row => [row.tag, row.failureReason])).toEqual([['T1', 'Unparseable date value: 45366']]);
+    });
+  });
+
   it('rounds lx coordinates to six decimal places', () => {
     expect(transformMeasurementValue('12.12345678', 'lx', FormType.measurements)).toBe(12.123457);
     expect(transformMeasurementValue('12.12345678', 'ly', FormType.measurements)).toBe(12.123457);
-  });
-
-  it('rounds dbh and hom to two decimal places', () => {
-    expect(transformMeasurementValue('15.678', 'dbh', FormType.measurements)).toBe(15.68);
-    expect(transformMeasurementValue('15.678', 'hom', FormType.measurements)).toBe(15.68);
   });
 
   it('leaves numeric values untouched (as strings) for a non-measurements form', () => {
@@ -139,7 +217,7 @@ describe('validateMeasurementRow', () => {
     expect(result.failureReason ?? '').not.toContain('out of range');
   });
 
-  it('does NOT flag a long tag unless BOTH tag and stemtag are present', () => {
+  it('does NOT call a long tag mis-parsed (concatenated fields) unless BOTH tag and stemtag are present', () => {
     const longTag = 'X'.repeat(80);
     const onlyTag = { tag: longTag, spcode: 'abc', quadrat: 'q1' };
     const result = validateMeasurementRow(onlyTag, MEASUREMENTS_REQUIRED, DEFAULT_DELIMITER, FormType.measurements);
@@ -148,12 +226,72 @@ describe('validateMeasurementRow', () => {
     expect(result.failureReason ?? '').not.toContain('Unusually long');
   });
 
-  it('flags long values only when both tag AND stemtag are present', () => {
+  it('calls a tag over 50 characters mis-parsed only when both tag AND stemtag are present', () => {
     const longTag = 'X'.repeat(80);
     const row = { tag: longTag, stemtag: 'S1', spcode: 'abc', quadrat: 'q1' };
     const result = validateMeasurementRow(row, MEASUREMENTS_REQUIRED, DEFAULT_DELIMITER, FormType.measurements);
     expect(result.valid).toBe(false);
     expect(result.failureReason).toContain('Unusually long tag values');
+  });
+
+  describe('tags longer than the temporarymeasurements columns (TreeTag 20, StemTag 10)', () => {
+    const TREE_TAG_LIMIT = 20;
+    const STEM_TAG_LIMIT = 10;
+    const validateTags = (tags: { tag?: string; stemtag?: string }) =>
+      validateMeasurementRow(
+        { spcode: 'abc', quadrat: 'q1', ...tags },
+        MEASUREMENTS_REQUIRED.filter(h => h.label !== 'tag'),
+        DEFAULT_DELIMITER,
+        FormType.measurements
+      );
+
+    it('rejects a 25-character tag on its own, naming the full value', () => {
+      const tag = 'T'.repeat(25);
+      const result = validateTags({ tag });
+      expect(result.valid, result.failureReason).toBe(false);
+      expect(result.failureReason).toBe(`TreeTag exceeds maximum length of ${TREE_TAG_LIMIT} characters: "${tag}"`);
+    });
+
+    it('rejects an 11-character stem tag on its own, naming the full value', () => {
+      const stemtag = 'S'.repeat(11);
+      const result = validateTags({ tag: 'T1', stemtag });
+      expect(result.valid, result.failureReason).toBe(false);
+      expect(result.failureReason).toBe(`StemTag exceeds maximum length of ${STEM_TAG_LIMIT} characters: "${stemtag}"`);
+    });
+
+    it('rejects a long tag and a long stem tag in the same row, each with its own reason', () => {
+      const result = validateTags({ tag: 'T'.repeat(21), stemtag: 'S'.repeat(11) });
+      expect(result.failureReason).toBe(
+        `TreeTag exceeds maximum length of ${TREE_TAG_LIMIT} characters: "${'T'.repeat(21)}"|StemTag exceeds maximum length of ${STEM_TAG_LIMIT} characters: "${'S'.repeat(11)}"`
+      );
+    });
+
+    it('accepts a 20-character tag and a 10-character stem tag whole', () => {
+      const result = validateTags({ tag: 'T'.repeat(TREE_TAG_LIMIT), stemtag: 'S'.repeat(STEM_TAG_LIMIT) });
+      expect(result.valid, result.failureReason).toBe(true);
+    });
+
+    it('ignores trailing spaces, which MySQL drops without losing data (fixed-width exports pad their cells)', () => {
+      const result = validateTags({ tag: `${'T'.repeat(TREE_TAG_LIMIT)}     `, stemtag: `${'S'.repeat(STEM_TAG_LIMIT)}   ` });
+      expect(result.valid, result.failureReason).toBe(true);
+    });
+
+    it('counts characters the way MySQL does, so 20 supplementary-plane characters fit and 21 do not', () => {
+      const emoji = '\u{1F333}';
+      expect(validateTags({ tag: emoji.repeat(TREE_TAG_LIMIT) }).valid, '20 emoji are 40 UTF-16 units but 20 characters').toBe(true);
+      expect(validateTags({ tag: emoji.repeat(TREE_TAG_LIMIT + 1) }).valid, '21 emoji').toBe(false);
+    });
+
+    it('reports a pair over 50 characters only as the mis-parsed row it is, without the length message on top', () => {
+      const result = validateTags({ tag: 'T'.repeat(80), stemtag: 'S1' });
+      expect(result.failureReason).toContain('Unusually long tag values');
+      expect(result.failureReason).not.toContain('exceeds maximum length');
+    });
+
+    it('classifies the reason as FIELD_TOO_LONG', () => {
+      const result = validateTags({ tag: 'T'.repeat(25) });
+      expect(inferAllIngestionErrorCodes(result.failureReason)).toEqual(['FIELD_TOO_LONG']);
+    });
   });
 
   it('flags delimiter contamination only when both tag and stemtag are present', () => {
@@ -429,6 +567,68 @@ describe('resolveMeasurementChunk', () => {
     });
   });
 
+  describe('source indexes of accepted rows (staging ordinals)', () => {
+    const SOURCE_INDEX_HEADERS = ['tag', 'spcode', 'quadrat', 'dbh'];
+    const validRawRow = (tag: string) => ({ tag, spcode: 'abc', quadrat: 'q1', dbh: '12.5' });
+    const rowMissingTag = () => ({ tag: '', spcode: 'abc', quadrat: 'q1', dbh: '12.5' });
+    const rowWithTooFewColumns = (tag: string) => ({ tag, spcode: 'abc' });
+
+    function resolveWithMode(rawRows: Record<string, string>[], uploadMode: 'revisions' | 'other', parsedFieldCount = SOURCE_INDEX_HEADERS.length) {
+      return resolveMeasurementChunk(rawRows, parsedFieldCount, {
+        formType: FormType.measurements,
+        uploadMode,
+        delimiter: DEFAULT_DELIMITER,
+        requiredHeaders: MEASUREMENTS_REQUIRED,
+        csvHeaders: SOURCE_INDEX_HEADERS
+      });
+    }
+
+    it('reports the chunk-relative source index of every accepted row so staging can keep file ordinals', () => {
+      const rows = [validRawRow('T1'), rowMissingTag(), validRawRow('T3')];
+      const result = resolveWithMode(rows, 'other');
+      console.log(
+        '[source-index] plan path',
+        result.validRowSourceIndexes,
+        result.invalidRows.map(row => row.failureReason)
+      );
+      expect(result.plan).not.toBeNull();
+      expect(result.validRows.map(row => row.tag)).toEqual(['T1', 'T3']);
+      expect(result.validRowSourceIndexes).toEqual([0, 2]);
+    });
+
+    it('skips a ragged row the plan rejects before validation without shifting later indexes', () => {
+      const rows = [rowWithTooFewColumns('T0'), validRawRow('T1'), rowMissingTag(), rowWithTooFewColumns('T3'), validRawRow('T4')];
+      const result = resolveWithMode(rows, 'other');
+      console.log(
+        '[source-index] ragged rows',
+        result.validRowSourceIndexes,
+        result.invalidRows.map(row => row.failureReason)
+      );
+      expect(result.validRows.map(row => row.tag)).toEqual(['T1', 'T4']);
+      expect(result.validRowSourceIndexes).toEqual([1, 4]);
+    });
+
+    it('reports source indexes on the plan-less revisions path too', () => {
+      const rows = [rowMissingTag(), validRawRow('T1'), validRawRow('T2')];
+      const result = resolveWithMode(rows, 'revisions');
+      console.log(
+        '[source-index] plan-less path',
+        result.validRowSourceIndexes,
+        result.invalidRows.map(row => row.failureReason)
+      );
+      expect(result.plan).toBeNull();
+      expect(result.validRows.map(row => row.tag)).toEqual(['T1', 'T2']);
+      expect(result.validRowSourceIndexes).toEqual([1, 2]);
+    });
+
+    it('reports no source indexes when the whole chunk is rejected for a column-count mismatch', () => {
+      const result = resolveWithMode([validRawRow('T1')], 'other', SOURCE_INDEX_HEADERS.length + 1);
+      console.log('[source-index] column-count mismatch', result.columnCountMismatch, result.validRowSourceIndexes);
+      expect(result.columnCountMismatch).toBe(true);
+      expect(result.validRowSourceIndexes).toEqual([]);
+    });
+  });
+
   describe('ignored/dropped-column diagnostics (M4)', () => {
     it('reports the count of columns the plan dropped (so a mis-mapped column is not silent)', () => {
       // 'lx' is sourced from 'MyX'; the literal 'lx' header is unclaimed and diverted to an inert
@@ -599,5 +799,112 @@ describe('coordinate sign handling', () => {
   it('rounds px/py to six decimals', () => {
     expect(transformMeasurementValue('1.23456789', 'px', FormType.measurements)).toBe(1.234568);
     expect(transformMeasurementValue('-1.23456789', 'py', FormType.measurements)).toBe(-1.234568);
+  });
+});
+
+describe('stored-scale rounding of uploaded measurements (#612, contract 7)', () => {
+  const STORED_DECIMAL_FIELDS = ['dbh', 'hom', 'lx', 'ly', 'px', 'py'] as const;
+
+  // Expected values are what MySQL 8 stores for CAST('<uploaded text>' AS DECIMAL(12,6)), the type of all
+  // six staging columns. The rounding matrix itself lives in storedfieldcomparison.test.ts.
+  it.each(STORED_DECIMAL_FIELDS)('%s: uploaded text is rounded to the six decimals its column stores', field => {
+    const transform = (uploadedText: string) => transformMeasurementValue(uploadedText, field, FormType.measurements);
+    expect(transform('12.3456789'), `${field}: the value reported in #612`).toBe(12.345679);
+    expect(transform('1.0000025'), `${field}: a 7th-decimal tie rounds away from zero`).toBe(1.000003);
+    expect(transform('-1.0000025'), `${field}: a negative tie rounds away from zero`).toBe(-1.000003);
+    expect(transform('15.678'), `${field}: fewer than six decimals are kept as uploaded`).toBe(15.678);
+  });
+
+  it.each([
+    ['1.234566499999999999', 1.234566, 'just under a tie'],
+    ['1.234566500000000001', 1.234567, 'just over a tie']
+  ])('dbh: rounds %s from its text, not from the double it parses to (%s)', (uploadedText, storedValue) => {
+    expect(Number('1.234566499999999999'), 'both fixtures must parse to the same double').toBe(Number('1.234566500000000001'));
+    expect(transformMeasurementValue(uploadedText, 'dbh', FormType.measurements)).toBe(storedValue);
+  });
+
+  describe('numeric text that is not a base-10 decimal', () => {
+    const NON_DECIMAL_TEXT = [
+      ['0x1A', 'hexadecimal'],
+      ['0b101', 'binary'],
+      ['0o17', 'octal']
+    ];
+
+    it.each(STORED_DECIMAL_FIELDS.flatMap(field => NON_DECIMAL_TEXT.map(([text, base]) => [field, text, base])))(
+      '%s: %s (%s) is returned as text, not as the number JavaScript reads it as',
+      (field, text) => {
+        expect(transformMeasurementValue(text, field, FormType.measurements)).toBe(text);
+      }
+    );
+
+    it.each(NON_DECIMAL_TEXT)('validateMeasurementRow rejects %s (%s) as a non-numeric dbh', text => {
+      const row = { tag: 'T1', spcode: 'abc', quadrat: 'q1', dbh: text };
+      const result = validateMeasurementRow(row, MEASUREMENTS_REQUIRED, DEFAULT_DELIMITER, FormType.measurements);
+      expect(result.valid, result.failureReason).toBe(false);
+      expect(result.failureReason).toBe(`Non-numeric value for dbh: ${text}`);
+    });
+
+    it.each([
+      ['1e2', 100],
+      [' 12.5 ', 12.5],
+      ['.5', 0.5],
+      ['5.', 5],
+      ['+5', 5]
+    ])('still reads %j as the base-10 number %s', (text, expected) => {
+      expect(transformMeasurementValue(text, 'dbh', FormType.measurements)).toBe(expected);
+    });
+
+    it('still accepts a numeric dbh passed as a number', () => {
+      const row = { tag: 'T1', spcode: 'abc', quadrat: 'q1', dbh: 12.5 as unknown as string };
+      expect(validateMeasurementRow(row, MEASUREMENTS_REQUIRED, DEFAULT_DELIMITER, FormType.measurements).valid).toBe(true);
+    });
+
+    it('the server staging resolver rejects a hexadecimal dbh instead of staging 26', () => {
+      const csvHeaders = ['tag', 'spcode', 'quadrat', 'dbh', 'date'];
+      const result = resolveMeasurementChunk([{ tag: 'T1', spcode: 'abc', quadrat: 'q1', dbh: '0x1A', date: '2024-06-15' }], csvHeaders.length, {
+        formType: FormType.measurements,
+        uploadMode: 'other',
+        delimiter: DEFAULT_DELIMITER,
+        requiredHeaders: MEASUREMENTS_REQUIRED,
+        csvHeaders
+      });
+      expect(result.validRows.map(row => row.dbh)).toEqual([]);
+      expect(result.invalidRows.map(row => [row.dbh, row.failureReason])).toEqual([['0x1A', 'Non-numeric value for dbh: 0x1A']]);
+    });
+  });
+
+  it.each([
+    ['1e400', Infinity],
+    ['-1e400', -Infinity]
+  ])('dbh: %s overflows to %s for validateMeasurementRow to reject', (uploadedText, parsedValue) => {
+    expect(transformMeasurementValue(uploadedText, 'dbh', FormType.measurements)).toBe(parsedValue);
+  });
+
+  it('the server staging resolver keeps six decimals of dbh and hom on an accepted row', () => {
+    const csvHeaders = ['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes'];
+    const rawRow = {
+      tag: 'T612',
+      stemtag: '1',
+      spcode: 'ACERRU',
+      quadrat: 'Q01',
+      lx: '1.5',
+      ly: '2.5',
+      dbh: '12.3456789',
+      hom: '1.3456789',
+      date: '2026-01-20',
+      codes: 'A'
+    };
+
+    const result = resolveMeasurementChunk([rawRow], csvHeaders.length, {
+      formType: FormType.measurements,
+      uploadMode: 'other',
+      delimiter: DEFAULT_DELIMITER,
+      requiredHeaders: MEASUREMENTS_REQUIRED,
+      csvHeaders
+    });
+    expect(result.invalidRows, JSON.stringify(result.invalidRows)).toHaveLength(0);
+    expect(result.validRows).toHaveLength(1);
+    expect(result.validRows[0].dbh).toBe(12.345679);
+    expect(result.validRows[0].hom).toBe(1.345679);
   });
 });

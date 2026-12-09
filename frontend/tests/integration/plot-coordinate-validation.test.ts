@@ -143,7 +143,10 @@ vi.mock('@/ailogger', () => ({
 }));
 
 import ConnectionManager from '@/lib/db/connectionmanager';
-import { stageMeasurementChunk, type StageMeasurementChunkParams } from '@/lib/uploads/stage-measurements';
+import type { StageChunkInput } from '@/lib/uploads/stage-measurements';
+import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
+import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
+import { startFreshUploadSession, stageThenReplaceCensus } from '../setup/upload-session-fixtures';
 import { ingestBatch, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
 import { refreshMeasurementsSummaryForScope, refreshViewFullTableForScope } from '@/lib/measurementviewrefresh';
 import { checkFinishedCensus, partitionPreconditionFailures } from '@/lib/ctfs-export';
@@ -177,6 +180,7 @@ describe('plot-coordinate-validation — integration', () => {
     plotID = testData.plots[0].plotID;
     censusID = testData.census[0].censusID;
     sharedState.connection = connection;
+    await ensureUploadSessionsTable(schema);
 
     // tablestructures.sql and corequeries.sql now seed the measurement_errors
     // and sitespecificvalidations rows for validation 19
@@ -195,7 +199,11 @@ describe('plot-coordinate-validation — integration', () => {
 
   afterAll(async () => {
     sharedState.connection = null;
-    await teardownTestDatabase(connection, config);
+    try {
+      await getPoolMonitorInstance().closeAllConnections();
+    } finally {
+      await teardownTestDatabase(connection, config);
+    }
   });
 
   beforeEach(async () => {
@@ -247,8 +255,8 @@ describe('plot-coordinate-validation — integration', () => {
   }
 
   async function stageRows(rows: Record<string, string>[], fileName: string, batchID: string, uploadMode: UploadMode): Promise<void> {
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = {
+    const uploadSessionID = `${batchID}-session`;
+    const replacementParams: StageChunkInput = {
       schema,
       fileName,
       batchID,
@@ -259,12 +267,13 @@ describe('plot-coordinate-validation — integration', () => {
       rawRows: rows,
       csvHeaders: CSV_HEADERS,
       delimiter: CSV_DELIMITER,
-      uploadSessionID: `${batchID}-session`,
-      transactionID,
+      uploadSessionID,
+      firstRowOrdinal: null,
       changedBy: CHANGED_BY
     };
-    const result = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
+    await startFreshUploadSession(connection, { schema, sessionID: uploadSessionID, plotID, censusID });
+    const { stageResult: result, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
+    console.log(`[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
     console.log(`[stage] fileName=${fileName} batchID=${batchID} insertedCount=${result.insertedCount} invalidRows=${result.invalidRows.length}`);
     expect(result.invalidRows, `staging must not reject any fixture row: ${JSON.stringify(result.invalidRows)}`).toHaveLength(0);
     expect(result.insertedCount).toBe(rows.length);
@@ -275,7 +284,7 @@ describe('plot-coordinate-validation — integration', () => {
    * by the deliberately-hard-failing fixture (invalid species code) below.
    */
   async function runIngest(fileName: string, batchID: string, expectPartialFailure = false): Promise<IngestBatchResult> {
-    const result = await ingestBatch(connectionManager, { schema, fileID: fileName, batchID });
+    const result = await ingestBatch(connectionManager, { schema, fileID: fileName, batchID, expectedScope: { plotID, censusID } });
     console.log(`[ingestBatch] fileName=${fileName} batchID=${batchID} processedSubBatches=${result.processedSubBatches} totalRows=${result.totalRows}`);
     for (const sub of result.subBatchResults) {
       console.log(

@@ -25,8 +25,11 @@ import {
   ensureUploadSessionsTable
 } from '@/config/uploadsessiontracker';
 import { isValidSchema } from '@/lib/db/sqlsecurity';
+import ConnectionManager from '@/lib/db/connectionmanager';
+import { deleteOrphanedTemporaryMeasurements, findOrphanedTemporaryMeasurements } from '@/lib/uploads/orphaned-staging-cleanup';
 import { auth } from '@/auth';
 import { requireAdmin } from '@/lib/auth-helpers';
+import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
 
 /**
  * Cleanup result interface
@@ -40,63 +43,6 @@ interface CleanupResult {
   staleTransactionsCleared: number;
   errors: string[];
   duration: number;
-}
-
-/**
- * Find orphaned temporary measurements (not associated with active session)
- */
-async function findOrphanedTemporaryMeasurements(schema: string): Promise<{ fileId: string; batchCount: number; rowCount: number }[]> {
-  const query = `
-    SELECT
-      tm.FileID as fileId,
-      COUNT(DISTINCT tm.BatchID) as batchCount,
-      COUNT(*) as rowCount
-    FROM ${schema}.temporarymeasurements tm
-    LEFT JOIN ${schema}.upload_sessions us ON tm.FileID = us.file_id
-      AND us.state IN ('initialized', 'uploading', 'uploaded', 'processing', 'collapsing')
-    WHERE us.session_id IS NULL
-      AND tm.id IS NOT NULL
-    GROUP BY tm.FileID
-  `;
-
-  let conn: PoolConnection | null = null;
-  try {
-    conn = await getConn();
-    const results = await runQuery(conn, query);
-    if (!Array.isArray(results)) return [];
-    return results.map((row: any) => ({
-      fileId: row.fileId,
-      batchCount: row.batchCount,
-      rowCount: row.rowCount
-    }));
-  } catch (error: any) {
-    // Table might not exist yet
-    if (error.code === 'ER_NO_SUCH_TABLE') {
-      return [];
-    }
-    throw error;
-  } finally {
-    if (conn) conn.release();
-  }
-}
-
-/**
- * Delete orphaned temporary measurements by FileID
- */
-async function deleteOrphanedTemporaryMeasurements(schema: string, fileIds: string[]): Promise<number> {
-  if (fileIds.length === 0) return 0;
-
-  const placeholders = fileIds.map(() => '?').join(',');
-  const query = `DELETE FROM ${schema}.temporarymeasurements WHERE FileID IN (${placeholders})`;
-
-  let conn: PoolConnection | null = null;
-  try {
-    conn = await getConn();
-    const result = await runQuery(conn, query, fileIds);
-    return (result as any).affectedRows || 0;
-  } finally {
-    if (conn) conn.release();
-  }
 }
 
 /**
@@ -125,14 +71,13 @@ async function findStaleTemporaryMeasurements(schema: string, _maxAgeHours: numb
 }
 
 /**
- * Clear stale transactions from ConnectionManager
+ * Reap abandoned transactions in this process and return how many were reaped
  */
 async function clearStaleTransactions(): Promise<number> {
   try {
     // Import dynamically to avoid circular dependencies
     const { default: ConnectionManager } = await import('@/lib/db/connectionmanager');
-    await ConnectionManager.getInstance().cleanupStaleTransactions();
-    return 1; // Cleanup was attempted
+    return await ConnectionManager.getInstance().cleanupStaleTransactions();
   } catch (error: unknown) {
     ailogger.error('[Cleanup API] Failed to clear stale transactions:', error instanceof Error ? error : new Error(String(error)));
     return 0;
@@ -203,8 +148,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     // Ensure upload_sessions table exists
     try {
       await ensureUploadSessionsTable(schema);
-    } catch (error: any) {
-      result.errors.push(`Failed to ensure upload_sessions table: ${error.message}`);
+    } catch (error: unknown) {
+      result.errors.push('Failed to ensure upload_sessions table');
+      ailogger.error('[Cleanup API] Failed to ensure upload_sessions table:', toError(error));
     }
 
     // 1. Run session cleanup (mark stale as abandoned, cleanup abandoned)
@@ -222,7 +168,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           result.orphanedTempRowsDeleted += sessionResult.totalTempDeleted;
         }
       } catch (error: any) {
-        result.errors.push(`Session cleanup error: ${error.message}`);
+        result.errors.push('Session cleanup error');
         ailogger.error('[Cleanup API] Session cleanup error:', error);
       }
     }
@@ -230,17 +176,17 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     // 2. Find and cleanup orphaned temporary measurements
     if (cleanupOrphanedTemp) {
       try {
-        const orphaned = await findOrphanedTemporaryMeasurements(schema);
+        const orphaned = await findOrphanedTemporaryMeasurements(ConnectionManager.getInstance(), schema);
         result.orphanedTempRowsFound = orphaned.reduce((sum, o) => sum + o.rowCount, 0);
 
         if (!dryRun && orphaned.length > 0) {
           const fileIds = orphaned.map(o => o.fileId);
-          const deleted = await deleteOrphanedTemporaryMeasurements(schema, fileIds);
+          const deleted = await deleteOrphanedTemporaryMeasurements(ConnectionManager.getInstance(), schema, fileIds);
           result.orphanedTempRowsDeleted += deleted;
           ailogger.info(`[Cleanup API] Deleted ${deleted} orphaned temporary measurements`);
         }
       } catch (error: any) {
-        result.errors.push(`Orphaned temp cleanup error: ${error.message}`);
+        result.errors.push('Orphaned temp cleanup error');
         ailogger.error('[Cleanup API] Orphaned temp cleanup error:', error);
       }
     }
@@ -252,7 +198,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           result.oldSessionsPurged = await purgeOldSessions(schema, maxSessionAgeDays);
         }
       } catch (error: any) {
-        result.errors.push(`Session purge error: ${error.message}`);
+        result.errors.push('Session purge error');
         ailogger.error('[Cleanup API] Session purge error:', error);
       }
     }
@@ -264,7 +210,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           result.staleTransactionsCleared = await clearStaleTransactions();
         }
       } catch (error: any) {
-        result.errors.push(`Stale transaction cleanup error: ${error.message}`);
+        result.errors.push('Stale transaction cleanup error');
         ailogger.error('[Cleanup API] Stale transaction cleanup error:', error);
       }
     }
@@ -278,10 +224,10 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     });
   } catch (error: any) {
     result.duration = Date.now() - startTime;
-    result.errors.push(`Fatal error: ${error.message}`);
+    result.errors.push('Fatal error');
     ailogger.error('[Cleanup API] Fatal error:', error);
 
-    return new NextResponse(JSON.stringify({ result, error: error.message }), {
+    return new NextResponse(JSON.stringify({ result, error: INTERNAL_SERVER_ERROR_MESSAGE }), {
       status: HTTPResponses.INTERNAL_SERVER_ERROR
     });
   }
@@ -328,7 +274,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     }
 
     try {
-      const orphaned = await findOrphanedTemporaryMeasurements(schema);
+      const orphaned = await findOrphanedTemporaryMeasurements(ConnectionManager.getInstance(), schema);
       status.orphanedTempMeasurements = orphaned.reduce((sum, o) => sum + o.rowCount, 0);
     } catch (error: any) {
       ailogger.warn('[Cleanup API] Could not get orphaned temp status:', error.message);
@@ -345,7 +291,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     });
   } catch (error: any) {
     ailogger.error('[Cleanup API] GET error:', error);
-    return new NextResponse(JSON.stringify({ error: error.message }), {
+    return new NextResponse(JSON.stringify({ error: INTERNAL_SERVER_ERROR_MESSAGE }), {
       status: HTTPResponses.INTERNAL_SERVER_ERROR
     });
   }

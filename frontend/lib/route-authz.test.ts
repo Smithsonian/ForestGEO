@@ -8,9 +8,12 @@ import { withRouteAuthz, fromQuery, fromPath, fromPathSegment, fromBody } from '
 import type { RouteKey } from '@/lib/route-policy';
 // Globally mocked in tests/mocks/db-mocks.ts; these cases drive it per test.
 import { findSchemaQuarantine } from '@/lib/schema-quarantine';
+import { findUnknownSchemaResponse, unknownSchemaResponse } from '@/lib/schema-existence';
+import ailogger from '@/ailogger';
 
 const HTTP_OK = 200;
 const HTTP_BAD_REQUEST = 400;
+const HTTP_NOT_FOUND = 404;
 const HTTP_FORBIDDEN = 403;
 const HTTP_SERVICE_UNAVAILABLE = 503;
 const HTTP_INTERNAL_SERVER_ERROR = 500;
@@ -20,6 +23,11 @@ const NON_ADMIN_ROLE = 'field crew';
 
 const SCHEMA_QUARANTINED_CODE = 'SCHEMA_QUARANTINED';
 const SCHEMA_GATE_UNAVAILABLE_CODE = 'SCHEMA_GATE_UNAVAILABLE';
+const UNKNOWN_SCHEMA_CODE = 'UNKNOWN_SCHEMA';
+const MEMBER_SCHEMA = 'forestgeo_serc';
+const MISSING_SCHEMA = 'forestgeo_nope';
+const siteScopedRequest = (schema: string) => new NextRequest(`http://localhost/api/validations/validationlist?schema=${schema}`);
+const CATALOG_FAILURE_MESSAGE = "Table 'catalog.schema_quarantine' doesn't exist";
 const QUARANTINED_SCHEMA = 'forestgeo_serc';
 const quarantineRecord = { schemaName: QUARANTINED_SCHEMA, quarantinedAt: new Date('2026-09-02T18:04:11Z'), reason: 'DRIFT', runRef: null };
 const quarantinedRequest = () => new NextRequest(`http://localhost/api/validations/validationlist?schema=${QUARANTINED_SCHEMA}`);
@@ -210,14 +218,69 @@ describe('withRouteAuthz', () => {
 
   it('fails closed with 503 SCHEMA_GATE_UNAVAILABLE when the lookup throws', async () => {
     vi.mocked(auth).mockResolvedValueOnce({ user: { userStatus: NON_ADMIN_ROLE, sites: [{ schemaName: QUARANTINED_SCHEMA }] } } as any);
-    vi.mocked(findSchemaQuarantine).mockRejectedValueOnce(new Error('catalog unreachable'));
+    vi.mocked(findSchemaQuarantine).mockRejectedValueOnce(new Error(CATALOG_FAILURE_MESSAGE));
     const handler = makeHandler();
     const wrapped = withRouteAuthz('validations/validationlist', handler, { schema: fromQuery('schema') });
 
     const res = await wrapped(quarantinedRequest(), emptyCtx);
 
     expect(res.status).toBe(HTTP_SERVICE_UNAVAILABLE);
-    expect((await res.json()).code).toBe(SCHEMA_GATE_UNAVAILABLE_CODE);
+    const text = await res.text();
+    console.log('[schema gate unavailable body]', text);
+    expect(JSON.parse(text).code).toBe(SCHEMA_GATE_UNAVAILABLE_CODE);
+    expect(text, 'the catalog error stays in the log').not.toContain(CATALOG_FAILURE_MESSAGE);
     expect(handler).not.toHaveBeenCalled();
+  });
+  describe('unknown schema', () => {
+    it('answers 404 UNKNOWN_SCHEMA, never runs the handler and never logs a server fault', async () => {
+      vi.mocked(auth).mockResolvedValueOnce({ user: { userStatus: ADMIN_ROLE, sites: [] } } as any);
+      vi.mocked(findUnknownSchemaResponse).mockResolvedValueOnce(unknownSchemaResponse());
+      const handler = makeHandler();
+      const wrapped = withRouteAuthz('validations/validationlist', handler, { schema: fromQuery('schema') });
+
+      const res = await wrapped(siteScopedRequest(MISSING_SCHEMA), emptyCtx);
+      const body = await res.json();
+      console.log(`[unknown schema] status=${res.status} body=${JSON.stringify(body)} errorLogs=${vi.mocked(ailogger.error).mock.calls.length}`);
+
+      expect(res.status).toBe(HTTP_NOT_FOUND);
+      expect(body.code).toBe(UNKNOWN_SCHEMA_CODE);
+      expect(handler).not.toHaveBeenCalled();
+      expect(ailogger.error).not.toHaveBeenCalled();
+      expect(findSchemaQuarantine, 'a schema that does not exist has no quarantine record to look up').not.toHaveBeenCalled();
+    });
+
+    it('asks about the schema the request named and lets a known schema reach the handler', async () => {
+      vi.mocked(auth).mockResolvedValueOnce({ user: { userStatus: NON_ADMIN_ROLE, sites: [{ schemaName: MEMBER_SCHEMA }] } } as any);
+      const handler = makeHandler();
+      const wrapped = withRouteAuthz('validations/validationlist', handler, { schema: fromQuery('schema') });
+
+      const res = await wrapped(siteScopedRequest(MEMBER_SCHEMA), emptyCtx);
+
+      expect(res.status).toBe(HTTP_OK);
+      expect(findUnknownSchemaResponse).toHaveBeenCalledWith(MEMBER_SCHEMA, 'validations/validationlist');
+      expect(handler).toHaveBeenCalledOnce();
+    });
+
+    it('still returns 403 without any lookup for a caller with no access, so a missing schema is not revealed', async () => {
+      vi.mocked(auth).mockResolvedValueOnce({ user: { userStatus: NON_ADMIN_ROLE, sites: [{ schemaName: MEMBER_SCHEMA }] } } as any);
+      const handler = makeHandler();
+      const wrapped = withRouteAuthz('validations/validationlist', handler, { schema: fromQuery('schema') });
+
+      const res = await wrapped(siteScopedRequest(MISSING_SCHEMA), emptyCtx);
+
+      expect(res.status).toBe(HTTP_FORBIDDEN);
+      expect(findUnknownSchemaResponse).not.toHaveBeenCalled();
+      expect(handler).not.toHaveBeenCalled();
+    });
+
+    it('does not look the schema up for admin-only or authed routes that carry no site scope', async () => {
+      vi.mocked(auth).mockResolvedValueOnce({ user: { userStatus: ADMIN_ROLE, sites: [] } } as any);
+      const wrapped = withRouteAuthz('structure/[schema]', makeHandler());
+
+      const res = await wrapped(new NextRequest(`http://localhost/api/structure/${MISSING_SCHEMA}`), { params: Promise.resolve({ schema: MISSING_SCHEMA }) });
+
+      expect(res.status).toBe(HTTP_OK);
+      expect(findUnknownSchemaResponse).not.toHaveBeenCalled();
+    });
   });
 });

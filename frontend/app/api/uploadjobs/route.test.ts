@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { GET, POST } from './route';
 import { MAX_UPLOAD_JOB_REQUEST_BYTES } from '@/lib/background-jobs/route-helpers';
+import { HTTPResponses } from '@/config/macros';
+import { MAX_UPLOAD_FILE_BYTES } from '@/lib/uploads/upload-request-limits';
 
 // GET/POST are wrapped by withRouteAuthz, whose Handler type requires a
 // RouteContext second argument even though this route never reads
@@ -25,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   getPoolMonitorInstance: vi.fn(() => ({ getUsablePool: vi.fn(async () => 'catalog-pool') })),
   createUploadBackgroundJob: vi.fn(),
   listBackgroundJobs: vi.fn(),
+  attachFailureContexts: vi.fn(async (_pool: unknown, jobs: unknown[]) => jobs),
   isAsyncUploadEnabledFor: vi.fn(() => true),
   getBlobProperties: vi.fn(),
   loggerWarn: vi.fn(),
@@ -67,7 +70,8 @@ vi.mock('@/lib/db/poolmonitorsingleton', () => ({
 
 vi.mock('@/lib/background-jobs/repository', () => ({
   createUploadBackgroundJob: mocks.createUploadBackgroundJob,
-  listBackgroundJobs: mocks.listBackgroundJobs
+  listBackgroundJobs: mocks.listBackgroundJobs,
+  attachFailureContexts: mocks.attachFailureContexts
 }));
 
 vi.mock('@/lib/background-jobs/errors', () => ({
@@ -229,6 +233,33 @@ describe('POST /api/uploadjobs', () => {
       'mason@example.com'
     );
     expect(mocks.runJobIfClaimable).toHaveBeenCalledWith(42);
+  });
+
+  // Same payload as the 'creates a job ... returns 202' test, so byteSize is the only variable.
+  function createBodyWithByteSize(byteSize: number) {
+    const base = makeCreateBody();
+    return makeCreateBody({
+      files: [{ ...base.files[0], byteSize }],
+      payload: {
+        selectedDelimiters: { 'measurements.csv': ',' },
+        columnMappings: { 'measurements.csv': VALID_COLUMN_MAPPING }
+      }
+    });
+  }
+
+  it('accepts a file whose byteSize is exactly the shared per-file limit', async () => {
+    const response = await callPost(makeCreateRequest(createBodyWithByteSize(MAX_UPLOAD_FILE_BYTES)));
+    const body = await response.json();
+
+    expect(response.status, JSON.stringify(body)).toBe(HTTPResponses.ACCEPTED);
+  });
+
+  it('rejects a file whose byteSize is one byte over the shared per-file limit, naming byteSize', async () => {
+    const response = await callPost(makeCreateRequest(createBodyWithByteSize(MAX_UPLOAD_FILE_BYTES + 1)));
+    const body = await response.json();
+
+    expect(response.status, JSON.stringify(body)).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(JSON.stringify(body), 'the issue must point at byteSize').toContain('byteSize');
   });
 
   it('returns 503 and logs when the catalog pool cannot self-heal', async () => {
@@ -873,5 +904,39 @@ describe('GET /api/uploadjobs', () => {
 
     expect(response.status).toBe(400);
     expect(mocks.listBackgroundJobs).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/uploadjobs with a .tsv measurements file', () => {
+  const TSV_FILE_NAME = 'measurements.tsv';
+  const TAB = '\t';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    primeOwnedBlob();
+    mocks.auth.mockResolvedValue(session);
+    mocks.createUploadBackgroundJob.mockResolvedValue({ jobID: 43, status: 'queued', phase: 'queued' });
+  });
+
+  it('queues the job and hands the worker the tab the user selected for it', async () => {
+    const tsvFile = {
+      ...makeCreateBody().files[0],
+      fileName: TSV_FILE_NAME,
+      blobName: `${TEST_ATTEMPT_ID}/${TSV_FILE_NAME}`,
+      contentType: 'text/tab-separated-values'
+    };
+
+    const response = await callPost(makeCreateRequest(makeCreateBody({ files: [tsvFile], payload: { selectedDelimiters: { [TSV_FILE_NAME]: TAB } } })));
+    const body = await response.json();
+
+    expect(response.status, JSON.stringify(body)).toBe(HTTPResponses.ACCEPTED);
+    expect(mocks.createUploadBackgroundJob).toHaveBeenCalledWith(
+      'catalog-pool',
+      expect.objectContaining({
+        files: [expect.objectContaining({ fileName: TSV_FILE_NAME })],
+        payload: expect.objectContaining({ selectedDelimiters: { [TSV_FILE_NAME]: TAB } })
+      }),
+      'mason@example.com'
+    );
   });
 });

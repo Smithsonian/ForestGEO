@@ -2,7 +2,7 @@
 'use client';
 import { GridRenderEditCellParams } from '@mui/x-data-grid';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Box, Button } from '@mui/joy';
+import { Box, Button, Snackbar, Typography } from '@mui/joy';
 import UploadParentModal from '@/components/uploadsystemhelpers/uploadparentmodal';
 import { FormType } from '@/config/macros/formdetails';
 import { AllTaxonomiesViewRDS } from '@/lib/db/definitions/views';
@@ -13,9 +13,12 @@ import MultilineModal from '@/components/datagrids/applications/multiline/multil
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import HighlightOffIcon from '@mui/icons-material/HighlightOff';
 import { AssignmentOutlined, UploadFileOutlined } from '@mui/icons-material';
-import SpeciesLimitsModal from '@/components/client/modals/specieslimitsmodal';
+import SpeciesLimitsModal, { type SpeciesLimitsSaveOutcome } from '@/components/client/modals/specieslimitsmodal';
 import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
 import ailogger from '@/ailogger';
+
+const SPECIES_LIMITS_NOTICE_AUTO_HIDE_MS = 4000;
+const NO_SPECIES_LIMITS: SpeciesLimitsRDS[] = [];
 
 export default function IsolatedAllTaxonomiesViewDataGrid() {
   const initialAllTaxonomiesViewRDSRow: AllTaxonomiesViewRDS = {
@@ -41,28 +44,59 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
   const [isManualEntryFormOpen, setIsManualEntryFormOpen] = useState(false);
   const [isSpeciesLimitsDialogOpen, setIsSpeciesLimitsDialogOpen] = useState(false);
   const [selectedSpeciesRow, setSelectedSpeciesRow] = useState<SpeciesRDS | null>(null);
-  const [allSpeciesLimits, setAllSpeciesLimits] = useState<SpeciesLimitsRDS[]>([]);
+  const [loadedSpeciesLimits, setLoadedSpeciesLimits] = useState<{ scopeKey: string; reloadCount: number; limits: SpeciesLimitsRDS[] }>({
+    scopeKey: '',
+    reloadCount: 0,
+    limits: []
+  });
+  const [speciesLimitsReloadCount, setSpeciesLimitsReloadCount] = useState(0);
+  const [speciesLimitsNotice, setSpeciesLimitsNotice] = useState<{ open: boolean; message: string; color: 'success' | 'danger' }>({
+    open: false,
+    message: '',
+    color: 'success'
+  });
   const currentSite = useSiteContext();
   const currentPlot = usePlotContext();
   const currentCensus = useOrgCensusContext();
 
+  const plotID = currentPlot?.plotID;
+  const plotCensusNumber = currentCensus?.plotCensusNumber;
+  const schemaName = currentSite?.schemaName;
+  const speciesLimitsScopeKey = `${schemaName}/${plotID}/${plotCensusNumber}`;
+  const allSpeciesLimits = loadedSpeciesLimits.scopeKey === speciesLimitsScopeKey ? loadedSpeciesLimits.limits : NO_SPECIES_LIMITS;
+  // Offering "Add" before the current answer arrives would let a species that already has a limit get a second one.
+  const areSpeciesLimitsCurrent = loadedSpeciesLimits.scopeKey === speciesLimitsScopeKey && loadedSpeciesLimits.reloadCount === speciesLimitsReloadCount;
+
   useEffect(() => {
+    if (!plotID || !plotCensusNumber || !schemaName) return;
+    let isCurrentScope = true;
+
     async function fetchLimits() {
-      const response = await fetch(`/api/specieslimits/${currentPlot?.plotID}/${currentCensus?.plotCensusNumber}?schema=${currentSite?.schemaName}`, {
-        method: 'GET'
-      });
-      setAllSpeciesLimits(await response.json());
+      const response = await fetch(`/api/specieslimits/${plotID}/${plotCensusNumber}?schema=${schemaName}`, { method: 'GET' });
+      if (!response.ok) throw new Error(`Species limits request failed with status ${response.status}`);
+      const limits: SpeciesLimitsRDS[] = await response.json();
+      if (isCurrentScope) setLoadedSpeciesLimits({ scopeKey: speciesLimitsScopeKey, reloadCount: speciesLimitsReloadCount, limits });
     }
 
-    // Guard: only fetch if all required values are defined
-    if (currentPlot?.plotID && currentCensus?.plotCensusNumber && currentSite?.schemaName && (allSpeciesLimits.length === 0 || refresh)) {
-      fetchLimits().catch(ailogger.error);
-    }
-  }, [refresh, currentPlot?.plotID, currentCensus?.plotCensusNumber, currentSite?.schemaName, allSpeciesLimits.length]);
+    fetchLimits().catch(ailogger.error);
+    return () => {
+      isCurrentScope = false;
+    };
+  }, [plotID, plotCensusNumber, schemaName, speciesLimitsScopeKey, speciesLimitsReloadCount]);
+
+  useEffect(() => {
+    if (refresh) setSpeciesLimitsReloadCount(count => count + 1);
+  }, [refresh]);
+
+  const reloadSpeciesLimits = useCallback(() => setSpeciesLimitsReloadCount(count => count + 1), []);
 
   const handleOpenSpeciesLimitsModal = useCallback((speciesRow: SpeciesRDS) => {
     setSelectedSpeciesRow(speciesRow);
     setIsSpeciesLimitsDialogOpen(true);
+  }, []);
+
+  const handleSpeciesLimitsSaveOutcome = useCallback((outcome: SpeciesLimitsSaveOutcome) => {
+    setSpeciesLimitsNotice({ open: true, message: outcome.message, color: outcome.status === 'saved' ? 'success' : 'danger' });
   }, []);
 
   const handleCloseSpeciesLimitsModal = () => {
@@ -79,6 +113,7 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
           <Button
             variant={'plain'}
             startDecorator={hasLimits ? <CheckCircleOutlineIcon color="success" /> : <HighlightOffIcon color="warning" />}
+            disabled={!areSpeciesLimitsCurrent}
             onClick={() => handleOpenSpeciesLimitsModal(params.row as SpeciesRDS)}
             sx={{
               display: 'flex',
@@ -96,7 +131,7 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
         </Box>
       );
     },
-    [allSpeciesLimits, handleOpenSpeciesLimitsModal]
+    [allSpeciesLimits, areSpeciesLimitsCurrent, handleOpenSpeciesLimitsModal]
   );
 
   const columns = useMemo(() => {
@@ -165,9 +200,20 @@ export default function IsolatedAllTaxonomiesViewDataGrid() {
           handleCloseSpeciesLimitsModal={handleCloseSpeciesLimitsModal}
           incomingSpecies={selectedSpeciesRow}
           allSpeciesLimits={allSpeciesLimits}
-          setRefresh={setRefresh}
+          setRefresh={reloadSpeciesLimits}
+          onSaveOutcome={handleSpeciesLimitsSaveOutcome}
         />
       )}
+      <Snackbar
+        open={speciesLimitsNotice.open}
+        autoHideDuration={SPECIES_LIMITS_NOTICE_AUTO_HIDE_MS}
+        onClose={() => setSpeciesLimitsNotice(previous => ({ ...previous, open: false }))}
+        color={speciesLimitsNotice.color}
+        variant="soft"
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+      >
+        <Typography level="body-md">{speciesLimitsNotice.message}</Typography>
+      </Snackbar>
     </>
   );
 }

@@ -3,6 +3,8 @@ import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { FileRow } from '@/config/macros/formdetails';
 import { canonicalizeRowForHash, RowMode } from '@/config/editplan/canonicalrow';
 import { parseFiniteBase10Number } from '@/config/editplan/fieldpolicy';
+import { normalizeExactDecimalText, roundDecimalTextToStoredScale } from '@/config/editplan/storedfieldcomparison';
+import { toCalendarDayString } from '@/config/dateformats';
 
 export const UPDATABLE_FIELDS = ['dbh', 'hom', 'date', 'codes', 'comments', 'spcode', 'quadrat', 'lx', 'ly', 'px', 'py', 'tag', 'stemtag'] as const;
 
@@ -81,8 +83,27 @@ export interface ExistingMeasurementRow {
   StemPlotY: number | string | null;
 }
 
+export interface ExistingFailedMeasurementRow {
+  CoreMeasurementID: number;
+  MeasuredDBH: number | string | null;
+  MeasuredHOM: number | string | null;
+  MeasurementDate: Date | string | null;
+  Description: string | null;
+  RawTreeTag: string | null;
+  RawStemTag: string | null;
+  RawSpCode: string | null;
+  RawQuadrat: string | null;
+  RawX: number | string | null;
+  RawY: number | string | null;
+  RawPlotX: number | string | null;
+  RawPlotY: number | string | null;
+  RawCodes: string | null;
+}
+
 export const LOOKUP_CHUNK_SIZE = 1000;
 export const TAG_STEMTAG_LOOKUP_CHUNK_SIZE = 250;
+
+export type SourceRowComparison = 'identical' | 'precision-equivalent' | 'different';
 
 const MEASUREMENT_SELECT = `cm.CoreMeasurementID, cm.StemGUID, cm.IsActive, cm.MeasuredDBH, cm.MeasuredHOM,
               cm.MeasurementDate, cm.RawCodes, cm.Description, cm.RawTreeTag, cm.RawStemTag,
@@ -101,17 +122,6 @@ export function isBlankOrNullPlaceholder(value: unknown): boolean {
   if (value === undefined || value === null) return true;
   const trimmed = String(value).trim();
   return trimmed === '' || trimmed.toUpperCase() === 'NULL';
-}
-
-export function normalizeDateToString(value: Date | string | null): string | null {
-  if (value === null || value === undefined) return null;
-  if (value instanceof Date) {
-    const year = value.getFullYear();
-    const month = String(value.getMonth() + 1).padStart(2, '0');
-    const day = String(value.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  }
-  return String(value).slice(0, 10);
 }
 
 function areEquivalentNumericValues(csvValue: unknown, dbValue: unknown): boolean {
@@ -158,10 +168,81 @@ export function fieldValuesAreEquivalent(compareKind: FieldCompareKind, csvValue
   }
 }
 
+/**
+ * Compares two CSV source rows (not a CSV row against the DB) field-by-field
+ * using the same tolerances as `fieldValuesAreEquivalent`, plus a numeric
+ * precision tolerance matched to coremeasurements' DECIMAL(12,6) storage.
+ *
+ * Used by revision-upload classification to decide what a same-match-key
+ * duplicate row actually is:
+ *  - `'identical'` / `'different'` rows are genuine duplicates — the later
+ *    row is rejected as invalid (and, at apply time, parked as a failed
+ *    measurement) while the first occurrence proceeds to matching.
+ *    `'identical'` covers an exact copy and rows that differ only in a
+ *    tolerated way (letter case, a tag's leading zeros).
+ *  - `'precision-equivalent'` rows hold the same stored values: every
+ *    numeric field is either the same number written differently
+ *    (`11.50` and `11.5`) or differs only beyond the 6th decimal, and no other
+ *    field differs. The later row collapses into the first occurrence
+ *    instead of being treated as either a duplicate or a change. An exact
+ *    text copy never collapses, so a pair needs at least one numeric field
+ *    whose text differs.
+ */
+export function compareSourceRows(a: FileRow, b: FileRow): SourceRowComparison {
+  let sawCollapsibleNumericDifference = false;
+
+  for (const field of UPDATABLE_FIELDS) {
+    const rawA = a[field];
+    const rawB = b[field];
+    const blankA = isBlankOrNullPlaceholder(rawA);
+    const blankB = isBlankOrNullPlaceholder(rawB);
+
+    if (blankA && blankB) continue;
+    if (blankA !== blankB) return 'different';
+
+    const trimmedA = String(rawA).trim();
+    const trimmedB = String(rawB).trim();
+    if (trimmedA === trimmedB) continue;
+
+    const descriptor = FIELD_DESCRIPTORS[field];
+
+    if (descriptor.compareKind === 'numeric') {
+      const parsedA = parseFiniteBase10Number(rawA);
+      const parsedB = parseFiniteBase10Number(rawB);
+      if (parsedA === null || parsedB === null) return 'different';
+
+      // Exact-text equality (not double-parse equality: two decimal texts
+      // differing only past a double's precision can parse equal yet round
+      // to DIFFERENT stored values — see normalizeExactDecimalText) means
+      // the same number written two ways ('11.50' and '11.5').
+      const exactA = normalizeExactDecimalText(trimmedA);
+      const exactB = normalizeExactDecimalText(trimmedB);
+      if (exactA !== null && exactB !== null && exactA === exactB) {
+        sawCollapsibleNumericDifference = true;
+        continue;
+      }
+
+      const roundedA = roundDecimalTextToStoredScale(trimmedA);
+      const roundedB = roundDecimalTextToStoredScale(trimmedB);
+      if (roundedA !== null && roundedB !== null && roundedA === roundedB) {
+        sawCollapsibleNumericDifference = true;
+        continue;
+      }
+      return 'different';
+    }
+
+    if (!fieldValuesAreEquivalent(descriptor.compareKind, trimmedA, trimmedB)) {
+      return 'different';
+    }
+  }
+
+  return sawCollapsibleNumericDifference ? 'precision-equivalent' : 'identical';
+}
+
 export function readDbValueForDisplay(field: UpdatableField, dbRow: ExistingMeasurementRow): unknown {
   const descriptor = FIELD_DESCRIPTORS[field];
   if (descriptor.compareKind === 'date') {
-    return normalizeDateToString(dbRow.MeasurementDate as Date | string | null);
+    return toCalendarDayString(dbRow.MeasurementDate);
   }
   const raw = dbRow[descriptor.dbProperty];
   // Stringify numeric DB values for the `from` slot so consumers (UI,
@@ -187,7 +268,7 @@ export function computeDiff(csvRow: FileRow, dbRow: ExistingMeasurementRow): Rec
 
     const descriptor = FIELD_DESCRIPTORS[field];
     const dbValue = readDbValueForDisplay(field, dbRow);
-    // Canonicalize BOTH sides at the field's declared precision. Rounding only
+    // Canonicalize BOTH sides at the stored DECIMAL(12,6) scale. Rounding only
     // the CSV value and comparing it against the raw DECIMAL(12,6) column made
     // a stored 12.345 differ from a CSV 12.345, surfacing a change whose `from`
     // and `to` render identically and whose apply silently truncated the row.
@@ -204,6 +285,24 @@ export function computeDiff(csvRow: FileRow, dbRow: ExistingMeasurementRow): Rec
   }
 
   return changes;
+}
+
+/**
+ * `computeDiff` drops a `spcode` cell whenever it is blank/NULL or equal
+ * (case-insensitively) to the stored species code — the cell carries "no
+ * change", so it never reaches `buildAnalyzerRowFromChanges`'s `newRow`. That
+ * makes an explicit-but-unchanged species request on one batch row invisible
+ * to anything comparing it against a sibling row's tree-wide species
+ * correction (#427 batch grouping). This reads the CSV cell directly,
+ * bypassing the diff, so that comparison has something to look at. The
+ * returned spelling is NOT canonicalized (not upper/lowercased): the caller
+ * compares case-insensitively, and the original spelling is what the user
+ * typed.
+ */
+export function readExplicitSpeciesCode(csvRow: FileRow): string | null {
+  const requested = csvRow.spcode;
+  if (isBlankOrNullPlaceholder(requested)) return null;
+  return String(requested).trim();
 }
 
 /**
@@ -375,4 +474,178 @@ export async function loadMeasurementsByCoreID(
   }
 
   return result;
+}
+
+const FAILED_ROW_DB_PROPERTY: Record<UpdatableField, keyof ExistingFailedMeasurementRow> = {
+  tag: 'RawTreeTag',
+  stemtag: 'RawStemTag',
+  spcode: 'RawSpCode',
+  quadrat: 'RawQuadrat',
+  lx: 'RawX',
+  ly: 'RawY',
+  px: 'RawPlotX',
+  py: 'RawPlotY',
+  codes: 'RawCodes',
+  dbh: 'MeasuredDBH',
+  hom: 'MeasuredHOM',
+  date: 'MeasurementDate',
+  comments: 'Description'
+};
+
+/**
+ * px and py are compared only when the file has a column for them. The Table CSV names those columns
+ * StemPlotX/StemPlotY, which the upload parser leaves as `stemplotx`/`stemploty` instead of aliasing to
+ * px/py, so the failed-row comparison reads either spelling and does not rename them for anything else.
+ */
+const OPTIONAL_FAILED_ROW_FIELDS: readonly UpdatableField[] = ['px', 'py'];
+const FAILED_ROW_FILE_HEADER_FALLBACK: Partial<Record<UpdatableField, string>> = { px: 'stemplotx', py: 'stemploty' };
+const MEASUREMENT_ID_FIELD = 'measurementid';
+const UNMATCHABLE_MEASUREMENT_ID = -1;
+
+/** Same rows `measurementssummary` shows for the census: no IsActive filter, failed means StemGUID NULL. */
+export async function loadFailedMeasurements(
+  connectionManager: ConnectionManager,
+  schema: string,
+  censusID: number,
+  plotID: number,
+  transactionID?: string
+): Promise<ExistingFailedMeasurementRow[]> {
+  const query = safeFormatQuery(
+    schema,
+    `SELECT cm.CoreMeasurementID, cm.MeasuredDBH, cm.MeasuredHOM, cm.MeasurementDate, cm.Description,
+            cm.RawTreeTag, cm.RawStemTag, cm.RawSpCode, cm.RawQuadrat, cm.RawX, cm.RawY, cm.RawPlotX, cm.RawPlotY, cm.RawCodes
+     FROM ??.coremeasurements cm
+       JOIN ??.census c ON c.CensusID = cm.CensusID
+     WHERE cm.CensusID = ?
+       AND c.PlotID = ?
+       AND cm.StemGUID IS NULL
+     ORDER BY cm.CoreMeasurementID`
+  );
+  return (await connectionManager.executeQuery(query, [censusID, plotID], transactionID)) as ExistingFailedMeasurementRow[];
+}
+
+/**
+ * Text that is equal for two values exactly when `fieldValuesAreEquivalent` calls them equivalent, so a
+ * failed row can be found through a Map instead of by comparing every pair. Numbers are NOT rounded to the
+ * edit precision: 13.501 and 13.500000 stay different. A blank and a literal NULL are the same thing.
+ */
+function failedRowComparisonText(compareKind: FieldCompareKind, value: unknown): string {
+  if (isBlankOrNullPlaceholder(value)) return '';
+  const text = String(value).trim();
+  switch (compareKind) {
+    case 'numeric': {
+      const parsed = parseFiniteBase10Number(value);
+      return parsed === null ? `text:${text}` : `number:${parsed}`;
+    }
+    case 'string-ci':
+      return text.toLowerCase();
+    case 'numeric-or-string-ci':
+      return normalizeDigitString(text) ?? text.toLowerCase();
+    case 'date':
+    case 'string-exact':
+      return text;
+  }
+}
+
+function failedRowKey(fields: readonly UpdatableField[], readValue: (field: UpdatableField) => unknown): string {
+  return JSON.stringify(fields.map(field => failedRowComparisonText(FIELD_DESCRIPTORS[field].compareKind, readValue(field))));
+}
+
+function fileHasColumnFor(field: UpdatableField, suppliedHeaders: ReadonlySet<string>): boolean {
+  const fallbackHeader = FAILED_ROW_FILE_HEADER_FALLBACK[field];
+  return suppliedHeaders.has(field) || (fallbackHeader !== undefined && suppliedHeaders.has(fallbackHeader));
+}
+
+function failedRowFieldsToCompare(suppliedHeaders: ReadonlySet<string>): UpdatableField[] {
+  return UPDATABLE_FIELDS.filter(field => !OPTIONAL_FAILED_ROW_FIELDS.includes(field) || fileHasColumnFor(field, suppliedHeaders));
+}
+
+function readFileRowValue(csvRow: FileRow, field: UpdatableField): unknown {
+  const fallbackHeader = FAILED_ROW_FILE_HEADER_FALLBACK[field];
+  const value = csvRow[field];
+  return value === undefined && fallbackHeader !== undefined ? csvRow[fallbackHeader] : value;
+}
+
+/** The measurement ID a file row names, or null when it names none; a name that is not a whole number matches no failed row. */
+function namedMeasurementID(csvRow: FileRow): number | null {
+  const named = csvRow[MEASUREMENT_ID_FIELD];
+  if (isBlankOrNullPlaceholder(named)) return null;
+  const text = String(named).trim();
+  return /^\d+$/.test(text) ? Number(text) : UNMATCHABLE_MEASUREMENT_ID;
+}
+
+function readFailedRowValue(failedRow: ExistingFailedMeasurementRow, field: UpdatableField): unknown {
+  return field === 'date' ? toCalendarDayString(failedRow.MeasurementDate) : failedRow[FAILED_ROW_DB_PROPERTY[field]];
+}
+
+/**
+ * Splits off the rows that are the unchanged export of a failed measurement. A row equals a failed row only
+ * when EVERY compared field is equivalent; a column the file does not have counts as blank, and blank equals
+ * only NULL or blank. A row that names a measurement ID (the Form CSV does) can only be that failed row.
+ * Each failed row accounts for one file row across the whole request: `claimedFailedRowIDs` is shared by every
+ * file, so two identical failed rows need two identical file rows and one failed row cannot vouch for a copy
+ * in each of two files. The caller decides which rows are candidates.
+ */
+export function partitionUnchangedFailedRows<Row extends { csvRow: FileRow }>(
+  rows: Row[],
+  isCandidate: (row: Row) => boolean,
+  failedRows: ExistingFailedMeasurementRow[],
+  suppliedHeaders: ReadonlySet<string>,
+  claimedFailedRowIDs: Set<number>
+): { unchanged: Array<Row & { coreMeasurementID: number }>; remaining: Row[] } {
+  const fields = failedRowFieldsToCompare(suppliedHeaders);
+  const failedRowKeyByID = new Map<number, string>();
+  const failedRowIDsByKey = new Map<string, number[]>();
+  for (const failedRow of failedRows) {
+    const key = failedRowKey(fields, field => readFailedRowValue(failedRow, field));
+    failedRowKeyByID.set(failedRow.CoreMeasurementID, key);
+    const ids = failedRowIDsByKey.get(key) ?? [];
+    ids.push(failedRow.CoreMeasurementID);
+    failedRowIDsByKey.set(key, ids);
+  }
+
+  const claimNamedFailedRow = (namedID: number, rowKey: string): number | undefined => {
+    if (claimedFailedRowIDs.has(namedID) || failedRowKeyByID.get(namedID) !== rowKey) return undefined;
+    claimedFailedRowIDs.add(namedID);
+    return namedID;
+  };
+  const claimUnclaimedFailedRowWithKey = (rowKey: string): number | undefined => {
+    const ids = failedRowIDsByKey.get(rowKey);
+    while (ids && ids.length > 0) {
+      const id = ids.shift() as number;
+      if (!claimedFailedRowIDs.has(id)) {
+        claimedFailedRowIDs.add(id);
+        return id;
+      }
+    }
+    return undefined;
+  };
+
+  const candidateIndexes = rows.flatMap((row, index) => (isCandidate(row) ? [index] : []));
+  const rowKeys = new Map(candidateIndexes.map(index => [index, failedRowKey(fields, field => readFileRowValue(rows[index].csvRow, field))]));
+  const namedIDs = new Map(candidateIndexes.map(index => [index, namedMeasurementID(rows[index].csvRow)]));
+  const failedRowIDByRowIndex = new Map<number, number>();
+  for (const index of candidateIndexes) {
+    const namedID = namedIDs.get(index);
+    if (namedID === null || namedID === undefined) continue;
+    const claimedID = claimNamedFailedRow(namedID, rowKeys.get(index) as string);
+    if (claimedID !== undefined) failedRowIDByRowIndex.set(index, claimedID);
+  }
+  for (const index of candidateIndexes) {
+    if (namedIDs.get(index) !== null) continue;
+    const claimedID = claimUnclaimedFailedRowWithKey(rowKeys.get(index) as string);
+    if (claimedID !== undefined) failedRowIDByRowIndex.set(index, claimedID);
+  }
+
+  const unchanged: Array<Row & { coreMeasurementID: number }> = [];
+  const remaining: Row[] = [];
+  rows.forEach((row, index) => {
+    const failedRowID = failedRowIDByRowIndex.get(index);
+    if (failedRowID === undefined) {
+      remaining.push(row);
+    } else {
+      unchanged.push({ ...row, coreMeasurementID: failedRowID });
+    }
+  });
+  return { unchanged, remaining };
 }

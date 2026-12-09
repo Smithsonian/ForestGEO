@@ -4,9 +4,15 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import ailogger from '@/ailogger';
 import { validateSchemaOrThrow } from '@/lib/db/sqlsecurity';
 import { requireUploadSessionOwnership, UploadSessionOwnershipError, UploadSessionState } from '@/config/uploadsessiontracker';
-import { ingestBatch, IngestBatchAbortedError, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
-import { BatchFamilyScopeError, discoverBatchFamily } from '@/lib/uploads/batch-family';
+import { buildCensusNotReplacedConflictBody, isUnreplacedCleanReuploadSession } from '@/lib/uploads/upload-session-replacement-marker';
+import { ingestBatch, IngestBatchAbortedError, OversizedSubBatchError, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
+import { BatchFamilyScopeError, discoverBatchFamily, familyRootOf, isArcgisCommitBatchShape } from '@/lib/uploads/batch-family';
+import { SETUP_FAILURE_CODES, setupFailureSummary } from '@/lib/uploads/setup-failure';
 import { fromQuery, withRouteAuthz, type RouteContext } from '@/lib/route-authz';
+import { auth } from '@/auth';
+import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
+import { getErrorCode } from '@/lib/errorhelpers';
+import { TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
 
 // Force Node.js runtime for database and Azure SDK compatibility
 // mysql2 and @azure/storage-* are not compatible with Edge Runtime
@@ -63,17 +69,23 @@ async function handler(request: NextRequest, context: RouteContext) {
   }
 
   const connectionManager = ConnectionManager.getInstance();
+  let authorizedScope: { plotID: number; censusID: number } | undefined;
 
   // Upload-session ownership is a route-only concern: derive the plot/census
   // scope from the staged rows, then verify this session owns that scope.
   //
   // The scope must come from the whole batch FAMILY, not just the unsuffixed
-  // BatchID. Once a prior attempt split this batch, every row lives under
-  // `<batchID>__subNNN` and an exact-match lookup finds nothing — which is how
+  // BatchID. Staging normally writes every row under `<batchID>__subNNN` (and a
+  // fallback split or an interrupted attempt can leave them there too), so an
+  // exact-match lookup finds nothing — which is how
   // the 2026-07-27 Harvard retry returned 200 "No data found" in 31ms while
   // 106,227 rows were still staged. Only a genuinely empty family may return
   // early; otherwise authorize the discovered scope and let ingestBatch resume.
   try {
+    if (!isArcgisCommitBatchShape(familyRootOf(batchID)) && (await isUnreplacedCleanReuploadSession(connectionManager, schema, sessionId))) {
+      ailogger.warn(`Refused ${fileID}-${batchID} for session ${sessionId}: its Clean Re-Upload has not replaced the census`);
+      return new NextResponse(JSON.stringify(buildCensusNotReplacedConflictBody(sessionId, fileID, batchID)), { status: HTTPResponses.CONFLICT });
+    }
     const family = await discoverBatchFamily((sql, sqlParams) => connectionManager.executeQuery(sql, sqlParams), schema, fileID, batchID);
 
     if (!family) {
@@ -81,12 +93,7 @@ async function handler(request: NextRequest, context: RouteContext) {
       return noDataFoundResponse();
     }
 
-    if (family.orphanedSubBatchIDs.length > 0) {
-      ailogger.warn(
-        `Found ${family.orphanedSubBatchIDs.length} orphaned sub-batch(es) for ${fileID}-${batchID} ` +
-          `holding ${family.totalRows} row(s); authorizing their scope and resuming`
-      );
-    }
+    ailogger.debug(`Batch family ${fileID}-${batchID} has ${family.orphanedSubBatchIDs.length} sub-batch member(s) holding ${family.totalRows} row(s)`);
 
     await requireUploadSessionOwnership({
       schema,
@@ -96,6 +103,7 @@ async function handler(request: NextRequest, context: RouteContext) {
       allowedStates: [UploadSessionState.UPLOADED, UploadSessionState.PROCESSING],
       contextLabel: `batch processing for ${fileID}-${batchID}`
     });
+    authorizedScope = { plotID: family.plotID, censusID: family.censusID };
   } catch (setupError: any) {
     if (setupError instanceof UploadSessionOwnershipError) {
       return new NextResponse(JSON.stringify({ error: setupError.message, fileID, batchID }), { status: setupError.status });
@@ -105,8 +113,16 @@ async function handler(request: NextRequest, context: RouteContext) {
       return new NextResponse(JSON.stringify({ error: setupError.message, fileID, batchID }), { status: HTTPResponses.CONFLICT });
     }
     ailogger.error(`Setup phase failed for ${fileID}-${batchID}: ${setupError.message}`, setupError);
-    return new NextResponse(JSON.stringify({ error: `Setup failed: ${setupError.message}`, fileID, batchID }), { status: HTTPResponses.SERVICE_UNAVAILABLE });
+    return new NextResponse(JSON.stringify({ error: setupFailureSummary(getErrorCode(setupError)), fileID, batchID }), {
+      status: HTTPResponses.SERVICE_UNAVAILABLE
+    });
   }
+
+  // withRouteAuthz already authenticated this request and does not forward the
+  // session to the handler, so it is re-resolved here for the audit identity
+  // (same pattern as changelogChangedBy in config/macros/coreapifunctions.ts).
+  // MUST be the authenticated session, never a client-supplied field.
+  const changedBy = authenticatedSessionIdentity((await auth())?.user);
 
   let result: IngestBatchResult;
   try {
@@ -114,16 +130,29 @@ async function handler(request: NextRequest, context: RouteContext) {
       schema,
       fileID,
       batchID,
-      isAborted: () => isRequestAborted(request)
+      expectedScope: authorizedScope!,
+      isAborted: () => isRequestAborted(request),
+      changedBy
     });
   } catch (error: any) {
     if (error instanceof IngestBatchAbortedError) {
       return new NextResponse(JSON.stringify({ error: 'Client disconnected', aborted: true }), { status: HTTP_CLIENT_CLOSED_REQUEST });
     }
-    // Only Phase-1 (setup) errors escape ingestBatch; sub-batch failures are
-    // handled internally by moving rows to unresolved coremeasurements.
-    ailogger.error(`Setup phase failed for ${fileID}-${batchID}: ${error.message}`, error);
-    return new NextResponse(JSON.stringify({ error: `Setup failed: ${error.message}`, fileID, batchID }), { status: HTTPResponses.SERVICE_UNAVAILABLE });
+    // Phase-1 (setup) errors and an unknown COMMIT outcome (#563) escape ingestBatch; other sub-batch
+    // failures are handled internally by moving rows to unresolved coremeasurements.
+    if (error instanceof OversizedSubBatchError) {
+      ailogger.warn(`Oversized sub-batch for ${fileID}-${batchID}: ${error.message}`);
+      return new NextResponse(
+        JSON.stringify({ error: setupFailureSummary(SETUP_FAILURE_CODES.oversizedSubBatch), code: SETUP_FAILURE_CODES.oversizedSubBatch }),
+        {
+          status: HTTPResponses.UNPROCESSABLE_ENTITY
+        }
+      );
+    }
+    ailogger.error(`Ingestion failed for ${fileID}-${batchID}: ${error.message}`, error);
+    return new NextResponse(JSON.stringify({ error: ingestionFailureMessage(error), fileID, batchID }), {
+      status: HTTPResponses.SERVICE_UNAVAILABLE
+    });
   }
 
   if (result.noDataFound) {
@@ -146,6 +175,12 @@ async function handler(request: NextRequest, context: RouteContext) {
     }),
     { status: HTTPResponses.OK }
   );
+}
+
+/** These two errors carry app-written text; any other failure may carry SQL text. */
+function ingestionFailureMessage(error: unknown): string {
+  if (error instanceof BatchFamilyScopeError || error instanceof TransactionCommitOutcomeUnknownError) return error.message;
+  return setupFailureSummary(getErrorCode(error));
 }
 
 export const GET = withRouteAuthz('setupbulkprocedure/[fileID]/[batchID]', handler, { schema: fromQuery('schema') });

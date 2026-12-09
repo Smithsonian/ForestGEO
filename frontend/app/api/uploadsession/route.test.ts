@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { POST } from './route';
+import { DELETE, POST } from './route';
 
 const mocks = vi.hoisted(() => ({
   createUploadSession: vi.fn(),
   getSession: vi.fn(),
   updateSessionState: vi.fn(),
+  abandonActiveSession: vi.fn(),
+  cleanupOrphanedData: vi.fn(),
   updateSessionProgress: vi.fn(),
   sendHeartbeat: vi.fn(),
   runSessionCleanup: vi.fn(),
@@ -26,6 +28,8 @@ vi.mock('@/config/uploadsessiontracker', () => ({
   createUploadSession: mocks.createUploadSession,
   getSession: mocks.getSession,
   updateSessionState: mocks.updateSessionState,
+  abandonActiveSession: mocks.abandonActiveSession,
+  cleanupOrphanedData: mocks.cleanupOrphanedData,
   updateSessionProgress: mocks.updateSessionProgress,
   sendHeartbeat: mocks.sendHeartbeat,
   runSessionCleanup: mocks.runSessionCleanup,
@@ -139,7 +143,7 @@ describe('POST /api/uploadsession', () => {
     expect(response.status).toBe(201);
     await expect(response.json()).resolves.toEqual({ session: { sessionId: 'session-2' } });
     expect(mocks.ensureUploadSessionsTable).toHaveBeenCalledWith('forestgeo_testing');
-    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'hash-1', undefined);
+    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'hash-1', undefined, undefined);
     expect(mocks.buildMeasurementScopeLockName).toHaveBeenCalledWith('forestgeo_testing', 1, 2);
     expect(mocks.acquireApplicationLock).toHaveBeenCalledWith('measurement-scope:forestgeo_testing:1:2', 'tx-1', 0);
     expect(mocks.assertCanEditMeasurementScope).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ user: expect.any(Object) }), {
@@ -148,6 +152,22 @@ describe('POST /api/uploadsession', () => {
       censusID: 2
     });
     expect(mocks.createUploadSession).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'file.csv', 3, 'idem-1', undefined);
+  });
+
+  it('does not echo an untyped error even when its text mentions another upload', async () => {
+    mocks.createUploadSession.mockRejectedValue(new Error("Another upload is in progress: Lock wait timeout on 'forestgeo_secret.upload_sessions'"));
+
+    const request = new Request('http://localhost/api/uploadsession', {
+      method: 'POST',
+      body: JSON.stringify({ schema: 'forestgeo_testing', plotId: 1, censusId: 2, userId: 'mason', fileId: 'file.csv', totalChunks: 3, fileHash: 'hash-1' })
+    }) as any;
+
+    const response = await POST(request);
+    const text = await response.text();
+    console.log('[uploadsession untyped failure]', response.status, text);
+
+    expect(response.status).toBe(500);
+    expect(JSON.parse(text)).toEqual({ error: 'Failed to create session' });
   });
 
   it('forwards the upload mode from the request body to createUploadSession', async () => {
@@ -171,7 +191,47 @@ describe('POST /api/uploadsession', () => {
 
     expect(response.status).toBe(201);
     expect(mocks.createUploadSession).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'spplist.csv', 1, 'idem-1', 'clean_reupload');
-    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith('forestgeo_testing', 1, 2, 'mason@example.com', 'hash-2', 'clean_reupload');
+    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith(
+      'forestgeo_testing',
+      1,
+      2,
+      'mason@example.com',
+      'hash-2',
+      'clean_reupload',
+      undefined
+    );
+  });
+
+  it('passes the form type to the idempotency key so a measurements upload gets the measurements key', async () => {
+    mocks.createUploadSession.mockResolvedValue({ sessionId: 'session-4' });
+
+    const request = new Request('http://localhost/api/uploadsession', {
+      method: 'POST',
+      body: JSON.stringify({
+        schema: 'forestgeo_testing',
+        plotId: 1,
+        censusId: 2,
+        userId: 'mason',
+        fileId: 'census.csv',
+        totalChunks: 1,
+        fileHash: 'hash-3',
+        mode: 'clean_reupload',
+        formType: 'measurements'
+      })
+    }) as any;
+
+    const response = await POST(request);
+
+    expect(response.status).toBe(201);
+    expect(mocks.generateUploadSessionIdempotencyKey).toHaveBeenCalledWith(
+      'forestgeo_testing',
+      1,
+      2,
+      'mason@example.com',
+      'hash-3',
+      'clean_reupload',
+      'measurements'
+    );
   });
 
   it('rejects session creation when permissions are unavailable', async () => {
@@ -243,5 +303,47 @@ describe('POST /api/uploadsession', () => {
       error: 'Another measurement operation is in progress for Plot 1, Census 2. Please retry after it completes.'
     });
     expect(mocks.createUploadSession).not.toHaveBeenCalled();
+  });
+});
+
+describe('DELETE /api/uploadsession', () => {
+  const ownedSession = {
+    sessionId: 'session-1',
+    userId: 'mason@example.com',
+    state: 'uploading',
+    plotId: 1,
+    censusId: 2,
+    lastHeartbeat: new Date()
+  };
+
+  function deleteRequest(query: string) {
+    return new Request(`http://localhost/api/uploadsession?schema=forestgeo_testing&sessionId=session-1${query}`, { method: 'DELETE' }) as any;
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.auth.mockResolvedValue({
+      user: { email: 'mason@example.com', name: 'Mason', userStatus: 'field crew', sites: [{ schemaName: 'forestgeo_testing' }] }
+    });
+    mocks.getSession.mockResolvedValue(ownedSession);
+  });
+
+  it('abandons only an active session: it never writes abandoned through the unconditional state update', async () => {
+    const response = await DELETE(deleteRequest(''));
+
+    console.log(
+      `[L1] status=${response.status} abandonActiveSession=${JSON.stringify(mocks.abandonActiveSession.mock.calls)} updateSessionState calls=${mocks.updateSessionState.mock.calls.length}`
+    );
+    expect(response.status).toBe(200);
+    expect(mocks.abandonActiveSession).toHaveBeenCalledWith('forestgeo_testing', 'session-1', 'Session cancelled by user');
+    expect(mocks.updateSessionState).not.toHaveBeenCalled();
+    expect(mocks.cleanupOrphanedData).not.toHaveBeenCalled();
+  });
+
+  it('runs the sweep on the re-read session when cleanup=true', async () => {
+    const response = await DELETE(deleteRequest('&cleanup=true'));
+
+    expect(response.status).toBe(200);
+    expect(mocks.cleanupOrphanedData).toHaveBeenCalledWith('forestgeo_testing', ownedSession);
   });
 });

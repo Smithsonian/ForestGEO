@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Alert,
   Button,
   DialogActions,
   DialogContent,
@@ -28,6 +29,7 @@ interface CensusCreationModalProps {
   censusNumber: number;
   plotName?: string;
   isCreating: boolean;
+  refusalMessage?: string | null;
   onClose: () => void;
   onCreate: (details: CensusCreationDetails) => void | Promise<void>;
 }
@@ -39,7 +41,7 @@ const toDateInputValue = (date: Date) => {
   return `${year}-${month}-${day}`;
 };
 
-export default function CensusCreationModal({ open, censusNumber, plotName, isCreating, onClose, onCreate }: CensusCreationModalProps) {
+export default function CensusCreationModal({ open, censusNumber, plotName, isCreating, refusalMessage, onClose, onCreate }: CensusCreationModalProps) {
   const [description, setDescription] = useState('');
   const [startDate, setStartDate] = useState(toDateInputValue(new Date()));
   const [endDate, setEndDate] = useState('');
@@ -76,9 +78,14 @@ export default function CensusCreationModal({ open, censusNumber, plotName, isCr
         <DialogContent>
           <Stack spacing={2}>
             <Typography level="body-sm">
-              This will create a new census{plotName ? ` for ${plotName}` : ''} and copy the current census reference data. No census is created until you
-              confirm.
+              This will create a new census{plotName ? ` for ${plotName}` : ''} and mark the previous census&apos;s active personnel as active in it. Species
+              DBH limits are not copied. No census is created until you confirm.
             </Typography>
+            {refusalMessage && (
+              <Alert color="danger" variant="soft">
+                {refusalMessage}
+              </Alert>
+            )}
             <FormControl required error={Boolean(dateError)}>
               <FormLabel id="census-start-date-label" htmlFor="census-start-date-input">
                 Start date

@@ -1,7 +1,11 @@
+import { buildFileUploadChangelogRecordID } from '@/lib/uploads/file-names';
+import { handleUpsert } from '@/config/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { UploadSessionState } from '@/config/uploadsessiontracker';
 import { HTTPResponses } from '@/config/macros';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { resetTemporaryMeasurementsSourceFormatColumnCacheForTests } from '@/lib/ingestion/temporary-measurements';
+import { resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
 
 /**
  * Unified Changelog Tracking System Tests
@@ -15,20 +19,22 @@ import { resetTemporaryMeasurementsSourceFormatColumnCacheForTests } from '@/lib
  * since 2025-05-12.
  *
  * Exclusions:
- * - Bulk census deletions (would flood the log with thousands of entries)
  * - Raw-SQL changes made outside the app, which only a trigger or the binlog
  *   could catch
  *
  * Test Coverage:
  * 1. Single-row UPDATE operations create ONE changelog entry
  * 2. Single-row DELETE operations create ONE changelog entry
- * 3. Census deletions do NOT create changelog entries
- * 4. File uploads create ONE changelog entry per file (not per batch)
- * 5. Multiple batches from same file UPDATE the same changelog entry
+ * 3. File uploads create ONE changelog entry per file (not per batch)
+ * 4. Multiple batches from same file UPDATE the same changelog entry
+ *
+ * Census deletions are covered against real MySQL in
+ * tests/integration/recent-changes-admin-routes-audit.integration.test.ts.
  */
 
 // ========== Mocks ==========
-vi.mock('@/lib/db/sqlsecurity', () => ({
+vi.mock('@/lib/db/sqlsecurity', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/lib/db/sqlsecurity')>()),
   validateSchemaOrThrow: vi.fn(),
   safeFormatQuery: vi.fn((schema, query) => query),
   safeEscapeId: vi.fn((identifier: string) => `\`${identifier}\``),
@@ -125,7 +131,7 @@ vi.mock('@/auth', () => ({
 }));
 
 vi.mock('@/config/uploadsessiontracker', () => ({
-  requireUploadSessionOwnership: vi.fn(async () => undefined),
+  requireUploadSessionOwnership: vi.fn(async () => ({ mode: 'clean_reupload' })),
   UploadSessionOwnershipError: class UploadSessionOwnershipError extends Error {
     status: number;
 
@@ -137,17 +143,19 @@ vi.mock('@/config/uploadsessiontracker', () => ({
   UploadSessionState: {
     INITIALIZED: 'initialized',
     UPLOADING: 'uploading'
-  }
+  },
+  ACTIVE_UPLOAD_SESSION_STATES: ['initialized', 'uploading', 'uploaded', 'processing', 'collapsing']
 }));
 
 // Import handlers AFTER mocks
 import { PATCH, DELETE } from '@/config/macros/coreapifunctions';
-import { POST as CLEARCENSUS_POST } from '../clearcensus/route';
 import { POST as SQLPACKETLOAD_POST } from '../sqlpacketload/route';
 
 // ========== Helpers ==========
 // A reference-table clean re-upload is always sent under an upload session, as the upload client does.
 const SUPPORTING_DATA_UPLOAD_SESSION_ID = 'unifiedchangelog-attributes-session';
+const TEST_UPLOAD_SESSION_ID = 'unifiedchangelog-measurements-session';
+const MEASUREMENT_UPLOAD_HEADERS = { 'x-upload-session-id': TEST_UPLOAD_SESSION_ID };
 
 function makeRequest(url: string, method: string = 'GET', body?: any, extraHeaders: Record<string, string> = {}): any {
   const req: any = new Request(url, {
@@ -167,24 +175,29 @@ function makeParams(dataType: string, slugs?: string[]): { params: Promise<{ dat
 function mockMeasurementUploadQueries(
   exec: any,
   options: {
-    preInsertCount?: number;
-    postInsertCount?: number;
+    insertedRowCount?: number;
     existingEntry?: any[];
     changelogResult?: unknown;
     changelogError?: Error;
   } = {}
 ) {
-  const { preInsertCount = 1, postInsertCount = preInsertCount + 1, existingEntry = [], changelogResult = {}, changelogError } = options;
+  const { insertedRowCount = 1, existingEntry = [], changelogResult = {}, changelogError } = options;
 
   exec
     .mockResolvedValueOnce([{ PlotID: 1 }])
-    .mockResolvedValueOnce([{ distinctPlotCount: 0, distinctCensusCount: 0, plotID: null, censusID: null }])
+    // sqlpacketload family scope sample: nothing staged for this batch family yet.
+    .mockResolvedValueOnce([])
     // ensureTemporaryMeasurementsSourceFormatColumn: information_schema column existence check
     // (count > 0 means the SourceFormat column already exists, so no ALTER TABLE runs).
     .mockResolvedValueOnce([{ count: 1 }])
-    .mockResolvedValueOnce([{ count: preInsertCount }])
-    .mockResolvedValueOnce({})
-    .mockResolvedValueOnce([{ count: postInsertCount }]);
+    // ensureUploadSessionReplacementMarkerColumn: upload_sessions exists and already has the marker column.
+    .mockResolvedValueOnce([{ tableCount: 1, columnCount: 1 }])
+    // requireSessionAcceptingChunks: the session row lock finds an upload still taking chunks.
+    .mockResolvedValueOnce([{ state: UploadSessionState.UPLOADING, plot_id: 1, census_id: 10, census_replacement_completed_at: null }])
+    // stageMeasurementChunk's familyHasStagedRows: an earlier chunk is already staged, so no stale cleanup runs.
+    .mockResolvedValueOnce([{ staged: 1 }])
+    // temporarymeasurements INSERT: the server reports the rows it inserted.
+    .mockResolvedValueOnce({ affectedRows: insertedRowCount });
 
   if (changelogError) {
     exec.mockRejectedValueOnce(changelogError);
@@ -199,6 +212,9 @@ describe('Unified Changelog Tracking System', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetTemporaryMeasurementsSourceFormatColumnCacheForTests();
+    resetUploadSessionReplacementMarkerCacheForTests();
+    vi.spyOn(ConnectionManager.getInstance(), 'acquireApplicationLock').mockResolvedValue(true);
+    vi.mocked(handleUpsert).mockResolvedValue({ id: 1, operation: 'inserted' });
   });
 
   describe('1. Single-Row UPDATE via EditToolbar', () => {
@@ -280,8 +296,9 @@ describe('Unified Changelog Tracking System', () => {
       const exec = vi
         .spyOn(cm, 'executeQuery')
         // DELETE reads the row it is about to remove so the changelog can record
-        // its real prior state, then issues the DELETE.
+        // its real prior state, counts the measurements using it, then issues the DELETE.
         .mockResolvedValueOnce([{ Code: 'B', Description: 'To Delete', Status: 'dead' }])
+        .mockResolvedValueOnce([{ MeasurementCount: 0 }])
         .mockResolvedValueOnce({ affectedRows: 1 });
 
       const rowToDelete = { code: 'B', description: 'To Delete', status: 'dead' };
@@ -309,68 +326,7 @@ describe('Unified Changelog Tracking System', () => {
     });
   });
 
-  describe('3. Census Deletion Exclusion', () => {
-    it('should NOT create changelog entries during full census deletion', async () => {
-      const cm = (ConnectionManager as any).getInstance();
-
-      const _begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-4');
-      const _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
-      vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
-      // clearcensus flow: resolve target plot, latest-census guard, destructive CALL
-      const exec = vi
-        .spyOn(cm, 'executeQuery')
-        .mockResolvedValueOnce([{ PlotID: 1 }])
-        .mockResolvedValueOnce([{ PlotID: 1, PlotCensusNumber: 1, MaxPlotCensusNumber: 1 }])
-        .mockResolvedValueOnce({});
-
-      const req = makeRequest('http://localhost/api/clearcensus', 'POST', { schema: 'testschema', censusID: 5, type: 'full' });
-
-      const res = await CLEARCENSUS_POST(req);
-
-      expect(res.status).toBe(HTTPResponses.OK);
-      const body = await res.json();
-      expect(body).toEqual({ message: 'Census cleared successfully' });
-
-      // Verify the stored procedure is called with correct parameters
-      const [sql, params] = exec.mock.calls[2];
-      expect(String(sql)).toMatch(/CALL testschema\.clearcensusfull\((5|\?)\);?/i);
-      expect(params).toEqual([]);
-
-      // The stored procedure sets @disable_triggers = 1
-      // This prevents changelog entries from being created during bulk deletion
-      expect(_commit).toHaveBeenCalledWith('tx-4');
-    });
-
-    it('should NOT create changelog entries during partial census deletion (measurements only)', async () => {
-      const cm = (ConnectionManager as any).getInstance();
-
-      const _begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-5');
-      const _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
-      vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
-      // clearcensus flow: resolve target plot, latest-census guard, destructive CALL
-      const exec = vi
-        .spyOn(cm, 'executeQuery')
-        .mockResolvedValueOnce([{ PlotID: 1 }])
-        .mockResolvedValueOnce([{ PlotID: 1, PlotCensusNumber: 1, MaxPlotCensusNumber: 1 }])
-        .mockResolvedValueOnce({});
-
-      const req = makeRequest('http://localhost/api/clearcensus', 'POST', { schema: 'testschema', censusID: 7, type: 'msmts' });
-
-      const res = await CLEARCENSUS_POST(req);
-
-      expect(res.status).toBe(HTTPResponses.OK);
-
-      // Verify the stored procedure is called
-      const [sql, params] = exec.mock.calls[2];
-      expect(String(sql)).toMatch(/CALL testschema\.clearcensusmsmts\((7|\?)\);?/i);
-      expect(params).toEqual([]);
-
-      // The stored procedure sets @disable_triggers = 1
-      expect(_commit).toHaveBeenCalledWith('tx-5');
-    });
-  });
-
-  describe('4. File Upload Tracking - Single Row Per File', () => {
+  describe('3. File Upload Tracking - Single Row Per File', () => {
     it('should create ONE changelog entry for measurements file upload (first batch)', async () => {
       const cm = (ConnectionManager as any).getInstance();
 
@@ -378,8 +334,6 @@ describe('Unified Changelog Tracking System', () => {
       const _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
 
       const exec = mockMeasurementUploadQueries(vi.spyOn(cm, 'executeQuery'), {
-        preInsertCount: 1,
-        postInsertCount: 2,
         existingEntry: [],
         changelogResult: { insertId: 1 }
       });
@@ -400,15 +354,20 @@ describe('Unified Changelog Tracking System', () => {
         }
       };
 
-      const req = makeRequest('http://localhost/api/sqlpacketload', 'POST', {
-        schema: 'testschema',
-        formType: 'measurements',
-        fileName: 'measurements.csv',
-        plot: { plotID: 1 },
-        census: { dateRanges: [{ censusID: 10 }] },
-        user: 'test-user',
-        fileRowSet
-      });
+      const req = makeRequest(
+        'http://localhost/api/sqlpacketload',
+        'POST',
+        {
+          schema: 'testschema',
+          formType: 'measurements',
+          fileName: 'measurements.csv',
+          plot: { plotID: 1 },
+          census: { dateRanges: [{ censusID: 10 }] },
+          user: 'test-user',
+          fileRowSet
+        },
+        MEASUREMENT_UPLOAD_HEADERS
+      );
 
       const res = await SQLPACKETLOAD_POST(req);
 
@@ -444,7 +403,7 @@ describe('Unified Changelog Tracking System', () => {
         const params = changelogInsert[1] as any[];
         expect(params).toBeDefined();
         expect(params[0]).toBe('file_upload'); // TableName
-        expect(params[1]).toBe('measurements.csv'); // RecordID (fileName)
+        expect(params[1]).toBe(buildFileUploadChangelogRecordID('measurements.csv', TEST_UPLOAD_SESSION_ID)); // RecordID (fileName::upload session)
         expect(params[2]).toBe('INSERT'); // Operation
         // params[3] is the JSON metadata
         const metadata = JSON.parse(params[3]);
@@ -462,8 +421,6 @@ describe('Unified Changelog Tracking System', () => {
       const _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
 
       const exec = mockMeasurementUploadQueries(vi.spyOn(cm, 'executeQuery'), {
-        preInsertCount: 1,
-        postInsertCount: 2,
         existingEntry: [
           {
             ChangeID: 1,
@@ -471,7 +428,8 @@ describe('Unified Changelog Tracking System', () => {
               fileName: 'measurements.csv',
               formType: 'measurements',
               rowCount: 1,
-              batchCount: 1
+              batchCount: 1,
+              chunksByIdentity: { 'prior-chunk': { rowCount: 1, droppedCount: 0 } }
             })
           }
         ],
@@ -494,15 +452,20 @@ describe('Unified Changelog Tracking System', () => {
         }
       };
 
-      const req = makeRequest('http://localhost/api/sqlpacketload', 'POST', {
-        schema: 'testschema',
-        formType: 'measurements',
-        fileName: 'measurements.csv',
-        plot: { plotID: 1 },
-        census: { dateRanges: [{ censusID: 10 }] },
-        user: 'test-user',
-        fileRowSet
-      });
+      const req = makeRequest(
+        'http://localhost/api/sqlpacketload',
+        'POST',
+        {
+          schema: 'testschema',
+          formType: 'measurements',
+          fileName: 'measurements.csv',
+          plot: { plotID: 1 },
+          census: { dateRanges: [{ censusID: 10 }] },
+          user: 'test-user',
+          fileRowSet
+        },
+        MEASUREMENT_UPLOAD_HEADERS
+      );
 
       const res = await SQLPACKETLOAD_POST(req);
 
@@ -510,7 +473,7 @@ describe('Unified Changelog Tracking System', () => {
       expect(res!.status).toBe(HTTPResponses.OK);
 
       // Verify changelog UPDATE was called (not INSERT)
-      const changelogUpdate = exec.mock.calls.find(call => String(call[0]).includes('UPDATE') && String(call[0]).includes('unifiedchangelog'));
+      const changelogUpdate = exec.mock.calls.find(call => String(call[0]).trimStart().startsWith('UPDATE') && String(call[0]).includes('unifiedchangelog'));
       expect(changelogUpdate).toBeDefined();
 
       // Verify accumulated counts
@@ -535,6 +498,7 @@ describe('Unified Changelog Tracking System', () => {
       const exec = vi.spyOn(cm, 'executeQuery').mockImplementation(async (sql: unknown) => {
         const text = String(sql);
         if (text.includes('reference_replacement_completed_at FROM')) return [{ reference_replacement_completed_at: null }];
+        if (text.trimStart().startsWith('SELECT')) return [];
         return { affectedRows: 1, insertId: 1 };
       });
 
@@ -564,7 +528,9 @@ describe('Unified Changelog Tracking System', () => {
       expect(res!.status, `response body: ${await res!.clone().text()}`).toBe(HTTPResponses.OK);
 
       // Verify ONE changelog entry was created, carrying this file's counts
-      const changelogStatements = exec.mock.calls.filter(call => String(call[0]).includes('unifiedchangelog'));
+      const changelogStatements = exec.mock.calls.filter(call => String(call[0]).includes('unifiedchangelog') && call[1]?.[0] === 'file_upload');
+      const rowAudits = exec.mock.calls.filter(call => String(call[0]).includes('unifiedchangelog') && call[1]?.[0] === 'attributes');
+      expect(rowAudits).toHaveLength(2);
       expect(changelogStatements).toHaveLength(1);
       expect(String(changelogStatements[0][0])).toContain('INSERT INTO');
       const metadata = JSON.parse((changelogStatements[0][1] as unknown[])[3] as string);
@@ -579,21 +545,24 @@ describe('Unified Changelog Tracking System', () => {
       let _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
 
       let _exec = mockMeasurementUploadQueries(vi.spyOn(cm, 'executeQuery'), {
-        preInsertCount: 1,
-        postInsertCount: 2,
         existingEntry: [],
         changelogResult: {}
       });
 
-      const req1 = makeRequest('http://localhost/api/sqlpacketload', 'POST', {
-        schema: 'testschema',
-        formType: 'measurements',
-        fileName: 'file1.csv',
-        plot: { plotID: 1 },
-        census: { dateRanges: [{ censusID: 10 }] },
-        user: 'test-user',
-        fileRowSet: { 'row-1': { tag: '100', stemtag: '1', spcode: 'sp1', quadrat: 'Q01' } }
-      });
+      const req1 = makeRequest(
+        'http://localhost/api/sqlpacketload',
+        'POST',
+        {
+          schema: 'testschema',
+          formType: 'measurements',
+          fileName: 'file1.csv',
+          plot: { plotID: 1 },
+          census: { dateRanges: [{ censusID: 10 }] },
+          user: 'test-user',
+          fileRowSet: { 'row-1': { tag: '100', stemtag: '1', spcode: 'sp1', quadrat: 'Q01' } }
+        },
+        MEASUREMENT_UPLOAD_HEADERS
+      );
 
       const res1 = await SQLPACKETLOAD_POST(req1);
       expect(res1).toBeDefined();
@@ -603,27 +572,31 @@ describe('Unified Changelog Tracking System', () => {
       // The SourceFormat column check caches per schema; reset so the second upload
       // re-issues it and consumes the mock response queued by mockMeasurementUploadQueries.
       resetTemporaryMeasurementsSourceFormatColumnCacheForTests();
+      resetUploadSessionReplacementMarkerCacheForTests();
 
       // Second file upload
       _begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-9b');
       _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
 
       _exec = mockMeasurementUploadQueries(vi.spyOn(cm, 'executeQuery'), {
-        preInsertCount: 1,
-        postInsertCount: 2,
         existingEntry: [],
         changelogResult: {}
       });
 
-      const req2 = makeRequest('http://localhost/api/sqlpacketload', 'POST', {
-        schema: 'testschema',
-        formType: 'measurements',
-        fileName: 'file2.csv',
-        plot: { plotID: 1 },
-        census: { dateRanges: [{ censusID: 10 }] },
-        user: 'test-user',
-        fileRowSet: { 'row-1': { tag: '200', stemtag: '1', spcode: 'sp2', quadrat: 'Q02' } }
-      });
+      const req2 = makeRequest(
+        'http://localhost/api/sqlpacketload',
+        'POST',
+        {
+          schema: 'testschema',
+          formType: 'measurements',
+          fileName: 'file2.csv',
+          plot: { plotID: 1 },
+          census: { dateRanges: [{ censusID: 10 }] },
+          user: 'test-user',
+          fileRowSet: { 'row-1': { tag: '200', stemtag: '1', spcode: 'sp2', quadrat: 'Q02' } }
+        },
+        MEASUREMENT_UPLOAD_HEADERS
+      );
 
       const res2 = await SQLPACKETLOAD_POST(req2);
       expect(res2).toBeDefined();
@@ -634,7 +607,7 @@ describe('Unified Changelog Tracking System', () => {
     });
   });
 
-  describe('5. Additional Intent-Based Test Cases', () => {
+  describe('4. Additional Intent-Based Test Cases', () => {
     it('should handle concurrent edits from multiple users without conflicts', async () => {
       // Test that multiple users editing different rows doesn't cause conflicts
       const cm = (ConnectionManager as any).getInstance();
@@ -683,60 +656,67 @@ describe('Unified Changelog Tracking System', () => {
       const _begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-11');
       const _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
       const exec = mockMeasurementUploadQueries(vi.spyOn(cm, 'executeQuery'), {
-        preInsertCount: 1,
-        postInsertCount: 2,
         existingEntry: [],
         changelogResult: {}
       });
 
-      const req = makeRequest('http://localhost/api/sqlpacketload', 'POST', {
-        schema: 'testschema',
-        formType: 'measurements',
-        fileName: 'test.csv',
-        plot: { plotID: 1 },
-        census: { dateRanges: [{ censusID: 10 }] },
-        user: 'john.doe@example.com',
-        fileRowSet: { 'row-1': { tag: '100', stemtag: '1', spcode: 'sp1', quadrat: 'Q01' } }
-      });
+      const req = makeRequest(
+        'http://localhost/api/sqlpacketload',
+        'POST',
+        {
+          schema: 'testschema',
+          formType: 'measurements',
+          fileName: 'test.csv',
+          plot: { plotID: 1 },
+          census: { dateRanges: [{ censusID: 10 }] },
+          user: 'john.doe@example.com',
+          fileRowSet: { 'row-1': { tag: '100', stemtag: '1', spcode: 'sp1', quadrat: 'Q01' } }
+        },
+        MEASUREMENT_UPLOAD_HEADERS
+      );
 
       await SQLPACKETLOAD_POST(req);
 
       // Verify ChangedBy field is populated
       const changelogInsert = exec.mock.calls.find(call => String(call[0]).includes('INSERT INTO') && String(call[0]).includes('unifiedchangelog'));
 
-      if (changelogInsert) {
-        const params = changelogInsert[1];
-        expect(params).toContain('john.doe@example.com');
-      }
+      expect(changelogInsert).toBeDefined();
+      expect(changelogInsert![1]).toContain('test@example.com');
+      expect(changelogInsert![1]).not.toContain('john.doe@example.com');
     });
 
-    it('should not fail upload if changelog tracking fails', async () => {
+    it('rolls back the upload if its changelog write fails', async () => {
       const cm = (ConnectionManager as any).getInstance();
 
+      vi.spyOn(cm, 'rollbackTransaction').mockResolvedValue(undefined);
       const _begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-12');
       const _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
 
       // Mock changelog insert failure but upload succeeds
       const _exec = mockMeasurementUploadQueries(vi.spyOn(cm, 'executeQuery'), {
-        preInsertCount: 1,
-        postInsertCount: 2,
         changelogError: new Error('Changelog table locked')
       });
 
-      const req = makeRequest('http://localhost/api/sqlpacketload', 'POST', {
-        schema: 'testschema',
-        formType: 'measurements',
-        fileName: 'test.csv',
-        plot: { plotID: 1 },
-        census: { dateRanges: [{ censusID: 10 }] },
-        user: 'test-user',
-        fileRowSet: { 'row-1': { tag: '100', stemtag: '1', spcode: 'sp1', quadrat: 'Q01' } }
-      });
+      const req = makeRequest(
+        'http://localhost/api/sqlpacketload',
+        'POST',
+        {
+          schema: 'testschema',
+          formType: 'measurements',
+          fileName: 'test.csv',
+          plot: { plotID: 1 },
+          census: { dateRanges: [{ censusID: 10 }] },
+          user: 'test-user',
+          fileRowSet: { 'row-1': { tag: '100', stemtag: '1', spcode: 'sp1', quadrat: 'Q01' } }
+        },
+        MEASUREMENT_UPLOAD_HEADERS
+      );
 
       const res = await SQLPACKETLOAD_POST(req);
 
-      // Upload should still succeed even if changelog fails
-      expect(res!.status).toBe(HTTPResponses.OK);
+      expect(res!.status).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
+      expect(cm.rollbackTransaction).toHaveBeenCalledWith('tx-12');
+      expect(_commit).not.toHaveBeenCalled();
     });
   });
 });

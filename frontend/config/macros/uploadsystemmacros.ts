@@ -7,10 +7,11 @@ import type { ArcgisImportReference } from '@/lib/arcgis/types';
 import type { ColumnMapping } from '@/lib/column-mapping/types';
 import type { QuadratOverlapAcknowledgment } from '@/lib/provisioning/types';
 import type { QuadratOverlapSummary } from '@/lib/provisioning/quadrat-collection-validation';
+import type { UploadOutcome } from './uploadoutcome';
+import type { SourceFilesNotStored } from '@/components/uploadsystemhelpers/storesourcefile';
 
 // File upload constraints
-export const MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024; // 500MB per file
-export const MAX_FILE_SIZE_MB = 500;
+export { MAX_UPLOAD_FILE_BYTES as MAX_FILE_SIZE_BYTES, MAX_UPLOAD_FILE_MB as MAX_FILE_SIZE_MB } from '@/lib/uploads/upload-request-limits';
 export const MAX_TOTAL_UPLOAD_SIZE_BYTES = 1024 * 1024 * 1024; // 1GB total per upload session
 
 export { MAX_SINGLE_REQUEST_FILE_SIZE_BYTES, MAX_SINGLE_REQUEST_FILE_SIZE_MB } from '@/lib/uploads/reference-upload-limits';
@@ -62,35 +63,7 @@ export interface UploadParseFilesProps {
   handleReplaceFile: (fileIndex: number, newFile: FileWithPath) => void;
 }
 
-export interface UploadReviewFilesProps {
-  // state vars
-  uploadForm: FormType | undefined;
-  acceptedFiles: FileWithStream[];
-  expectedHeaders: string[];
-  parsedData: FileCollectionRowSet;
-  errors: FileCollectionRowSet;
-  errorRows: FileCollectionRowSet;
-  confirmationDialogOpen: boolean;
-  dataViewActive: number;
-  currentFileHeaders: string[];
-  // state setters
-  setDataViewActive: Dispatch<SetStateAction<number>>;
-  setAcceptedFiles: Dispatch<SetStateAction<FileWithStream[]>>;
-  setReviewState: Dispatch<SetStateAction<ReviewStates>>;
-  setParsedData: Dispatch<SetStateAction<FileCollectionRowSet>>;
-  setErrors: Dispatch<SetStateAction<FileCollectionRowSet>>;
-  setErrorRows: Dispatch<SetStateAction<FileCollectionRowSet>>;
-  setUploadError: Dispatch<SetStateAction<any>>;
-  setErrorComponent: Dispatch<SetStateAction<string>>;
-  // centralized functions
-  areHeadersValid: (actualHeaders: string[]) => { isValid: boolean; missingHeaders: string[] };
-  handleChange: (_event: React.ChangeEvent<unknown>, value: number) => void;
-  handleApproval: () => Promise<void>;
-  handleCancel: () => Promise<void>;
-  handleConfirm: () => Promise<void>;
-  handleRemoveFile: (fileIndex: number) => void;
-  handleReplaceFile: (fileIndex: number, newFile: FileWithPath) => Promise<void>;
-}
+export type { RevisionApplyOutcomeCounts, IngestionUploadOutcome, RevisionsUploadOutcome, UploadOutcome } from './uploadoutcome';
 
 export interface UploadFireProps {
   // contexts
@@ -103,7 +76,6 @@ export interface UploadFireProps {
   acceptedFiles: FileWithStream[];
   parsedData: FileCollectionRowSet;
   arcgisImportSession?: ArcgisImportReference | null;
-  uploadCompleteMessage: string;
   selectedDelimiters: Record<string, string>;
   // Per-file confirmed column mappings from the parse step. When omitted, falls back to legacy header aliasing.
   columnMappings?: Record<string, ColumnMapping>;
@@ -111,12 +83,15 @@ export interface UploadFireProps {
   quadratOverlapAcknowledgment: QuadratOverlapAcknowledgment | null;
   onQuadratOverlapAcknowledgmentRequired: (summaries: QuadratOverlapSummary[]) => void;
   // state setters
-  setUploadCompleteMessage: Dispatch<SetStateAction<string>>;
+  setUploadOutcome: Dispatch<SetStateAction<UploadOutcome | undefined>>;
+  setValidationRequested: Dispatch<SetStateAction<boolean>>;
   setIsDataUnsaved: React.Dispatch<React.SetStateAction<boolean>>;
   setUploadError: React.Dispatch<React.SetStateAction<any>>;
   setErrorComponent: React.Dispatch<React.SetStateAction<string>>;
   setReviewState: Dispatch<SetStateAction<ReviewStates>>;
   setAllRowToCMID: Dispatch<SetStateAction<DetailedCMIDRow[]>>;
+  /** Called before the first request that replaces the census, so the wizard knows closing would now leave the census incomplete. */
+  onCensusReplacementStarting?: () => void;
 }
 
 export interface UploadFireAzureProps {
@@ -132,6 +107,7 @@ export interface UploadFireAzureProps {
   setUploadError: React.Dispatch<React.SetStateAction<any>>;
   setErrorComponent: React.Dispatch<React.SetStateAction<string>>;
   setReviewState: Dispatch<SetStateAction<ReviewStates>>;
+  setSourceFilesNotStored: (sourceFilesNotStored: SourceFilesNotStored | null) => void;
 }
 
 export interface UploadValidationProps {
@@ -163,6 +139,9 @@ export interface UploadUpdateValidationsProps {
 export interface UploadCompleteProps {
   // state vars
   uploadForm: FormType | undefined;
+  uploadOutcome?: UploadOutcome;
+  validationRequested?: boolean;
+  sourceFilesNotStored?: SourceFilesNotStored | null;
   // state setters
   handleCloseUploadModal: () => void;
 }
@@ -201,6 +180,13 @@ export enum ReviewStates {
   COMPLETE = 'complete',
   ERRORS = 'errors',
   FILE_MISMATCH_ERROR = 'file_mismatch_error'
+}
+
+/** What closing the upload dialog now would leave behind; the dialog asks before closing only while there is one. */
+export enum UploadCloseConsequence {
+  EXISTING_DATA_UNCHANGED = 'existing_data_unchanged',
+  CENSUS_MAY_BE_INCOMPLETE = 'census_may_be_incomplete',
+  CHANGES_MAY_BE_PARTLY_SAVED = 'changes_may_be_partly_saved'
 }
 
 export enum ReviewProgress {

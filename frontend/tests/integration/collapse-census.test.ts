@@ -138,7 +138,10 @@ vi.mock('@/ailogger', () => ({
 }));
 
 import ConnectionManager from '@/lib/db/connectionmanager';
-import { stageMeasurementChunk, type StageMeasurementChunkParams } from '@/lib/uploads/stage-measurements';
+import type { StageChunkInput } from '@/lib/uploads/stage-measurements';
+import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
+import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
+import { startFreshUploadSession, stageThenReplaceCensus } from '../setup/upload-session-fixtures';
 import { ingestBatch } from '@/lib/uploads/ingest-batch';
 import { collapseCensus } from '@/lib/uploads/collapse-census';
 
@@ -206,12 +209,17 @@ describe('collapseCensus — integration', () => {
     plotID = testData.plots[0].plotID;
     censusID = testData.census[0].censusID;
     sharedState.connection = connection;
+    await ensureUploadSessionsTable(schema);
     console.log(`[setup] schema=${schema} plotID=${plotID} censusID=${censusID}`);
   }, 120000);
 
   afterAll(async () => {
     sharedState.connection = null;
-    await teardownTestDatabase(connection, config);
+    try {
+      await getPoolMonitorInstance().closeAllConnections();
+    } finally {
+      await teardownTestDatabase(connection, config);
+    }
   });
 
   beforeEach(async () => {
@@ -228,8 +236,7 @@ describe('collapseCensus — integration', () => {
   // -------------------------------------------------------------------------
 
   async function stageFixtureRows(): Promise<void> {
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = {
+    const replacementParams: StageChunkInput = {
       schema,
       fileName: FILE_NAME,
       batchID: BATCH_ID,
@@ -241,11 +248,12 @@ describe('collapseCensus — integration', () => {
       csvHeaders: CSV_HEADERS,
       delimiter: CSV_DELIMITER,
       uploadSessionID: UPLOAD_SESSION_ID,
-      transactionID,
+      firstRowOrdinal: null,
       changedBy: CHANGED_BY
     };
-    const result = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
+    await startFreshUploadSession(connection, { schema, sessionID: UPLOAD_SESSION_ID, plotID, censusID });
+    const { stageResult: result, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
+    console.log(`[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
     console.log(`[stage] insertedCount=${result.insertedCount} invalidRows=${result.invalidRows.length} droppedCount=${result.droppedCount}`);
     expect(result.insertedCount).toBe(EXPECTED_CLEAN_ROW_COUNT);
     expect(result.invalidRows).toHaveLength(0);
@@ -253,7 +261,7 @@ describe('collapseCensus — integration', () => {
 
   async function stageAndIngestFixtureRows(): Promise<void> {
     await stageFixtureRows();
-    const result = await ingestBatch(connectionManager, { schema, fileID: FILE_NAME, batchID: BATCH_ID });
+    const result = await ingestBatch(connectionManager, { schema, fileID: FILE_NAME, batchID: BATCH_ID, expectedScope: { plotID, censusID } });
     console.log(
       `[ingest] processedSubBatches=${result.processedSubBatches} totalRows=${result.totalRows} ` +
         `recovered=${result.recovered} noDataFound=${result.noDataFound}`

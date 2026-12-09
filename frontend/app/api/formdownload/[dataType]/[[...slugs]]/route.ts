@@ -3,12 +3,17 @@ import MapperFactory from '@/config/datamapper';
 import { AttributesRDS } from '@/lib/db/definitions/core';
 import { HTTPResponses } from '@/config/macros';
 import ConnectionManager from '@/lib/db/connectionmanager';
-import { buildFilterModelStub, buildSearchStub } from '@/components/processors/processormacros';
+import {
+  buildFilterModelStub,
+  buildSearchStub,
+  resolveFilterLogicOperatorSql,
+  UNSUPPORTED_LOGIC_OPERATOR_MESSAGE,
+  UnsupportedFilterLogicOperatorError
+} from '@/components/processors/processormacros';
 import ailogger from '@/ailogger';
 import { buildFailedMeasurementsSelectQuery } from '@/config/measurementerrors';
-import { buildMeasurementVisibleClauseSql } from '@/config/measurementstatefilters';
 import { validateSchemaOrThrow } from '@/lib/db/sqlsecurity';
-import { toError } from '@/lib/errorhelpers';
+import { toError, INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
 import { fromPathSegment, type RouteContext, withRouteAuthz } from '@/lib/route-authz';
 
 // Force Node.js runtime for database and Azure SDK compatibility
@@ -75,6 +80,13 @@ async function handleRequest(request: NextRequest, props: RouteProps, body?: any
       status: HTTPResponses.INVALID_REQUEST
     });
   }
+  try {
+    resolveFilterLogicOperatorSql(filterModel?.logicOperator);
+  } catch (error: unknown) {
+    if (!(error instanceof UnsupportedFilterLogicOperatorError)) throw error;
+    ailogger.warn(`[formdownload API] rejected an unsupported filter logic operator for ${dataType}`);
+    return new NextResponse(JSON.stringify({ error: UNSUPPORTED_LOGIC_OPERATOR_MESSAGE }), { status: HTTPResponses.INVALID_REQUEST });
+  }
   const connectionManager = ConnectionManager.getInstance();
   let query = '';
   let results: any[] = [];
@@ -92,7 +104,7 @@ async function handleRequest(request: NextRequest, props: RouteProps, body?: any
                      AND COLUMN_NAME NOT LIKE '%uuid%'
                      AND COLUMN_NAME NOT LIKE 'id%'
                      AND COLUMN_NAME NOT LIKE '%_id' `;
-    const tableForColumns = dataType === 'measurements' || dataType === 'failedmeasurements' ? 'coremeasurements' : dataType;
+    const tableForColumns = dataType === 'failedmeasurements' ? 'coremeasurements' : dataType;
     const results = await connectionManager.executeQuery(query, [schema, tableForColumns]);
     columns = results.map((row: any) => row.COLUMN_NAME);
     if (dataType === 'failedmeasurements') {
@@ -118,7 +130,7 @@ async function handleRequest(request: NextRequest, props: RouteProps, body?: any
     }
   } catch (e: any) {
     ailogger.error('Error fetching columns in formdownload:', e);
-    return new NextResponse(JSON.stringify({ error: e.message }), {
+    return new NextResponse(JSON.stringify({ error: INTERNAL_SERVER_ERROR_MESSAGE }), {
       status: HTTPResponses.INTERNAL_SERVER_ERROR
     });
   }
@@ -209,78 +221,6 @@ async function handleRequest(request: NextRequest, props: RouteProps, body?: any
           quadratshape: row.quadratshape
         }));
         return new NextResponse(JSON.stringify(formMappedResults), { status: HTTPResponses.OK });
-      case 'measurements':
-        query = `SELECT
-                  cm.CoreMeasurementID                                AS CoreMeasurementID,
-                  st.StemGUID                                         AS StemGUID,
-                  t.TreeID                                            AS TreeID,
-                  st.StemTag                                          AS StemTag,
-                  t.TreeTag                                           AS TreeTag,
-                  sp.SpeciesCode                                      AS SpeciesCode,
-                  q.QuadratName                                       AS QuadratName,
-                  st.LocalX                                           AS StartX,
-                  st.LocalY                                           AS StartY,
-                  COALESCE(cm.RawPlotX, st.PlotX)                     AS PlotX,
-                  COALESCE(cm.RawPlotY, st.PlotY)                     AS PlotY,
-                  cm.MeasuredDBH                                      AS MeasuredDBH,
-                  cm.MeasuredHOM                                      AS MeasuredHOM,
-                  cm.MeasurementDate                                  AS MeasurementDate,
-                  (
-                    SELECT GROUP_CONCAT(ca.Code SEPARATOR '; ')
-                    FROM ${schema}.cmattributes ca
-                    WHERE ca.CoreMeasurementID = cm.CoreMeasurementID
-                  ) as Codes,
-                  cm.Description                                      AS Comments,
-                  (SELECT GROUP_CONCAT(
-                            COALESCE(
-                              NULLIF(CONCAT_WS(': ', NULLIF(vp.ProcedureName, ''), NULLIF(vp.Description, '')), ''),
-                              me.ErrorMessage
-                            )
-                            ORDER BY me.ErrorCode SEPARATOR '; '
-                          )
-                   FROM ${schema}.measurement_error_log mel
-                   JOIN ${schema}.measurement_errors me ON me.ErrorID = mel.ErrorID
-                   LEFT JOIN ${schema}.sitespecificvalidations vp ON me.ErrorCode = CAST(vp.ValidationID AS CHAR)
-                   WHERE mel.MeasurementID = cm.CoreMeasurementID
-                     AND me.ErrorSource = 'validation'
-                     AND mel.IsResolved = FALSE) AS Errors
-              FROM ${schema}.coremeasurements cm
-              JOIN ${schema}.census c ON cm.CensusID = c.CensusID and c.IsActive IS TRUE
-              JOIN ${schema}.stems st ON st.StemGUID = cm.StemGUID and st.CensusID = c.CensusID and st.IsActive IS TRUE
-              JOIN ${schema}.trees t ON t.TreeID = st.TreeID and t.CensusID = c.CensusID and t.IsActive IS TRUE
-              JOIN ${schema}.quadrats q on q.QuadratID = st.QuadratID and q.IsActive is true
-              JOIN ${schema}.plots p ON p.PlotID = q.PlotID
-              JOIN ${schema}.species sp ON sp.SpeciesID = t.SpeciesID
-              WHERE p.PlotID = ? AND cm.CensusID = ? ${buildMeasurementVisibleClauseSql(schema, 'cm', filterModel.visible)} 
-              ${(() => {
-                // Bug #4 fix: Validate TSS values against allowed set to prevent SQL injection
-                const validTss = filterModel.tss.filter((tss: any) => ['multi stem', 'old tree', 'new recruit'].includes(tss));
-                return validTss.length > 0
-                  ? ` AND (${validTss.map((tss: any) => `JSON_CONTAINS(UserDefinedFields, JSON_QUOTE('${tss}'), '$.treestemstate') = 1`).join(' OR ')})`
-                  : ``;
-              })()} 
-              ${searchStub || filterStub ? ` AND (${[searchStub, filterStub].filter(Boolean).join(' OR ')})` : ''}`;
-        results = await connectionManager.executeQuery(query, [plotID, censusID]);
-        formMappedResults = results.map((row: any) => ({
-          measurementID: row.CoreMeasurementID,
-          stemID: row.StemGUID,
-          treeID: row.TreeID,
-          tag: row.TreeTag,
-          stemtag: row.StemTag,
-          spcode: row.SpeciesCode,
-          quadrat: row.QuadratName,
-          lx: row.StartX,
-          ly: row.StartY,
-          px: row.PlotX,
-          py: row.PlotY,
-          dbh: row.MeasuredDBH,
-          hom: row.MeasuredHOM,
-          date: row.MeasurementDate,
-          codes: row.Codes,
-          comments: row.Comments,
-          errors: row.Errors
-        }));
-        return new NextResponse(JSON.stringify(formMappedResults), { status: HTTPResponses.OK });
       case 'failedmeasurements':
         query = `SELECT
                   fm.FailedMeasurementID AS failedmeasurementid,
@@ -295,8 +235,11 @@ async function handleRequest(request: NextRequest, props: RouteProps, body?: any
                   fm.DBH                 AS dbh,
                   fm.HOM                 AS hom,
                   fm.Date                AS date,
-                  fm.Codes               AS codes,
-                  fm.FailureReasons      AS failureReasons
+                  fm.Codes                   AS codes,
+                  fm.FailureReasons          AS failureReasons,
+                  fm.OriginalFailureReasons  AS originalFailureReasons,
+                  fm.CurrentFailureReasons   AS currentFailureReasons,
+                  fm.LastValidatedAt         AS lastValidatedAt
               FROM (${buildFailedMeasurementsSelectQuery(schema)}) fm
               WHERE fm.PlotID = ? AND fm.CensusID = ?
               ${searchStub || filterStub ? ` AND (${[searchStub, filterStub].filter(Boolean).join(' OR ')})` : ''}
@@ -317,9 +260,9 @@ async function handleRequest(request: NextRequest, props: RouteProps, body?: any
           date: row.date,
           codes: row.codes,
           failureReasons: row.failureReasons,
-          originalFailureReasons: row.OriginalFailureReasons,
-          currentFailureReasons: row.CurrentFailureReasons,
-          lastValidatedAt: row.LastValidatedAt
+          originalFailureReasons: row.originalFailureReasons,
+          currentFailureReasons: row.currentFailureReasons,
+          lastValidatedAt: row.lastValidatedAt
         }));
         return new NextResponse(JSON.stringify(formMappedResults), { status: HTTPResponses.OK });
       default:
@@ -329,7 +272,7 @@ async function handleRequest(request: NextRequest, props: RouteProps, body?: any
     }
   } catch (e: any) {
     ailogger.error('Error in formdownload GET:', e);
-    return new NextResponse(JSON.stringify({ error: e.message }), {
+    return new NextResponse(JSON.stringify({ error: INTERNAL_SERVER_ERROR_MESSAGE }), {
       status: HTTPResponses.INTERNAL_SERVER_ERROR
     });
   } finally {

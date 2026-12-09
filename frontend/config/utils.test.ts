@@ -139,6 +139,20 @@ describe('Database Query Utilities', () => {
       expect(mockConnectionManager.executeQuery).toHaveBeenCalledTimes(1);
     });
 
+    it('keeps the MySQL error code on the rethrown error, so handleError can answer a duplicate with 409', async () => {
+      const duplicate = Object.assign(new Error("Duplicate entry 'ABCD' for key 'species.SpeciesCode'"), { code: 'ER_DUP_ENTRY' });
+      (mockConnectionManager.executeQuery as any).mockRejectedValueOnce(duplicate);
+
+      const rethrown = await handleUpsert(mockConnectionManager, 'testSchema', 'species', { SpeciesCode: 'ABCD' }, 'SpeciesID').catch(
+        (error: unknown) => error
+      );
+
+      console.log('[handleUpsert rethrew]', rethrown);
+      expect(rethrown).toBeInstanceOf(Error);
+      expect((rethrown as Error & { code?: string }).code).toBe('ER_DUP_ENTRY');
+      expect((rethrown as Error).message).toBe(duplicate.message);
+    });
+
     it('should pass transactionID through executeQuery calls when provided', async () => {
       const data: { id?: number; name: string; age: number } = { name: 'Test', age: 25 };
       (mockConnectionManager.executeQuery as any).mockResolvedValueOnce({ insertId: 123 });
@@ -157,6 +171,28 @@ describe('Database Query Utilities', () => {
       const result = await handleUpsert(mockConnectionManager, 'testSchema', 'users', data, 'id');
 
       expect(result).toEqual({ id: 456, operation: 'updated' });
+      expect(mockConnectionManager.executeQuery).toHaveBeenCalledTimes(2);
+    });
+
+    it('classifies a changed ON DUPLICATE KEY UPDATE as updated using the nonzero id MySQL returns for it, not 0', async () => {
+      // Matches the verified real-MySQL packet contract: a changed duplicate
+      // match reports affectedRows: 2 and the row's real (nonzero) id.
+      const data: { id?: number; name: string } = { name: 'Updated' };
+      (mockConnectionManager.executeQuery as any).mockResolvedValueOnce({ insertId: 456, affectedRows: 2 });
+
+      const result = await handleUpsert(mockConnectionManager, 'testSchema', 'users', data, 'id');
+
+      expect(result).toEqual({ id: 456, operation: 'updated' });
+      expect(mockConnectionManager.executeQuery).toHaveBeenCalledTimes(1);
+    });
+
+    it('resolves the real id by lookup when a changed update reports insertId 0 (unique index without its own AUTO_INCREMENT column)', async () => {
+      const data: { id?: number; name: string } = { name: 'Updated' };
+      (mockConnectionManager.executeQuery as any).mockResolvedValueOnce({ insertId: 0, affectedRows: 2 }).mockResolvedValueOnce([{ id: 789, name: 'Updated' }]);
+
+      const result = await handleUpsert(mockConnectionManager, 'testSchema', 'users', data, 'id');
+
+      expect(result).toEqual({ id: 789, operation: 'updated' });
       expect(mockConnectionManager.executeQuery).toHaveBeenCalledTimes(2);
     });
 

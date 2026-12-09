@@ -1,5 +1,8 @@
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import ConnectionManager from '@/lib/db/connectionmanager';
+import { HTTPResponses } from '@/config/macros';
+import { isValidSchema } from '@/lib/db/sqlsecurity';
+import { findUnknownSchemaResponse } from '@/lib/schema-existence';
 import { withRouteAuthz, type RouteContext } from '@/lib/route-authz';
 import ailogger from '@/ailogger';
 
@@ -7,10 +10,16 @@ import ailogger from '@/ailogger';
 // mysql2 and @azure/storage-* are not compatible with Edge Runtime
 export const runtime = 'nodejs';
 
+const ROUTE_NAME = 'structure/[schema]';
+
 async function handler(_request: NextRequest, context: RouteContext) {
   const params = await context.params;
   const schema = params.schema as string;
-  if (!schema) throw new Error('no schema variable provided!');
+  if (!schema || !isValidSchema(schema)) {
+    return NextResponse.json({ error: 'missing or invalid schema', code: 'INVALID_SCHEMA' }, { status: HTTPResponses.BAD_REQUEST });
+  }
+  const unknownSchema = await findUnknownSchemaResponse(schema, ROUTE_NAME);
+  if (unknownSchema) return unknownSchema;
   const query = `SELECT table_name, column_name
     FROM information_schema.columns
     WHERE table_schema = ?`;
@@ -26,4 +35,4 @@ async function handler(_request: NextRequest, context: RouteContext) {
   }
 }
 
-export const GET = withRouteAuthz('structure/[schema]', handler);
+export const GET = withRouteAuthz(ROUTE_NAME, handler);

@@ -11,9 +11,21 @@ import { getCookie } from '@/app/actions/cookiemanager';
 import { insertIngestionFailureRows } from '@/config/measurementerrors';
 import { auth } from '@/auth';
 import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
+import { assertSessionMayEdit, PendingUserEditForbiddenError } from '@/config/editplan/authorization';
+import type { Session } from 'next-auth';
 import { ChangelogOperation, recordMutation } from '@/lib/changelog/record-mutation';
 import { safeEscapeId, safeFormatQuery } from '@/lib/db/sqlsecurity';
+import { trimReferenceTextFields } from '@/lib/reference-text';
 import type { TxExecutor } from '@/lib/db/connectionmanager';
+import { getCensusDatesError, getCensusOverlapError, getNewCensusOverlapError } from '@/config/censuswindow';
+import { loadNeighbourCensusWindows, reopenValidationOutsideCensusWindow } from '@/lib/census/censusdateedit';
+import { validateChangedPlotColumns, validateNewPlotColumns, type PlotFieldErrors } from '@/lib/plots/plot-validation';
+import { dataTooLongMessage } from '@/lib/db/datatoolong';
+import { FORM_DIMENSION_LABELS, fractionalQuadratDimensionError } from '@/lib/ingestion/quadrat-dimension-validation';
+import { copyActivePersonnelFromPreviousCensus } from '@/lib/census/censuspersonnelrollover';
+import { countMeasurementsLinkedTo, describeLinkedMeasurements, MeasurementOwnerKind } from '@/lib/census/linkedmeasurements';
+import { toCalendarDayString, type CalendarDayInput } from '@/config/dateformats';
+import { FOREIGN_KEY_CONFLICT_MESSAGE } from '@/lib/errorhelpers';
 
 // Mapping from dataType to primary key column name
 const PRIMARY_KEY_MAP: Record<string, string> = {
@@ -76,10 +88,22 @@ const POST_DATA_TYPES = new Set([...MUTABLE_METADATA_DATA_TYPES, 'failedmeasurem
 const DELETE_DATA_TYPES = new Set([...MUTABLE_METADATA_DATA_TYPES, 'failedmeasurements', 'measurementssummary']);
 const MYSQL_SIGNED_INT_MAX = 2_147_483_647;
 
+// Rows whose delete would remove, or leave dangling, the measurements that use them.
+const MEASUREMENT_OWNER_KIND_BY_DATA_TYPE: Record<string, MeasurementOwnerKind> = {
+  species: MeasurementOwnerKind.Species,
+  quadrats: MeasurementOwnerKind.Quadrat,
+  attributes: MeasurementOwnerKind.StemCode
+};
+
+// A census being created has no CensusID yet, so no existing census is excluded from its neighbours.
+const NO_CENSUS_ID = 0;
+
 // demapData runs the grid's boolean `censusActive` through booleanToBit, so the
 // demapped flag is 1/0 rather than true/false.
 const CENSUS_ACTIVE_ENABLED = 1;
 const CENSUS_ACTIVE_DISABLED = 0;
+const INACTIVE_CENSUS_MESSAGE = 'This census is no longer active. Reload the page and try again.';
+const CENSUS_OF_ANOTHER_PLOT_MESSAGE = 'This census belongs to a different plot than the one being edited. Reload the page and try again.';
 
 type MutationMethod = 'PATCH' | 'POST' | 'DELETE';
 type RowLookup = { column: string; value: unknown };
@@ -132,8 +156,73 @@ function parseOptionalPositiveInt(value: string | undefined, label: string): num
   return parsed;
 }
 
+// The grids read `message` on a failed delete and `error` elsewhere, so a refusal carries both.
 function mutationErrorResponse(error: MutationRequestError): NextResponse {
-  return NextResponse.json({ error: error.message }, { status: error.status });
+  return NextResponse.json({ error: error.message, message: error.message }, { status: error.status });
+}
+
+function refuseFractionalQuadratDimensions(quadrat: Record<string, unknown>): void {
+  const message = fractionalQuadratDimensionError(
+    String(quadrat.QuadratName ?? ''),
+    { dimx: quadrat.DimensionX, dimy: quadrat.DimensionY },
+    FORM_DIMENSION_LABELS
+  );
+  if (message) throw new MutationRequestError(message);
+}
+
+function mutationRefusalFrom(error: unknown): MutationRequestError | undefined {
+  if (error instanceof MutationRequestError) return error;
+  const tooLongMessage = dataTooLongMessage(error);
+  return tooLongMessage ? new MutationRequestError(tooLongMessage) : undefined;
+}
+
+const SPECIES_LIMIT_SCOPE_COLUMNS = ['PlotID', 'CensusID'] as const;
+const SPECIES_LIMIT_SCOPE_CHANGED_MESSAGE =
+  'This species limit belongs to a different census or plot than the one being edited. Reload the page and try again.';
+
+function refuseSpeciesLimitScopeChange(requestedChanges: Record<string, unknown>, storedRow: Record<string, unknown>): void {
+  const wouldMove = SPECIES_LIMIT_SCOPE_COLUMNS.some(column => {
+    const requested = requestedChanges[column];
+    return requested !== undefined && requested !== null && Number(requested) !== Number(storedRow[column]);
+  });
+  if (wouldMove) throw new MutationRequestError(SPECIES_LIMIT_SCOPE_CHANGED_MESSAGE, HTTPResponses.CONFLICT);
+}
+
+function refuseInvalidPlot(fieldErrors: PlotFieldErrors): void {
+  const messages = Object.values(fieldErrors);
+  if (messages.length > 0) throw new MutationRequestError(messages.join(' '));
+}
+
+async function refuseCensusNotActiveInPlot(tx: TxExecutor, schema: string, plotID: number, censusID: number): Promise<void> {
+  const [census] = await loadPersistedRows(tx, schema, 'census', [{ column: 'CensusID', value: censusID }]);
+  if (!census) throw new MutationRequestError(`No census found for CensusID=${censusID}`, HTTPResponses.NOT_FOUND);
+  if (Number(census.PlotID) !== plotID) throw new MutationRequestError(CENSUS_OF_ANOTHER_PLOT_MESSAGE, HTTPResponses.CONFLICT);
+  if (!census.IsActive) throw new MutationRequestError(INACTIVE_CENSUS_MESSAGE, HTTPResponses.CONFLICT);
+}
+
+async function refuseInvalidNewCensusWindow(tx: TxExecutor, schema: string, censusRow: Record<string, unknown>): Promise<void> {
+  const { StartDate, EndDate } = censusRow;
+  const isAbsent = (date: unknown) => date === undefined || date === null;
+  if (isAbsent(StartDate) && isAbsent(EndDate)) return;
+  const dateError = getCensusDatesError(StartDate, EndDate);
+  if (dateError) throw new MutationRequestError(dateError);
+  const neighbours = await loadNeighbourCensusWindows(tx, schema, {
+    censusID: NO_CENSUS_ID,
+    plotID: Number(censusRow.PlotID),
+    plotCensusNumber: Number(censusRow.PlotCensusNumber)
+  });
+  const overlapError = getNewCensusOverlapError(
+    { startDate: StartDate as string, endDate: (EndDate ?? null) as string | null },
+    Number(censusRow.PlotCensusNumber),
+    neighbours
+  );
+  if (overlapError) throw new MutationRequestError(overlapError);
+}
+
+async function refuseDeleteWhileMeasurementsLinked(tx: TxExecutor, schema: string, kind: MeasurementOwnerKind, id: number | string): Promise<void> {
+  const owner = { kind, id };
+  const measurementCount = await countMeasurementsLinkedTo(tx, schema, owner);
+  if (measurementCount > 0) throw new MutationRequestError(describeLinkedMeasurements(owner, measurementCount), HTTPResponses.CONFLICT);
 }
 
 /**
@@ -167,14 +256,18 @@ interface CreatedRowAudit {
  *
  * An upsert overwrites the row before anything can read it, so an UPDATE here
  * carries no prior state — see recordMutation's oldRowState contract.
+ *
+ * Returns whether it actually recorded a mutation (false for an 'unchanged'
+ * slice), so a caller upserting multiple slices has one source of truth for
+ * whether any of them changed, instead of re-deriving it from `operation`.
  */
 async function recordTaxonomySliceUpsert(
   tx: TxExecutor,
   schema: string,
   slice: { sliceKey: string; id: number; operation: UpsertOperation; rowData: Record<string, unknown> },
   changedBy: string
-): Promise<void> {
-  if (slice.operation === 'unchanged') return;
+): Promise<boolean> {
+  if (slice.operation === 'unchanged') return false;
   const persistedRow = await loadSinglePersistedRow(tx, schema, slice.sliceKey, [
     { column: `${slice.sliceKey.charAt(0).toUpperCase()}${slice.sliceKey.slice(1)}ID`, value: slice.id }
   ]);
@@ -184,6 +277,7 @@ async function recordTaxonomySliceUpsert(
       ? { ...shared, operation: ChangelogOperation.INSERT, newRowState: persistedRow }
       : { ...shared, operation: ChangelogOperation.UPDATE, oldRowState: null, newRowState: persistedRow }
   );
+  return true;
 }
 
 /** One removed row awaiting its changelog entry. */
@@ -313,7 +407,7 @@ class RowNotFoundError extends Error {
 
 export async function PATCH(request: NextRequest, props: { params: Promise<{ dataType: string; slugs?: string[] }> }) {
   const { dataType, slugs } = await props.params;
-  const [schema, gridID] = slugs ?? [];
+  const [schema, gridID, plotIDSlug, censusIDSlug] = slugs ?? [];
   if (!schema || !gridID) throw new Error('no schema or gridID provided');
 
   // Measurement editing is handled exclusively by POST /api/edits/preview +
@@ -335,6 +429,16 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
 
   try {
     assertMutableDataType('PATCH', dataType);
+    if (dataType === 'census') {
+      try {
+        assertSessionMayEdit((await auth()) as Session);
+      } catch (error) {
+        if (error instanceof PendingUserEditForbiddenError) {
+          return NextResponse.json({ error: error.message }, { status: HTTPResponses.FORBIDDEN });
+        }
+        throw error;
+      }
+    }
     const { newRow, oldRow } = await readMutationBody(request, 'PATCH');
     const primaryKeyColumn = PRIMARY_KEY_MAP[dataType] || gridID.charAt(0).toUpperCase() + gridID.substring(1);
     const demappedGridID = primaryKeyColumn;
@@ -343,7 +447,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
     // pooled connection.
     const changedBy = await changelogChangedBy();
 
-    const updateIDs = await connectionManager.withTransaction(async tx => {
+    const { updateIDs, changed } = await connectionManager.withTransaction(async tx => {
       if (dataType === 'alltaxonomiesview') {
         let queryConfig;
         switch (dataType) {
@@ -354,9 +458,14 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
             throw new Error('Incorrect view call');
         }
 
-        return await handleUpsertForSlices(connectionManager, schema, { ...oldRow, ...newRow }, queryConfig, tx.id, async slice =>
-          recordTaxonomySliceUpsert(tx, schema, slice as Parameters<typeof recordTaxonomySliceUpsert>[2], changedBy)
-        );
+        // recordTaxonomySliceUpsert's own return value is the one source of truth for
+        // whether a slice changed; the view as a whole changed iff any slice did.
+        let slicesChanged = false;
+        const sliceIDs = await handleUpsertForSlices(connectionManager, schema, { ...oldRow, ...newRow }, queryConfig, tx.id, async slice => {
+          const sliceChanged = await recordTaxonomySliceUpsert(tx, schema, slice as Parameters<typeof recordTaxonomySliceUpsert>[2], changedBy);
+          slicesChanged = slicesChanged || sliceChanged;
+        });
+        return { updateIDs: sliceIDs, changed: slicesChanged };
       }
 
       const mapper = MapperFactory.getMapper<any, any>(dataType);
@@ -371,11 +480,41 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         beforeLookup.push({ column: 'IsActive', value: oldRowData.IsActive });
       }
       const persistedBefore = await loadSinglePersistedRow(tx, schema, dataType, beforeLookup, { forUpdate: true });
-      const requestedChanges = mapper.demapData([newRow])[0];
+      const rawRequestedChanges = mapper.demapData([newRow])[0];
+      const requestedChanges = trimReferenceTextFields(dataType, rawRequestedChanges);
+      if (dataType === 'attributes') {
+        // An untouched code is the row's primary key and may be referenced elsewhere; only a code the
+        // user actually edited is normalized, so re-saving a legacy row never silently renames its key.
+        if (rawRequestedChanges.Code === previousGridIDKey) requestedChanges.Code = rawRequestedChanges.Code;
+        else if (typeof requestedChanges.Code === 'string' && requestedChanges.Code === '') throw new MutationRequestError('Attribute code cannot be blank');
+      }
+      if (dataType === 'specieslimits') refuseSpeciesLimitScopeChange(requestedChanges, persistedBefore);
       const newRowData = { ...persistedBefore, ...requestedChanges };
+      const censusDatesRequested = dataType === 'census' && ('StartDate' in requestedChanges || 'EndDate' in requestedChanges);
+      if (censusDatesRequested) {
+        const dateError = getCensusDatesError(newRowData.StartDate, newRowData.EndDate);
+        if (dateError) throw new MutationRequestError(dateError);
+        // A partial PATCH may leave one date as a mysql2 UTC-midnight Date. Serialize
+        // both as calendar days so SQL formatting cannot shift the untouched date.
+        newRowData.StartDate = toCalendarDayString(newRowData.StartDate as CalendarDayInput);
+        newRowData.EndDate = toCalendarDayString(newRowData.EndDate as CalendarDayInput);
+        const neighbours = await loadNeighbourCensusWindows(tx, schema, {
+          censusID: Number(previousGridIDKey),
+          plotID: Number(persistedBefore.PlotID),
+          plotCensusNumber: Number(persistedBefore.PlotCensusNumber)
+        });
+        const overlapError = getCensusOverlapError({ startDate: newRowData.StartDate as string, endDate: newRowData.EndDate as string | null }, neighbours);
+        if (overlapError) throw new MutationRequestError(overlapError);
+      }
+      if (dataType === 'quadrats') refuseFractionalQuadratDimensions(newRowData);
       const { [demappedGridID]: updatedGridIDKey, ...remainingProperties } = newRowData;
 
       let dataToUpdate;
+      // Set when the personnel branch inserts or deletes a censusactivepersonnel
+      // relation. The personnel row itself may be byte-for-byte unchanged (the
+      // grid re-sends the whole row for any edit), so this has to be tracked
+      // separately from the rowStatesDiffer check at the end.
+      let relationChanged = false;
       const censusCookie = await getCookie('censusID');
       // The census cookie is CLEARED by writing an empty string rather than by
       // deleting it (components/sidebar/censusselector, useOrgCensusDispatch), so
@@ -384,6 +523,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
       const censusID = parseOptionalPositiveInt(censusCookie?.trim() || undefined, 'Census context');
 
       if (dataType === 'plots') {
+        refuseInvalidPlot(validateChangedPlotColumns(requestedChanges, persistedBefore));
         const { NumQuadrats, ...plotTrimmed } = newRowData;
         dataToUpdate = plotTrimmed;
       } else if (dataType === 'attributes') {
@@ -403,25 +543,36 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         // never fired, so the toggle silently persisted nothing and still
         // reported success.
         const hasCensusActiveFlag = Object.prototype.hasOwnProperty.call(requestedChanges, 'CensusActive');
-        if (hasCensusActiveFlag) {
-          const desiredActive = requestedChanges.CensusActive;
-          if (desiredActive !== CENSUS_ACTIVE_ENABLED && desiredActive !== CENSUS_ACTIVE_DISABLED) {
-            throw new MutationRequestError('censusActive must be a boolean');
-          }
-          if (!censusID) throw new MutationRequestError('Census context required to update personnel census activity');
+        const desiredActive = requestedChanges.CensusActive;
+        if (hasCensusActiveFlag && desiredActive !== CENSUS_ACTIVE_ENABLED && desiredActive !== CENSUS_ACTIVE_DISABLED) {
+          throw new MutationRequestError('censusActive must be a boolean');
+        }
+        // Any edit re-sends the whole row, flag included. Only a flag that differs
+        // from the row the user saw (an absent one differs) is a toggle; anything
+        // else must not add or remove a census link.
+        const isCensusActiveToggle = hasCensusActiveFlag && desiredActive !== oldRowData.CensusActive;
+        if (isCensusActiveToggle) {
+          // The toggle acts on the plot and census the request names, never on the
+          // census cookie: that cookie is shared by every open tab.
+          const toggledPlotID = parseOptionalPositiveInt(plotIDSlug, 'Plot ID');
+          const toggledCensusID = parseOptionalPositiveInt(censusIDSlug, 'Census ID');
+          if (!toggledCensusID) throw new MutationRequestError('Census context required to update personnel census activity');
+          if (!toggledPlotID) throw new MutationRequestError('Plot context required to update personnel census activity');
+          await refuseCensusNotActiveInPlot(tx, schema, toggledPlotID, toggledCensusID);
 
           const relationLookup = [
-            { column: 'CensusID', value: censusID },
+            { column: 'CensusID', value: toggledCensusID },
             { column: 'PersonnelID', value: previousGridIDKey }
           ];
           const existingRelation = (await loadPersistedRows(tx, schema, 'censusactivepersonnel', relationLookup, { forUpdate: true }))[0];
 
           if (desiredActive === CENSUS_ACTIVE_ENABLED && !existingRelation) {
             const insertResult = await tx.query(safeFormatQuery(schema, 'INSERT INTO ??.censusactivepersonnel (CensusID, PersonnelID) VALUES (?, ?)'), [
-              censusID,
+              toggledCensusID,
               previousGridIDKey
             ]);
             const persistedRelation = await loadSinglePersistedRow(tx, schema, 'censusactivepersonnel', [{ column: 'CAPID', value: insertResult.insertId }]);
+            relationChanged = true;
             await recordMutation({
               tx,
               schema,
@@ -430,11 +581,12 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
               operation: ChangelogOperation.INSERT,
               newRowState: persistedRelation,
               changedBy,
-              censusID
+              censusID: toggledCensusID
             });
           } else if (desiredActive === CENSUS_ACTIVE_DISABLED && existingRelation) {
             const deleteSQL = safeFormatQuery(schema, 'DELETE FROM ??.censusactivepersonnel WHERE CAPID = ?');
             await tx.query(deleteSQL, [existingRelation.CAPID]);
+            relationChanged = true;
             await recordMutation({
               tx,
               schema,
@@ -443,7 +595,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
               operation: ChangelogOperation.DELETE,
               oldRowState: existingRelation,
               changedBy,
-              censusID
+              censusID: toggledCensusID
             });
           }
         }
@@ -473,10 +625,17 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         afterLookup.push({ column: 'IsActive', value: newRowData.IsActive });
       }
       const persistedAfter = await loadSinglePersistedRow(tx, schema, dataType, afterLookup);
+      if (censusDatesRequested) {
+        await reopenValidationOutsideCensusWindow(tx, schema, Number(previousGridIDKey), {
+          startDate: newRowData.StartDate as string | null,
+          endDate: newRowData.EndDate as string | null
+        });
+      }
 
       // A matched re-save is a successful request but not a mutation. Suppress a
       // false UPDATE event by comparing the database snapshots, not request data.
-      if (rowStatesDiffer(persistedBefore, persistedAfter)) {
+      const rowChanged = rowStatesDiffer(persistedBefore, persistedAfter);
+      if (rowChanged) {
         await recordMutation({
           tx,
           schema,
@@ -491,12 +650,18 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         });
       }
 
-      return { [dataType]: persistedAfter[demappedGridID] };
+      return { updateIDs: { [dataType]: persistedAfter[demappedGridID] }, changed: rowChanged || relationChanged };
     });
 
-    return NextResponse.json({ message: 'Update successful', updatedIDs: updateIDs }, { status: HTTPResponses.OK });
+    // `changed` tells the client whether this PATCH actually recorded a
+    // mutation, distinct from `message`/`updatedIDs` above which describe a
+    // successfully MATCHED row regardless of whether anything moved (#481: a
+    // grid bug resent the persisted value unchanged, and the 200 body gave the
+    // client no way to tell that apart from a real edit).
+    return NextResponse.json({ message: 'Update successful', updatedIDs: updateIDs, changed }, { status: HTTPResponses.OK });
   } catch (error: any) {
-    if (error instanceof MutationRequestError) return mutationErrorResponse(error);
+    const refusal = mutationRefusalFrom(error);
+    if (refusal) return mutationErrorResponse(refusal);
     // A zero-row UPDATE must not report success: surface the NOT_FOUND status the
     // error carries instead of the generic 500 handleError would produce. Use the
     // `message` key so the grid consumer (isolateddatagridcommons reads
@@ -534,7 +699,10 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
       const submittedRow = { ...newRow };
       delete submittedRow.isNew;
 
-      const newRowData = MapperFactory.getMapper<any, any>(params.dataType).demapData([submittedRow])[0];
+      const newRowData = trimReferenceTextFields(params.dataType, MapperFactory.getMapper<any, any>(params.dataType).demapData([submittedRow])[0]);
+      if (params.dataType === 'attributes' && typeof newRowData.Code === 'string' && newRowData.Code === '') {
+        throw new MutationRequestError('Attribute code cannot be blank');
+      }
       const demappedGridID = gridID.charAt(0).toUpperCase() + gridID.substring(1);
 
       if (params.dataType === 'alltaxonomiesview') {
@@ -614,6 +782,7 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
             });
           }
         } else {
+          if (params.dataType === 'quadrats') refuseFractionalQuadratDimensions(newRowData);
           const { [demappedGridID]: _demappedIDValue, ...remaining } = newRowData;
           const insertQuery = format(`INSERT INTO ?? SET ?`, [`${schema}.${params.dataType}`, remaining]);
           const results = await tx.query(insertQuery);
@@ -626,7 +795,10 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
         }
       } else {
         delete newRowData[demappedGridID];
-        if (params.dataType === 'plots') delete newRowData.NumQuadrats;
+        if (params.dataType === 'plots') {
+          refuseInvalidPlot(validateNewPlotColumns(newRowData));
+          delete newRowData.NumQuadrats;
+        }
         if (params.dataType === 'personnel') delete newRowData.CensusActive;
 
         if (params.dataType === 'failedmeasurements') {
@@ -665,6 +837,7 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
             recordIDColumns: ['CoreMeasurementID']
           });
         } else {
+          if (params.dataType === 'census') await refuseInvalidNewCensusWindow(tx, schema, newRowData);
           const insertQuery = format('INSERT INTO ?? SET ?', [`${schema}.${params.dataType}`, newRowData]);
           const results = await tx.query(insertQuery);
           createdIDs[params.dataType] = results.insertId;
@@ -673,6 +846,18 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
             lookup: [{ column: demappedGridID, value: results.insertId }],
             recordIDColumns: [demappedGridID]
           });
+          const newCensusPlotID = Number(newRowData.PlotID);
+          const newCensusNumber = Number(newRowData.PlotCensusNumber);
+          if (params.dataType === 'census' && Number.isInteger(newCensusPlotID) && Number.isInteger(newCensusNumber)) {
+            const copiedCAPIDs = await copyActivePersonnelFromPreviousCensus(tx, schema, {
+              censusID: results.insertId,
+              plotID: newCensusPlotID,
+              plotCensusNumber: newCensusNumber
+            });
+            for (const capID of copiedCAPIDs) {
+              createdRows.push({ tableName: 'censusactivepersonnel', lookup: [{ column: 'CAPID', value: capID }], recordIDColumns: ['CAPID'] });
+            }
+          }
         }
       }
 
@@ -696,7 +881,8 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
 
     return NextResponse.json({ message: 'Insert successful', createdIDs: insertIDs }, { status: HTTPResponses.OK });
   } catch (error: any) {
-    if (error instanceof MutationRequestError) return mutationErrorResponse(error);
+    const refusal = mutationRefusalFrom(error);
+    if (refusal) return mutationErrorResponse(refusal);
     // withTransaction has already rolled back on throw; pass no transactionID so
     // handleError only formats the response and does not attempt a second
     // rollback (same change Task 5 made for PATCH).
@@ -710,12 +896,21 @@ export async function DELETE(request: NextRequest, props: { params: Promise<{ da
   const [schema, gridID] = params.slugs;
   if (!schema || !gridID) throw new Error('no schema or gridID provided');
   const connectionManager = ConnectionManager.getInstance();
+  const session = await auth();
+  try {
+    assertSessionMayEdit(session as Session);
+  } catch (error) {
+    if (error instanceof PendingUserEditForbiddenError) {
+      return NextResponse.json({ error: error.message }, { status: HTTPResponses.FORBIDDEN });
+    }
+    throw error;
+  }
+  const changedBy = authenticatedSessionIdentity(session?.user);
   try {
     assertMutableDataType('DELETE', params.dataType);
     const { newRow } = await readMutationBody(request, 'DELETE');
     const primaryKeyColumn = PRIMARY_KEY_MAP[params.dataType] || gridID.charAt(0).toUpperCase() + gridID.substring(1);
     const demappedGridID = primaryKeyColumn;
-    const changedBy = await changelogChangedBy();
 
     await connectionManager.withTransaction(async tx => {
       const deleteRowData = MapperFactory.getMapper<any, any>(params.dataType).demapData([newRow])[0];
@@ -726,6 +921,7 @@ export async function DELETE(request: NextRequest, props: { params: Promise<{ da
       if (params.dataType === 'alltaxonomiesview') {
         const { SpeciesID } = deleteRowData;
         removedRows.push(...(await captureRowsForDeletion(tx, schema, 'species', 'SpeciesID', SpeciesID)));
+        await refuseDeleteWhileMeasurementsLinked(tx, schema, MeasurementOwnerKind.Species, SpeciesID);
         await tx.query(safeFormatQuery(schema, 'DELETE FROM ??.species WHERE SpeciesID = ?'), [SpeciesID]);
       } else if (params.dataType === 'failedmeasurements') {
         // Measurement deletes bypass the edit_operations ledger: deletion is a
@@ -759,6 +955,8 @@ export async function DELETE(request: NextRequest, props: { params: Promise<{ da
         await tx.query(format('DELETE FROM ?? WHERE ?? = ?', [`${schema}.coremeasurements`, demappedGridID, gridIDKey]));
       } else {
         removedRows.push(...(await captureRowsForDeletion(tx, schema, params.dataType, demappedGridID, gridIDKey)));
+        const measurementOwnerKind = MEASUREMENT_OWNER_KIND_BY_DATA_TYPE[params.dataType];
+        if (measurementOwnerKind) await refuseDeleteWhileMeasurementsLinked(tx, schema, measurementOwnerKind, gridIDKey);
         const softDelete = format(`DELETE FROM ?? WHERE ?? = ?`, [`${schema}.${params.dataType}`, demappedGridID, gridIDKey]);
         await tx.query(softDelete);
       }
@@ -784,15 +982,7 @@ export async function DELETE(request: NextRequest, props: { params: Promise<{ da
     if (error instanceof MutationRequestError) return mutationErrorResponse(error);
     if (error.code === 'ER_ROW_IS_REFERENCED_2') {
       // withTransaction has already rolled back; no manual rollback here.
-      const referencingTableMatch = error.message.match(/CONSTRAINT `(.*?)` FOREIGN KEY \(`(.*?)`\) REFERENCES `(.*?)`/);
-      const referencingTable = referencingTableMatch ? referencingTableMatch[3] : 'unknown';
-      return NextResponse.json(
-        {
-          message: 'Foreign key conflict detected',
-          referencingTable
-        },
-        { status: HTTPResponses.FOREIGN_KEY_CONFLICT }
-      );
+      return NextResponse.json({ message: FOREIGN_KEY_CONFLICT_MESSAGE }, { status: HTTPResponses.FOREIGN_KEY_CONFLICT });
     } else return handleError(error, connectionManager, undefined);
   }
 }

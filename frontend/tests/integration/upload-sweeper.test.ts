@@ -29,6 +29,7 @@ import {
 import type { CreateUploadJobInput } from '@/lib/background-jobs/types';
 import { UPLOAD_JOB_MAX_RETRIES } from '@/lib/background-jobs/types';
 import ailogger from '@/ailogger';
+import { testDbServerOptions } from '../setup/test-db-connection';
 
 // ---------------------------------------------------------------------------
 // Safety guard — this suite DELETEs from the shared `catalog` schema and must
@@ -47,10 +48,6 @@ if (!['localhost', '127.0.0.1', '::1'].includes(TEST_DB_HOST)) {
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
-
-const TEST_DB_PORT = Number(process.env.TEST_DB_PORT || 3306);
-const TEST_DB_USER = process.env.TEST_DB_USER || 'root';
-const TEST_DB_PASSWORD = process.env.TEST_DB_PASSWORD || 'testpassword';
 
 const TEST_USER = 'sweeper-tester@forestgeo.test';
 const TEST_SCHEMA = 'forestgeo_testing_sweeper';
@@ -87,10 +84,7 @@ let pool: Pool;
 
 beforeAll(async () => {
   pool = mysql.createPool({
-    host: TEST_DB_HOST,
-    port: TEST_DB_PORT,
-    user: TEST_DB_USER,
-    password: TEST_DB_PASSWORD,
+    ...testDbServerOptions(),
     connectionLimit: 5
   });
   await seedCatalogTables(pool);
@@ -254,6 +248,31 @@ describe('sweepOnce — stale-lease reclaim', () => {
     const reclaimedEvent = details!.events.find(e => e.eventType === 'reclaimed');
     console.log(`[reclaim-failed] events: ${details!.events.map(e => e.eventType).join(', ')}`);
     expect(reclaimedEvent).toBeDefined();
+  });
+
+  it.each([
+    ['with retries left', 0],
+    ['on its last attempt', UPLOAD_JOB_MAX_RETRIES - 1]
+  ])('leaves a job %s to a worker that renews its lease between the stale scan and the reclaim', async (_label, retryCount) => {
+    const jobID = await seedRunningJob('renewed-after-scan.csv', STALE_HEARTBEAT_AGE_SECONDS, retryCount);
+    const runQuery = pool.query.bind(pool) as (...args: unknown[]) => Promise<unknown>;
+    let renewals = 0;
+    const querySpy = vi.spyOn(pool, 'query').mockImplementation((async (...args: unknown[]) => {
+      const result = await runQuery(...args);
+      if (String(args[0]).includes('WorkerHeartbeatAt <')) {
+        await runQuery('UPDATE catalog.background_jobs SET WorkerHeartbeatAt = NOW() WHERE JobID = ?', [jobID]);
+        renewals += 1;
+      }
+      return result;
+    }) as never);
+
+    const result = await sweepOnce(pool, makeDispatchStub().deps).finally(() => querySpy.mockRestore());
+
+    const row = await getBackgroundJob(pool, jobID);
+    console.log(`[renewed-after-scan] renewals=${renewals} reclaimed=[${result.reclaimed.join(', ')}] status=${row?.status} workerID=${row?.workerID}`);
+    expect(renewals).toBe(1);
+    expect(result.reclaimed).not.toContain(jobID);
+    expect(row).toMatchObject({ status: 'running', retryCount, workerID: expect.any(String) });
   });
 
   it('leaves a running job with a fresh heartbeat untouched', async () => {

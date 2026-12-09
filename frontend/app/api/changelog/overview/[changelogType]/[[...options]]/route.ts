@@ -7,11 +7,14 @@ import ailogger from '@/ailogger';
 import { safeFormatQuery, validateSchemaOrThrow } from '@/lib/db/sqlsecurity';
 import { toError } from '@/lib/errorhelpers';
 import { assertSchemaAccess } from '@/lib/authz';
+import { findUnknownSchemaResponse } from '@/lib/schema-existence';
 import { auth } from '@/auth';
 
 // Force Node.js runtime for database and Azure SDK compatibility
 // mysql2 and @azure/storage-* are not compatible with Edge Runtime
 export const runtime = 'nodejs';
+
+const ROUTE_NAME = 'changelog/overview';
 
 export async function GET(request: NextRequest, props: { params: Promise<{ changelogType: string; options?: string[] }> }) {
   const params = await props.params;
@@ -77,6 +80,10 @@ export async function GET(request: NextRequest, props: { params: Promise<{ chang
     return NextResponse.json({ error: toError(error).message }, { status: HTTPResponses.BAD_REQUEST });
   }
 
+  // Runs after both branches above authorized the caller, and also when validation failed only because the schema is unknown.
+  const unknownSchema = await findUnknownSchemaResponse(schema, ROUTE_NAME);
+  if (unknownSchema) return unknownSchema;
+
   const connectionManager = ConnectionManager.getInstance();
   try {
     let query = ``;
@@ -106,7 +113,7 @@ export async function GET(request: NextRequest, props: { params: Promise<{ chang
     });
   } catch (e: any) {
     ailogger.error('Changelog query failed:', e);
-    return NextResponse.json({ error: 'Failed to fetch changelog data', details: e.message }, { status: HTTPResponses.INTERNAL_SERVER_ERROR });
+    return NextResponse.json({ error: 'Failed to fetch changelog data' }, { status: HTTPResponses.INTERNAL_SERVER_ERROR });
   } finally {
     await connectionManager.closeConnection();
   }

@@ -99,5 +99,38 @@ export const SCHEMA_MIGRATION_MANIFEST: readonly MigrationManifestEntry[] = [
   {
     id: '2026-09-09-01-add-upload-session-reference-replacement-marker',
     file: 'schema-contract-repair/2026-09-09-01-add-upload-session-reference-replacement-marker.sql'
+  },
+  {
+    id: '2026-10-14-01-repair-postvalidation-statistics-queries',
+    file: 'schema-contract-repair/2026-10-14-01-repair-postvalidation-statistics-queries.sql'
+  },
+  {
+    id: '2026-10-14-02-backfill-edit-operations-to-unifiedchangelog',
+    file: 'schema-contract-repair/2026-10-14-02-backfill-edit-operations-to-unifiedchangelog.sql'
+  },
+  {
+    id: '2026-10-26-01-rename-specimens-stemguid-to-stemid',
+    file: 'schema-contract-repair/2026-10-26-01-rename-specimens-stemguid-to-stemid.sql',
+    failureCleanup: ['DROP PROCEDURE IF EXISTS mig_2026_10_26_01_raise_contract_conflict']
+  },
+  {
+    id: '2026-11-11-01-add-measurementssummary-plot-census-scope-index',
+    file: 'schema-contract-repair/2026-11-11-01-add-measurementssummary-plot-census-scope-index.sql'
+  },
+  {
+    id: '2026-10-28-02-add-arcgis-import-commit-progress',
+    file: 'schema-contract-repair/2026-10-28-02-add-arcgis-import-commit-progress.sql'
+  },
+  {
+    id: '2026-12-01-01-add-validation-run-heartbeat',
+    file: 'schema-contract-repair/2026-12-01-01-add-validation-run-heartbeat.sql'
+  },
+  {
+    id: '2026-12-08-01-widen-viewfulltable-decimals',
+    file: 'schema-contract-repair/2026-12-08-01-widen-viewfulltable-decimals.sql'
+  },
+  {
+    id: '2026-12-08-02-repair-new-stem-statistics-queries',
+    file: 'schema-contract-repair/2026-12-08-02-repair-new-stem-statistics-queries.sql'
   }
 ] as const;

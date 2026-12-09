@@ -91,14 +91,51 @@ This section contains interfaces for working with measurement data and census an
 
 | Page                         | Description                                                 |
 | ---------------------------- | ----------------------------------------------------------- |
-| **Census Overview**          | Summary of the selected census, where you delete it or start a new one |
-| **View Data**                              | View and edit measurements for the current census; failed rows appear inline with successful rows |
-| **View Errors**              | Every row with a validation error, with the consolidated reason and the original CSV codes |
+| **Census Overview**          | Summary of the selected census: tree and stem counts, quadrat coverage, errors and an export preview. Publish or delete the census from here |
+| **View Data** | View, sort, filter and edit every measurement in the current census. **Show** (All, Passed, Pending, With errors) and **Search** narrow the grid, the **Validation** column states each row's validation result, and **Details** opens a side sheet for the row |
+| **View Errors** | Every unresolved error in the census, grouped by type, with census totals and a details sheet per row |
 | **Post-Census Statistics**   | Run statistical analyses on your census data                |
 | **Recent Changes**           | Audit trail showing all data modifications                  |
 | **Uploaded Files**           | History of files uploaded to the system with download links |
 | **View All Historical Data** | Browse measurements across all censuses                     |
 | **Validations**              | Configure and manage data validation rules                  |
+
+#### The Census Overview page
+
+The header shows the site and plot, the census number and its date range. On the right are
+**Publish census** and a **⋯** menu with **Rebuild ViewFullTable** and **Delete census**. Only the
+latest census can be deleted; when deletion isn't allowed, the menu says why. A deletion is recorded
+in **Recent Changes** as one entry: the census as it was, with how many measurements it removed and,
+when it removes the site's last census with its fixed data, how many stem codes, species, quadrats
+and other fixed-data rows went with it.
+
+If anything would stop a publish, a red callout under the header names each problem, how many rows
+it affects and how to fix it.
+
+Below that, the page has these sections, from top to bottom:
+
+- **Census totals** - four tiles:
+  - **Trees** - how many trees were measured, the average number of stems per tree and how many
+    trees have more than one stem.
+  - **Stems** - how many stems were measured, how many were **previously measured** (their tree tag
+    and stem tag were both in the previous census) and how many are **new recruits** (stems on
+    trees the previous census didn't have). Hover over either count to see its definition. These
+    counts don't add up to the stem total. The dashboard calls previously measured stems
+    **Old Trees**. On a first census there is nothing to compare against, so the tile says
+    **no previous census**.
+  - **Quadrats with data** - how many of the plot's quadrats have measurements, and how many are
+    not yet measured.
+  - **Measurements with errors** - how many active measurements have unresolved errors.
+- **Validation Errors** - the number of measurements with unresolved errors, then a table of the
+  five most common error types with their row counts and their share of all active measurements.
+  One measurement can have several errors, so the shares can add up to more than the total. Click
+  an error type to open **View Errors** filtered to it, or **View all errors** to see every one.
+- **If you publish now** - how many measurements a publish would send to the Smithsonian database
+  and how many it would skip, with the reasons for skipping. One row can be skipped for more than
+  one reason. If any exported rows still have an unresolved error, the panel says how many.
+- **Data Quality** - results of the post-census statistics queries, with a button to run them again.
+
+The other Census Hub pages are in the sidebar.
 
 ### Administration (global role)
 
@@ -149,9 +186,15 @@ Key statistics about your census data:
 
 | Metric           | Description                                          |
 | ---------------- | ---------------------------------------------------- |
-| **Old Trees**    | Trees carried over from a previous census and remeasured this one |
+| **Old Trees**    | Stems (not trees) whose tree tag and stem tag were both in the previous census |
 | **Multi-Stems**  | Trees with more than one stem                        |
-| **New Recruits** | Stems being measured for the first time              |
+| **New Recruits** | Stems on trees the previous census didn't have       |
+
+:::note
+Despite its name, **Old Trees** counts stems. On the Census Overview page the same number is
+labelled **Previously measured stems**. On a first census it shows a dash, because there is no
+previous census to compare against.
+:::
 
 ### Data Validity Status
 
@@ -174,6 +217,48 @@ A quick view of the most recent data modifications, showing:
 - When it occurred
 
 Click **Recent Changes** in the Census Hub to see the full audit trail.
+
+### Exporting the change log
+
+On the **Recent Changes** page, **Export CSV** downloads the changes you are looking at as a spreadsheet file. The export uses the filters on the page: the preset, **Changed By**, **Table**, **Quick Search** and the **From (UTC)** / **To (UTC)** dates. The export covers the site and plot you have selected. To see only what is new since an earlier export, set **From (UTC)** to the day of that export: the day is included, so its changes appear again, and the `LogID` shows which single changes you already have. An upload summary row keeps its `LogID` when more of that upload arrives later the same day, and its count grows, so a `LogID` you already have can come back with a larger count. Do not append the new rows to your earlier file by `LogID`, and do not replace the earlier file with a file that starts later: the days before **From (UTC)** would be lost. To refresh a file, export the whole period you need again, with the same site, plot and filters, and then replace your earlier file with it.
+
+The file follows the layout of the CTFSWeb `Log` table. It lists one row for each changed field, plus summary rows for uploads, bulk revisions and similar changes, oldest change first.
+
+| Column          | What it holds                                                                                                               |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `LogID`         | The number of the change. Every row of one change repeats it, so it identifies the change, not the row.                     |
+| `ChangedBy`     | The account that made the change. Blank when none was recorded.                                                             |
+| `ChangedTable`  | The table that changed, such as `trees`, `stems`, `species` or `coremeasurements` (measurements).                           |
+| `PrimaryKey`    | The key of the changed record. For an upload summary, the file name or a reference to it.                                   |
+| `ChangedColumn` | The field that changed. `*` marks a summary row that does not name one field.                                               |
+| `ChangeDate`    | The day of the change.                                                                                                      |
+| `ChangeTime`    | The day and time of the change.                                                                                             |
+| `Description`   | A short sentence describing the change, written by the application.                                                         |
+| `Action`        | `I` for an added record, `U` for an update, `D` for a deletion.                                                             |
+| `Old`           | The value before the change. Blank for an added record and for summary rows.                                                |
+| `New`           | The value after the change. Blank for a deleted record and for summary rows.                                                |
+| `PlotID`        | The plot the change was recorded for. Blank means no plot was recorded, as for species and other site-wide data, and for measurements entered or deleted by hand in the data grid. These rows are included in the export for your plot.            |
+| `CensusID`      | The census the change was recorded for, when there is one.                                                                  |
+
+**Finding a change on screen.** A card for a single change shows its number in the header, for example `#4821`. A grouped upload card ("N rows uploaded") shows the numbers only after you select **Show uploaded records**. The `LogID` of an upload summary row is the number of the first change in that upload group. Type `#4821` into **Quick Search** to find the change behind a `LogID`. The search also matches any text that contains `#4821`, so the `#` form avoids most false matches but not all: confirm the number on the card, or on the expanded batch line, before relying on it.
+
+**Choosing the dates.** **From (UTC)** and **To (UTC)** accept dates from 1000-01-01 to 9998-12-31, and the **To (UTC)** day is included in full. **Export CSV** stays disabled while the range is not valid, that is, when **From (UTC)** is after **To (UTC)** or a date is outside those limits. The page shows a message under the dates.
+
+**Measurement uploads are summarized.** A measurement upload can write many thousands of rows, so the export does not list them one by one. Each upload appears as summary rows: one for the file itself, which holds the file name or a reference to it in `PrimaryKey`, and one row each for the measurements the upload added and updated, with the count in the `Description`. A Clean Re-Upload's replacement of a census appears as one row in the `census_replacement` table, naming the file and how many measurements it removed, and deleting a census appears as one row for the census, with how many rows it removed from each table. Measurements the upload pipeline removes one at a time, such as failed-row cleanups and duplicates a revision removes, get one removal row for each original file and batch they came from. Those whose original file was not recorded are grouped under `(no file recorded)` in `PrimaryKey`. Measurements you enter or delete by hand in the data grid are listed field by field.
+
+**Other uploads.** Species, stem code and personnel uploads are listed field by field, exactly like edits made by hand, because the application cannot tell the two apart afterwards. The taxonomy (family and genus), role and census roster changes they cause are listed the same way. A large upload of this kind makes a large export. A quadrat upload appears only as its file summary row, plus one acknowledgment row when overlapping quadrats were acknowledged.
+
+**What is not exported.** An update whose recorded before and after values show no visible difference has a card on the page and no row in the file.
+
+**Older changes.** Some edits recorded before March 2026, by the older change log, may show their old and new values as separate entries instead of one side-by-side change. This happens both on screen and in the file.
+
+**Species and quadrat names.** When an edit changes a field that refers to a species or a quadrat on an existing record, for example a tree's species, `Old` and `New` hold the stored ID numbers and the `Description` adds the code or name, for example `(abcdsp -> abcdef)`. This does not apply to changes of the species or quadrat lists themselves. The names are the ones in use today: if a species was renamed after the change, the description shows the new name. If a name cannot be found, the stored number stays. Rows for added and deleted records show the stored numbers only, with no code or name.
+
+**Row limit.** One export holds at most 50,000 rows. If yours is larger, the page tells you; narrow the date range or pick one table and export again.
+
+**Time zone.** Dates and times in the file, and the **From (UTC)** and **To (UTC)** filters, are in UTC. Cards show relative times such as "2 hours ago"; hover over one to see the full date and time, which uses your computer's time zone, so the two can differ.
+
+**While an export runs.** The button shows a spinner until the file downloads. If you switch to another site or plot, or leave the page, before it finishes, the export is cancelled and no file is saved.
 
 ---
 

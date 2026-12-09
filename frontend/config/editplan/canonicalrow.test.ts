@@ -16,8 +16,8 @@ describe('canonicalizeRowForHash', () => {
 
     it('keeps coordinate edits in revision-update mode', () => {
       const out = canonicalizeRowForHash({ lx: '3.14159', ly: '2.71828' }, 'revision-update');
-      expect(out.StemLocalX).toBe(3.14);
-      expect(out.StemLocalY).toBe(2.72);
+      expect(out.StemLocalX).toBe(3.14159);
+      expect(out.StemLocalY).toBe(2.71828);
     });
 
     it('maps px/py to plot coordinates at DECIMAL(12,6) precision, preserving sign', () => {
@@ -37,7 +37,7 @@ describe('canonicalizeRowForHash', () => {
       expect(out.StemTag).toBe('S1');
       expect(out.SpeciesCode).toBe('abc');
       expect(out.QuadratName).toBe('Q1');
-      expect(out.StemLocalX).toBe(1.23); // precision-2 rounds 1.23456 → 1.23
+      expect(out.StemLocalX).toBe(1.23456);
       expect(out.StemLocalY).toBe(2);
       expect(out.MeasuredDBH).toBe(10);
       expect(out.MeasurementDate).toBe('2026-04-22');
@@ -80,18 +80,47 @@ describe('canonicalizeRowForHash', () => {
       expect(out.MeasurementDate).toBe('2026-04-22');
     });
 
-    it('rounds decimals per PER_COLUMN_DECIMAL_PRECISION', () => {
+    it('rounds decimals to the stored DECIMAL(12,6) scale, not the 2-decimal grid precision', () => {
       const out = canonicalizeRowForHash({ dbh: '1.23456789' }, 'revision-update');
       expect(typeof out.MeasuredDBH).toBe('number');
-      expect(Number.isFinite(out.MeasuredDBH as number)).toBe(true);
-      // PER_COLUMN_DECIMAL_PRECISION for MeasuredDBH is 2
-      expect(out.MeasuredDBH).toBe(1.23);
+      expect(out.MeasuredDBH).toBe(1.234568);
     });
 
-    it('rounds StemLocalX and StemLocalY to their precision', () => {
-      const out = canonicalizeRowForHash({ lx: '3.14159', ly: '2.71828' }, 'revision-insert');
-      expect(out.StemLocalX).toBe(3.14);
-      expect(out.StemLocalY).toBe(2.72);
+    it('rounds StemLocalX and StemLocalY to the stored scale', () => {
+      const out = canonicalizeRowForHash({ lx: '3.14159265', ly: '2.71828182' }, 'revision-insert');
+      expect(out.StemLocalX).toBe(3.141593);
+      expect(out.StemLocalY).toBe(2.718282);
+    });
+
+    it.each([
+      ['dbh', 'MeasuredDBH'],
+      ['hom', 'MeasuredHOM'],
+      ['lx', 'StemLocalX'],
+      ['ly', 'StemLocalY']
+    ])('keeps a sub-0.01 difference in %s (%s) instead of rounding it away', (alias, canonicalField) => {
+      expect(canonicalizeRowForHash({ [alias]: '14.004' }, 'revision-update')[canonicalField]).toBe(14.004);
+      expect(canonicalizeRowForHash({ [alias]: '13.5004' }, 'revision-update')[canonicalField]).toBe(13.5004);
+    });
+
+    it.each([
+      ['12.3456785', 12.345679, 'a half-up tie at the 7th decimal rounds away from zero, as MySQL does'],
+      ['12.3456784', 12.345678, 'just below the tie rounds down'],
+      ['-12.3456785', -12.345679, 'negative ties also round away from zero'],
+      ['0.0000004', 0, 'a value that rounds to zero is a plain 0'],
+      ['-0.0000004', 0, 'a negative value that rounds to zero is 0, not -0 (Object.is would see a change)'],
+      ['1.2345665e0', 1.234567, 'exponent notation is rounded exactly, not through a double']
+    ])('rounds %s to %s: %s', (text, expected) => {
+      const rounded = canonicalizeRowForHash({ dbh: text }, 'revision-update').MeasuredDBH as number;
+      expect(Object.is(rounded, expected)).toBe(true);
+    });
+
+    it('rounds a number input the same way as its text', () => {
+      expect(canonicalizeRowForHash({ dbh: 12.3456789 }, 'revision-update').MeasuredDBH).toBe(12.345679);
+    });
+
+    it('is idempotent at six decimals', () => {
+      const first = canonicalizeRowForHash({ dbh: '12.3456789', hom: '0.0000004', lx: '3.1415926' }, 'revision-update');
+      expect(canonicalizeRowForHash(first, 'revision-update')).toEqual(first);
     });
 
     it('drops unknown keys', () => {

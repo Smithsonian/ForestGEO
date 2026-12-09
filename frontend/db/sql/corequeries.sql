@@ -116,6 +116,8 @@ from coremeasurements cm
              join stems s2 on t2.TreeID = s2.TreeID and t2.CensusID = s2.CensusID
              join species sp2 on t2.SpeciesID = sp2.SpeciesID
              where t2.IsActive = true and s2.IsActive = true and sp2.IsActive = true
+               -- Only measured stems count: an unmeasured stem left behind by an earlier upload is not a species claim (#489)
+               and exists (select 1 from coremeasurements cm2 where cm2.StemGUID = s2.StemGUID and cm2.IsActive is true)
              group by t2.TreeTag, t2.CensusID
              having count(distinct sp2.SpeciesCode) > 1
          ) as problematic_tree_data ON t.TreeTag = problematic_tree_data.TreeTag AND t.CensusID = problematic_tree_data.CensusID
@@ -145,12 +147,11 @@ and e.MeasurementID is null
 and cm.IsActive is true
 and (@p_CensusID is null or cm.CensusID = @p_CensusID)
 and (@p_PlotID is null or c.PlotID = @p_PlotID)
--- Skip rows where plot/quadrat metadata is invalid (NULL or negative) - cannot validate stem positions
+-- Skip rows whose plot/quadrat metadata is NULL or unusable for a bounds test (a negative global origin is fine)
 and q.StartX is not null and q.StartY is not null
 and p.GlobalX is not null and p.GlobalY is not null
 and p.DimensionX is not null and p.DimensionY is not null
 and q.StartX >= 0 and q.StartY >= 0
-and p.GlobalX >= 0 and p.GlobalY >= 0
 and p.DimensionX > 0 and p.DimensionY > 0
 -- Flag if stem coordinates are NULL, negative, or outside boundaries (inclusive boundaries - stems can be on edge)
 -- IMPORTANT: Exclude dead stems (DN, DS, DTR) - dead stems do not require coordinates
@@ -424,40 +425,50 @@ WHERE a.Status = ''alive''
   AND q.PlotID = ${currentPlotID};',
         'Calculating the number of all live stem records for the current site, plot, and census', true),
        ('Number of all trees',
-        'select count(t.TreeID) as TotalTrees
+        'select count(distinct t.TreeID) as TotalTrees
 from ${schema}.coremeasurements cm
 join ${schema}.stems s on s.StemGUID = cm.StemGUID and s.IsActive is true
 join ${schema}.census c on c.CensusID = cm.CensusID and c.IsActive is true
-join ${schema}.trees t on t.CensusID = c.CensusID and t.IsActive is true
+join ${schema}.trees t on t.TreeID = s.TreeID and t.CensusID = c.CensusID and t.IsActive is true
 join ${schema}.quadrats q on q.QuadratID = s.QuadratID and q.IsActive is true
-where c.CensusID = ${currentCensusID} and c.PlotID = ${currentPlotID}',
+where cm.IsActive is true and c.CensusID = ${currentCensusID} and c.PlotID = ${currentPlotID}',
         'Calculating the total number of all trees for the current site, plot, and census', true),
        ('All dead or missing stems and count by census',
-        'SELECT cm.CensusID,
-           COUNT(s.StemGUID) AS DeadOrMissingStems,
-           GROUP_CONCAT(s.StemTag ORDER BY s.StemTag) AS DeadOrMissingStemList
-           FROM ${schema}.stems s
-           JOIN ${schema}.coremeasurements cm ON cm.StemGUID = s.StemGUID and cm.IsActive is true
-           JOIN ${schema}.cmattributes cma ON cm.CoreMeasurementID = cma.CoreMeasurementID
-           JOIN ${schema}.attributes a ON a.Code = cma.Code and a.IsActive is true
-           WHERE a.Status IN (''dead'', ''missing'') and s.IsActive is true
-           GROUP BY cm.CensusID;',
+        'SELECT dm.CensusID,
+       COUNT(*) AS DeadOrMissingStems,
+       GROUP_CONCAT(dm.StemTag ORDER BY dm.StemTag) AS DeadOrMissingStemList
+FROM (
+         SELECT DISTINCT cm.CensusID, s.StemGUID, s.StemTag
+         FROM ${schema}.stems s
+         JOIN ${schema}.coremeasurements cm ON cm.StemGUID = s.StemGUID and cm.IsActive is true
+         JOIN ${schema}.cmattributes cma ON cm.CoreMeasurementID = cma.CoreMeasurementID
+         JOIN ${schema}.attributes a ON a.Code = cma.Code and a.IsActive is true
+         JOIN ${schema}.quadrats q ON q.QuadratID = s.QuadratID and q.IsActive is true
+         WHERE a.Status IN (''dead'', ''missing'') and s.IsActive is true
+           and cm.CensusID = ${currentCensusID} and q.PlotID = ${currentPlotID}
+     ) dm
+GROUP BY dm.CensusID;',
         'Finds and returns a count of, then all dead or missing stems by census', true),
        ('All trees outside plot limits',
-        'select t.TreeTag,
+        'select distinct t.TreeTag,
        (s.LocalX + q.StartX + p.GlobalX) as GlobalStemX,
        (s.LocalY + q.StartY + p.GlobalY) as GlobalStemY
 from ${schema}.coremeasurements cm
-         join ${schema}.stems s on s.StemGUID = cm.StemGUID
-         join ${schema}.census c on c.CensusID = cm.CensusID
+         join ${schema}.stems s on s.StemGUID = cm.StemGUID and s.IsActive is true
+         join ${schema}.census c on c.CensusID = cm.CensusID and c.IsActive is true
          join ${schema}.plots p on p.PlotID = c.PlotID
          join ${schema}.trees t on t.CensusID = c.CensusID and t.TreeID = s.TreeID and t.IsActive is true
          join ${schema}.quadrats q on q.QuadratID = s.QuadratID and q.IsActive is true
-where (s.LocalX is null or q.StartX is null or p.GlobalX is null or p.DimensionX is null)
-   or (s.LocalY is null or q.StartY is null or p.GlobalY is null or p.DimensionY is null)
-   or (s.LocalX + q.StartX + p.GlobalX) > (p.GlobalX + p.DimensionX)
-   or (s.LocalY + q.StartY + p.GlobalY) > (p.GlobalY + p.DimensionY)
-    and (p.PlotID = ${currentPlotID} and c.CensusID = ${currentCensusID});',
+where cm.IsActive is true
+  and (
+       (s.LocalX is null or q.StartX is null or p.GlobalX is null or p.DimensionX is null)
+    or (s.LocalY is null or q.StartY is null or p.GlobalY is null or p.DimensionY is null)
+    or (s.LocalX + q.StartX + p.GlobalX) > (p.GlobalX + p.DimensionX)
+    or (s.LocalY + q.StartY + p.GlobalY) > (p.GlobalY + p.DimensionY)
+    or (s.LocalX + q.StartX + p.GlobalX) < p.GlobalX
+    or (s.LocalY + q.StartY + p.GlobalY) < p.GlobalY
+  )
+  and p.PlotID = ${currentPlotID} and c.CensusID = ${currentCensusID};',
         'Finds and returns any trees outside plot limits', true),
        ('Highest DBH measurement and HOM measurement by species',
         'select sp.SpeciesCode, sp.SpeciesName, max(cm.MeasuredDBH) as LargestDBH, max(cm.MeasuredHOM) as LargestHOM
@@ -495,78 +506,100 @@ WHERE t_cur.TreeID IS NULL;',
         'Determining whether all trees accounted for in the last census have new measurements in the "next" measurement',
         true),
        ('Number of new stems, grouped by quadrat, and then by census',
-        'WITH current_census AS (SELECT PlotID, PlotCensusNumber
+        'WITH current_census AS (SELECT CensusID, PlotID, PlotCensusNumber
                         FROM ${schema}.census
                         WHERE CensusID = ${currentCensusID}
+                          AND PlotID = ${currentPlotID}
                           AND IsActive = 1),
-     previous_census AS (SELECT c2.CensusID
-                         FROM ${schema}.census AS c2
-                                  JOIN current_census AS cc
-                                       ON c2.PlotID = cc.PlotID
-                                           AND c2.PlotCensusNumber = cc.PlotCensusNumber - 1
-                                           AND c2.IsActive = 1)
+     previous_stems AS (SELECT s.StemCrossID, t.TreeTag, COALESCE(s.StemTag, '''') AS StemTag
+                        FROM current_census AS cc
+                                 JOIN ${schema}.census AS c_previous
+                                      ON c_previous.PlotID = cc.PlotID
+                                          AND c_previous.PlotCensusNumber = cc.PlotCensusNumber - 1
+                                          AND c_previous.IsActive = 1
+                                 JOIN ${schema}.stems AS s
+                                      ON s.CensusID = c_previous.CensusID
+                                          AND s.IsActive = 1
+                                 JOIN ${schema}.trees AS t
+                                      ON t.TreeID = s.TreeID
+                                          AND t.CensusID = s.CensusID
+                        WHERE EXISTS (SELECT 1
+                                      FROM ${schema}.coremeasurements AS cm
+                                      WHERE cm.StemGUID = s.StemGUID
+                                        AND cm.CensusID = s.CensusID
+                                        AND cm.IsActive = 1))
 SELECT q.QuadratName,
        s_current.StemTag,
        t.TreeTag,
        s_current.LocalX,
        s_current.LocalY
-FROM ${schema}.census c_current
-         JOIN current_census AS cc
-              ON cc.PlotID = c_current.PlotID
+FROM current_census AS cc
          JOIN ${schema}.stems AS s_current
-              ON s_current.CensusID = c_current.CensusID
+              ON s_current.CensusID = cc.CensusID
                   AND s_current.IsActive = 1
          JOIN ${schema}.quadrats q
               ON q.QuadratID = s_current.QuadratID
          JOIN ${schema}.trees t
-              ON t.TreeID = s_current.TreeID and t.CensusID = c_current.CensusID
-         JOIN ${schema}.coremeasurements cm_current
-              ON cm_current.StemGUID = s_current.StemGUID
-                  AND cm_current.CensusID = s_current.CensusID
-                  AND cm_current.IsActive = 1
-WHERE c_current.IsActive = 1
-  AND c_current.PlotID = ${currentPlotID}
+              ON t.TreeID = s_current.TreeID
+                  AND t.CensusID = s_current.CensusID
+WHERE EXISTS (SELECT 1
+              FROM ${schema}.coremeasurements AS cm_current
+              WHERE cm_current.StemGUID = s_current.StemGUID
+                AND cm_current.CensusID = s_current.CensusID
+                AND cm_current.IsActive = 1)
+  AND NOT EXISTS (SELECT 1 FROM previous_stems AS ps WHERE ps.StemCrossID = s_current.StemCrossID)
   AND NOT EXISTS (SELECT 1
-                  FROM ${schema}.coremeasurements AS cm_last
-                  WHERE cm_last.StemGUID = s_current.StemGUID
-                    AND cm_last.CensusID = (SELECT CensusID FROM previous_census)
-                    AND cm_last.IsActive = 1)
-ORDER BY q.QuadratName, s_current.StemTag;',
+                  FROM previous_stems AS ps
+                  WHERE ps.TreeTag = t.TreeTag
+                    AND ps.StemTag = COALESCE(s_current.StemTag, ''''))
+ORDER BY q.QuadratName, t.TreeTag, s_current.StemTag;',
         'Finds new stems by quadrat for the current census', true),
        ('Determining which quadrats have the most and least number of new stems for the current census',
-        'WITH current_census AS (SELECT CensusID AS currentID,
-                               PlotID,
-                               PlotCensusNumber
+        'WITH current_census AS (SELECT CensusID, PlotID, PlotCensusNumber
                         FROM ${schema}.census
                         WHERE CensusID = ${currentCensusID}
                           AND PlotID = ${currentPlotID}
                           AND IsActive = 1),
-     previous_census AS (SELECT c2.CensusID AS previousID
-                         FROM ${schema}.census AS c2
-                                  JOIN current_census AS cc
-                                       ON c2.PlotID = cc.PlotID
-                                           AND c2.PlotCensusNumber = cc.PlotCensusNumber - 1
-                                           AND c2.IsActive = 1),
-     NewStems AS (SELECT s_current.QuadratID,
-                         s_current.StemGUID
-                  FROM ${schema}.stems AS s_current
-                           JOIN ${schema}.coremeasurements AS cm_current
-                                ON cm_current.StemGUID = s_current.StemGUID
-                                    AND cm_current.CensusID = (SELECT currentID FROM current_census)
-                                    AND cm_current.IsActive = 1
-                  WHERE s_current.IsActive = 1
+     previous_stems AS (SELECT s.StemCrossID, t.TreeTag, COALESCE(s.StemTag, '''') AS StemTag
+                        FROM current_census AS cc
+                                 JOIN ${schema}.census AS c_previous
+                                      ON c_previous.PlotID = cc.PlotID
+                                          AND c_previous.PlotCensusNumber = cc.PlotCensusNumber - 1
+                                          AND c_previous.IsActive = 1
+                                 JOIN ${schema}.stems AS s
+                                      ON s.CensusID = c_previous.CensusID
+                                          AND s.IsActive = 1
+                                 JOIN ${schema}.trees AS t
+                                      ON t.TreeID = s.TreeID
+                                          AND t.CensusID = s.CensusID
+                        WHERE EXISTS (SELECT 1
+                                      FROM ${schema}.coremeasurements AS cm
+                                      WHERE cm.StemGUID = s.StemGUID
+                                        AND cm.CensusID = s.CensusID
+                                        AND cm.IsActive = 1)),
+     NewStems AS (SELECT s_current.StemGUID,
+                         s_current.QuadratID
+                  FROM current_census AS cc
+                           JOIN ${schema}.stems AS s_current
+                                ON s_current.CensusID = cc.CensusID
+                                    AND s_current.IsActive = 1
+                           JOIN ${schema}.trees AS t
+                                ON t.TreeID = s_current.TreeID
+                                    AND t.CensusID = s_current.CensusID
+                  WHERE EXISTS (SELECT 1
+                                FROM ${schema}.coremeasurements AS cm_current
+                                WHERE cm_current.StemGUID = s_current.StemGUID
+                                  AND cm_current.CensusID = s_current.CensusID
+                                  AND cm_current.IsActive = 1)
+                    AND NOT EXISTS (SELECT 1 FROM previous_stems AS ps WHERE ps.StemCrossID = s_current.StemCrossID)
                     AND NOT EXISTS (SELECT 1
-                                    FROM ${schema}.coremeasurements AS cm_last
-                                    WHERE cm_last.StemGUID = s_current.StemGUID
-                                      AND cm_last.CensusID = (SELECT previousID FROM previous_census)
-                                      AND cm_last.IsActive = 1)),
+                                    FROM previous_stems AS ps
+                                    WHERE ps.TreeTag = t.TreeTag
+                                      AND ps.StemTag = COALESCE(s_current.StemTag, ''''))),
      NewStemCounts AS (SELECT q.QuadratName,
-                              COUNT(ns.StemGUID) AS NewStemCount
-                       FROM ${schema}.stems s
-                                JOIN NewStems AS ns
-                                     ON ns.QuadratID = s.QuadratID
-                                         AND s.CensusID = (SELECT currentID FROM current_census)
-                                JOIN ${schema}.quadrats q on q.QuadratID = s.QuadratID
+                              COUNT(*) AS NewStemCount
+                       FROM NewStems AS ns
+                                JOIN ${schema}.quadrats AS q ON q.QuadratID = ns.QuadratID
                        GROUP BY q.QuadratID, q.QuadratName),
      LeastNewStems AS (SELECT ''Least New Stems'' AS StemType,
                               QuadratName,

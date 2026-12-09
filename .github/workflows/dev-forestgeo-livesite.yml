@@ -6,7 +6,7 @@ name: ForestGEO Development Live Site Deployment Pipeline
 on:
   push:
     branches:
-      - 'forestgeo-app-*'
+      - "forestgeo-app-*"
   workflow_dispatch:
 
 concurrency:
@@ -26,12 +26,14 @@ jobs:
       - name: Set up Node.js version
         uses: actions/setup-node@v4
         with:
-          node-version: '24.x'
+          node-version: "24.x"
 
       - name: create env file (in frontend/ directory) -- development
         id: create-env-file-dev
         env:
           AI_CONNECTION_STRING: ${{ secrets.APP_INSIGHTS_CONNECTION_STRING }}
+          STORAGE_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_CONNECTION_STRING }}
+          STORAGE_SAS_CONNECTION_STRING: ${{ secrets.AZURE_STORAGE_SAS_CONNECTION_STRING }}
         run: |
           touch frontend/.env
           echo AUTH_MICROSOFT_ENTRA_ID_SECRET=${{ secrets.AUTH_MICROSOFT_ENTRA_ID_SECRET }} >> frontend/.env
@@ -45,12 +47,12 @@ jobs:
           echo AZURE_SQL_SERVER=${{ secrets.AZURE_SQL_SERVER }} >> frontend/.env
           echo AZURE_SQL_DATABASE=${{ secrets.AZURE_SQL_DATABASE }} >> frontend/.env
           echo AZURE_SQL_PORT=${{ secrets.AZURE_SQL_PORT }} >> frontend/.env
-          echo AZURE_STORAGE_SAS_CONNECTION_STRING=${{ secrets.AZURE_STORAGE_SAS_CONNECTION_STRING }} >> frontend/.env
           echo AZURE_SQL_SCHEMA=${{ secrets.AZURE_SQL_SCHEMA }} >> frontend/.env
           echo AZURE_SQL_CATALOG_SCHEMA=${{ secrets.AZURE_SQL_CATALOG_SCHEMA }} >> frontend/.env
-          echo AZURE_STORAGE_CONNECTION_STRING=${{ secrets.AZURE_STORAGE_CONNECTION_STRING }} >> frontend/.env
-          # The connection string contains semicolons; unquoted echo interpolation
+          # Connection strings contain semicolons; unquoted echo interpolation
           # splits on them and the value never reaches the file. printf from env.
+          printf 'AZURE_STORAGE_CONNECTION_STRING=%s\n' "$STORAGE_CONNECTION_STRING" >> frontend/.env
+          printf 'AZURE_STORAGE_SAS_CONNECTION_STRING=%s\n' "$STORAGE_SAS_CONNECTION_STRING" >> frontend/.env
           printf 'APP_INSIGHTS_CONNECTION_STRING=%s\n' "$AI_CONNECTION_STRING" >> frontend/.env
           # NEXT_PUBLIC_ variant is inlined into the client bundle at build time;
           # without it the browser App Insights SDK never initializes (the
@@ -209,7 +211,7 @@ jobs:
       - name: Set up Node.js version
         uses: actions/setup-node@v4
         with:
-          node-version: '24.x'
+          node-version: "24.x"
 
       - name: Install dependencies
         run: |
@@ -332,13 +334,13 @@ jobs:
           name: app-build
           path: frontend/build/standalone
 
-      - name: 'Deploy to Azure Web App (development)'
+      - name: "Deploy to Azure Web App (development)"
         id: deploy-to-webapp-dev
         if: startsWith(github.ref, 'refs/heads/forestgeo-app-')
         uses: azure/webapps-deploy@v3
         with:
-          app-name: 'forestgeo-development'
-          slot-name: 'Production'
+          app-name: "forestgeo-development"
+          slot-name: "Production"
           publish-profile: ${{ secrets.AZUREAPPSERVICE_PUBLISHPROFILE_DEVELOPMENT }}
           package: frontend/build/standalone
 
@@ -355,7 +357,12 @@ jobs:
   # Real rollback requires redeploying a previous good commit.
   rollback-on-failure:
     if: always() && (needs.migrate-and-verify-development.result == 'failure' || needs.deploy-app-development.result == 'failure')
-    needs: [build-app-development, migrate-and-verify-development, deploy-app-development]
+    needs:
+      [
+        build-app-development,
+        migrate-and-verify-development,
+        deploy-app-development,
+      ]
     runs-on: ubuntu-latest
     environment: development_temp
 
@@ -365,7 +372,7 @@ jobs:
         uses: azure/login@v2
         with:
           creds: ${{ secrets.AZURE_CREDENTIALS }}
-        continue-on-error: true  # Gracefully handle missing credentials
+        continue-on-error: true # Gracefully handle missing credentials
 
       - name: Attempt app restart
         if: needs.deploy-app-development.result == 'failure'

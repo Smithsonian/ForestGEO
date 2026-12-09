@@ -10,6 +10,16 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import ailogger from '@/ailogger';
+import { HTTPResponses } from '@/config/macros';
+import { CONCURRENT_UPLOAD_MESSAGE } from '@/lib/errorhelpers';
+import { sendWithTransientRetry, uploadConnectionLostMessage } from '@/components/uploadsystemhelpers/uploadconnection';
+
+export class ConcurrentUploadError extends Error {
+  constructor(readonly serverMessage: string) {
+    super(CONCURRENT_UPLOAD_MESSAGE);
+    this.name = 'ConcurrentUploadError';
+  }
+}
 
 export interface UploadSessionState {
   sessionId: string | null;
@@ -36,7 +46,8 @@ export interface UseUploadSessionReturn {
   session: UploadSessionState;
   isSessionActive: boolean;
   getCurrentSessionId: () => string | null;
-  createSession: (fileId: string, totalChunks?: number, fileHash?: string, mode?: string) => Promise<string | null>;
+  /** Resolves null on a general failure; rejects with ConcurrentUploadError when the census already has an upload or measurement change in progress. */
+  createSession: (fileId: string, totalChunks?: number, fileHash?: string, mode?: string, formType?: string) => Promise<string | null>;
   updateProgress: (updates: { uploadedChunks?: number; processedBatches?: number; totalBatches?: number; state?: string }) => Promise<void>;
   updateState: (state: string, errorMessage?: string) => Promise<void>;
   completeSession: () => Promise<void>;
@@ -153,7 +164,7 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
    * Create a new upload session
    */
   const createSession = useCallback(
-    async (fileId: string, totalChunks: number = 0, fileHash?: string, mode?: string): Promise<string | null> => {
+    async (fileId: string, totalChunks: number = 0, fileHash?: string, mode?: string, formType?: string): Promise<string | null> => {
       try {
         const response = await fetch('/api/uploadsession', {
           method: 'POST',
@@ -166,12 +177,16 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
             fileId,
             totalChunks,
             fileHash,
-            mode
+            mode,
+            formType
           })
         });
 
         if (!response.ok) {
           const errorData = await response.json();
+          if (response.status === HTTPResponses.CONFLICT) {
+            throw new ConcurrentUploadError(errorData.error ?? '');
+          }
           throw new Error(errorData.error || 'Failed to create session');
         }
 
@@ -199,9 +214,16 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
         ailogger.info(`[useUploadSession] Created session: ${newSession.sessionId}`);
         return newSession.sessionId;
       } catch (error: any) {
-        ailogger.error('[useUploadSession] Failed to create session:', error);
+        if (error instanceof ConcurrentUploadError) {
+          ailogger.warn(`[useUploadSession] Upload session refused because the census is busy: ${error.serverMessage}`);
+        } else {
+          ailogger.error('[useUploadSession] Failed to create session:', error);
+        }
         if (isMountedRef.current) {
           setSession(prev => ({ ...prev, error: error.message }));
+        }
+        if (error instanceof ConcurrentUploadError) {
+          throw error;
         }
         return null;
       }
@@ -249,20 +271,18 @@ export function useUploadSession(options: UseUploadSessionOptions): UseUploadSes
    */
   const updateState = useCallback(
     async (state: string, errorMessage?: string): Promise<void> => {
-      if (!sessionIdRef.current) return;
+      const requestedSessionId = sessionIdRef.current;
+      if (!requestedSessionId) return;
 
       try {
-        const response = await fetch('/api/uploadsession', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            schema,
-            sessionId: sessionIdRef.current,
-            action: 'updateState',
-            state,
-            errorMessage
-          })
-        });
+        const requestBody = JSON.stringify({ schema, sessionId: requestedSessionId, action: 'updateState', state, errorMessage });
+        const response = await sendWithTransientRetry(
+          () => fetch('/api/uploadsession', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: requestBody }),
+          {
+            canContinue: () => isMountedRef.current && sessionIdRef.current === requestedSessionId,
+            connectionLostMessage: uploadConnectionLostMessage('updating the upload session')
+          }
+        );
 
         if (!response.ok) {
           const payload = await response.json().catch(() => null);

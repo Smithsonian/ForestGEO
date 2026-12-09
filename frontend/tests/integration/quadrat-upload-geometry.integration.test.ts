@@ -14,6 +14,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Connection, RowDataPacket } from 'mysql2/promise';
 import { cleanupTestMeasurements, insertDirectMeasurements, setupTestDatabase, teardownTestDatabase, type TestData } from '../setup/local-db-setup';
+import { exportedRowsForPlot } from './helpers/changeexportprobe';
+import { SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
 import {
   buildQuadratOverlapAcknowledgment,
   QUADRAT_OVERLAP_ACKNOWLEDGMENT_STATEMENT,
@@ -351,6 +353,23 @@ describe('Quadrat upload geometry enforcement (server write boundary)', () => {
     expect(event.statement).toBe(QUADRAT_OVERLAP_ACKNOWLEDGMENT_STATEMENT);
     expect(event.summaries[0].pairs.some((pair: { message: string }) => pair.message.includes('ACKA'))).toBe(true);
     expect(event.acknowledgedBy).toBeDefined();
+
+    // #592 D6: a quadrat upload is not audited row by row: one row for the file, one for the acknowledgment.
+    const quadratExportRows = await exportedRowsForPlot(connection, config.database, plotID);
+    const quadratFileRow = quadratExportRows.filter(row => row.ChangedTable === 'file_upload' && row.PrimaryKey === 'quadrats.csv').at(-1);
+    const acknowledgmentRow = quadratExportRows.filter(row => row.ChangedTable === 'quadrat_overlap_acknowledgment').at(-1);
+    console.log(`[quadrat export] ${JSON.stringify([quadratFileRow, acknowledgmentRow])}`);
+    expect(quadratFileRow).toMatchObject({ ChangedColumn: SUMMARY_COLUMN_MARKER, Action: 'I' });
+    expect(String(quadratFileRow?.Description).startsWith('Uploaded quadrats.csv (')).toBe(true);
+    expect(acknowledgmentRow).toMatchObject({
+      ChangedColumn: SUMMARY_COLUMN_MARKER,
+      Action: 'I',
+      Description: 'Acknowledged overlapping quadrats in upload quadrats.csv (1 layout(s))'
+    });
+    expect(
+      quadratExportRows.filter(row => row.ChangedTable === 'quadrats' && (row.New === 'ACKA' || row.New === 'ACKB')),
+      'quadrat rows written by an upload leave no per-row changelog entry'
+    ).toEqual([]);
   });
 
   it('rejects a row with a blank StartX with 400', async () => {
@@ -375,6 +394,53 @@ describe('Quadrat upload geometry enforcement (server write boundary)', () => {
     expect(body.code).toBe(INVALID_QUADRAT_GEOMETRY_CODE);
     expect(await countActiveQuadrats(connection, plotID)).toBe(BASELINE_QUADRAT_COUNT);
     expect(await findQuadratByName(connection, plotID, 'NAN01')).toBeNull();
+  });
+
+  describe('fractional quadrat sizes (DimensionX/DimensionY are INT columns that would round them)', () => {
+    const FRACTIONAL_DIMENSION = '2.5';
+
+    it.each([
+      { mode: UPLOAD_MODE_CLEAN_REUPLOAD, field: 'dimx' },
+      { mode: UPLOAD_MODE_CLEAN_REUPLOAD, field: 'dimy' },
+      { mode: UPLOAD_MODE_REVISIONS, field: 'dimx' },
+      { mode: UPLOAD_MODE_REVISIONS, field: 'dimy' }
+    ])('$mode: refuses a fractional $field with 400, naming the quadrat and field, and writes nothing', async ({ mode, field }) => {
+      const row = { quadrat: 'FRAC01', startx: '0', starty: '0', dimx: '20', dimy: '20', [field]: FRACTIONAL_DIMENSION };
+
+      const res = (await POST(buildQuadratUploadRequest(baseRequestBody({ uploadMode: mode, fileRowSet: { 'row-1': row } }))))!;
+
+      const body = await res.json();
+      expect(res.status, `response body: ${JSON.stringify(body)}`).toBe(HTTP_BAD_REQUEST);
+      expect(body.code).toBe(INVALID_QUADRAT_GEOMETRY_CODE);
+      expect(body.error).toContain('"FRAC01"');
+      expect(body.error).toContain(field);
+      expect(body.error).toContain(FRACTIONAL_DIMENSION);
+      expect(await countActiveQuadrats(connection, plotID), 'a refused upload must leave the plot untouched').toBe(BASELINE_QUADRAT_COUNT);
+      expect(await findQuadratByName(connection, plotID, 'FRAC01')).toBeNull();
+    });
+
+    it('accepts a whole number written with a decimal point and stores it unchanged', async () => {
+      const row = { quadrat: 'WHOLE01', startx: '0', starty: '0', dimx: '20.0', dimy: '20.00' };
+
+      const res = (await POST(buildQuadratUploadRequest(baseRequestBody({ fileRowSet: { 'row-1': row } }))))!;
+
+      expect(res.status, `response body: ${JSON.stringify(await res.clone().json())}`).toBe(HTTP_OK);
+      const persisted = await findQuadratByName(connection, plotID, 'WHOLE01');
+      expect(persisted).not.toBeNull();
+      expect(Number(persisted!.DimensionX)).toBe(20);
+      expect(Number(persisted!.DimensionY)).toBe(20);
+    });
+
+    it('accepts fractional StartX/StartY, which are decimal columns', async () => {
+      const row = { quadrat: 'START01', startx: '10.25', starty: '5.5', dimx: '20', dimy: '20' };
+
+      const res = (await POST(buildQuadratUploadRequest(baseRequestBody({ fileRowSet: { 'row-1': row } }))))!;
+
+      expect(res.status, `response body: ${JSON.stringify(await res.clone().json())}`).toBe(HTTP_OK);
+      const persisted = await findQuadratByName(connection, plotID, 'START01');
+      expect(Number(persisted!.StartX)).toBe(10.25);
+      expect(Number(persisted!.StartY)).toBe(5.5);
+    });
   });
 
   // =========================================================================
@@ -715,7 +781,7 @@ describe('Quadrat upload geometry enforcement (server write boundary)', () => {
       )
     ))!;
 
-    expect(res.status, 'the divergence refusal is a generic (non-geometry) error and surfaces as 503').not.toBe(HTTP_OK);
+    expect(res.status, 'the divergence refusal is a generic (non-geometry) error and surfaces as 409').not.toBe(HTTP_OK);
     const body = await res.json();
     expect(body.error).toMatch(/appears to replace the generated placeholder grid/i);
     expect(body.error).not.toMatch(/overlaps quadrat/i);

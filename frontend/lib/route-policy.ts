@@ -103,6 +103,8 @@ export const ROUTE_POLICIES = {
   // Dashboard metrics
   'dashboardmetrics/[metric]/[schema]/[plotIDParam]/[censusIDParam]': 'site-scoped',
   'dashboardmetrics/all/[schema]/[plotID]/[censusID]': 'site-scoped',
+  // Census overview (read-only publish facts; any site member)
+  'censusoverview/summary/[schema]/[plotID]/[censusID]': 'site-scoped',
   // Data fetch / paged data views
   'fetchall/[[...slugs]]': 'site-scoped',
   'fixeddata/[dataType]/[[...slugs]]': 'site-scoped',
@@ -112,10 +114,10 @@ export const ROUTE_POLICIES = {
   'formvalidation/[dataType]/[[...slugs]]': 'site-scoped',
   'details/cmid': 'site-scoped',
   'specieslimits/[plotID]/[plotCensusNumber]': 'site-scoped',
-  'resettableview/[gridType]/[plotID]/[censusID]': 'site-scoped',
   // Changelog
   'changelog/overview/[changelogType]/[[...options]]': 'site-scoped',
   // Recent changes explorer
+  'changes/explorer/export': 'site-scoped',
   'changes/explorer/facets': 'site-scoped',
   'changes/explorer/query': 'site-scoped',
   // Errors / validation explorer
@@ -132,6 +134,10 @@ export const ROUTE_POLICIES = {
   'validations/procedures/[validationType]': 'site-scoped',
   'validations/procedures/shared-cross-census-location': 'site-scoped',
   'validations/procedures/shared-dbh': 'site-scoped',
+  'validations/clearmeasurementerrors': 'site-scoped',
+  // Census-wide override/reset: site-scoped for the quarantine gate; the handler also requires an admin session.
+  'validations/override': 'site-scoped',
+  'validations/reset': 'site-scoped',
   'validations/run': 'site-scoped',
   'validations/updatepassedvalidations': 'site-scoped',
   'validations/validate-query': 'site-scoped',
@@ -168,7 +174,17 @@ export const ROUTE_POLICIES = {
   // membership up front; the handler then verifies the loaded job's
   // SchemaName matches the authorized query schema (404 on mismatch) before
   // the existing per-user ownership check (requireJobAccess) runs.
-  'uploadjobs/[jobId]': 'site-scoped'
+  'uploadjobs/[jobId]': 'site-scoped',
+  // Read-only "how many rows would a Clean Re-Upload replace" preview
+  // (issue #504): withRouteAuthz + fromQuery('schema'), plus the handler's own
+  // assertCanEditMeasurementScope plot/census check.
+  'uploads/replacement-preview': 'site-scoped',
+  // Clean Re-Upload census replacement: withRouteAuthz + fromBody('schema'), plus the handler's own
+  // upload-session owner check (the session's userId must be the caller).
+  'uploadsession/censusreplacement': 'site-scoped',
+  // Read-only "did the last browser upload on this census not finish" notice for View Data: withRouteAuthz +
+  // fromQuery('schema'); like the failed-row count, any signed-in member of the site may read it.
+  'uploadsession/interrupted': 'site-scoped'
 } satisfies Record<string, RoutePolicy>;
 
 /** Compile-time union of every declared route key. Adoption sites use this so a

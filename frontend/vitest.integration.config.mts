@@ -25,8 +25,9 @@ export default defineConfig({
 
     // Route suites queue ConnectionManager responses; the per-request schema
     // quarantine lookup would consume one. See the file's comment for why the
-    // default is "nothing quarantined" and where the real behavior is proven.
-    setupFiles: ['tests/integration/setup/schema-quarantine-mock.ts'],
+    // default is "nothing quarantined" and where the real behavior is proven. The
+    // schema-existence lookup is stubbed the same way, to "every schema exists".
+    setupFiles: ['tests/integration/setup/schema-quarantine-mock.ts', 'tests/integration/setup/schema-existence-mock.ts'],
 
     // SAFETY: ConnectionManager connects via getPoolMonitorInstance(), whose
     // sqlConfig.host = process.env.AZURE_SQL_SERVER — which points at PRODUCTION
@@ -44,7 +45,7 @@ export default defineConfig({
       // MySQL servers split the port (e.g. native mysqld on IPv4, docker proxy
       // on IPv6), the TEST_DB_* harness and ConnectionManager silently talk to
       // DIFFERENT servers and every cross-stack test fails with
-      // "Unknown database 'forestgeo_test_N'".
+      // "Unknown database 'forestgeo_test_<namespace>_1'".
       TEST_DB_HOST: '127.0.0.1'
     },
 

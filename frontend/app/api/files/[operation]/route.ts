@@ -18,24 +18,36 @@ import path from 'path';
 import type { Session } from 'next-auth';
 import { FormType, normalizeSourceFormat, SourceFormat } from '@/config/macros/formdetails';
 import { z } from 'zod';
+import { readUploadFormData } from '@/lib/uploads/upload-request-body';
+import { MAX_UPLOAD_FILE_BYTES, uploadFileTooLargeMessage } from '@/lib/uploads/upload-request-limits';
 
 // Force Node.js runtime for database and Azure SDK compatibility
 // mysql2 and @azure/storage-* are not compatible with Edge Runtime
 export const runtime = 'nodejs';
 
 // Security: Allowed file extensions and MIME types
-const ALLOWED_FILE_EXTENSIONS = ['.csv', '.txt', '.xlsx'] as const;
-const ALLOWED_MIME_TYPES = ['text/csv', 'text/plain', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'] as const;
-const MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB limit
+const TEXT_FILE_EXTENSIONS = ['.csv', '.txt', '.tsv'] as const;
+const XLSX_FILE_EXTENSION = '.xlsx';
+const ALLOWED_FILE_EXTENSIONS = [...TEXT_FILE_EXTENSIONS, XLSX_FILE_EXTENSION] as const;
+const XLSX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+// Browsers take a file's type from the operating system: Windows with Excel reports a .csv as
+// application/vnd.ms-excel, and a machine with no association for the extension reports nothing
+// (an empty type, or application/octet-stream). The extension check is what identifies the file;
+// stored blobs never take their content type from the client.
+const TEXT_FILE_MIME_TYPES = ['text/csv', 'text/plain', 'text/tab-separated-values', 'application/vnd.ms-excel', 'application/octet-stream', ''] as const;
 
 function isValidFileExtension(fileName: string): boolean {
   const ext = path.extname(fileName).toLowerCase();
-  return ALLOWED_FILE_EXTENSIONS.includes(ext as any);
+  return ALLOWED_FILE_EXTENSIONS.includes(ext as (typeof ALLOWED_FILE_EXTENSIONS)[number]);
 }
 
-function isValidMimeType(mimeType: string): boolean {
-  return ALLOWED_MIME_TYPES.includes(mimeType as any);
+function isValidMimeType(fileName: string, mimeType: string): boolean {
+  const ext = path.extname(fileName).toLowerCase();
+  if (ext === XLSX_FILE_EXTENSION) return mimeType === XLSX_MIME_TYPE;
+  return TEXT_FILE_MIME_TYPES.includes(mimeType as (typeof TEXT_FILE_MIME_TYPES)[number]);
 }
+
+const FILES_UPLOAD_ROUTE = '/api/files/upload';
 
 const READ_ONLY_CONTAINER_OPTIONS = { createIfMissing: false } as const;
 
@@ -190,13 +202,14 @@ async function handleUpload(request: NextRequest, context: RouteContext) {
   const scope = authorizeFileScope(session!, params);
   if (scope instanceof NextResponse) return scope;
 
-  let formData: FormData;
-  try {
-    formData = await request.formData();
-    if (formData === null || formData === undefined || formData.entries().next().done) {
-      throw new Error('No form data provided');
-    }
-  } catch {
+  const { formData, rejection } = await readUploadFormData(request, {
+    route: FILES_UPLOAD_ROUTE,
+    schema: params.schema ?? null,
+    fileName: params.fileName ?? null,
+    sourceFormat: normalizeSourceFormat(params.sourceFormat ?? SourceFormat.csv)
+  });
+  if (rejection) return rejection;
+  if (formData.entries().next().done) {
     return new NextResponse(JSON.stringify({ error: 'File is required' }), { status: HTTPResponses.INVALID_REQUEST });
   }
 
@@ -240,9 +253,9 @@ async function handleUpload(request: NextRequest, context: RouteContext) {
 
   // Security validations
   // 1. File size check
-  if (file.size > MAX_FILE_SIZE) {
-    ailogger.warn(`File too large: ${file.size} bytes (max: ${MAX_FILE_SIZE})`);
-    return new NextResponse(JSON.stringify({ error: `File too large. Maximum size is ${MAX_FILE_SIZE / (1024 * 1024)}MB` }), {
+  if (file.size > MAX_UPLOAD_FILE_BYTES) {
+    ailogger.warn(`File too large: ${file.size} bytes (max: ${MAX_UPLOAD_FILE_BYTES})`);
+    return new NextResponse(JSON.stringify({ error: uploadFileTooLargeMessage(file.size, normalizedSourceFormat) }), {
       status: HTTPResponses.PAYLOAD_TOO_LARGE
     });
   }
@@ -250,17 +263,17 @@ async function handleUpload(request: NextRequest, context: RouteContext) {
   // 2. File extension validation
   if (!isValidFileExtension(fileName)) {
     ailogger.warn(`Invalid file extension: ${fileName}`);
-    return new NextResponse(JSON.stringify({ error: 'Invalid file type. Only .csv, .txt, and .xlsx files are allowed' }), {
+    return new NextResponse(JSON.stringify({ error: 'Invalid file type. Only .csv, .txt, .tsv, and .xlsx files are allowed' }), {
       status: HTTPResponses.INVALID_REQUEST
     });
   }
 
   // 3. MIME type validation
-  if (!isValidMimeType(file.type)) {
+  if (!isValidMimeType(fileName, file.type)) {
     ailogger.warn(`Invalid MIME type: ${file.type} for file ${fileName}`);
     return new NextResponse(
       JSON.stringify({
-        error: 'Invalid file type. Only CSV, TXT, and XLSX files are allowed',
+        error: 'Invalid file type. Only CSV, TXT, TSV, and XLSX files are allowed',
         details: `Received MIME type: ${file.type}`
       }),
       { status: HTTPResponses.INVALID_REQUEST }
@@ -470,8 +483,7 @@ async function handleDownload(params: FileOperationParams & { filename?: string 
     ailogger.error('Download file error:', error);
     return new NextResponse(
       JSON.stringify({
-        error: 'Failed to download file',
-        details: error.message || 'Unknown error'
+        error: 'Failed to download file'
       }),
       { status: HTTPResponses.INTERNAL_SERVER_ERROR }
     );
@@ -509,8 +521,7 @@ async function handleDelete(params: FileOperationParams & { filename?: string },
     ailogger.error('Delete file error:', error);
     return new NextResponse(
       JSON.stringify({
-        error: 'Failed to delete file',
-        details: error.message || 'Unknown error'
+        error: 'Failed to delete file'
       }),
       { status: HTTPResponses.INTERNAL_SERVER_ERROR }
     );
@@ -575,8 +586,7 @@ async function handleList(scope: AuthorizedFileScope) {
     ailogger.error('File listing error:', error);
     return new NextResponse(
       JSON.stringify({
-        error: 'Failed to list files',
-        details: error.message || 'Unknown error'
+        error: 'Failed to list files'
       }),
       { status: HTTPResponses.INTERNAL_SERVER_ERROR }
     );

@@ -1,16 +1,33 @@
+import crypto from 'crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST } from './route';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { insertIngestionFailureRows } from '@/config/measurementerrors';
 import {
-  CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE,
   resetTemporaryMeasurementsSourceFormatColumnCacheForTests,
-  TEMP_MEASUREMENT_INSERT_BATCH_SIZE
+  STALE_BATCH_SCAN_INDEX,
+  TEMP_MEASUREMENT_INSERT_BATCH_SIZE,
+  TEMPORARY_MEASUREMENT_INSERT_COLUMNS
 } from '@/lib/ingestion/temporary-measurements';
 import { REFERENCE_REPLACEMENT_LOCK_TIMEOUT_MS, resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
 import { HTTPResponses } from '@/config/macros';
+import { UploadMode } from '@/config/uploadmodes';
 import { MAX_REFERENCE_UPLOAD_ROWS } from '@/lib/uploads/reference-upload-limits';
 import { SourceFormat } from '@/config/macros/formdetails';
+import {
+  BatchIDContainsSubBatchSeparatorError,
+  buildSubBatchID,
+  buildSubBatchPattern,
+  deriveArcgisCommitBatchID,
+  getIngestionBatchSize,
+  MAX_ORIGINAL_BATCH_ID_LENGTH,
+  MAX_SUB_BATCH_ORDINAL,
+  OriginalBatchIDTooLongError,
+  ReservedBatchIDError,
+  SUB_BATCH_SEPARATOR,
+  SubBatchOrdinalOverflowError
+} from '@/lib/uploads/batch-family';
+import { InvalidFirstRowOrdinalError } from '@/lib/uploads/stage-measurements';
 import { headerSignature } from '@/lib/column-mapping/mapping';
 import type { ColumnMapping } from '@/lib/column-mapping/types';
 import ailogger from '@/ailogger';
@@ -19,14 +36,10 @@ import {
   QUADRAT_OVERLAP_ACKNOWLEDGMENT_STATEMENT,
   validateQuadratCollectionDetailed
 } from '@/lib/provisioning/quadrat-collection-validation';
-
-/**
- * Matches the chunk LIMIT only when it terminates the whole statement — i.e. it
- * bounds the DELETE itself rather than an inner subquery.
- */
-function outerLimitPattern(): RegExp {
-  return new RegExp(`LIMIT\\s+${CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE}\\s*$`);
-}
+import { insertOrUpdate } from '@/components/processors/processorhelperfunctions';
+import { CENSUS_REPLACEMENT_STATEMENT, SESSION_LOCK_CLAUSE } from '@/tests/setup/census-replacement-statement-patterns';
+import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
+import { UPLOAD_REFUSED_CODE } from '@/lib/uploads/upload-refused-error';
 
 const { getCookieMock, authMock, handleUpsertMock } = vi.hoisted(() => ({
   getCookieMock: vi.fn(),
@@ -56,7 +69,13 @@ vi.mock('@/lib/db/connectionmanager', () => {
   const commitTransaction = vi.fn().mockResolvedValue(undefined);
   const rollbackTransaction = vi.fn().mockResolvedValue(undefined);
   const acquireApplicationLock = vi.fn().mockResolvedValue(true);
-  const instance = { executeQuery, beginTransaction, commitTransaction, rollbackTransaction, acquireApplicationLock };
+  let replacementTransactionCount = 0;
+  const withTransaction = vi.fn(async (work: (tx: { id: string; query: (sql: string, params?: unknown[]) => Promise<unknown> }) => Promise<unknown>) => {
+    replacementTransactionCount += 1;
+    const id = `tx-replacement-${replacementTransactionCount}`;
+    return work({ id, query: (sql, params) => executeQuery(sql, params, id) });
+  });
+  const instance = { executeQuery, beginTransaction, commitTransaction, rollbackTransaction, acquireApplicationLock, withTransaction };
   return {
     default: {
       getInstance: () => instance
@@ -86,8 +105,13 @@ vi.mock('@/config/uploadsessiontracker', () => ({
   UploadSessionOwnershipError: MockUploadSessionOwnershipError,
   UploadSessionState: {
     INITIALIZED: 'initialized',
-    UPLOADING: 'uploading'
-  }
+    UPLOADING: 'uploading',
+    UPLOADED: 'uploaded',
+    PROCESSING: 'processing',
+    COLLAPSING: 'collapsing',
+    ABANDONED: 'abandoned'
+  },
+  ACTIVE_UPLOAD_SESSION_STATES: ['initialized', 'uploading', 'uploaded', 'processing', 'collapsing']
 }));
 
 vi.mock('@/config/measurementerrors', async importOriginal => {
@@ -116,13 +140,58 @@ vi.mock('mysql2/promise', async importOriginal => {
 });
 
 /** Number of columns in the temporarymeasurements INSERT (FileID through PublishedStemID) */
-const TEMP_MEASUREMENT_COLUMNS_PER_ROW = 20;
+const TEMP_MEASUREMENT_COLUMNS_PER_ROW = TEMPORARY_MEASUREMENT_INSERT_COLUMNS.length;
+/** Position of the first staged row's BatchID among the INSERT params. */
+const STAGED_BATCH_ID_PARAM_INDEX = TEMPORARY_MEASUREMENT_INSERT_COLUMNS.indexOf('BatchID');
 
 const TEST_SESSION_ID = 'session-1';
+const CLEAN_REUPLOAD_SESSION = { mode: UploadMode.CLEAN_REUPLOAD };
+const REVISIONS_SESSION = { mode: UploadMode.REVISIONS };
+const STALE_SESSION_REASON = 'stale_session';
 const TEST_PLOT_ID = 22;
 const TEST_CENSUS_ID = 32;
 const TEST_BATCH_ID = 'batch-1';
 const TEST_FILE_NAME = 'SERC_census1_2025.csv';
+const SERVER_RESOLUTION_CSV_HEADERS = ['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes'];
+const VALID_RAW_ROW = {
+  tag: '100001',
+  stemtag: '1',
+  spcode: 'FAGR',
+  quadrat: '1011',
+  lx: '202',
+  ly: '104.5',
+  dbh: '3.5',
+  hom: '1.30',
+  date: '2010-03-17',
+  codes: 'LI'
+};
+/** The per-chunk scope check: one sampled row of the batch family, never an aggregate over it. */
+const FAMILY_SCOPE_SAMPLE_SQL = /SELECT PlotID AS plotID, CensusID AS censusID\s+FROM\s+\S*temporarymeasurements[\s\S]*LIMIT 1/;
+
+interface FakeUploadSession {
+  state: string;
+  markerSetAt: string | null;
+}
+const CENSUS_REPLACEMENT_MARKER_TIMESTAMP = '2026-10-27 12:00:00';
+const ABANDONED_SESSION_STATE = 'abandoned';
+const STAGING_TRANSACTION_ID = 'tx-test';
+
+function freshUploadSession(): FakeUploadSession {
+  return { state: 'uploading', markerSetAt: null };
+}
+
+/** Answers the census replacement's session statements; returns undefined for anything else. */
+function answerUploadSessionStatement(session: FakeUploadSession, sql: string): unknown {
+  if (CENSUS_REPLACEMENT_STATEMENT.MARKER_COLUMN_STATE.test(sql)) return [{ tableCount: 1, columnCount: 1 }];
+  if (CENSUS_REPLACEMENT_STATEMENT.SESSION_LOCK.test(sql))
+    return [{ state: session.state, plot_id: TEST_PLOT_ID, census_id: TEST_CENSUS_ID, census_replacement_completed_at: session.markerSetAt }];
+  if (CENSUS_REPLACEMENT_STATEMENT.MARKER_PROBE.test(sql)) return [{ census_replacement_completed_at: session.markerSetAt }];
+  if (CENSUS_REPLACEMENT_STATEMENT.MARKER_UPDATE.test(sql)) {
+    session.markerSetAt = CENSUS_REPLACEMENT_MARKER_TIMESTAMP;
+    return { affectedRows: 1 };
+  }
+  return undefined;
+}
 
 function makeMeasurementRequest(overrides: Partial<Record<string, unknown>> = {}) {
   const body = {
@@ -194,6 +263,41 @@ function makeFixedDataRequest(
 }
 
 /**
+ * formType values outside the attributes/quadrats/personnel/species allowlist
+ * fall through to the generic per-row `insertOrUpdate` loop in route.ts's
+ * fixed-data `else` branch (#507) rather than one of the dedicated
+ * reference-data-writers. Named `coordinates` only as a plausible example —
+ * insertOrUpdate itself is mocked, so this request never reaches real table
+ * logic.
+ */
+function makeGenericFormTypeRequest(fileRowSet: Record<string, unknown>, overrides: Partial<Record<string, unknown>> = {}) {
+  const body = {
+    schema: 'forestgeo_testing',
+    formType: 'coordinates',
+    fileName: 'coordinates.csv',
+    plot: { plotID: TEST_PLOT_ID },
+    census: { dateRanges: [{ censusID: TEST_CENSUS_ID }] },
+    user: 'Test User',
+    fileRowSet,
+    ...overrides
+  };
+
+  const req = new Request('http://localhost/api/sqlpacketload', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-upload-session-id': TEST_SESSION_ID
+    },
+    body: JSON.stringify(body)
+  }) as any;
+  req.json = async () => body;
+  req.nextUrl = new URL('http://localhost/api/sqlpacketload');
+  return req;
+}
+
+const PRIOR_CORE_MEASUREMENT_IDS_FOR_OVERFLOW_TEST = [501, 502];
+
+/**
  * Primes the measurement-staging query mocks by STATEMENT rather than by call
  * order.
  *
@@ -204,22 +308,30 @@ function makeFixedDataRequest(
  * `undefined` to a downstream call and surfacing as an unrelated 500. Keying on
  * the SQL keeps these tests about the behaviour they name.
  */
-function primeMeasurementQueries(manager: any, options: { stagedRowsAfterInsert?: number } = {}): void {
-  // insertedCount is measured as the staged-row delta across the INSERT(s).
-  // stagedRowsAfterInsert lets a chunk-splitting test declare the post-insert
-  // total without depending on how many INSERT statements it was split into.
-  const stagedRowsAfterInsert = options.stagedRowsAfterInsert ?? 1;
-  let insertSeen = false;
-  manager.executeQuery.mockImplementation(async (sql: string) => {
+function primeMeasurementQueries(manager: any, session: FakeUploadSession = freshUploadSession(), priorCoreMeasurementIDs: number[] = []): void {
+  let priorIDsStillToServe = [...priorCoreMeasurementIDs];
+  // insertedCount is the INSERT IGNORE affectedRows sum, so a staging INSERT
+  // reports one affected row per VALUES tuple, as MySQL does when nothing is ignored.
+  manager.executeQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
     const text = String(sql);
+    const sessionAnswer = answerUploadSessionStatement(session, text);
+    if (sessionAnswer !== undefined) return sessionAnswer;
+    if (CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_ID_SELECT.test(text)) {
+      const servedIDs = priorIDsStillToServe;
+      priorIDsStillToServe = [];
+      return servedIDs.map(id => ({ CoreMeasurementID: id }));
+    }
+    if (CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE.test(text)) {
+      return { affectedRows: priorCoreMeasurementIDs.length };
+    }
+    // Must stay before the broader includes('SELECT PlotID') branch, which would also match it.
+    if (FAMILY_SCOPE_SAMPLE_SQL.test(text)) return [];
     if (text.includes('SELECT PlotID')) return [{ PlotID: TEST_PLOT_ID }];
-    if (text.includes('distinctPlotCount')) return [{ distinctPlotCount: 0, distinctCensusCount: 0, plotID: null, censusID: null }];
-    if (text.includes('COUNT(') && text.includes('temporarymeasurements')) return [{ count: insertSeen ? stagedRowsAfterInsert : 0 }];
     if (text.includes('COUNT(')) return [{ count: 0 }];
     if (text.trimStart().toUpperCase().startsWith('DELETE')) return { affectedRows: 0 };
     if (text.trimStart().toUpperCase().startsWith('INSERT')) {
-      if (text.includes('temporarymeasurements')) insertSeen = true;
-      return { affectedRows: 1, insertId: 1 };
+      const stagedTupleCount = text.includes('temporarymeasurements') && Array.isArray(params) ? params.length / TEMP_MEASUREMENT_COLUMNS_PER_ROW : 1;
+      return { affectedRows: stagedTupleCount, insertId: 1 };
     }
     return [];
   });
@@ -237,12 +349,13 @@ describe('sqlpacketload measurement scope validation', () => {
     // a 'global' admin session clears it so these behavioral tests reach the handler body.
     authMock.mockResolvedValue({ user: { id: 'user-1', userStatus: 'global', sites: [] } });
     getCookieMock.mockResolvedValue(undefined);
-    requireUploadSessionOwnershipMock.mockResolvedValue(undefined);
+    requireUploadSessionOwnershipMock.mockResolvedValue(CLEAN_REUPLOAD_SESSION);
     resetTemporaryMeasurementsSourceFormatColumnCacheForTests();
     resetUploadSessionReplacementMarkerCacheForTests();
     mockConnectionManager.beginTransaction.mockResolvedValue('tx-test');
     mockConnectionManager.commitTransaction.mockResolvedValue(undefined);
     mockConnectionManager.rollbackTransaction.mockResolvedValue(undefined);
+    mockConnectionManager.acquireApplicationLock.mockResolvedValue(true);
   });
 
   it('rejects invalid sourceFormat before touching measurement scope data', async () => {
@@ -300,9 +413,7 @@ describe('sqlpacketload measurement scope validation', () => {
   });
 
   it('rejects when an existing batch already has a different census scope', async () => {
-    mockConnectionManager.executeQuery
-      .mockResolvedValueOnce([{ PlotID: TEST_PLOT_ID }])
-      .mockResolvedValueOnce([{ distinctPlotCount: 1, distinctCensusCount: 1, plotID: TEST_PLOT_ID, censusID: 99 }]);
+    mockConnectionManager.executeQuery.mockResolvedValueOnce([{ PlotID: TEST_PLOT_ID }]).mockResolvedValueOnce([{ plotID: TEST_PLOT_ID, censusID: 99 }]);
 
     const res = (await POST(makeMeasurementRequest()))!;
 
@@ -310,6 +421,230 @@ describe('sqlpacketload measurement scope validation', () => {
     const body = await res.json();
     expect(body.error).toMatch(/Existing batch scope does not match incoming plot\/census/i);
     expect(mockConnectionManager.beginTransaction).not.toHaveBeenCalled();
+  });
+
+  it('samples one row of the batch family for the scope check instead of aggregating the whole batch', async () => {
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest()))!;
+
+    const executedSql: string[] = mockConnectionManager.executeQuery.mock.calls.map((call: any[]) => String(call[0]));
+    const scopeSampleCall = mockConnectionManager.executeQuery.mock.calls.find((call: any[]) => FAMILY_SCOPE_SAMPLE_SQL.test(String(call[0])));
+    const aggregateScopeSql = executedSql.filter(sql => /COUNT\(DISTINCT/i.test(sql));
+    console.log(`[scope-sample] status=${res.status} sampleParams=${JSON.stringify(scopeSampleCall?.[1])} aggregateScopeQueries=${aggregateScopeSql.length}`);
+
+    expect(res.status).toBe(HTTPResponses.OK);
+    expect(scopeSampleCall, 'the scope check must issue a LIMIT 1 family sample').toBeDefined();
+    expect(scopeSampleCall[1]).toEqual([TEST_FILE_NAME, TEST_BATCH_ID, buildSubBatchPattern(TEST_BATCH_ID)]);
+    expect(aggregateScopeSql).toEqual([]);
+  });
+
+  it('rejects with CONFLICT when the sampled family row belongs to a different plot', async () => {
+    const OTHER_PLOT_ID = TEST_PLOT_ID + 1;
+    mockConnectionManager.executeQuery
+      .mockResolvedValueOnce([{ PlotID: TEST_PLOT_ID }])
+      .mockResolvedValueOnce([{ plotID: OTHER_PLOT_ID, censusID: TEST_CENSUS_ID }]);
+
+    const res = (await POST(makeMeasurementRequest()))!;
+    const body = await res.json();
+    console.log(`[scope-sample-conflict] status=${res.status} body=${JSON.stringify(body)}`);
+
+    expect(res.status).toBe(HTTPResponses.CONFLICT);
+    expect(body.details).toMatchObject({ batchPlotID: OTHER_PLOT_ID, batchCensusID: TEST_CENSUS_ID, resolvedPlotID: TEST_PLOT_ID });
+    expect(mockConnectionManager.beginTransaction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a negative ordinal', -1],
+    ['a fractional ordinal', 1.5],
+    ['a numeric string', '3'],
+    ['an ordinal beyond the safe-integer range', 1e300],
+    ['an ordinal whose own sub-batch cannot be named', getIngestionBatchSize() * MAX_SUB_BATCH_ORDINAL]
+  ])('rejects %s as firstRowOrdinal with INVALID_REQUEST before touching the database', async (_label, firstRowOrdinal) => {
+    const expectedCode = new InvalidFirstRowOrdinalError(firstRowOrdinal).code;
+
+    const res = (await POST(makeMeasurementRequest({ firstRowOrdinal })))!;
+    const body = await res.json();
+    console.log(`[first-row-ordinal] value=${JSON.stringify(firstRowOrdinal)} status=${res.status} body=${JSON.stringify(body)}`);
+
+    expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body.code).toBe(expectedCode);
+    expect(body.error).toContain('firstRowOrdinal');
+    expect(mockConnectionManager.executeQuery).not.toHaveBeenCalled();
+    expect(mockConnectionManager.beginTransaction).not.toHaveBeenCalled();
+  });
+
+  it('stages under the original batch ID when firstRowOrdinal is absent (legacy client)', async () => {
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest()))!;
+    const insertCall = mockConnectionManager.executeQuery.mock.calls.find((call: any[]) =>
+      String(call[0]).includes('INSERT IGNORE INTO `forestgeo_testing`.temporarymeasurements')
+    );
+    console.log(`[first-row-ordinal-absent] status=${res.status} stagedBatchID=${insertCall?.[1]?.[STAGED_BATCH_ID_PARAM_INDEX]}`);
+
+    expect(res.status).toBe(HTTPResponses.OK);
+    expect(insertCall[1][STAGED_BATCH_ID_PARAM_INDEX]).toBe(TEST_BATCH_ID);
+  });
+
+  it('stages each row under its final sub-batch when firstRowOrdinal is sent', async () => {
+    const FIRST_SUB_BATCH_ORDINAL = 1;
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest({ firstRowOrdinal: 0 })))!;
+    const insertCall = mockConnectionManager.executeQuery.mock.calls.find((call: any[]) =>
+      String(call[0]).includes('INSERT IGNORE INTO `forestgeo_testing`.temporarymeasurements')
+    );
+    console.log(`[first-row-ordinal-zero] status=${res.status} stagedBatchID=${insertCall?.[1]?.[STAGED_BATCH_ID_PARAM_INDEX]}`);
+
+    expect(res.status).toBe(HTTPResponses.OK);
+    expect(insertCall[1][STAGED_BATCH_ID_PARAM_INDEX]).toBe(buildSubBatchID(TEST_BATCH_ID, FIRST_SUB_BATCH_ORDINAL));
+  });
+
+  it('rejects a batch ID with no room for the sub-batch suffix with INVALID_REQUEST and stages nothing', async () => {
+    const overLongBatchID = 'b'.repeat(MAX_ORIGINAL_BATCH_ID_LENGTH + 1);
+    const expectedCode = new OriginalBatchIDTooLongError(overLongBatchID).code;
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest({ batchID: overLongBatchID, firstRowOrdinal: 0 })))!;
+    const body = await res.json();
+    const stagingInserts = mockConnectionManager.executeQuery.mock.calls.filter(
+      (call: any[]) => String(call[0]).includes('temporarymeasurements') && String(call[0]).trimStart().startsWith('INSERT')
+    );
+    console.log(
+      `[batch-id-too-long] length=${overLongBatchID.length} status=${res.status} body=${JSON.stringify(body)} stagingInserts=${stagingInserts.length}`
+    );
+
+    expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body.code).toBe(expectedCode);
+    expect(stagingInserts).toHaveLength(0);
+    expect(mockConnectionManager.executeQuery, 'the batch ID is rejected before any query').not.toHaveBeenCalled();
+    expect(mockConnectionManager.beginTransaction).not.toHaveBeenCalled();
+    expect(mockConnectionManager.commitTransaction).not.toHaveBeenCalled();
+  });
+
+  describe.each([
+    { scenario: 'with firstRowOrdinal', overrides: { firstRowOrdinal: 0 } },
+    { scenario: 'without firstRowOrdinal', overrides: {} }
+  ])('client batch ID containing the sub-batch separator ($scenario)', ({ overrides }) => {
+    it('is rejected with INVALID_REQUEST before any query or transaction', async () => {
+      const separatorBatchID = `batch-1${SUB_BATCH_SEPARATOR}001`;
+      const expectedCode = new BatchIDContainsSubBatchSeparatorError(separatorBatchID).code;
+      primeMeasurementQueries(mockConnectionManager);
+
+      const res = (await POST(makeMeasurementRequest({ batchID: separatorBatchID, ...overrides })))!;
+      const body = await res.json();
+      console.log(`[batch-id-separator] batchID=${separatorBatchID} status=${res.status} body=${JSON.stringify(body)}`);
+
+      expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+      expect(body.code).toBe(expectedCode);
+      expect(mockConnectionManager.executeQuery, 'the batch ID is rejected before any query').not.toHaveBeenCalled();
+      expect(mockConnectionManager.beginTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('client batch ID in the ArcGIS commit shape or one of its collation aliases (#561 AU17)', () => {
+    const derivedArcgisBatchID = deriveArcgisCommitBatchID(crypto.randomUUID());
+    const WRITE_STATEMENT_PATTERN = /^\s*(INSERT|DELETE)\b/i;
+
+    it.each([
+      ['the derived id', derivedArcgisBatchID],
+      ['uppercase', derivedArcgisBatchID.toUpperCase()]
+    ])('is rejected with RESERVED_BATCH_ID for %s and writes nothing', async (_label, arcgisShapedBatchID) => {
+      const expectedCode = new ReservedBatchIDError(arcgisShapedBatchID, 'test').code;
+      primeMeasurementQueries(mockConnectionManager);
+
+      const res = (await POST(makeMeasurementRequest({ batchID: arcgisShapedBatchID, firstRowOrdinal: 0 })))!;
+      const body = await res.json();
+      const writeStatements = mockConnectionManager.executeQuery.mock.calls.filter((call: any[]) => WRITE_STATEMENT_PATTERN.test(String(call[0])));
+      console.log(
+        `[AU17 sqlpacketload] batchID=${arcgisShapedBatchID} status=${res.status} body=${JSON.stringify(body)} writeStatements=${writeStatements.length}`
+      );
+
+      expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+      expect(body.code).toBe(expectedCode);
+      expect(expectedCode).toBe('RESERVED_BATCH_ID');
+      expect(writeStatements).toHaveLength(0);
+    });
+  });
+
+  it('still stages a normal client batch ID that has no sub-batch separator', async () => {
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest({ batchID: 'm9x7k2a-8fh3k9d2x5p', firstRowOrdinal: 0 })))!;
+    const insertCall = mockConnectionManager.executeQuery.mock.calls.find((call: any[]) =>
+      String(call[0]).includes('INSERT IGNORE INTO `forestgeo_testing`.temporarymeasurements')
+    );
+    console.log(`[batch-id-normal] status=${res.status} stagedBatchID=${insertCall?.[1]?.[STAGED_BATCH_ID_PARAM_INDEX]}`);
+
+    expect(res.status).toBe(HTTPResponses.OK);
+    expect(insertCall[1][STAGED_BATCH_ID_PARAM_INDEX]).toBe(buildSubBatchID('m9x7k2a-8fh3k9d2x5p', 1));
+  });
+
+  it('rejects a chunk whose later rows spill past the last nameable sub-batch with INVALID_REQUEST and stages nothing', async () => {
+    const firstRowOrdinal = getIngestionBatchSize() * MAX_SUB_BATCH_ORDINAL - 1;
+    const SPILLING_ROW_OFFSET = 1;
+    const expectedCode = new SubBatchOrdinalOverflowError(TEST_BATCH_ID, firstRowOrdinal + SPILLING_ROW_OFFSET, MAX_SUB_BATCH_ORDINAL + 1).code;
+    primeMeasurementQueries(mockConnectionManager, freshUploadSession(), PRIOR_CORE_MEASUREMENT_IDS_FOR_OVERFLOW_TEST);
+
+    const res = (await POST(
+      makeMeasurementRequest({ firstRowOrdinal, rawRows: [VALID_RAW_ROW, VALID_RAW_ROW], csvHeaders: SERVER_RESOLUTION_CSV_HEADERS, fileRowSet: {} })
+    ))!;
+    const body = await res.json();
+    const stagingInserts = mockConnectionManager.executeQuery.mock.calls.filter(
+      (call: any[]) => String(call[0]).includes('temporarymeasurements') && String(call[0]).trimStart().startsWith('INSERT')
+    );
+    const deletes = mockConnectionManager.executeQuery.mock.calls.filter((call: any[]) => /^\s*DELETE\b/.test(String(call[0])));
+    console.log(
+      `[sub-batch-overflow] firstRowOrdinal=${firstRowOrdinal} status=${res.status} body=${JSON.stringify(body)} stagingInserts=${stagingInserts.length} ` +
+        `withTransaction=${mockConnectionManager.withTransaction.mock.calls.length} deletes=${deletes.length}`
+    );
+
+    expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body.code).toBe(expectedCode);
+    expect(stagingInserts).toHaveLength(0);
+    expect(mockConnectionManager.commitTransaction).not.toHaveBeenCalled();
+    expect(mockConnectionManager.withTransaction, 'the census must not be replaced for an ordinal that can never be staged').not.toHaveBeenCalled();
+    expect(deletes, 'no DELETE may run for an ordinal that can never be staged').toHaveLength(0);
+  });
+
+  it('rejects a largest-safe-integer firstRowOrdinal ahead of a leading invalid row with INVALID_REQUEST, not a retried 500, and deletes nothing', async () => {
+    const SERVER_RESOLUTION_CSV_HEADERS = ['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes'];
+    const validRow = {
+      tag: '100001',
+      stemtag: '1',
+      spcode: 'FAGR',
+      quadrat: '1011',
+      lx: '202',
+      ly: '104.5',
+      dbh: '3.5',
+      hom: '1.30',
+      date: '2010-03-17',
+      codes: 'LI'
+    };
+    const invalidNonBlankRow = { ...validRow, dbh: 'not-a-number' };
+    const expectedCode = new InvalidFirstRowOrdinalError(Number.MAX_SAFE_INTEGER).code;
+    primeMeasurementQueries(mockConnectionManager, freshUploadSession(), PRIOR_CORE_MEASUREMENT_IDS_FOR_OVERFLOW_TEST);
+
+    const res = (await POST(
+      makeMeasurementRequest({
+        firstRowOrdinal: Number.MAX_SAFE_INTEGER,
+        rawRows: [invalidNonBlankRow, VALID_RAW_ROW],
+        csvHeaders: SERVER_RESOLUTION_CSV_HEADERS,
+        fileRowSet: {}
+      })
+    ))!;
+    const body = await res.json();
+    const deletes = mockConnectionManager.executeQuery.mock.calls.filter((call: any[]) => /^\s*DELETE\b/.test(String(call[0])));
+    console.log(
+      `[unsafe-first-row-ordinal] status=${res.status} body=${JSON.stringify(body)} withTransaction=${mockConnectionManager.withTransaction.mock.calls.length} deletes=${deletes.length}`
+    );
+
+    expect(res.status, 'a request that can never succeed must be a 400 the browser does not retry').toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body.code).toBe(expectedCode);
+    expect(mockConnectionManager.withTransaction, 'the census must not be replaced for an ordinal that can never be staged').not.toHaveBeenCalled();
+    expect(mockConnectionManager.beginTransaction).not.toHaveBeenCalled();
+    expect(deletes, 'no DELETE may run for an ordinal that can never be staged').toHaveLength(0);
   });
 
   it('accepts valid scope and inserts temporary rows using the resolved plot/census IDs', async () => {
@@ -328,6 +663,215 @@ describe('sqlpacketload measurement scope validation', () => {
     expect(insertCall[1].slice(0, 6)).toEqual([TEST_FILE_NAME, TEST_BATCH_ID, TEST_SESSION_ID, 'csv', TEST_PLOT_ID, TEST_CENSUS_ID]);
   });
 
+  // ---------------------------------------------------------------------
+  // Issue #507 — the server must resolve ChangedBy from the authenticated
+  // session (authenticatedSessionIdentity), never from the client-supplied
+  // `body.user` field. makeMeasurementRequest() always sends `user: 'Test
+  // User'`; the session mocked in beforeEach resolves to 'user-1'. If the
+  // handler ever reads `body.user` again, this assertion catches it even
+  // though nothing here is a destructive migration.
+  // ---------------------------------------------------------------------
+
+  it('records the authenticated session identity as ChangedBy in the measurement changelog, ignoring forged body.user', async () => {
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest({ user: 'Test User' })))!;
+
+    expect(res.status).toBe(200);
+
+    const changelogCall = mockConnectionManager.executeQuery.mock.calls.find(
+      (call: any[]) => String(call[0]).includes('unifiedchangelog') && String(call[0]).toUpperCase().includes('INSERT')
+    );
+    expect(changelogCall, 'measurement staging must write a file_upload changelog row').toBeDefined();
+    const [, changelogParams] = changelogCall;
+    // [TableName, RecordID, Operation, NewRowState, ChangedBy, PlotID, CensusID]
+    expect(changelogParams[4]).toBe('user-1');
+    expect(changelogParams).not.toContain('Test User');
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #507 — chunkSequence must be a positive safe integer with ONE
+  // canonical representation before it is used to build the chunk identity
+  // key; a present-but-invalid value is a rejectable request error.
+  // ---------------------------------------------------------------------
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, '1.5', 'abc', '', '   ', '01', ' 1', '1e0', '+1'])(
+    'rejects an invalid chunkSequence (%p) before any staging write',
+    async invalidChunkSequence => {
+      primeMeasurementQueries(mockConnectionManager);
+      const res = (await POST(makeMeasurementRequest({ chunkSequence: invalidChunkSequence })))!;
+
+      expect(res.status).toBe(400);
+      const body = await res.json();
+      expect(body.code).toBe('MEASUREMENT_CHUNK_SEQUENCE_INVALID');
+      expect(mockConnectionManager.beginTransaction).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([1, 7, '3', Number.MAX_SAFE_INTEGER])('accepts a canonical positive chunkSequence (%p) and stages normally', async validChunkSequence => {
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest({ chunkSequence: validChunkSequence })))!;
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.insertedCount).toBe(1);
+  });
+
+  it('omitting chunkSequence falls back to the content-hash identity rather than being rejected', async () => {
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest()))!;
+
+    expect(res.status).toBe(200);
+  });
+
+  // ---------------------------------------------------------------------
+  // Issue #504 — a header-only / entirely-blank chunk must never reach the
+  // destructive CLEAN_REUPLOAD census-replacement cleanup or staging INSERT,
+  // and must never surface as a retryable 500.
+  // ---------------------------------------------------------------------
+
+  it('rejects an empty fileRowSet (legacy pre-keyed path) with 422 before any staging write or cleanup', async () => {
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(makeMeasurementRequest({ fileRowSet: {} })))!;
+
+    expect(res.status).toBe(422);
+    const body = await res.json();
+    expect(body.code).toBe('EMPTY_MEASUREMENT_UPLOAD');
+    expect(body.error).toMatch(/no data rows/i);
+    expect(body.fileName).toBe(TEST_FILE_NAME);
+    expect(body.batchID).toBe(TEST_BATCH_ID);
+
+    const executedSQL = mockConnectionManager.executeQuery.mock.calls.map((call: any[]) => String(call[0]));
+    expect(executedSQL.some((sql: string) => sql.includes('temporarymeasurements') && sql.trimStart().toUpperCase().startsWith('INSERT'))).toBe(false);
+    expect(executedSQL.some((sql: string) => sql.trimStart().toUpperCase().startsWith('DELETE'))).toBe(false);
+    expect(mockConnectionManager.commitTransaction).not.toHaveBeenCalled();
+    console.log(
+      '[504] beginTransaction calls:',
+      mockConnectionManager.beginTransaction.mock.calls.length,
+      'withTransaction calls:',
+      mockConnectionManager.withTransaction.mock.calls.length
+    );
+    expect(mockConnectionManager.beginTransaction, 'the staging transaction opens, finds nothing to stage and rolls back').toHaveBeenCalledTimes(1);
+    expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledWith(STAGING_TRANSACTION_ID);
+  });
+
+  it('rejects an empty rawRows chunk (server-resolution path) with 422 before any staging write or cleanup', async () => {
+    primeMeasurementQueries(mockConnectionManager);
+
+    const res = (await POST(
+      makeMeasurementRequest({
+        rawRows: [],
+        csvHeaders: ['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes'],
+        fileRowSet: {}
+      })
+    ))!;
+
+    expect(res.status).toBe(422);
+    const body = await res.json();
+    expect(body.code).toBe('EMPTY_MEASUREMENT_UPLOAD');
+
+    const executedSQL = mockConnectionManager.executeQuery.mock.calls.map((call: any[]) => String(call[0]));
+    expect(executedSQL.some((sql: string) => sql.includes('temporarymeasurements') && sql.trimStart().toUpperCase().startsWith('INSERT'))).toBe(false);
+    expect(executedSQL.some((sql: string) => sql.trimStart().toUpperCase().startsWith('DELETE'))).toBe(false);
+    expect(mockConnectionManager.commitTransaction).not.toHaveBeenCalled();
+    console.log(
+      '[504] beginTransaction calls:',
+      mockConnectionManager.beginTransaction.mock.calls.length,
+      'withTransaction calls:',
+      mockConnectionManager.withTransaction.mock.calls.length
+    );
+    expect(mockConnectionManager.beginTransaction, 'the staging transaction opens, finds nothing to stage and rolls back').toHaveBeenCalledTimes(1);
+    expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledWith(STAGING_TRANSACTION_ID);
+  });
+
+  describe('a chunk takes the session lock and replaces nothing (#555)', () => {
+    const PRIOR_CORE_MEASUREMENT_IDS = [501, 502];
+    const REPLACEMENT_STATEMENT_KINDS = [
+      ['error-link delete', CENSUS_REPLACEMENT_STATEMENT.ERROR_LINK_DELETE],
+      ['measurement delete', CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE],
+      ['census-replacement summary write', CENSUS_REPLACEMENT_STATEMENT.REPLACEMENT_SUMMARY_WRITE],
+      ['legacy failedmeasurements delete', CENSUS_REPLACEMENT_STATEMENT.LEGACY_DELETE],
+      ['uploadmetrics delete', CENSUS_REPLACEMENT_STATEMENT.METRICS_DELETE],
+      ['session marker update', CENSUS_REPLACEMENT_STATEMENT.MARKER_UPDATE]
+    ] as const;
+
+    function callsMatching(pattern: RegExp): any[][] {
+      return mockConnectionManager.executeQuery.mock.calls.filter((call: any[]) => pattern.test(String(call[0])));
+    }
+
+    it('R1: a first measurement chunk takes the session lock in the staging transaction and issues no census write (catches: staging that replaces the census before the whole upload is stored)', async () => {
+      primeMeasurementQueries(mockConnectionManager, freshUploadSession(), PRIOR_CORE_MEASUREMENT_IDS);
+
+      const res = (await POST(makeMeasurementRequest()))!;
+
+      const statementLog = mockConnectionManager.executeQuery.mock.calls.map((call: any[]) => [call[2], String(call[0]).replace(/\s+/g, ' ').slice(0, 100)]);
+      console.log('[R1] status:', res.status, 'transaction id and statement per call:', statementLog);
+      expect(res.status).toBe(HTTPResponses.OK);
+      expect(mockConnectionManager.commitTransaction).toHaveBeenCalledWith(STAGING_TRANSACTION_ID);
+      expect(mockConnectionManager.withTransaction, 'the route must open no replacement transaction').not.toHaveBeenCalled();
+
+      for (const [kind, pattern] of REPLACEMENT_STATEMENT_KINDS) {
+        expect(callsMatching(pattern), `a chunk must not issue a ${kind}`).toHaveLength(0);
+      }
+      const sessionLocks = callsMatching(CENSUS_REPLACEMENT_STATEMENT.SESSION_LOCK);
+      expect(sessionLocks).toHaveLength(1);
+      expect(sessionLocks[0][2], 'the session lock belongs to the staging transaction').toBe(STAGING_TRANSACTION_ID);
+      expect(String(sessionLocks[0][0])).toMatch(SESSION_LOCK_CLAUSE);
+
+      const stagingInserts = callsMatching(/INSERT IGNORE INTO\s+\S+\.temporarymeasurements/);
+      expect(stagingInserts.length).toBeGreaterThan(0);
+      for (const call of stagingInserts) expect(call[2]).toBe(STAGING_TRANSACTION_ID);
+    });
+
+    it('R2a: a session that is no longer active returns 409 and is not retried (catches: wrong error mapping, or a retry of a deterministic refusal)', async () => {
+      primeMeasurementQueries(mockConnectionManager, { state: ABANDONED_SESSION_STATE, markerSetAt: null }, PRIOR_CORE_MEASUREMENT_IDS);
+
+      const res = (await POST(makeMeasurementRequest()))!;
+
+      const body = await res.json();
+      console.log('[R2a] status:', res.status, 'body:', body, 'beginTransaction calls:', mockConnectionManager.beginTransaction.mock.calls.length);
+      expect(res.status).toBe(HTTPResponses.CONFLICT);
+      expect(body).toMatchObject({ responseMessage: 'Upload session conflict', fileName: TEST_FILE_NAME, batchID: TEST_BATCH_ID });
+      expect(body.error).toMatch(/abandoned/);
+      expect(mockConnectionManager.beginTransaction, 'the refusal is deterministic and must not be retried').toHaveBeenCalledTimes(1);
+      expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledWith(STAGING_TRANSACTION_ID);
+      expect(callsMatching(/^\s*DELETE\b/), 'no census row may be deleted').toHaveLength(0);
+      expect(callsMatching(/INSERT IGNORE INTO\s+\S+\.temporarymeasurements/)).toHaveLength(0);
+    });
+  });
+
+  describe('the chunk and its session agree about Clean Re-Upload (stale tabs and legacy sessions)', () => {
+    it.each([
+      ['a Clean Re-Upload chunk of a session stored as revisions', undefined, REVISIONS_SESSION],
+      ['a Clean Re-Upload chunk of a legacy session with no stored mode', undefined, { mode: undefined }],
+      ['a revisions chunk of a session stored as Clean Re-Upload', UploadMode.REVISIONS, CLEAN_REUPLOAD_SESSION]
+    ])('%s answers 409 with the stale-session reason and stages nothing', async (_label, requestMode, storedSession) => {
+      primeMeasurementQueries(mockConnectionManager);
+      requireUploadSessionOwnershipMock.mockResolvedValueOnce(storedSession);
+
+      const res = (await POST(makeMeasurementRequest(requestMode ? { uploadMode: requestMode } : {})))!;
+
+      const body = await res.json();
+      console.log('[mode-mismatch] status:', res.status, 'body:', body);
+      expect(res.status).toBe(HTTPResponses.CONFLICT);
+      expect(body.details).toEqual({ reason: STALE_SESSION_REASON });
+      expect(body.error.toLowerCase()).toContain('upload session');
+      expect(mockConnectionManager.beginTransaction).not.toHaveBeenCalled();
+    });
+
+    it('a revisions chunk of a revisions session stages normally', async () => {
+      primeMeasurementQueries(mockConnectionManager);
+      requireUploadSessionOwnershipMock.mockResolvedValueOnce(REVISIONS_SESSION);
+
+      const res = (await POST(makeMeasurementRequest({ uploadMode: UploadMode.REVISIONS })))!;
+
+      expect(res.status).toBe(HTTPResponses.OK);
+    });
+  });
+
   it('rejects measurement filenames longer than 50 characters before querying or staging', async () => {
     const res = (await POST(makeMeasurementRequest({ fileName: `${'a'.repeat(47)}.csv` })))!;
 
@@ -340,9 +884,7 @@ describe('sqlpacketload measurement scope validation', () => {
   it('rejects measurement uploads when the upload session does not own the scope', async () => {
     requireUploadSessionOwnershipMock.mockRejectedValueOnce(new MockUploadSessionOwnershipError('Upload session expired before measurement chunk upload', 409));
 
-    mockConnectionManager.executeQuery
-      .mockResolvedValueOnce([{ PlotID: TEST_PLOT_ID }])
-      .mockResolvedValueOnce([{ distinctPlotCount: 0, distinctCensusCount: 0, plotID: null, censusID: null }]);
+    mockConnectionManager.executeQuery.mockResolvedValueOnce([{ PlotID: TEST_PLOT_ID }]).mockResolvedValueOnce([]);
 
     const res = (await POST(makeMeasurementRequest()))!;
 
@@ -374,7 +916,7 @@ describe('sqlpacketload measurement scope validation', () => {
       ])
     );
 
-    primeMeasurementQueries(mockConnectionManager, { stagedRowsAfterInsert: 1001 });
+    primeMeasurementQueries(mockConnectionManager);
 
     const res = (await POST(makeMeasurementRequest({ fileRowSet: largeRowSet })))!;
 
@@ -397,81 +939,30 @@ describe('sqlpacketload measurement scope validation', () => {
 
     expect(res.status).toBe(200);
 
-    const cleanupCall = mockConnectionManager.executeQuery.mock.calls.find((call: any[]) =>
-      String(call[0]).includes('DELETE FROM `forestgeo_testing`.temporarymeasurements')
-    );
+    // Pinned to the (PlotID, CensusID, FileID, BatchID) index: left to itself the planner can
+    // pick an index led by FileID alone, or none, and scan every staged row.
+    const staleBatchDeletePrefix = `DELETE /*+ INDEX(temporarymeasurements ${STALE_BATCH_SCAN_INDEX}) */ FROM \`forestgeo_testing\`.temporarymeasurements`;
+    const temporaryDeletes = mockConnectionManager.executeQuery.mock.calls
+      .map((call: any[]) => String(call[0]).trimStart())
+      .filter((sql: string) => sql.startsWith('DELETE') && sql.includes('temporarymeasurements'));
+    console.log('[stale-batch] temporarymeasurements DELETEs issued:', temporaryDeletes);
+    const cleanupCall = mockConnectionManager.executeQuery.mock.calls.find((call: any[]) => String(call[0]).trimStart().startsWith(staleBatchDeletePrefix));
     expect(cleanupCall).toBeDefined();
-    expect(cleanupCall[1]).toEqual([TEST_FILE_NAME, TEST_PLOT_ID, TEST_CENSUS_ID, TEST_BATCH_ID]);
-  });
-
-  it('cleans up previous census upload data by census scope, not by filename or uploadmetrics', async () => {
-    primeMeasurementQueries(mockConnectionManager);
-
-    const res = (await POST(makeMeasurementRequest()))!;
-
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.insertedCount).toBe(1);
-    expect(mockConnectionManager.commitTransaction).toHaveBeenCalledWith('tx-test');
-
-    const executedSql = mockConnectionManager.executeQuery.mock.calls.map((call: any[]) => String(call[0]));
-
-    // The cleanup must NOT enumerate victims from uploadmetrics. A sub-batch
-    // whose ingestion died before the procedure wrote its metric row has no
-    // entry there, so a metrics-driven list silently under-deletes (measured on
-    // live forestgeo_harvard: 96,227 of 106,227 rows stranded).
-    expect(executedSql.some((sql: string) => sql.includes('SELECT batchID FROM `forestgeo_testing`.uploadmetrics'))).toBe(false);
-
-    const deleteCmCall = executedSql.find((sql: string) => sql.includes('DELETE FROM `forestgeo_testing`.coremeasurements'));
-    expect(deleteCmCall).toBeDefined();
-    // Scoped to the census, excluding the incoming batch FAMILY.
-    expect(deleteCmCall).toContain('WHERE CensusID = ?');
-    expect(deleteCmCall).toContain('NOT (UploadBatchID <=> ?)');
-    // Both arms NULL-safe: a bare `NOT (col LIKE ?)` yields NULL for the
-    // nullable UploadBatchID, which would spare every CTFS-migrated row.
-    expect(deleteCmCall).toContain('(UploadBatchID IS NULL OR UploadBatchID NOT LIKE ?');
-    // Bounded so one statement never runs long enough to be KILLed mid-delete.
-    // Pinned to the END of the statement: a bare toContain('LIMIT') also passes
-    // when the LIMIT sits inside a subquery, where it bounds the wrong thing and
-    // leaves the outer DELETE unbounded.
-    expect(deleteCmCall).toMatch(outerLimitPattern());
-    // Census replacement, not filename replacement.
-    expect(deleteCmCall).not.toContain('UploadFileID');
-    // And never a batch id list sourced from metrics.
-    expect(deleteCmCall).not.toContain('UploadBatchID IN');
-
-    const deleteValidationErrorsCall = executedSql.find((sql: string) => sql.includes('DELETE FROM `forestgeo_testing`.measurement_error_log'));
-    expect(deleteValidationErrorsCall).toBeDefined();
-    expect(deleteValidationErrorsCall).toContain('WHERE cm.CensusID = ?');
-    expect(deleteValidationErrorsCall).not.toContain('cm.UploadFileID');
-    // Single-table DELETE over a subquery: MySQL rejects LIMIT on a
-    // multi-table DELETE ... JOIN, and this delete must stay bounded too. The
-    // LIMIT has to bound the OUTER delete — inside the IN-subquery it would cap
-    // the victim list instead and the delete itself would stay unbounded.
-    expect(deleteValidationErrorsCall).toMatch(outerLimitPattern());
-    expect(deleteValidationErrorsCall!.indexOf('LIMIT'), 'LIMIT must follow the subquery, not sit inside it').toBeGreaterThan(
-      deleteValidationErrorsCall!.lastIndexOf(')')
-    );
-
-    const deleteMetricsCall = executedSql.find((sql: string) => sql.includes('DELETE FROM `forestgeo_testing`.uploadmetrics'));
-    expect(deleteMetricsCall).toBeDefined();
-    expect(deleteMetricsCall).toContain('WHERE plotID = ? AND censusID = ?');
-    expect(deleteMetricsCall).toContain('NOT (batchID <=> ?)');
-
-    const deleteFailedCall = executedSql.find((sql: string) => sql.includes('DELETE FROM `forestgeo_testing`.failedmeasurements'));
-    expect(deleteFailedCall).toBeDefined();
-    expect(deleteFailedCall).toContain('WHERE CensusID = ?');
+    // The incoming batch is spared as a FAMILY: its own `__subNNN` members are not stale.
+    expect(String(cleanupCall[0])).toContain('NOT (BatchID <=> ?)');
+    expect(String(cleanupCall[0])).not.toContain('BatchID <> ?');
+    expect(cleanupCall[1]).toEqual([TEST_FILE_NAME, TEST_PLOT_ID, TEST_CENSUS_ID, TEST_BATCH_ID, buildSubBatchPattern(TEST_BATCH_ID)]);
   });
 
   it('skips previous-upload cleanup for measurement revisions uploads', async () => {
+    requireUploadSessionOwnershipMock.mockResolvedValueOnce(REVISIONS_SESSION);
     mockConnectionManager.executeQuery
       .mockResolvedValueOnce([{ PlotID: TEST_PLOT_ID }])
-      .mockResolvedValueOnce([{ distinctPlotCount: 0, distinctCensusCount: 0, plotID: null, censusID: null }])
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce([{ count: 1 }])
-      .mockResolvedValueOnce([{ count: 0 }])
+      .mockResolvedValueOnce([])
       .mockResolvedValueOnce({ affectedRows: 0 })
-      .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce([{ count: 1 }])
+      .mockResolvedValueOnce({ affectedRows: 1 })
       .mockResolvedValueOnce([])
       .mockResolvedValueOnce(undefined);
 
@@ -488,41 +979,11 @@ describe('sqlpacketload measurement scope validation', () => {
     );
     expect(cleanupCall).toBeUndefined();
 
-    const staleBatchCleanupCall = mockConnectionManager.executeQuery.mock.calls.find((call: any[]) =>
-      String(call[0]).includes('DELETE FROM `forestgeo_testing`.temporarymeasurements')
+    const staleBatchCleanupCall = mockConnectionManager.executeQuery.mock.calls.find(
+      (call: any[]) =>
+        String(call[0]).includes('DELETE /*+ INDEX(temporarymeasurements') && String(call[0]).includes('FROM `forestgeo_testing`.temporarymeasurements')
     );
     expect(staleBatchCleanupCall).toBeDefined();
-  });
-
-  it('falls back past missing legacy cleanup tables during re-upload', async () => {
-    const missingError: NodeJS.ErrnoException & { code?: string } = new Error("Table 'forestgeo_testing.measurement_error_log' doesn't exist");
-    (missingError as any).code = 'ER_NO_SUCH_TABLE';
-
-    // Statement-driven: the unified error-log delete fails as missing, and the
-    // route must fall back to the legacy cmverrors delete rather than 500.
-    let stagedRowCount = 0;
-    mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
-      const text = String(sql);
-      if (text.includes('DELETE FROM') && text.includes('measurement_error_log')) throw missingError;
-      if (text.includes('SELECT PlotID')) return [{ PlotID: TEST_PLOT_ID }];
-      if (text.includes('distinctPlotCount')) return [{ distinctPlotCount: 0, distinctCensusCount: 0, plotID: null, censusID: null }];
-      if (text.includes('COUNT(') && text.includes('temporarymeasurements')) return [{ count: stagedRowCount }];
-      if (text.includes('COUNT(')) return [{ count: 0 }];
-      if (text.trimStart().toUpperCase().startsWith('DELETE')) return { affectedRows: 1 };
-      if (text.trimStart().toUpperCase().startsWith('INSERT')) {
-        if (text.includes('temporarymeasurements')) stagedRowCount += 1;
-        return { affectedRows: 1, insertId: 1 };
-      }
-      return [];
-    });
-
-    const res = (await POST(makeMeasurementRequest()))!;
-
-    expect(res.status).toBe(200);
-    const executedSql = mockConnectionManager.executeQuery.mock.calls.map((call: any[]) => String(call[0]));
-    const legacyCall = executedSql.find((sql: string) => sql.includes('DELETE FROM `forestgeo_testing`.cmverrors'));
-    expect(legacyCall).toBeDefined();
-    expect(legacyCall).toContain('WHERE cm.CensusID = ?');
   });
 
   it('logs dropped-row alert metadata with a bounded uploadId when unresolved-ingestion persistence fails twice', async () => {
@@ -560,11 +1021,15 @@ describe('sqlpacketload measurement scope validation', () => {
       .mockRejectedValueOnce(new Error('second persistence failure'));
 
     // Statement-driven, plus the dropped-row candidate the scenario needs.
+    const session = freshUploadSession();
     let insertSeen = false;
     mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
       const text = String(sql);
+      const sessionAnswer = answerUploadSessionStatement(session, text);
+      if (sessionAnswer !== undefined) return sessionAnswer;
+      // Must stay before the broader includes('SELECT PlotID') branch, which would also match it.
+      if (FAMILY_SCOPE_SAMPLE_SQL.test(text)) return [];
       if (text.includes('SELECT PlotID')) return [{ PlotID: TEST_PLOT_ID }];
-      if (text.includes('distinctPlotCount')) return [{ distinctPlotCount: 0, distinctCensusCount: 0, plotID: null, censusID: null }];
       if (text.includes('dropped_row_candidates') && text.trimStart().toUpperCase().startsWith('SELECT')) {
         return [{ rowOrdinal: 2, existingBatch: null }];
       }
@@ -620,6 +1085,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
     mockConnectionManager.beginTransaction.mockResolvedValue('tx-fixed');
     mockConnectionManager.commitTransaction.mockResolvedValue(undefined);
     mockConnectionManager.rollbackTransaction.mockResolvedValue(undefined);
+    mockConnectionManager.acquireApplicationLock.mockResolvedValue(true);
     mockConnectionManager.acquireApplicationLock.mockResolvedValue(true);
     handleUpsertMock.mockResolvedValue({ id: 1, operation: 'inserted' });
   });
@@ -711,9 +1177,13 @@ describe('sqlpacketload fixed-data upload modes', () => {
   it("writes one file_upload changelog entry per committed request, carrying only that request's counts", async () => {
     // A retry after a client timeout, or a later upload of a file with the same name, is its own
     // write. It must not be folded into (and double-count) an earlier entry for that name.
+    // The existing row returned here matches the submitted row exactly (same Description/Status/
+    // DeletedAt) so upsertAttributeRows' own no-op check skips its per-row attributes audit --
+    // this test is about the file_upload entry, not the per-row one, so the fixture must not
+    // manufacture a second changelog write.
     mockConnectionManager.executeQuery.mockImplementation(async (sql: unknown) => {
       const text = String(sql);
-      if (text.startsWith('SELECT')) return [{ Code: 'EXISTING' }];
+      if (text.startsWith('SELECT')) return [{ Code: 'EXISTING', Description: 'Retried', Status: 'alive', DeletedAt: null }];
       return { affectedRows: 1, insertId: 11 };
     });
 
@@ -744,17 +1214,24 @@ describe('sqlpacketload fixed-data upload modes', () => {
     // the WHOLE transaction back server-side; if it were swallowed like a benign logging
     // failure, the commit would no-op "succeed" and the response would claim 200 while the
     // chunk's data rows were silently lost. It must instead propagate into the retry loop.
-    let changelogInsertAttempts = 0;
+    //
+    // Targets the file_upload changelog entry specifically (its INSERT lists no OldRowState
+    // column -- see route.ts's insertChangelogSQL) rather than the per-row attributes audit
+    // recordMutation write (whose INSERT always lists OldRowState, even for an INSERT
+    // operation, where it serializes to NULL). The row write and its own audit succeed in
+    // every attempt; only the file-level entry that follows the whole row loop deadlocks on
+    // the first attempt, which is what this scenario is about.
+    let fileUploadChangelogAttempts = 0;
     mockConnectionManager.executeQuery.mockImplementation(async (sql: unknown) => {
       const text = String(sql);
-      if (text.includes('unifiedchangelog')) {
-        if (text.includes('INSERT INTO')) {
-          changelogInsertAttempts += 1;
-          if (changelogInsertAttempts === 1) {
+      if (text.includes('unifiedchangelog') && text.includes('INSERT INTO')) {
+        if (!text.includes('OldRowState')) {
+          fileUploadChangelogAttempts += 1;
+          if (fileUploadChangelogAttempts === 1) {
             throw new Error('Deadlock found when trying to get lock; try restarting transaction');
           }
-          return { insertId: 9 };
         }
+        return { insertId: 9 };
       }
       if (text.startsWith('SELECT')) return []; // no existing attribute rows
       return { insertId: 1 };
@@ -765,7 +1242,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
     );
 
     expect(res?.status).toBe(200);
-    expect(changelogInsertAttempts, 'the chunk must have been retried after the deadlock').toBe(2);
+    expect(fileUploadChangelogAttempts, 'the chunk must have been retried after the deadlock').toBe(2);
     // The deadlocked attempt was rolled back -- never committed as an empty shell.
     expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledTimes(1);
     expect(mockConnectionManager.beginTransaction).toHaveBeenCalledTimes(2);
@@ -806,6 +1283,62 @@ describe('sqlpacketload fixed-data upload modes', () => {
     });
   });
 
+  // ---------------------------------------------------------------------
+  // Issue #507 — formType values outside the attributes/quadrats/personnel/
+  // species allowlist fall through to the generic per-row insertOrUpdate
+  // loop. That loop, and the file_upload changelog entry that follows it,
+  // must receive the SAME active transactionID the handler opened and the
+  // session-resolved identity — never body.user, which a caller can forge.
+  // ---------------------------------------------------------------------
+
+  it('generic path: threads the active transactionID and authenticated identity to insertOrUpdate and the changelog, ignoring forged body.user', async () => {
+    mockConnectionManager.executeQuery.mockResolvedValueOnce({ insertId: 1 });
+    const row = { lat: '9.1', lon: '-79.8' };
+
+    const res = await POST(makeGenericFormTypeRequest({ 'row-1': row }, { user: 'Test User' }));
+
+    const body = await res?.json();
+    expect(res?.status, `response body: ${JSON.stringify(body)}`).toBe(HTTPResponses.OK);
+
+    expect(insertOrUpdate).toHaveBeenCalledTimes(1);
+    const [[props]] = vi.mocked(insertOrUpdate).mock.calls;
+    expect(props).toMatchObject({
+      schema: 'forestgeo_testing',
+      formType: 'coordinates',
+      rowData: row,
+      transactionID: 'tx-fixed',
+      fullName: 'user-1'
+    });
+    expect(props.fullName, 'must never fall back to the client-supplied body.user').not.toBe('Test User');
+
+    const changelogCall = mockConnectionManager.executeQuery.mock.calls.find((call: any[]) => String(call[0]).includes('unifiedchangelog'));
+    expect(changelogCall, 'the generic path must still write a file_upload changelog row').toBeDefined();
+    const [, changelogParams] = changelogCall;
+    // [TableName, RecordID, Operation, NewRowState, ChangedBy, PlotID, CensusID]
+    expect(changelogParams[0]).toBe('file_upload');
+    expect(changelogParams[4]).toBe('user-1');
+    expect(changelogParams).not.toContain('Test User');
+  });
+
+  it('generic path: rolls back the whole transaction and never commits when a row fails insertOrUpdate', async () => {
+    vi.mocked(insertOrUpdate).mockRejectedValueOnce(new Error('simulated row failure'));
+    mockConnectionManager.executeQuery.mockResolvedValue({ insertId: 1 });
+    const row = { lat: '9.1', lon: '-79.8' };
+
+    const res = await POST(makeGenericFormTypeRequest({ 'row-1': row }));
+
+    const body = await res?.json();
+    // insertOrUpdate writes the row AND its changelog audit inside the same transaction.
+    // A failure must roll the whole packet back -- a row-level catch-and-continue would
+    // let the commit below write an unaudited mutation (#507). Non-retryable, so no retry
+    // and the request reports the failure rather than phantom-succeeding.
+    expect(res?.status, `response body: ${JSON.stringify(body)}`).toBe(HTTPResponses.SERVICE_UNAVAILABLE);
+    expect(body.error).toBe(INTERNAL_SERVER_ERROR_MESSAGE);
+    expect(body.failingRows).toEqual([]);
+    expect(mockConnectionManager.commitTransaction).not.toHaveBeenCalled();
+    expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledTimes(1);
+  });
+
   /**
    * A reference-table CLEAN_REUPLOAD first decides whether THIS request owns the
    * destructive reset (#472): it takes
@@ -828,22 +1361,47 @@ describe('sqlpacketload fixed-data upload modes', () => {
     ).toEqual([]);
   }
 
+  /**
+   * Statement-driven, like primeMeasurementQueries: upsertPersonnelRows' CLEAN_REUPLOAD
+   * path reads each row set (`activeCapRows`, `orphanedPersonnelRows`) BEFORE deleting it --
+   * so the recordMutation DELETE audits below carry the row's real prior state (#507) --
+   * then writes the row, its `roles` audit, the censusactivepersonnel link audit, and the
+   * row's own INSERT audit, all as their own `unifiedchangelog` INSERT. Keying every one of
+   * those on the SQL itself (rather than a fixed call-order queue) survives that entire
+   * sequence without hand-counting every audit write it now produces.
+   */
+  function primePersonnelCleanReuploadQueries(
+    manager: any,
+    options: { activeCapRows?: Record<string, unknown>[]; orphanedPersonnelRows?: Record<string, unknown>[] } = {}
+  ) {
+    const activeCapRows = options.activeCapRows ?? [];
+    const orphanedPersonnelRows = options.orphanedPersonnelRows ?? [];
+
+    manager.executeQuery.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      const upper = text.trimStart().toUpperCase();
+      // The orphaned-personnel SELECT/DELETE also reference `??.censusactivepersonnel` in
+      // their LEFT JOIN, so that check MUST come first or it would swallow these too.
+      if (text.includes('LEFT JOIN') && upper.startsWith('SELECT')) return orphanedPersonnelRows;
+      if (text.includes('LEFT JOIN') && upper.startsWith('DELETE')) return { affectedRows: orphanedPersonnelRows.length };
+      if (text.includes('.censusactivepersonnel') && upper.startsWith('SELECT')) return activeCapRows;
+      if (text.includes('.censusactivepersonnel') && upper.startsWith('DELETE')) return { affectedRows: activeCapRows.length };
+      if (text.includes('`roles`')) return [{ RoleID: 77, RoleName: 'lead tech', RoleDescription: 'Lead technician' }];
+      if (text.includes('unifiedchangelog') && text.includes('INSERT INTO')) return { insertId: 9001 };
+      if (text.includes('INSERT IGNORE INTO') && text.includes('.censusactivepersonnel')) return { affectedRows: 1, insertId: 601 };
+      if (text.includes('INSERT INTO') && text.includes('.personnel (')) return { insertId: 501 };
+      if (upper.startsWith('UPDATE') && text.includes('upload_sessions')) return { affectedRows: 1 };
+      return [];
+    });
+  }
+
   it('deletes existing personnel and inserts fresh in clean re-upload mode', async () => {
     handleUpsertMock.mockResolvedValueOnce({ id: 77, operation: 'inserted' });
     queueUnclaimedReferenceReplacement();
-    mockConnectionManager.executeQuery
-      // DELETE censusactivepersonnel for this census
-      .mockResolvedValueOnce({ affectedRows: 2 })
-      // DELETE orphaned personnel
-      .mockResolvedValueOnce({ affectedRows: 1 })
-      // INSERT new personnel row
-      .mockResolvedValueOnce({ insertId: 501 })
-      // INSERT IGNORE censusactivepersonnel link
-      .mockResolvedValueOnce({ affectedRows: 1 })
-      // marker write: this session's reset is recorded after the rows
-      .mockResolvedValueOnce({ affectedRows: 1 })
-      // changelog: INSERT new entry
-      .mockResolvedValueOnce({ insertId: 3 });
+    primePersonnelCleanReuploadQueries(mockConnectionManager, {
+      activeCapRows: [{ CAPID: 201, CensusID: TEST_CENSUS_ID, PersonnelID: 301 }],
+      orphanedPersonnelRows: [{ PersonnelID: 301, FirstName: 'Old', LastName: 'Hand', RoleID: 5, IsActive: 1, DeletedAt: null }]
+    });
 
     const res = await POST(
       makeFixedDataRequest(
@@ -878,17 +1436,9 @@ describe('sqlpacketload fixed-data upload modes', () => {
   it('normalizes camelCase personnel roles before upserting', async () => {
     handleUpsertMock.mockResolvedValueOnce({ id: 77, operation: 'inserted' });
     queueUnclaimedReferenceReplacement();
-    mockConnectionManager.executeQuery
-      // DELETE censusactivepersonnel, DELETE orphaned personnel
-      .mockResolvedValueOnce({ affectedRows: 0 })
-      .mockResolvedValueOnce({ affectedRows: 0 })
-      // INSERT personnel, INSERT IGNORE censusactivepersonnel link
-      .mockResolvedValueOnce({ insertId: 501 })
-      .mockResolvedValueOnce({ affectedRows: 1 })
-      // marker write
-      .mockResolvedValueOnce({ affectedRows: 1 })
-      // changelog: INSERT new entry
-      .mockResolvedValueOnce({ insertId: 3 });
+    // No pre-existing census-active or orphaned personnel rows: this test is about role
+    // normalization, not the delete-audit path (covered by the test above).
+    primePersonnelCleanReuploadQueries(mockConnectionManager);
 
     const res = await POST(
       makeFixedDataRequest(
@@ -923,12 +1473,27 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     await expect(res?.json()).resolves.toMatchObject({
       error: 'Species upload contains duplicate SpeciesCode values: swars1'
     });
     expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledWith('tx-fixed');
     expect(mockConnectionManager.executeQuery).not.toHaveBeenCalled();
+  });
+
+  it('answers a refused clean re-upload with one 409, a warning and no CATASTROPHIC error log, so nothing downstream retries it', async () => {
+    queueUnclaimedReferenceReplacement();
+    mockConnectionManager.executeQuery.mockResolvedValueOnce([{ SpeciesCode: 'querc1' }]);
+
+    const res = await POST(makeFixedDataRequest('species', { 'row-1': { spcode: 'querc1', species: 'alba' } }, { uploadMode: 'clean_reupload' }));
+
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
+    await expect(res?.json()).resolves.toMatchObject({ code: UPLOAD_REFUSED_CODE, error: expect.stringContaining('Clean re-upload refused') });
+    expect(mockConnectionManager.beginTransaction, 'the server must not re-run a refusal itself').toHaveBeenCalledTimes(1);
+    const errorLogs = vi.mocked(ailogger.error).mock.calls.map(call => String(call[0]));
+    expect(errorLogs.filter(message => message.includes('CATASTROPHIC'))).toEqual([]);
+    const warnLogs = vi.mocked(ailogger.warn).mock.calls.map(call => String(call[0]));
+    expect(warnLogs.some(message => message.includes('Clean re-upload refused'))).toBe(true);
   });
 
   it('refuses species clean re-upload when active species rows are already referenced', async () => {
@@ -950,7 +1515,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     const body = await res?.json();
     expect(body.error).toContain('Clean re-upload refused');
     expect(body.error).toContain('querc1');
@@ -968,18 +1533,38 @@ describe('sqlpacketload fixed-data upload modes', () => {
     expect(mockConnectionManager.executeQuery.mock.calls.some((call: any[]) => String(call[0]).includes('specieslimits'))).toBe(true);
   });
 
+  /**
+   * Statement-driven, like primePersonnelCleanReuploadQueries above: upsertSpeciesRows'
+   * CLEAN_REUPLOAD path reads `activeSpeciesRows` BEFORE deleting them (#507, so the
+   * DELETE recordMutation audits carry the row's real prior state), then audits every
+   * INSERT/DELETE as its own `unifiedchangelog` write. `blockingSpeciesRows` answers the
+   * trees/specieslimits dependency precheck that runs first.
+   */
+  function primeSpeciesCleanReuploadQueries(
+    manager: any,
+    options: { blockingSpeciesRows?: Record<string, unknown>[]; activeSpeciesRows?: Record<string, unknown>[] } = {}
+  ) {
+    const blockingSpeciesRows = options.blockingSpeciesRows ?? [];
+    const activeSpeciesRows = options.activeSpeciesRows ?? [];
+
+    manager.executeQuery.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      const upper = text.trimStart().toUpperCase();
+      if (text.includes('specieslimits')) return blockingSpeciesRows; // dependency precheck
+      if (text.includes('.species') && upper.startsWith('SELECT')) return activeSpeciesRows;
+      if (text.includes('.species') && upper.startsWith('DELETE')) return { affectedRows: activeSpeciesRows.length };
+      if (text.includes('unifiedchangelog') && text.includes('INSERT INTO')) return { insertId: 9001 };
+      if (text.includes('INSERT INTO') && text.includes('.species')) return { insertId: 701 };
+      if (upper.startsWith('UPDATE') && text.includes('upload_sessions')) return { affectedRows: 1 };
+      return [];
+    });
+  }
+
   it('allows species clean re-upload on a fresh site with no dependent references', async () => {
     // No trees or species limits reference the current active species rows, so the
     // wipe-and-reload remains safe.
     queueUnclaimedReferenceReplacement();
-    mockConnectionManager.executeQuery
-      // 1: dependency precheck returns nothing
-      .mockResolvedValueOnce([])
-      // 2: DELETE FROM species
-      .mockResolvedValueOnce({ affectedRows: 0 })
-      // 3: INSERT new species
-      .mockResolvedValueOnce({ insertId: 1 })
-      .mockResolvedValueOnce({ affectedRows: 1 });
+    primeSpeciesCleanReuploadQueries(mockConnectionManager);
 
     const res = await POST(
       makeFixedDataRequest(
@@ -999,7 +1584,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
     const speciesDeleteCalls = mockConnectionManager.executeQuery.mock.calls.filter((call: any[]) =>
       String(call[0]).includes('DELETE FROM `forestgeo_testing`.species')
     );
-    expect(speciesDeleteCalls.length).toBe(1);
+    expect(speciesDeleteCalls).toHaveLength(0);
   });
 
   it('answers 409 without deleting or retrying when another request of the same session still holds the replacement lock', async () => {
@@ -1046,7 +1631,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     const body = await res?.json();
     expect(body.error).toContain('Clean re-upload refused');
     expect(body.error).toContain('1011');
@@ -1084,7 +1669,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     const body = await res?.json();
     expect(body.error).toContain('Clean re-upload refused');
     expect(body.error).toContain('(unnamed QuadratID 42)');
@@ -1515,7 +2100,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     const body = await res?.json();
     expect(body.error).toContain('appears to replace the generated placeholder grid');
     expect(body.error).not.toContain('overlaps quadrat');
@@ -1757,7 +2342,7 @@ describe('sqlpacketload fixed-data upload modes', () => {
       )
     );
 
-    expect(res?.status).toBe(503);
+    expect(res?.status).toBe(HTTPResponses.CONFLICT);
     await expect(res?.json()).resolves.toMatchObject({
       error: 'Duplicate active species rows already exist for SpeciesCode "swars1". Remove the duplicates before re-uploading.'
     });
@@ -1767,11 +2352,20 @@ describe('sqlpacketload fixed-data upload modes', () => {
   it('keeps species family and genus upserts on the active transaction', async () => {
     handleUpsertMock.mockResolvedValueOnce({ id: 15, operation: 'inserted' }).mockResolvedValueOnce({ id: 27, operation: 'inserted' });
 
-    mockConnectionManager.executeQuery
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce({ insertId: 44 })
-      .mockResolvedValueOnce([])
-      .mockResolvedValueOnce({ insertId: 5 });
+    // Statement-driven (see primeSpeciesCleanReuploadQueries above): each handleUpsert result
+    // is audited by auditHandleUpsertResult, which re-reads the just-upserted row from its own
+    // table (#507) before writing its unifiedchangelog entry -- a SELECT per side table this
+    // test's handleUpsertMock doesn't otherwise produce.
+    mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
+      const text = String(sql);
+      const upper = text.trimStart().toUpperCase();
+      if (text.includes('`family`')) return [{ FamilyID: 15, Family: 'Fagaceae' }];
+      if (text.includes('`genus`')) return [{ GenusID: 27, Genus: 'Quercus', FamilyID: 15 }];
+      if (text.includes('unifiedchangelog') && text.includes('INSERT INTO')) return { insertId: 9001 };
+      if (text.includes('.species') && upper.startsWith('SELECT')) return []; // no existing species row
+      if (text.includes('INSERT INTO') && text.includes('.species')) return { insertId: 701 };
+      return [];
+    });
 
     const res = await POST(
       makeFixedDataRequest(
@@ -1794,6 +2388,21 @@ describe('sqlpacketload fixed-data upload modes', () => {
       'GenusID',
       'tx-fixed'
     );
+  });
+
+  it('answers an over-long reference value with the reference-data 400 after one rollback, without retrying', async () => {
+    mockConnectionManager.executeQuery.mockRejectedValue(Object.assign(new Error("Data too long for column 'Code' at row 1"), { code: 'ER_DATA_TOO_LONG' }));
+
+    const res = await POST(
+      makeFixedDataRequest('attributes', { 'row-1': { code: 'ATTRIBUTECODETOOLONG', description: 'Alive', status: 'alive' } }, { uploadMode: 'clean_reupload' })
+    );
+
+    const body = await res?.json();
+    console.log(`[sqlpacketload data too long] ${res?.status} ${JSON.stringify(body)}`);
+    expect(res?.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body).toEqual({ error: 'The value entered for Code is too long. Shorten it and try again.', code: 'INVALID_REFERENCE_DATA' });
+    expect(mockConnectionManager.beginTransaction).toHaveBeenCalledTimes(1);
+    expect(mockConnectionManager.rollbackTransaction).toHaveBeenCalledTimes(1);
   });
 
   it('retries transient lock wait failures for species revisions uploads', async () => {
@@ -1898,21 +2507,20 @@ describe('sqlpacketload server-side CSV resolution (rawRows path)', () => {
     // a 'global' admin session clears it so these behavioral tests reach the handler body.
     authMock.mockResolvedValue({ user: { id: 'user-1', userStatus: 'global', sites: [] } });
     getCookieMock.mockResolvedValue(undefined);
-    requireUploadSessionOwnershipMock.mockResolvedValue(undefined);
+    requireUploadSessionOwnershipMock.mockResolvedValue(CLEAN_REUPLOAD_SESSION);
     resetTemporaryMeasurementsSourceFormatColumnCacheForTests();
     resetUploadSessionReplacementMarkerCacheForTests();
     mockConnectionManager.beginTransaction.mockResolvedValue('tx-test');
     mockConnectionManager.commitTransaction.mockResolvedValue(undefined);
     mockConnectionManager.rollbackTransaction.mockResolvedValue(undefined);
+    mockConnectionManager.acquireApplicationLock.mockResolvedValue(true);
   });
 
   it('rejects a malformed mapping at the wire boundary when rawRows are present', async () => {
     const rawRow = { MyX: '12.5', tag: 'T1', spcode: 'abc', quadrat: 'q1', ly: '3.0', date: '2023-05-17' };
 
     // Scope validation runs before the resolution stage; provide the two scope queries so we reach it.
-    mockConnectionManager.executeQuery
-      .mockResolvedValueOnce([{ PlotID: TEST_PLOT_ID }])
-      .mockResolvedValueOnce([{ distinctPlotCount: 0, distinctCensusCount: 0, plotID: null, censusID: null }]);
+    mockConnectionManager.executeQuery.mockResolvedValueOnce([{ PlotID: TEST_PLOT_ID }]).mockResolvedValueOnce([]);
 
     const res = (await POST(makeRawRowsRequest([rawRow], { mapping: { version: 99 } })))!;
 
@@ -1966,6 +2574,37 @@ describe('sqlpacketload server-side CSV resolution (rawRows path)', () => {
     expect(failingSpcodes).toContain('def');
     expect(failingSpcodes).not.toContain('abc');
     expect(body.failingRows[0].failureReason).toMatch(/Missing required fields/i);
+  });
+
+  describe('the date of a rejected row in the response', () => {
+    const REJECTED_ROW_DATE = '2023-05-18';
+    const validRow = { MyX: '12.5', tag: 'T1', spcode: 'abc', quadrat: 'q1', ly: '3.0', date: '2023-05-17' };
+    const rowMissingTag = { MyX: '13.0', tag: '', spcode: 'def', quadrat: 'q2', ly: '4.0', date: REJECTED_ROW_DATE };
+
+    it('is the plain calendar day the file named, not a UTC timestamp, when the chunk is staged', async () => {
+      primeMeasurementQueries(mockConnectionManager);
+
+      const res = (await POST(makeRawRowsRequest([validRow, rowMissingTag])))!;
+
+      const body = await res.json();
+      expect(res.status, JSON.stringify(body)).toBe(200);
+      expect(body.failingRows.map((row: any) => [row.spcode, row.date])).toEqual([['def', REJECTED_ROW_DATE]]);
+    });
+
+    it('is the plain calendar day the file named when staging fails and the error response carries the rejected rows', async () => {
+      primeMeasurementQueries(mockConnectionManager);
+      const stagingAnswers = mockConnectionManager.executeQuery.getMockImplementation();
+      mockConnectionManager.executeQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (String(sql).includes('INSERT IGNORE INTO `forestgeo_testing`.temporarymeasurements')) throw new Error('simulated staging failure');
+        return stagingAnswers(sql, params);
+      });
+
+      const res = (await POST(makeRawRowsRequest([validRow, rowMissingTag])))!;
+
+      const body = await res.json();
+      expect(res.status, JSON.stringify(body)).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
+      expect(body.failingRows.map((row: any) => [row.spcode, row.date])).toEqual([['def', REJECTED_ROW_DATE]]);
+    });
   });
 
   it('rejects a ragged raw row (papaparse __parsed_extra) instead of injecting a phantom column into the insert', async () => {

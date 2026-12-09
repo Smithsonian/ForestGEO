@@ -2,105 +2,84 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
-import { DialogContent, DialogTitle, Modal, ModalClose, ModalDialog } from '@mui/joy';
+import { Alert, Button, DialogActions, DialogContent, DialogTitle, Modal, ModalClose, ModalDialog, Typography } from '@mui/joy';
 import ConfirmationDialog from '@/components/client/modals/confirmationdialog';
 import CircularProgress from '@mui/joy/CircularProgress';
 import ailogger from '@/ailogger';
+import { describeValidationScopeActionProblem, requestValidationOverride } from '@/lib/validations/request-validation-scope-action';
+import { VALIDATION_OVERRIDE_FAILED_MESSAGE } from '@/config/validationscopeactions';
 
 interface VOMProps {
   isValidationOverrideModalOpen: boolean;
   handleValidationOverrideModalClose: (overridePerformed: boolean) => Promise<void>;
 }
 
+export const NO_ELIGIBLE_ROWS_MESSAGE =
+  'No measurements are eligible for override. Ingestion failures (rows without a linked stem) and rows that already passed are never overridden.';
+
+export class ValidationOverrideRequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ValidationOverrideRequestError';
+  }
+}
+
+/**
+ * Asks the server to override validation for every eligible measurement of the census. The server applies the
+ * eligibility predicate, the busy check and all writes in one transaction (POST /api/validations/override), so
+ * either every eligible row is overridden or nothing is. Resolves to the number of rows overridden; 0 means
+ * nothing was eligible. Rejects with a message fit to show when nothing changed or the outcome is unknown.
+ */
+export async function performValidationOverride(schema: string, plotID: number, censusID: number): Promise<number> {
+  const outcome = await requestValidationOverride({ schema, plotID, censusID });
+  if (outcome.status === 'done') return outcome.result.overriddenMeasurementCount;
+  throw new ValidationOverrideRequestError(describeValidationScopeActionProblem(outcome, VALIDATION_OVERRIDE_FAILED_MESSAGE));
+}
+
 export default function ValidationOverrideModal(props: VOMProps) {
   const { isValidationOverrideModalOpen, handleValidationOverrideModalClose } = props;
   const [openConfirmOverrideModal, setOpenConfirmOverrideModal] = useState(true); // starting with confirmation
   const [isOverrideConfirmed, setIsOverrideConfirmed] = useState(false); // need confirmation for override
-  const [startOverride, setStartOverride] = useState(false);
-  const [overrideProgress, setOverrideProgress] = useState<number | null>(null); // track override progress
+  const [isRunning, setIsRunning] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [noopMessage, setNoopMessage] = useState<string | null>(null);
+  const hasStartedRef = useRef(false);
   const currentSite = useSiteContext();
   const currentPlot = usePlotContext();
   const currentCensus = useOrgCensusContext();
 
   const triggerOverride = useCallback(async () => {
-    const clearCMVQuery = `DELETE mel
-      FROM ${currentSite?.schemaName}.measurement_error_log AS mel
-      JOIN ${currentSite?.schemaName}.measurement_errors AS me
-          ON me.ErrorID = mel.ErrorID
-      JOIN ${currentSite?.schemaName}.coremeasurements AS cm
-          ON mel.MeasurementID = cm.CoreMeasurementID
-      JOIN ${currentSite?.schemaName}.census AS c
-          ON c.CensusID = cm.CensusID
-      WHERE c.CensusID IN (SELECT CensusID from ${currentSite?.schemaName}.census WHERE PlotID = ${currentPlot?.plotID} AND PlotCensusNumber = ${currentCensus?.plotCensusNumber})
-        AND c.PlotID = ${currentPlot?.plotID}
-        AND me.ErrorSource = 'validation'
-        AND (cm.IsValidated = FALSE OR cm.IsValidated IS NULL);`;
-    const query = `UPDATE ${currentSite?.schemaName}.coremeasurements AS cm
-      JOIN ${currentSite?.schemaName}.census AS c ON c.CensusID = cm.CensusID
-      SET cm.IsValidated = TRUE
-      WHERE c.CensusID IN (SELECT CensusID from ${currentSite?.schemaName}.census WHERE PlotID = ${currentPlot?.plotID} AND PlotCensusNumber = ${currentCensus?.plotCensusNumber})
-        AND c.PlotID = ${currentPlot?.plotID}
-        AND (cm.IsValidated = FALSE OR cm.IsValidated IS NULL)`;
-    const clearCMVResponse = await fetch(`/api/query`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(clearCMVQuery)
-    });
-    const clearCMVResultPacket = await clearCMVResponse.json();
-    if (clearCMVResultPacket.affectedRows === 0) throw new Error('CMV clear op failed');
-    const response = await fetch(`/api/query`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(query)
-    });
-    const resultPacket = await response.json();
-    if (resultPacket.affectedRows === 0) throw new Error('validation override failed');
-  }, [currentSite?.schemaName, currentPlot?.plotID, currentCensus?.plotCensusNumber]);
-
-  // CRITICAL FIX: Store interval ref for cleanup to prevent memory leak
-  const progressIntervalRef = useRef<NodeJS.Timeout | null>(null);
-
-  useEffect(() => {
-    if (startOverride) {
-      setOverrideProgress(0);
-      triggerOverride()
-        .then(() => {
-          // Simulate determinate progress completion
-          let progress = 0;
-          const interval = setInterval(() => {
-            setOverrideProgress(progress);
-            if (progress >= 100) {
-              clearInterval(interval);
-              progressIntervalRef.current = null;
-              setTimeout(() => {
-                setStartOverride(false);
-                handleValidationOverrideModalClose(true).then(() => {});
-              }, 1000); // Wait 1 second before closing
-            }
-            progress += 20;
-          }, 200); // Increment progress every 200ms
-
-          // Store interval ref for cleanup
-          progressIntervalRef.current = interval;
-        })
-        .catch((error: any) => {
-          ailogger.error('Override operation failed:', error);
-          setStartOverride(false);
-        });
+    const schema = currentSite?.schemaName;
+    const plotID = currentPlot?.plotID;
+    const censusID = currentCensus?.dateRanges?.[0]?.censusID;
+    if (!schema || plotID === undefined || plotID === null || censusID === undefined || censusID === null) {
+      throw new Error('Active site, plot, or census selection is missing.');
     }
-
-    // Cleanup interval on unmount
-    return () => {
-      if (progressIntervalRef.current) {
-        clearInterval(progressIntervalRef.current);
-        progressIntervalRef.current = null;
-      }
-    };
-  }, [startOverride, handleValidationOverrideModalClose, triggerOverride]);
+    return performValidationOverride(schema, plotID, censusID);
+  }, [currentSite?.schemaName, currentPlot?.plotID, currentCensus?.dateRanges]);
 
   useEffect(() => {
-    if (isOverrideConfirmed) setStartOverride(true); // need to add toggle otherwise system will never get going
-  }, [isOverrideConfirmed]);
+    if (!isOverrideConfirmed || hasStartedRef.current) return;
+    hasStartedRef.current = true;
+    setIsRunning(true);
+    triggerOverride()
+      .then(async validatedCount => {
+        setIsRunning(false);
+        if (validatedCount === 0) {
+          setNoopMessage(NO_ELIGIBLE_ROWS_MESSAGE);
+          return;
+        }
+        await handleValidationOverrideModalClose(true);
+      })
+      .catch((error: unknown) => {
+        const err = error instanceof Error ? error : new Error(String(error));
+        ailogger.error('Override operation failed:', err);
+        setIsRunning(false);
+        setErrorMessage(err.message);
+      });
+  }, [isOverrideConfirmed, triggerOverride, handleValidationOverrideModalClose]);
+
+  const showResult = errorMessage !== null || noopMessage !== null;
 
   return (
     <Modal
@@ -124,11 +103,26 @@ export default function ValidationOverrideModal(props: VOMProps) {
                 setIsOverrideConfirmed(true);
               }}
               title={'WARNING: Confirm Validation Override?'}
-              content={'Are you sure you want to override the validation status of all measurements in this census?'}
+              content={
+                'Are you sure you want to override the validation status of all eligible measurements in this census? Ingestion failures (rows without a linked stem) are not overridden.'
+              }
             />
           )}
-          {startOverride && overrideProgress !== null && <CircularProgress determinate value={overrideProgress} />}
+          {isRunning && <CircularProgress />}
+          {errorMessage && (
+            <Alert color="danger" role="alert">
+              {errorMessage}
+            </Alert>
+          )}
+          {noopMessage && <Typography level="body-md">{noopMessage}</Typography>}
         </DialogContent>
+        {showResult && (
+          <DialogActions>
+            <Button variant="solid" color="neutral" onClick={() => handleValidationOverrideModalClose(false)}>
+              Close
+            </Button>
+          </DialogActions>
+        )}
       </ModalDialog>
     </Modal>
   );

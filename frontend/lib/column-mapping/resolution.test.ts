@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { SourceFormat } from '@/config/macros/formdetails';
+import { FileRow, FormType, SourceFormat } from '@/config/macros/formdetails';
 import { ARCGIS_RESOLVE_OPTIONS, CSV_RESOLVE_OPTIONS, collapseRowWithPlan, joinMultiSourceValues, resolveHeaders, transformHeaderFromPlan } from './resolution';
 import { aliasesFor } from './fields';
+import { transformMeasurementValue, validateMeasurementRow } from './measurement-rows';
+import { buildTemporaryMeasurementInsertRecord } from '@/lib/ingestion/temporary-measurements';
 import { ColumnMapping } from './types';
 
 const csvMapping = (fields: ColumnMapping['fields']): ColumnMapping => ({ version: 1, format: SourceFormat.csv, fields });
@@ -171,5 +173,58 @@ describe('resolveHeaders (degenerate / null mapping)', () => {
     const plan = resolveHeaders(['lx', 'DeviceID'], null, csvAliases, { ...CSV_RESOLVE_OPTIONS, allowAliasFill: true });
     expect(plan.outputKeys).toEqual(['lx', 'deviceid']);
     expect(plan.resolutions[0].kind).toBe('alias');
+  });
+});
+
+describe('a View Data Form CSV (with its stemID and treeID columns) uploaded as a normal measurements file', () => {
+  const FORM_CSV_HEADERS = [
+    'measurementID',
+    'tag',
+    'stemtag',
+    'spcode',
+    'quadrat',
+    'lx',
+    'ly',
+    'px',
+    'py',
+    'dbh',
+    'hom',
+    'date',
+    'codes',
+    'comments',
+    'publishedstemid',
+    'errors',
+    'stemID',
+    'treeID'
+  ];
+  const FORM_CSV_CELLS = ['4001', 'T1', '1', 'ACRU', 'Q01', '1.5', '2.5', '', '', '12.3', '1.3', '2024-03-05', 'A;B', 'note', '', '', '501', '601'];
+
+  it('keeps stemID and treeID as unclaimed pass-through columns: no canonical field, in particular not publishedstemid', () => {
+    const plan = resolveHeaders(FORM_CSV_HEADERS, null, csvAliases, CSV_RESOLVE_OPTIONS);
+    const byHeader = Object.fromEntries(plan.resolutions.map(resolution => [resolution.rawHeader, resolution]));
+
+    console.log('[form csv upload] plan', JSON.stringify(plan.outputKeys));
+    expect(byHeader.stemID).toMatchObject({ outputKey: 'stemid', kind: 'passthrough' });
+    expect(byHeader.treeID).toMatchObject({ outputKey: 'treeid', kind: 'passthrough' });
+    expect(byHeader.stemID.canonicalField).toBeUndefined();
+    expect(plan.resolvedFields.has('publishedstemid')).toBe(false);
+  });
+
+  it('validates the row, and the temporary measurement it becomes carries neither id', () => {
+    const plan = resolveHeaders(FORM_CSV_HEADERS, null, csvAliases, CSV_RESOLVE_OPTIONS);
+    const keyed = Object.fromEntries(
+      plan.outputKeys.map((key, index) => [
+        key,
+        FORM_CSV_CELLS[index] === '' ? null : transformMeasurementValue(FORM_CSV_CELLS[index], key, FormType.measurements)
+      ])
+    ) as FileRow;
+    const required = [{ label: 'tag' }, { label: 'spcode' }, { label: 'quadrat' }];
+
+    expect(validateMeasurementRow(keyed, required, ',', FormType.measurements)).toMatchObject({ valid: true, hasExtraColumns: false });
+    const record = buildTemporaryMeasurementInsertRecord(keyed, 'form.csv', 'batch', null, SourceFormat.csv, 1, 1);
+    const recordValues = Object.values(record).map(String);
+    expect(recordValues).not.toContain('501');
+    expect(recordValues).not.toContain('601');
+    expect(record.PublishedStemID).toBeNull();
   });
 });
