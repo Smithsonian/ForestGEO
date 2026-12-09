@@ -124,5 +124,13 @@ export const SCHEMA_MIGRATION_MANIFEST: readonly MigrationManifestEntry[] = [
   {
     id: '2026-12-01-01-add-validation-run-heartbeat',
     file: 'schema-contract-repair/2026-12-01-01-add-validation-run-heartbeat.sql'
+  },
+  {
+    id: '2026-12-08-01-widen-viewfulltable-decimals',
+    file: 'schema-contract-repair/2026-12-08-01-widen-viewfulltable-decimals.sql'
+  },
+  {
+    id: '2026-12-08-02-repair-new-stem-statistics-queries',
+    file: 'schema-contract-repair/2026-12-08-02-repair-new-stem-statistics-queries.sql'
   }
 ] as const;
