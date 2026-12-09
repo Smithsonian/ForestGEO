@@ -3324,6 +3324,65 @@ describe('runJobIfClaimable — integration', () => {
       expect.soft(retried, 'everything reported matches a run that never parked').toEqual(control);
     }, 300000);
 
+    /** A file row written before the worker stored parsed row counts holds the caller's estimate in ExpectedRows; this estimate is one above the parsed count. */
+    const ESTIMATE_EXCESS_OVER_PARSED_ROWS = 1;
+    const unresolvedRowsNote = (unresolvedRows: number) => `${unresolvedRows} row(s) preserved as unresolved failures during ingestion`;
+
+    async function fileTwoOf(jobID: number): Promise<BackgroundJobFileRecord> {
+      const [fileTwo] = (await getBackgroundJobWithDetails(catalogPool, jobID))!.files.filter(file => file.fileName === FILE2_NAME);
+      return fileTwo;
+    }
+
+    /** Turns file two's row, the one that carries the unresolved note, into what the earlier worker code left: the note stays, ExpectedRows holds an estimate. */
+    async function raiseExpectedRowsOfFileTwoToAnEstimate(jobID: number): Promise<void> {
+      const fileTwoBefore = await fileTwoOf(jobID);
+      console.log(`[estimate above parsed count] file rows before: ${JSON.stringify(await fileRowsOfJob(jobID))}`);
+      expect(fileTwoBefore.errorMessage, 'file two carries the unresolved note the fixture produces').toBe(unresolvedRowsNote(THREE_FILE_UNRESOLVED_ROWS));
+      await catalogPool.query(`UPDATE catalog.background_job_files SET ExpectedRows = ExpectedRows + ? WHERE JobFileID = ?`, [
+        ESTIMATE_EXCESS_OVER_PARSED_ROWS,
+        fileTwoBefore.jobFileID
+      ]);
+      console.log(`[estimate above parsed count] file rows after: ${JSON.stringify(await fileRowsOfJob(jobID))}`);
+      expect((await fileTwoOf(jobID)).expectedRows, 'file two now holds an estimate above its parsed row count').toBe(
+        fileTwoBefore.expectedRows! + ESTIMATE_EXCESS_OVER_PARSED_ROWS
+      );
+    }
+
+    it('a resumed job whose file row holds a row estimate above the parsed count still reports the unresolved row its note records', async () => {
+      const jobID = await createThreeFileJob();
+      await loadThenPark(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      await raiseExpectedRowsOfFileTwoToAnEstimate(jobID);
+      const noteBeforeResume = (await fileTwoOf(jobID)).errorMessage;
+
+      const resumed = await retryAndObserve(jobID, threeFileDeps);
+      const completedMessage = await completedEventMessage(jobID);
+      console.log(`[estimate above parsed count] resumed: completed message=${completedMessage} file two note=${(await fileTwoOf(jobID)).errorMessage}`);
+      expect(resumed.status, `the resumed attempt finishes: ${resumed.lastError}`).toBe('completed');
+      expect(resumed.eventTypes, 'the attempt resumes past the files').toEqual(RESUMED_ATTEMPT_EVENT_TYPES);
+      expect(completedMessage, 'the unresolved row the note records is reported').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+      expect((await fileTwoOf(jobID)).errorMessage, "file two's note is unchanged").toBe(noteBeforeResume);
+    }, 300000);
+
+    it('a skipping attempt whose file row holds a row estimate above the parsed count still reports the unresolved row its note records', async () => {
+      const jobID = await createThreeFileJob();
+      const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));
+      await runJobIfClaimable(jobID, fixtureDeps(THREE_FILE_TEXTS));
+      sharedState.onSchemaQuery = null;
+      expect(death.died(), 'the first attempt dies after its files ingested, before the pipeline returned').toBe(true);
+      await raiseExpectedRowsOfFileTwoToAnEstimate(jobID);
+      const noteBeforeSkip = (await fileTwoOf(jobID)).errorMessage;
+
+      const retry = await retryAndObserve(jobID, threeFileDeps);
+      const completedMessage = await completedEventMessage(jobID);
+      console.log(
+        `[estimate above parsed count] skipping attempt: completed message=${completedMessage} file two note=${(await fileTwoOf(jobID)).errorMessage}`
+      );
+      expect(retry.status, `the retry finishes: ${retry.lastError}`).toBe('completed');
+      expect(retry.load.ingestCalls, 'the retry skips the ingested files').toBe(0);
+      expect(completedMessage, 'the unresolved row the note records is reported').toBe(completedWithUnresolvedMessage(THREE_FILE_UNRESOLVED_ROWS));
+      expect((await fileTwoOf(jobID)).errorMessage, "file two's note is unchanged by the skip").toBe(noteBeforeSkip);
+    }, 300000);
+
     it('a file ingested by an attempt that later died keeps its unresolved count through a skipping attempt and a resumed one', async () => {
       const jobID = await createThreeFileJob();
       const death = killWorkerAtSchemaStatement(jobID, recordsRejectOf(FILE3_REJECT_TAGS));

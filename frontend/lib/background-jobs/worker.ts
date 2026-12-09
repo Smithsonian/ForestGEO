@@ -499,11 +499,21 @@ function resumesOnceLoaded(job: BackgroundJobWithDetails): boolean {
 
 const unresolvedRowsPreservedMessage = (unresolvedRows: number) => `${unresolvedRows} row(s) preserved as unresolved failures during ingestion`;
 
+function unresolvedRowsRecordedInNote(note: string | null): number | null {
+  if (note === null) return null;
+  const countInNote = Number.parseInt(note, 10);
+  return Number.isInteger(countInNote) && note === unresolvedRowsPreservedMessage(countInNote) ? countInNote : null;
+}
+
 /**
- * Rows of an ingested file that ingestion kept as unresolved failures. The file row holds them only inside FailedRows,
- * beside the rows rejected or dropped before staging, and every parsed row is exactly one of staged, rejected or dropped.
+ * Rows of an ingested file that ingestion kept as unresolved failures. The note the file's own ingest wrote is that count;
+ * it comes first because a file row written before the worker stored parsed row counts holds an estimate in ExpectedRows.
+ * Where the note is gone, the count is derived: the file row holds it only inside FailedRows, beside the rows rejected or
+ * dropped before staging, and every parsed row is exactly one of staged, rejected or dropped.
  */
 function unresolvedRowsRecordedOnFile(file: BackgroundJobFileRecord): number {
+  const countInNote = unresolvedRowsRecordedInNote(file.errorMessage);
+  if (countInNote !== null) return countInNote;
   if (file.expectedRows === null) return 0;
   const rowsNeverStaged = Math.max(0, file.expectedRows - file.processedRows);
   return Math.max(0, file.failedRows - rowsNeverStaged);
