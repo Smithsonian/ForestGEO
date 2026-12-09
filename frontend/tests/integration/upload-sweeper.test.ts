@@ -250,6 +250,31 @@ describe('sweepOnce — stale-lease reclaim', () => {
     expect(reclaimedEvent).toBeDefined();
   });
 
+  it.each([
+    ['with retries left', 0],
+    ['on its last attempt', UPLOAD_JOB_MAX_RETRIES - 1]
+  ])('leaves a job %s to a worker that renews its lease between the stale scan and the reclaim', async (_label, retryCount) => {
+    const jobID = await seedRunningJob('renewed-after-scan.csv', STALE_HEARTBEAT_AGE_SECONDS, retryCount);
+    const runQuery = pool.query.bind(pool) as (...args: unknown[]) => Promise<unknown>;
+    let renewals = 0;
+    const querySpy = vi.spyOn(pool, 'query').mockImplementation((async (...args: unknown[]) => {
+      const result = await runQuery(...args);
+      if (String(args[0]).includes('WorkerHeartbeatAt <')) {
+        await runQuery('UPDATE catalog.background_jobs SET WorkerHeartbeatAt = NOW() WHERE JobID = ?', [jobID]);
+        renewals += 1;
+      }
+      return result;
+    }) as never);
+
+    const result = await sweepOnce(pool, makeDispatchStub().deps).finally(() => querySpy.mockRestore());
+
+    const row = await getBackgroundJob(pool, jobID);
+    console.log(`[renewed-after-scan] renewals=${renewals} reclaimed=[${result.reclaimed.join(', ')}] status=${row?.status} workerID=${row?.workerID}`);
+    expect(renewals).toBe(1);
+    expect(result.reclaimed).not.toContain(jobID);
+    expect(row).toMatchObject({ status: 'running', retryCount, workerID: expect.any(String) });
+  });
+
   it('leaves a running job with a fresh heartbeat untouched', async () => {
     const jobID = await seedRunningJob('fresh.csv', FRESH_HEARTBEAT_AGE_SECONDS, 0);
     const { deps, calls } = makeDispatchStub();

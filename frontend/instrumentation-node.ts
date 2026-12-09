@@ -15,12 +15,20 @@
  *   - Start the upload-job sweeper and run one startup sweep: the startup
  *     sweep IS the deploy-recovery moment for background upload jobs whose
  *     worker died with the previous process.
+ *   - Register the server-side Application Insights sink first, so ailogger
+ *     calls made by the work above reach App Insights instead of only the
+ *     App Service console, whose logs are off (#433).
  */
 import ailogger from '@/ailogger';
+import { getAppInsightsConnectionString } from '@/applicationinsights';
+import { registerServerTelemetrySink } from '@/lib/telemetry/server-telemetry-registry';
+import { createServerTelemetrySinkForProcess } from '@/lib/telemetry/server-telemetry-sink';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
 import { installUploadSweeperShutdown, runSweepTick, startUploadJobSweeper } from '@/lib/background-jobs/sweeper';
 import { ensureCatalogTables } from '@/lib/provisioning/orchestrator';
 import { installShutdownHandler, pickupStaleRuns } from '@/lib/provisioning/worker';
+
+registerServerTelemetrySink(createServerTelemetrySinkForProcess(process.env, getAppInsightsConnectionString()));
 
 void (async () => {
   let monitor: ReturnType<typeof getPoolMonitorInstance>;

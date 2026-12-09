@@ -4,13 +4,14 @@ import type { OrgCensusRDS } from './timekeeping';
 let reconcileCurrentCensusSelection: typeof import('./timekeeping').reconcileCurrentCensusSelection;
 let OrgCensusToCensusResultMapper: typeof import('./timekeeping').OrgCensusToCensusResultMapper;
 let createAndUpdateCensusList: typeof import('./timekeeping').createAndUpdateCensusList;
+let CensusRequestRefusedError: typeof import('./timekeeping').CensusRequestRefusedError;
 
 beforeAll(async () => {
   vi.unmock('@/lib/db/definitions/timekeeping');
   // The shared auth-mocks setup mocks MapperFactory with 'sites'-only support; the real
   // census mapper is a pure factory (no DB), so use it here rather than the throwing stub.
   vi.unmock('@/config/datamapper');
-  ({ reconcileCurrentCensusSelection, OrgCensusToCensusResultMapper, createAndUpdateCensusList } = await import('./timekeeping'));
+  ({ reconcileCurrentCensusSelection, OrgCensusToCensusResultMapper, createAndUpdateCensusList, CensusRequestRefusedError } = await import('./timekeeping'));
 });
 
 describe('reconcileCurrentCensusSelection', () => {
@@ -149,6 +150,55 @@ describe('OrgCensusToCensusResultMapper.startNewCensus', () => {
     await expect(new OrgCensusToCensusResultMapper().startNewCensus(SCHEMA, PLOT_ID, PLOT_CENSUS_NUMBER, { startDate: PICKED_START })).rejects.toThrow(
       /Census creation failed \(HTTP 500\).*Incorrect date value/
     );
+  });
+});
+
+describe('OrgCensusToCensusResultMapper.startNewCensus refusals', () => {
+  const SCHEMA = 'forestgeo_harvard';
+  const PLOT_ID = 12;
+  const PLOT_CENSUS_NUMBER = 2;
+  const HTTP_BAD_REQUEST = 400;
+  const HTTP_SERVER_ERROR = 500;
+  const OVERLAP_SENTENCE = 'These dates overlap Census 1. Census date ranges in a plot cannot overlap.';
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function stubRefusal(status: number, text: string) {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status, text: async () => text }));
+  }
+
+  async function createCensus(): Promise<unknown> {
+    return new OrgCensusToCensusResultMapper().startNewCensus(SCHEMA, PLOT_ID, PLOT_CENSUS_NUMBER, { startDate: '2024-06-01' }).catch(error => error);
+  }
+
+  it('turns a 400 refusal into an error carrying only the server sentence', async () => {
+    stubRefusal(HTTP_BAD_REQUEST, JSON.stringify({ error: OVERLAP_SENTENCE, message: OVERLAP_SENTENCE }));
+
+    const thrown = await createCensus();
+
+    console.log(`[startNewCensus refusal] ${thrown instanceof Error ? `${thrown.name}: ${thrown.message}` : String(thrown)}`);
+    expect(thrown).toBeInstanceOf(CensusRequestRefusedError);
+    expect((thrown as Error).message).toBe(OVERLAP_SENTENCE);
+  });
+
+  it('keeps the raw body for a refusal that carries no readable message', async () => {
+    stubRefusal(HTTP_BAD_REQUEST, '<html>Bad Request</html>');
+
+    const thrown = await createCensus();
+
+    expect(thrown).not.toBeInstanceOf(CensusRequestRefusedError);
+    expect((thrown as Error).message).toMatch(/Census creation failed \(HTTP 400\).*Bad Request/);
+  });
+
+  it('does not present a server failure as a refusal', async () => {
+    stubRefusal(HTTP_SERVER_ERROR, JSON.stringify({ message: 'Internal detail' }));
+
+    const thrown = await createCensus();
+
+    expect(thrown).not.toBeInstanceOf(CensusRequestRefusedError);
+    expect((thrown as Error).message).toMatch(/HTTP 500/);
   });
 });
 

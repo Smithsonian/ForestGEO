@@ -21,15 +21,14 @@ import { requireSession } from '@/lib/auth-helpers';
 import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
 import { assertSchemaAccess } from '@/lib/authz';
 import { isColumnMappingShape } from '@/lib/column-mapping/mapping';
+import { withPlainRejectedRowDates } from '@/lib/column-mapping/measurement-rows';
 import {
-  CensusReplacementIncompleteError,
   EmptyMeasurementUploadError,
   InvalidFirstRowOrdinalError,
   MeasurementChunkResolutionError,
   parseFirstRowOrdinal,
-  replaceCensusForCleanReupload,
   stageMeasurementChunk,
-  type CensusReplacementParams
+  type StageChunkInput
 } from '@/lib/uploads/stage-measurements';
 import {
   BatchIDContainsSubBatchSeparatorError,
@@ -37,6 +36,7 @@ import {
   LIKE_ESCAPE_CLAUSE,
   MAX_ORIGINAL_BATCH_ID_LENGTH,
   OriginalBatchIDTooLongError,
+  ReservedBatchIDError,
   SUB_BATCH_SEPARATOR,
   SubBatchOrdinalOverflowError
 } from '@/lib/uploads/batch-family';
@@ -51,13 +51,17 @@ import { measurementFileIDValidationError } from '@/lib/uploads/file-names';
 import { ReferenceReplacementInProgressError } from '@/lib/uploads/upload-session-replacement-marker';
 import { referenceUploadRowLimitError } from '@/lib/uploads/reference-upload-limits';
 import { TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
+import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
+import { dataTooLongMessage } from '@/lib/db/datatoolong';
+import { UPLOAD_REFUSED_CODE, UploadRefusedError } from '@/lib/uploads/upload-refused-error';
 
 const REFERENCE_REPLACEMENT_IN_PROGRESS_CODE = 'REFERENCE_REPLACEMENT_IN_PROGRESS';
 const UPLOAD_SCOPE_REQUIRED_CODE = 'UPLOAD_SCOPE_REQUIRED';
 const UPLOAD_SESSION_CONFLICT_MESSAGE = 'Upload session conflict';
+const SESSION_MODE_MISMATCH_MESSAGE = 'Upload session was created for a different upload mode; restart the upload';
+const STALE_SESSION_REASON = 'stale_session';
 const COMMIT_OUTCOME_UNKNOWN_MESSAGE =
   'The database did not confirm whether the last part of this file was saved. Check the uploaded data before sending this file again.';
-const CENSUS_REPLACEMENT_INCOMPLETE_MESSAGE = 'The previous data for this census has not finished being replaced. Please retry the upload.';
 
 /**
  * Generate idempotency key for a batch of data
@@ -455,7 +459,7 @@ export async function POST(request: NextRequest) {
       return new NextResponse(
         JSON.stringify({
           responseMessage: 'Failed to validate measurement upload scope',
-          error: error.message,
+          error: INTERNAL_SERVER_ERROR_MESSAGE,
           fileName,
           batchID
         }),
@@ -468,7 +472,7 @@ export async function POST(request: NextRequest) {
     const { plotID: resolvedPlotID, censusID: resolvedCensusID } = scopeValidation;
 
     try {
-      await requireUploadSessionOwnership({
+      const session = await requireUploadSessionOwnership({
         schema,
         sessionId,
         plotId: resolvedPlotID,
@@ -476,6 +480,21 @@ export async function POST(request: NextRequest) {
         allowedStates: [TrackedUploadSessionState.INITIALIZED, TrackedUploadSessionState.UPLOADING],
         contextLabel: `measurement chunk upload for ${fileName}-${batchID}`
       });
+      if ((session.mode === UploadMode.CLEAN_REUPLOAD) !== (uploadMode === UploadMode.CLEAN_REUPLOAD)) {
+        ailogger.warn(
+          `Rejected measurement upload for ${fileName}-${batchID}: session mode ${session.mode ?? 'unset'} does not match request mode ${uploadMode}`
+        );
+        return new NextResponse(
+          JSON.stringify({
+            responseMessage: UPLOAD_SESSION_CONFLICT_MESSAGE,
+            error: `${SESSION_MODE_MISMATCH_MESSAGE} (session mode: ${session.mode ?? 'unset'}, upload mode: ${uploadMode})`,
+            details: { reason: STALE_SESSION_REASON },
+            fileName,
+            batchID
+          }),
+          { status: HTTPResponses.CONFLICT }
+        );
+      }
     } catch (error: unknown) {
       if (error instanceof UploadSessionOwnershipError) {
         ailogger.warn(`Rejected measurement upload for ${fileName}-${batchID}: ${error.message}`);
@@ -528,7 +547,7 @@ export async function POST(request: NextRequest) {
           ? crypto.createHash('sha256').update(JSON.stringify(rawRows)).digest('hex')
           : hashChunkContent(fileRowSet);
 
-    const chunkParams: CensusReplacementParams = {
+    const chunkParams: StageChunkInput = {
       schema,
       fileName,
       batchID,
@@ -545,6 +564,7 @@ export async function POST(request: NextRequest) {
       preKeyedRows: useServerResolution ? undefined : Object.values(fileRowSet ?? {}),
       changedBy,
       chunkIdentity,
+      skipChunkAlreadyStored: chunkSequence !== undefined && Boolean(body.batchID) && sessionId !== null,
       onInvalidRows: invalidRows => {
         resolutionInvalidRows = invalidRows;
       }
@@ -553,7 +573,6 @@ export async function POST(request: NextRequest) {
     // Retry logic for database operations
     while (retryCount <= maxRetries) {
       try {
-        await replaceCensusForCleanReupload(connectionManager, chunkParams);
         transactionID = await connectionManager.beginTransaction();
 
         const stageResult = await stageMeasurementChunk(connectionManager, { ...chunkParams, transactionID });
@@ -576,7 +595,7 @@ export async function POST(request: NextRequest) {
               stageResult.droppedCount > 0
                 ? `Bulk insert completed with ${stageResult.droppedCount} row(s) dropped - check unresolved ingestion errors`
                 : `Bulk insert to SQL completed`,
-            failingRows: stageResult.invalidRows,
+            failingRows: withPlainRejectedRowDates(stageResult.invalidRows),
             insertedCount: stageResult.insertedCount,
             expectedCount: stageResult.expectedCount,
             droppedCount: stageResult.droppedCount,
@@ -608,24 +627,17 @@ export async function POST(request: NextRequest) {
         }
 
         if (e instanceof UploadSessionOwnershipError) {
-          ailogger.warn(`Rejected measurement upload for ${fileName}-${batchID} during the census replacement: ${e.message}`);
+          ailogger.warn(`Rejected measurement upload for ${fileName}-${batchID}: ${e.message}`);
           return new NextResponse(JSON.stringify({ responseMessage: UPLOAD_SESSION_CONFLICT_MESSAGE, error: e.message, fileName, batchID }), {
             status: e.status
           });
-        }
-        if (e instanceof CensusReplacementIncompleteError) {
-          ailogger.error(`Refused to stage ${fileName}-${batchID} before its census replacement completed: ${e.message}`);
-          return new NextResponse(
-            JSON.stringify({ responseMessage: UPLOAD_SESSION_CONFLICT_MESSAGE, error: CENSUS_REPLACEMENT_INCOMPLETE_MESSAGE, fileName, batchID }),
-            { status: HTTPResponses.CONFLICT }
-          );
         }
         if (e instanceof MeasurementChunkResolutionError) {
           return new NextResponse(JSON.stringify({ responseMessage: 'Header plan misalignment for the uploaded file', fileName, batchID }), {
             status: HTTPResponses.UNPROCESSABLE_ENTITY
           });
         }
-        if (e instanceof OriginalBatchIDTooLongError || e instanceof SubBatchOrdinalOverflowError) {
+        if (e instanceof OriginalBatchIDTooLongError || e instanceof SubBatchOrdinalOverflowError || e instanceof ReservedBatchIDError) {
           return NextResponse.json({ error: e.message, code: e.code }, { status: HTTPResponses.INVALID_REQUEST });
         }
 
@@ -652,11 +664,12 @@ export async function POST(request: NextRequest) {
           continue;
         }
 
-        ailogger.error(`Error processing file ${fileName} after ${retryCount} attempts:`, e.message);
+        ailogger.error(`Error processing file ${fileName} after ${retryCount} attempts:`, toError(e));
         return new NextResponse(
           JSON.stringify({
-            responseMessage: `Error processing file ${fileName}: ${e.message}`,
-            failingRows: resolutionInvalidRows,
+            responseMessage: `Error processing file ${fileName}`,
+            error: INTERNAL_SERVER_ERROR_MESSAGE,
+            failingRows: withPlainRejectedRowDates(resolutionInvalidRows),
             retryCount
           }),
           { status: HTTPResponses.INTERNAL_SERVER_ERROR }
@@ -878,9 +891,19 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ error: error.message, code: 'INVALID_REFERENCE_DATA' }, { status: HTTPResponses.INVALID_REQUEST });
         }
 
+        const tooLongMessage = dataTooLongMessage(error);
+        if (tooLongMessage) {
+          return NextResponse.json({ error: tooLongMessage, code: 'INVALID_REFERENCE_DATA' }, { status: HTTPResponses.INVALID_REQUEST });
+        }
+
         if (error instanceof ReferenceReplacementInProgressError) {
           ailogger.warn(`Refused overlapping ${formType} upload request for ${fileName}: ${error.message}`, { schema, uploadMode, sessionId });
           return NextResponse.json({ error: error.message, code: REFERENCE_REPLACEMENT_IN_PROGRESS_CODE }, { status: HTTPResponses.CONFLICT });
+        }
+
+        if (error instanceof UploadRefusedError) {
+          ailogger.warn(`Refused ${formType} upload for ${fileName}: ${error.message}`, { schema, uploadMode, sessionId });
+          return NextResponse.json({ error: error.message, code: UPLOAD_REFUSED_CODE }, { status: HTTPResponses.CONFLICT });
         }
 
         retryCount++;
@@ -898,7 +921,7 @@ export async function POST(request: NextRequest) {
           return new NextResponse(
             JSON.stringify({
               responseMessage: `Error processing row in file ${fileName}`,
-              error: error.message,
+              error: INTERNAL_SERVER_ERROR_MESSAGE,
               failingRows: Array.from(failingRows),
               retryCount
             }),

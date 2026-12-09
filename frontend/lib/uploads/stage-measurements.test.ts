@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import ailogger from '@/ailogger';
 import { SourceFormat } from '@/config/macros/formdetails';
@@ -7,10 +8,12 @@ import type ConnectionManager from '@/lib/db/connectionmanager';
 import { resolveMeasurementChunk } from '@/lib/column-mapping/measurement-rows';
 import { CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE } from '@/lib/ingestion/temporary-measurements';
 import {
+  deriveArcgisCommitBatchID,
   getIngestionBatchSize,
   MAX_ORIGINAL_BATCH_ID_LENGTH,
   MAX_SUB_BATCH_ORDINAL,
   OriginalBatchIDTooLongError,
+  ReservedBatchIDError,
   SubBatchOrdinalOverflowError
 } from '@/lib/uploads/batch-family';
 import {
@@ -18,14 +21,20 @@ import {
   CENSUS_REPLACEMENT_REAPER_HEADROOM_FACTOR,
   CENSUS_REPLACEMENT_STARTED_EVENT,
   CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS,
-  CensusReplacementIncompleteError,
+  countStagedRows,
   EmptyMeasurementUploadError,
   InvalidFirstRowOrdinalError,
   MeasurementChunkResolutionError,
   parseFirstRowOrdinal,
+  prepareMeasurementChunkForStaging,
   replaceCensusForCleanReupload,
+  runCensusReplacementUnits,
   stageMeasurementChunk,
-  type CensusReplacementParams
+  StagedRowsMismatchError,
+  type CensusReplacementOwner,
+  type CensusReplacementParams,
+  type CensusReplacementTarget,
+  type StageChunkInput
 } from './stage-measurements';
 import { CensusReplacementMarkerColumnMissingError, resetUploadSessionReplacementMarkerCacheForTests } from './upload-session-replacement-marker';
 import { CENSUS_REPLACEMENT_STATEMENT, SESSION_LOCK_CLAUSE } from '@/tests/setup/census-replacement-statement-patterns';
@@ -128,17 +137,20 @@ const VALID_ROW = {
 };
 const INVALID_NON_BLANK_ROW = { ...VALID_ROW, dbh: 'not-a-number' };
 const BLANK_ROW = Object.fromEntries(CSV_HEADERS.map(header => [header, '']));
-const ACTIVE_STATE = UploadSessionState.UPLOADING;
+const FINISHED_UPLOAD_STATE = UploadSessionState.UPLOADED;
+const DECLARED_ROWS = 3;
 
 const STATEMENT = {
   MARKER_COLUMN_STATE: 'markerColumnState',
   MARKER_PROBE: 'markerProbe',
   FAMILY_PROBE: 'familyProbe',
+  STAGED_ROW_COUNT: 'stagedRowCount',
   SESSION_LOCK: 'sessionLock',
   MEASUREMENT_ID_SELECT: 'measurementIdSelect',
   ERROR_LINK_DELETE: 'errorLinkDelete',
-  DELETE_AUDIT: 'deleteAudit',
   MEASUREMENT_DELETE: 'measurementDelete',
+  SUMMARY_READ: 'summaryRead',
+  SUMMARY_WRITE: 'summaryWrite',
   LEGACY_DELETE: 'legacyDelete',
   METRICS_DELETE: 'metricsDelete',
   MARKER_UPDATE: 'markerUpdate'
@@ -151,10 +163,12 @@ const STATEMENT_PATTERNS: ReadonlyArray<[StatementKind, RegExp]> = [
   [STATEMENT.MARKER_PROBE, CENSUS_REPLACEMENT_STATEMENT.MARKER_PROBE],
   [STATEMENT.MARKER_UPDATE, CENSUS_REPLACEMENT_STATEMENT.MARKER_UPDATE],
   [STATEMENT.FAMILY_PROBE, CENSUS_REPLACEMENT_STATEMENT.FAMILY_PROBE],
+  [STATEMENT.STAGED_ROW_COUNT, CENSUS_REPLACEMENT_STATEMENT.STAGED_ROW_COUNT],
   [STATEMENT.MEASUREMENT_ID_SELECT, CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_ID_SELECT],
   [STATEMENT.ERROR_LINK_DELETE, CENSUS_REPLACEMENT_STATEMENT.ERROR_LINK_DELETE],
-  [STATEMENT.DELETE_AUDIT, CENSUS_REPLACEMENT_STATEMENT.DELETE_AUDIT],
   [STATEMENT.MEASUREMENT_DELETE, CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE],
+  [STATEMENT.SUMMARY_READ, CENSUS_REPLACEMENT_STATEMENT.REPLACEMENT_SUMMARY_READ],
+  [STATEMENT.SUMMARY_WRITE, CENSUS_REPLACEMENT_STATEMENT.REPLACEMENT_SUMMARY_WRITE],
   [STATEMENT.LEGACY_DELETE, CENSUS_REPLACEMENT_STATEMENT.LEGACY_DELETE],
   [STATEMENT.METRICS_DELETE, CENSUS_REPLACEMENT_STATEMENT.METRICS_DELETE]
 ];
@@ -184,7 +198,8 @@ interface ReplacementScript {
   sessionLock?: (lockIndex: number) => SessionLockAnswer;
   failOn?: { kind: typeof STATEMENT.MEASUREMENT_DELETE | typeof STATEMENT.METRICS_DELETE; occurrence: number };
   preliminaryMarkerSet?: boolean;
-  familyStaged?: boolean;
+  /** What the staged-row count finds; default: the declared file's rows under its own batch. */
+  stagedRows?: Array<{ FileID: string; BatchID: string; stagedRows: number }>;
 }
 interface RecordedStatement {
   kind: StatementKind;
@@ -204,7 +219,7 @@ function missingTableError(table: string): Error {
   return Object.assign(new Error(`Table '${SCHEMA}.${table}' doesn't exist`), { code: 'ER_NO_SUCH_TABLE' });
 }
 
-const ACTIVE_SESSION: SessionRow = { state: ACTIVE_STATE, plot_id: PLOT_ID, census_id: CENSUS_ID, census_replacement_completed_at: null };
+const ACTIVE_SESSION: SessionRow = { state: FINISHED_UPLOAD_STATE, plot_id: PLOT_ID, census_id: CENSUS_ID, census_replacement_completed_at: null };
 const MARKER_SET_SESSION: SessionRow = { ...ACTIVE_SESSION, census_replacement_completed_at: '2026-10-27 00:00:00' };
 
 function makeReplacementConnectionManager(script: ReplacementScript) {
@@ -217,6 +232,7 @@ function makeReplacementConnectionManager(script: ReplacementScript) {
   let lockIndex = 0;
   let legacyIndex = 0;
   let metricsIndex = 0;
+  let storedSummary: string | null = null;
   const occurrences = new Map<StatementKind, number>();
 
   const executeQuery = async (sql: string, params: unknown[] = [], transactionID?: string) => {
@@ -234,11 +250,13 @@ function makeReplacementConnectionManager(script: ReplacementScript) {
       case STATEMENT.MARKER_PROBE:
         return [{ census_replacement_completed_at: script.preliminaryMarkerSet ? '2026-10-27 00:00:00' : null }];
       case STATEMENT.FAMILY_PROBE:
-        return script.familyStaged ? [{ staged: 1 }] : [];
+        throw new Error('A census replacement must not look at staged rows outside the verification count');
+      case STATEMENT.STAGED_ROW_COUNT:
+        return script.stagedRows ?? [{ FileID: FILE_NAME, BatchID: BATCH_ID, stagedRows: DECLARED_ROWS }];
       case STATEMENT.SESSION_LOCK: {
         const answer = (script.sessionLock ?? (() => ACTIVE_SESSION))(lockIndex++);
         if (answer === 'table_missing') throw missingTableError('upload_sessions');
-        if (answer === 'marker_column_missing') return [{ state: ACTIVE_STATE, plot_id: PLOT_ID, census_id: CENSUS_ID }];
+        if (answer === 'marker_column_missing') return [{ state: FINISHED_UPLOAD_STATE, plot_id: PLOT_ID, census_id: CENSUS_ID }];
         return answer === 'no_row' ? [] : [answer];
       }
       case STATEMENT.MEASUREMENT_ID_SELECT: {
@@ -255,9 +273,13 @@ function makeReplacementConnectionManager(script: ReplacementScript) {
         return lastIDs.map(id => ({ CoreMeasurementID: id }));
       }
       case STATEMENT.ERROR_LINK_DELETE:
-      case STATEMENT.DELETE_AUDIT:
       case STATEMENT.MEASUREMENT_DELETE:
         return { affectedRows: lastIDs.length };
+      case STATEMENT.SUMMARY_READ:
+        return storedSummary === null ? [] : [{ ChangeID: 1, OldRowState: storedSummary }];
+      case STATEMENT.SUMMARY_WRITE:
+        storedSummary = String(/^\s*INSERT/.test(String(sql)) ? params[1] : params[0]);
+        return { affectedRows: 1 };
       case STATEMENT.LEGACY_DELETE: {
         if (script.legacy === 'missing') throw missingTableError('failedmeasurements');
         const affectedRows = script.legacy[legacyIndex++];
@@ -293,7 +315,8 @@ function makeReplacementConnectionManager(script: ReplacementScript) {
     }
   };
 
-  return { connectionManager: { executeQuery, withTransaction } as unknown as ConnectionManager, transactions, outsideTransactions };
+  const readSummary = () => (storedSummary === null ? null : (JSON.parse(storedSummary) as Record<string, unknown>));
+  return { connectionManager: { executeQuery, withTransaction } as unknown as ConnectionManager, transactions, outsideTransactions, readSummary };
 }
 
 type TransactionKind = 'measurement_window' | 'legacy_pass' | 'metrics_window' | 'completion' | 'session_check_only';
@@ -314,6 +337,18 @@ function describeTransactions(transactions: RecordedTransaction[]): string[] {
 }
 
 function replacementParams(overrides: Partial<CensusReplacementParams> = {}): CensusReplacementParams {
+  return {
+    schema: SCHEMA,
+    plotID: PLOT_ID,
+    censusID: CENSUS_ID,
+    uploadSessionID: SESSION_ID,
+    incomingBatches: [{ fileName: FILE_NAME, batchID: BATCH_ID, expectedRows: DECLARED_ROWS }],
+    changedBy: 'unit-test@forestgeo.test',
+    ...overrides
+  };
+}
+
+function chunkParams(overrides: Partial<StageChunkInput> = {}): StageChunkInput {
   return {
     schema: SCHEMA,
     fileName: FILE_NAME,
@@ -341,8 +376,9 @@ const SINGLE_SHORT_WINDOW_SCRIPT: ReplacementScript = {
 const REPLACEMENT_UNIT_OF_STATEMENT: Partial<Record<StatementKind, 'A' | 'B' | 'C' | 'D'>> = {
   [STATEMENT.MEASUREMENT_ID_SELECT]: 'A',
   [STATEMENT.ERROR_LINK_DELETE]: 'A',
-  [STATEMENT.DELETE_AUDIT]: 'A',
   [STATEMENT.MEASUREMENT_DELETE]: 'A',
+  [STATEMENT.SUMMARY_READ]: 'A',
+  [STATEMENT.SUMMARY_WRITE]: 'A',
   [STATEMENT.LEGACY_DELETE]: 'B',
   [STATEMENT.METRICS_DELETE]: 'C',
   [STATEMENT.MARKER_UPDATE]: 'D'
@@ -353,8 +389,17 @@ const LEGACY = 'legacy_pass';
 const METRICS = 'metrics_window';
 const COMPLETION = 'completion';
 
+/**
+ * Runs the replacement against the fake. The engine's first transaction only verifies the declaration under the session
+ * lock; it is returned apart so `transactions` holds the replacement units A-D alone. A script's `sessionLock` answers
+ * apply to the units, in order.
+ */
 async function runReplacement(script: ReplacementScript, overrides: Partial<CensusReplacementParams> = {}) {
-  const harness = makeReplacementConnectionManager(script);
+  const unitSessionLock = script.sessionLock;
+  const harness = makeReplacementConnectionManager({
+    ...script,
+    sessionLock: lockIndex => (lockIndex === 0 ? ACTIVE_SESSION : (unitSessionLock?.(lockIndex - 1) ?? ACTIVE_SESSION))
+  });
   let result: Awaited<ReturnType<typeof replaceCensusForCleanReupload>> | undefined;
   let error: unknown;
   try {
@@ -366,7 +411,9 @@ async function runReplacement(script: ReplacementScript, overrides: Partial<Cens
     `[replaceCensusForCleanReupload] result=${JSON.stringify(result)} error=${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`
   );
   console.log(describeTransactions(harness.transactions));
-  return { ...harness, result, error };
+  const verification = script.preliminaryMarkerSet ? undefined : harness.transactions[0];
+  const transactions = script.preliminaryMarkerSet ? [] : harness.transactions.slice(1);
+  return { ...harness, transactions, verification, result, error };
 }
 
 function allStatements(transactions: RecordedTransaction[]): RecordedStatement[] {
@@ -377,7 +424,7 @@ const loggedEvents = (event: string) => vi.mocked(ailogger.info).mock.calls.filt
 
 describe('replaceCensusForCleanReupload', () => {
   it('U3: commits each unit in its own transaction, marker last (catches: one transaction for everything; marker in an earlier transaction; no confirming window; metrics inside a measurement window; session lock taken with a plain read)', async () => {
-    const { result, error, transactions } = await runReplacement({
+    const { result, error, transactions, readSummary } = await runReplacement({
       measurementPages: [
         { cursor: 'zero', rows: W },
         { cursor: 'previous_last_id', rows: W },
@@ -390,6 +437,15 @@ describe('replaceCensusForCleanReupload', () => {
 
     expect(error).toBeUndefined();
     expect(result).toEqual({ outcome: 'replaced', deletedRows: 3 * W - 1, windowCount: 4 });
+    console.log('[U3] census-replacement summary row', JSON.stringify(readSummary()));
+    expect(readSummary()?.deletedRowCounts, 'one summary row holds every window').toEqual({ coremeasurements: 3 * W - 1 });
+    for (const transaction of transactions.filter(candidate => candidate.statements.some(statement => statement.kind === STATEMENT.MEASUREMENT_DELETE))) {
+      const kinds = transaction.statements.map(statement => statement.kind);
+      expect(kinds.slice(-2), `${transaction.id} adds its count to the summary after its delete, in the same transaction`).toEqual([
+        STATEMENT.SUMMARY_READ,
+        STATEMENT.SUMMARY_WRITE
+      ]);
+    }
     expect(transactions.map(transactionKind)).toEqual([MEASUREMENT, MEASUREMENT, MEASUREMENT, MEASUREMENT, LEGACY, METRICS, COMPLETION]);
     expect(transactions.map(transaction => transaction.outcome)).toEqual(Array(7).fill('committed'));
     for (const transaction of transactions) {
@@ -400,7 +456,7 @@ describe('replaceCensusForCleanReupload', () => {
       expect(transaction.timeoutMs).toBe(CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS);
     }
     const markerUpdateTransactions = transactions.filter(transaction => transaction.statements.some(statement => statement.kind === STATEMENT.MARKER_UPDATE));
-    expect(markerUpdateTransactions.map(transaction => transaction.id)).toEqual(['tx-7']);
+    expect(markerUpdateTransactions.map(transaction => transaction.id)).toEqual(['tx-8']);
 
     const logKeys = { schema: SCHEMA, plotID: PLOT_ID, censusID: CENSUS_ID, uploadSessionID: SESSION_ID, batchID: BATCH_ID };
     const started = loggedEvents(CENSUS_REPLACEMENT_STARTED_EVENT);
@@ -534,7 +590,7 @@ describe('replaceCensusForCleanReupload', () => {
     );
   });
 
-  describe('U7: input is validated before anything is deleted (catches: the replacement running before input validation, the #504 regression)', () => {
+  describe('U7: staging validates input before its first statement (catches: a chunk with bad input reaching the database, the #504 regression)', () => {
     const MISALIGNED = 'a column-count mismatch';
     it.each([
       ['no rows', { rawRows: [] }, EmptyMeasurementUploadError],
@@ -560,41 +616,95 @@ describe('replaceCensusForCleanReupload', () => {
         { firstRowOrdinal: getIngestionBatchSize() * MAX_SUB_BATCH_ORDINAL - 1, rawRows: [VALID_ROW, VALID_ROW] },
         SubBatchOrdinalOverflowError
       ]
-    ])('%s throws before any replacement transaction opens', async (label, overrides, expectedError) => {
+    ])('%s throws before any statement is issued', async (label, overrides, expectedError) => {
       if (label === MISALIGNED) {
         const { resolveMeasurementChunk: realResolve } =
           await vi.importActual<typeof import('@/lib/column-mapping/measurement-rows')>('@/lib/column-mapping/measurement-rows');
         vi.mocked(resolveMeasurementChunk).mockImplementationOnce((...args) => ({ ...realResolve(...args), columnCountMismatch: true }));
       }
-      const { error, transactions, outsideTransactions } = await runReplacement(SINGLE_SHORT_WINDOW_SCRIPT, overrides);
-      expect(error).toBeInstanceOf(expectedError);
-      expect(transactions).toHaveLength(0);
-      const deletes = outsideTransactions.filter(
-        statement => statement.kind !== STATEMENT.MARKER_COLUMN_STATE && statement.kind !== STATEMENT.MARKER_PROBE && statement.kind !== STATEMENT.FAMILY_PROBE
-      );
-      expect(deletes.map(statement => statement.kind)).toEqual([]);
+      const executeQuery = vi.fn();
+      const staging = stageMeasurementChunk({ executeQuery } as unknown as ConnectionManager, { ...chunkParams(overrides), transactionID: 'invalid-input-tx' });
+      await expect(staging).rejects.toBeInstanceOf(expectedError);
+      expect(executeQuery).not.toHaveBeenCalled();
     });
   });
 
-  describe('U8: only a CLEAN_REUPLOAD that still owes the replacement opens a transaction (catches: replacing on every chunk)', () => {
-    it.each([
-      ['REVISIONS mode', { uploadMode: UploadMode.REVISIONS }, {}, 'not_applicable'],
-      ['suppressCensusReplacementCleanup', { suppressCensusReplacementCleanup: true }, {}, 'not_applicable'],
-      ['a session that already completed its replacement', {}, { preliminaryMarkerSet: true }, 'already_completed'],
-      ['a family that already has staged rows', {}, { familyStaged: true }, 'upload_in_progress']
-    ])('%s answers without a transaction', async (_label, overrides, scriptOverrides, expectedOutcome) => {
-      const { result, error, transactions, outsideTransactions } = await runReplacement({ ...SINGLE_SHORT_WINDOW_SCRIPT, ...scriptOverrides }, overrides);
+  describe('U8: a session that already replaced its census answers without a transaction (catches: replacing on every request)', () => {
+    it('answers already_completed and issues no replacement transaction', async () => {
+      const { result, error, transactions, verification } = await runReplacement({ ...SINGLE_SHORT_WINDOW_SCRIPT, preliminaryMarkerSet: true });
       expect(error).toBeUndefined();
-      expect(result).toEqual({ outcome: expectedOutcome, deletedRows: 0, windowCount: 0 });
+      expect(result).toEqual({ outcome: 'already_completed', deletedRows: 0, windowCount: 0 });
       expect(transactions).toHaveLength(0);
-      if (expectedOutcome === 'not_applicable') expect(outsideTransactions, 'not applicable must issue no statement at all').toHaveLength(0);
+      expect(verification).toBeUndefined();
+    });
+  });
+
+  describe('U12: the declaration is verified under the session lock before anything is deleted (catches: a replacement that trusts the caller)', () => {
+    const SECOND_FILE = { fileName: 'second.csv', batchID: 'second-batch-0001' };
+    const SUB_BATCH = (batchID: string, ordinal: number) => `${batchID}__sub${String(ordinal).padStart(3, '0')}`;
+
+    it('locks the session row FOR UPDATE and counts in the same transaction, then replaces', async () => {
+      const { result, error, verification, transactions } = await runReplacement(SINGLE_SHORT_WINDOW_SCRIPT);
+      expect(error).toBeUndefined();
+      expect(verification?.statements.map(statement => statement.kind)).toEqual([STATEMENT.SESSION_LOCK, STATEMENT.STAGED_ROW_COUNT]);
+      expect(verification?.statements[0].sql).toMatch(SESSION_LOCK_CLAUSE);
+      expect(verification?.statements[1].params).toEqual([SESSION_ID, PLOT_ID, CENSUS_ID]);
+      expect(verification?.timeoutMs).toBe(CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS);
+      expect(transactions.length).toBeGreaterThan(0);
+      expect(result?.outcome).toBe('replaced');
     });
 
-    it('a missing upload session id is refused with UploadSessionOwnershipError and no statement', async () => {
-      const { error, transactions, outsideTransactions } = await runReplacement(SINGLE_SHORT_WINDOW_SCRIPT, { uploadSessionID: null });
-      expect(error).toBeInstanceOf(UploadSessionOwnershipError);
+    it('sums the sub-batches of a family and spares every declared family in every window', async () => {
+      const { result, error, transactions } = await runReplacement(
+        {
+          ...SINGLE_SHORT_WINDOW_SCRIPT,
+          stagedRows: [
+            { FileID: FILE_NAME, BatchID: SUB_BATCH(BATCH_ID, 1), stagedRows: 2 },
+            { FileID: FILE_NAME, BatchID: SUB_BATCH(BATCH_ID, 2), stagedRows: 1 },
+            { FileID: SECOND_FILE.fileName, BatchID: SECOND_FILE.batchID, stagedRows: 4 }
+          ]
+        },
+        {
+          incomingBatches: [
+            { fileName: FILE_NAME, batchID: BATCH_ID, expectedRows: DECLARED_ROWS },
+            { ...SECOND_FILE, expectedRows: 4 },
+            { fileName: 'rejected-only.csv', batchID: 'rejected-only-batch', expectedRows: 0 }
+          ]
+        }
+      );
+      expect(error).toBeUndefined();
+      expect(result?.outcome).toBe('replaced');
+      const idSelect = allStatements(transactions).find(statement => statement.kind === STATEMENT.MEASUREMENT_ID_SELECT);
+      const legacyDelete = allStatements(transactions).find(statement => statement.kind === STATEMENT.LEGACY_DELETE);
+      const metricsDelete = allStatements(transactions).find(statement => statement.kind === STATEMENT.METRICS_DELETE);
+      const sparedFamilies = ['rejected-only-batch', SECOND_FILE.batchID, BATCH_ID].sort();
+      for (const statement of [idSelect, legacyDelete, metricsDelete]) {
+        expect(statement?.params.filter(param => sparedFamilies.includes(String(param))).sort(), `${statement?.kind} spares every declared family`).toEqual(
+          sparedFamilies
+        );
+      }
+    });
+
+    it.each([
+      [
+        'an undeclared file is staged',
+        [
+          { FileID: FILE_NAME, BatchID: BATCH_ID, stagedRows: DECLARED_ROWS },
+          { FileID: SECOND_FILE.fileName, BatchID: SECOND_FILE.batchID, stagedRows: 2 }
+        ],
+        {}
+      ],
+      [
+        'a file declared with no rows has rows staged',
+        [{ FileID: FILE_NAME, BatchID: BATCH_ID, stagedRows: 1 }],
+        { incomingBatches: [{ fileName: FILE_NAME, batchID: BATCH_ID, expectedRows: 0 }] }
+      ]
+    ])('refuses when %s: StagedRowsMismatchError, nothing deleted', async (_label, stagedRows, overrides) => {
+      const { error, transactions, verification } = await runReplacement({ ...SINGLE_SHORT_WINDOW_SCRIPT, stagedRows }, overrides);
+      expect(error).toBeInstanceOf(StagedRowsMismatchError);
+      expect((error as Error).message).toContain('existing census data was kept');
+      expect(verification?.outcome).toBe('rolled_back');
       expect(transactions).toHaveLength(0);
-      expect(outsideTransactions).toHaveLength(0);
     });
   });
 
@@ -658,53 +768,184 @@ describe('replaceCensusForCleanReupload', () => {
   });
 });
 
-describe('U9: staging refuses a clean re-upload whose census replacement is incomplete', () => {
+describe('U9: a Clean Re-Upload chunk takes the session lock before it stages anything', () => {
   const STAGING_TRANSACTION_ID = 'staging-tx';
   const SOURCE_FORMAT_COLUMN_CHECK = /information_schema\.COLUMNS[\s\S]*SourceFormat/;
   const STAGING_INSERT = /INSERT IGNORE INTO\s+\S+\.temporarymeasurements/;
   const ANY_DELETE = /^\s*DELETE\b/i;
 
-  function makeStagingConnectionManager(markerValue: string | null) {
+  class ReachedStagingWork extends Error {}
+
+  function makeStagingConnectionManager(sessionState: UploadSessionState) {
     const issuedSQL: string[] = [];
     const executeQuery = async (sql: string) => {
       const statement = String(sql);
       issuedSQL.push(statement);
       if (SOURCE_FORMAT_COLUMN_CHECK.test(statement)) return [{ count: 1 }];
       if (CENSUS_REPLACEMENT_STATEMENT.MARKER_COLUMN_STATE.test(statement)) return [{ tableCount: 1, columnCount: 1 }];
-      if (CENSUS_REPLACEMENT_STATEMENT.MARKER_PROBE.test(statement)) return [{ census_replacement_completed_at: markerValue }];
-      if (CENSUS_REPLACEMENT_STATEMENT.FAMILY_PROBE.test(statement)) return [];
-      throw new Error(`Staging reached a statement the guard should have prevented: ${statement.replace(/\s+/g, ' ').slice(0, 160)}`);
+      if (CENSUS_REPLACEMENT_STATEMENT.SESSION_LOCK.test(statement)) {
+        return [{ state: sessionState, plot_id: PLOT_ID, census_id: CENSUS_ID, census_replacement_completed_at: null }];
+      }
+      throw new ReachedStagingWork(statement.replace(/\s+/g, ' ').slice(0, 160));
     };
     const connectionManager = { executeQuery, acquireApplicationLock: async () => true } as unknown as ConnectionManager;
     return { connectionManager, issuedSQL };
   }
 
-  it.each([
-    ['a session whose marker is unset', SESSION_ID],
-    ['no upload session at all', null]
-  ])(
-    'a CLEAN first chunk with %s throws CensusReplacementIncompleteError before any INSERT or DELETE (catches: leaving the inline cleanup in staging; silently appending to the old census)',
-    async (_label, uploadSessionID) => {
-      const { connectionManager, issuedSQL } = makeStagingConnectionManager(null);
-      let thrown: unknown;
-      try {
-        await stageMeasurementChunk(connectionManager, { ...replacementParams({ uploadSessionID }), transactionID: STAGING_TRANSACTION_ID });
-      } catch (error) {
-        thrown = error;
-      }
-      console.log(`[U9] session=${String(uploadSessionID)} threw=${thrown instanceof Error ? `${thrown.name}: ${thrown.message}` : String(thrown)}`);
-      console.log(
-        '[U9] statements issued',
-        issuedSQL.map(sql => sql.replace(/\s+/g, ' ').slice(0, 100))
-      );
+  async function stageAndCapture(sessionState: UploadSessionState, overrides: Partial<StageChunkInput> = {}) {
+    const { connectionManager, issuedSQL } = makeStagingConnectionManager(sessionState);
+    let thrown: unknown;
+    try {
+      await stageMeasurementChunk(connectionManager, { ...chunkParams(overrides), transactionID: STAGING_TRANSACTION_ID });
+    } catch (error) {
+      thrown = error;
+    }
+    console.log(`[U9] state=${sessionState} threw=${thrown instanceof Error ? `${thrown.name}: ${thrown.message}` : String(thrown)}`);
+    console.log(
+      '[U9] statements issued',
+      issuedSQL.map(sql => sql.replace(/\s+/g, ' ').slice(0, 100))
+    );
+    return { thrown, issuedSQL };
+  }
 
-      expect(thrown).toBeInstanceOf(CensusReplacementIncompleteError);
-      const incomplete = thrown as CensusReplacementIncompleteError;
-      expect([incomplete.fileName, incomplete.batchID, incomplete.uploadSessionID]).toEqual([FILE_NAME, BATCH_ID, uploadSessionID]);
+  it.each([UploadSessionState.UPLOADED, UploadSessionState.PROCESSING, UploadSessionState.ABANDONED])(
+    'a chunk of a %s session is refused with UploadSessionOwnershipError before any INSERT or DELETE (catches: a late or retired session staging rows)',
+    async state => {
+      const { thrown, issuedSQL } = await stageAndCapture(state);
+      expect(thrown).toBeInstanceOf(UploadSessionOwnershipError);
       expect(issuedSQL.filter(sql => STAGING_INSERT.test(sql))).toEqual([]);
       expect(issuedSQL.filter(sql => ANY_DELETE.test(sql))).toEqual([]);
     }
   );
+
+  it.each([UploadSessionState.INITIALIZED, UploadSessionState.UPLOADING])(
+    'a chunk of a %s session locks the session row FOR UPDATE after the marker column check and before its first staged-row statement',
+    async state => {
+      const { thrown, issuedSQL } = await stageAndCapture(state);
+      expect(thrown).toBeInstanceOf(ReachedStagingWork);
+      const kinds = issuedSQL.map(sql =>
+        CENSUS_REPLACEMENT_STATEMENT.MARKER_COLUMN_STATE.test(sql)
+          ? 'columnCheck'
+          : CENSUS_REPLACEMENT_STATEMENT.SESSION_LOCK.test(sql)
+            ? 'sessionLock'
+            : 'other'
+      );
+      expect(kinds.indexOf('columnCheck')).toBeGreaterThanOrEqual(0);
+      expect(kinds.indexOf('sessionLock')).toBeGreaterThan(kinds.indexOf('columnCheck'));
+      expect(issuedSQL[kinds.indexOf('sessionLock')]).toMatch(SESSION_LOCK_CLAUSE);
+      expect(kinds.indexOf('other'), 'the first statement after the lock is the staging work').toBe(kinds.indexOf('sessionLock') + 1);
+    }
+  );
+
+  it('a REVISIONS chunk takes no session lock', async () => {
+    const { issuedSQL } = await stageAndCapture(UploadSessionState.UPLOADED, { uploadMode: UploadMode.REVISIONS });
+    expect(issuedSQL.some(sql => CENSUS_REPLACEMENT_STATEMENT.SESSION_LOCK.test(sql))).toBe(false);
+  });
+
+  it('a chunk without an upload session takes no session lock', async () => {
+    const { issuedSQL } = await stageAndCapture(UploadSessionState.UPLOADED, { uploadSessionID: null });
+    expect(issuedSQL.some(sql => CENSUS_REPLACEMENT_STATEMENT.SESSION_LOCK.test(sql))).toBe(false);
+  });
+});
+
+describe('runCensusReplacementUnits with a caller-supplied owner (#561)', () => {
+  const TARGET: CensusReplacementTarget = {
+    schema: SCHEMA,
+    plotID: PLOT_ID,
+    censusID: CENSUS_ID,
+    incomingBatchIDs: [BATCH_ID],
+    summary: { recordID: 'owner-test:replacement', fileName: FILE_NAME, batchID: BATCH_ID, changedBy: 'owner-test' }
+  };
+  const OWNER_LOCK = 'owner-lock';
+  const OWNER_COMPLETION = 'owner-completion';
+
+  interface OwnerCall {
+    step: typeof OWNER_LOCK | typeof OWNER_COMPLETION;
+    transactionID: string;
+    statementsAlreadyInTransaction: number;
+  }
+
+  function recordingOwner(harness: ReturnType<typeof makeReplacementConnectionManager>, lockAnswers: Array<'proceed' | 'marker_already_set'>) {
+    const ownerCalls: OwnerCall[] = [];
+    const record = (step: OwnerCall['step'], transactionID: string) => {
+      const transaction = harness.transactions.find(candidate => candidate.id === transactionID);
+      ownerCalls.push({ step, transactionID, statementsAlreadyInTransaction: transaction?.statements.length ?? -1 });
+    };
+    let lockIndex = 0;
+    const owner: CensusReplacementOwner = {
+      lockForUnit: vi.fn(async (transactionID: string) => {
+        record(OWNER_LOCK, transactionID);
+        return lockAnswers[Math.min(lockIndex++, lockAnswers.length - 1)];
+      }),
+      recordCompletion: vi.fn(async (transactionID: string) => {
+        record(OWNER_COMPLETION, transactionID);
+      })
+    };
+    return { owner, ownerCalls };
+  }
+
+  it('locks through the owner first in every unit and records completion through the owner in its own last transaction (catches: owner bypassed)', async () => {
+    const harness = makeReplacementConnectionManager(SINGLE_SHORT_WINDOW_SCRIPT);
+    const { owner, ownerCalls } = recordingOwner(harness, ['proceed']);
+
+    const result = await runCensusReplacementUnits(harness.connectionManager, TARGET, owner);
+
+    console.log(`[owner] result=${JSON.stringify(result)} ownerCalls=${JSON.stringify(ownerCalls)}`);
+    console.log(describeTransactions(harness.transactions));
+    expect(result.outcome).toBe('replaced');
+    expect(result.deletedRows).toBe(SHORT_WINDOW_ROWS);
+    expect(result.windowCount).toBe(1);
+    expect(typeof result.slowestWindowMs).toBe('number');
+
+    const locks = ownerCalls.filter(call => call.step === OWNER_LOCK);
+    expect(
+      locks.map(call => call.transactionID),
+      'one owner lock per replacement transaction, in order'
+    ).toEqual(harness.transactions.map(transaction => transaction.id));
+    for (const lock of locks) expect(lock.statementsAlreadyInTransaction, `${lock.transactionID} locks before any statement`).toBe(0);
+
+    const completion = ownerCalls.filter(call => call.step === OWNER_COMPLETION);
+    expect(completion.map(call => call.transactionID)).toEqual([harness.transactions.at(-1)!.id]);
+    expect(harness.transactions.at(-1)!.statements, 'the completion transaction runs only the owner write').toEqual([]);
+    expect(allStatements(harness.transactions).some(statement => statement.kind === STATEMENT.SESSION_LOCK)).toBe(false);
+    expect(allStatements(harness.transactions).some(statement => statement.kind === STATEMENT.MARKER_UPDATE)).toBe(false);
+  });
+
+  it.each([
+    ['the first measurement window', ['marker_already_set'] as const, 1],
+    ['the legacy pass', ['proceed', 'marker_already_set'] as const, 2],
+    ['the completion unit', ['proceed', 'proceed', 'proceed', 'marker_already_set'] as const, 4]
+  ])('returns completed_by_peer with no write when the owner reports the marker set at %s', async (_label, lockAnswers, expectedTransactions) => {
+    const harness = makeReplacementConnectionManager(SINGLE_SHORT_WINDOW_SCRIPT);
+    const { owner } = recordingOwner(harness, [...lockAnswers]);
+
+    const result = await runCensusReplacementUnits(harness.connectionManager, TARGET, owner);
+
+    console.log(`[owner] marker-set result=${JSON.stringify(result)}`);
+    console.log(describeTransactions(harness.transactions));
+    expect(result.outcome).toBe('completed_by_peer');
+    expect(harness.transactions).toHaveLength(expectedTransactions);
+    expect(harness.transactions.at(-1)!.statements, 'the transaction that saw the marker ran no window statement').toEqual([]);
+    expect(owner.recordCompletion).not.toHaveBeenCalled();
+  });
+});
+
+describe('countStagedRows (#561)', () => {
+  it('runs inside the caller transaction when given one (catches: F counting outside its own transaction)', async () => {
+    const executeQuery = vi.fn(async () => [{ count: 7 }]);
+    const count = await countStagedRows({ executeQuery } as unknown as ConnectionManager, SCHEMA, FILE_NAME, BATCH_ID, PLOT_ID, CENSUS_ID, 'finalize-tx');
+    console.log(`[countStagedRows] count=${count} call=${JSON.stringify(executeQuery.mock.calls[0])}`);
+    expect(count).toBe(7);
+    expect((executeQuery.mock.calls[0] as unknown[])[2]).toBe('finalize-tx');
+  });
+
+  it('stays outside any transaction when none is given', async () => {
+    const executeQuery = vi.fn(async () => [{ count: 3 }]);
+    const count = await countStagedRows({ executeQuery } as unknown as ConnectionManager, SCHEMA, FILE_NAME, BATCH_ID, PLOT_ID, CENSUS_ID);
+    console.log(`[countStagedRows] count=${count} call=${JSON.stringify(executeQuery.mock.calls[0])}`);
+    expect(count).toBe(3);
+    expect((executeQuery.mock.calls[0] as unknown[])[2]).toBeUndefined();
+  });
 });
 
 describe('CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS', () => {
@@ -717,5 +958,30 @@ describe('CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS', () => {
     expect(CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS * CENSUS_REPLACEMENT_REAPER_HEADROOM_FACTOR).toBe(
       RealConnectionManager.DEFAULT_STALE_TRANSACTION_THRESHOLD_MS
     );
+  });
+});
+
+describe('CSV staging refuses the ArcGIS commit batch shape and its collation aliases (#561 N1, H2, AU17)', () => {
+  const derivedArcgisBatchID = deriveArcgisCommitBatchID(crypto.randomUUID());
+  const derivedBatchTail = derivedArcgisBatchID.slice('arc'.length);
+
+  it.each([
+    ['the derived id', derivedArcgisBatchID],
+    ['uppercase', derivedArcgisBatchID.toUpperCase()],
+    ['mixed case', `Arc${derivedBatchTail}`],
+    ['accented', `\u00e0rc${derivedBatchTail}`],
+    ['full width', `\uff41\uff52\uff43${derivedBatchTail}`]
+  ])('throws ReservedBatchIDError for %s before resolving or touching the database', async (_label, arcgisShapedBatchID) => {
+    const params = chunkParams({ batchID: arcgisShapedBatchID });
+
+    expect(() => prepareMeasurementChunkForStaging(params)).toThrow(ReservedBatchIDError);
+    expect(resolveMeasurementChunk).not.toHaveBeenCalled();
+
+    const executeQuery = vi.fn();
+    await expect(
+      stageMeasurementChunk({ executeQuery } as unknown as ConnectionManager, { ...params, transactionID: 'reserved-batch-tx' })
+    ).rejects.toBeInstanceOf(ReservedBatchIDError);
+    console.log(`[AU17] ${arcgisShapedBatchID} refused; statements=${executeQuery.mock.calls.length}`);
+    expect(executeQuery).not.toHaveBeenCalled();
   });
 });

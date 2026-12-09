@@ -15,6 +15,7 @@ import type { UserAuthRoles } from '@/config/macros';
 import { ApplyResult, EditPlan, EditPlanDataType, SEVERITY_RANK } from './types';
 import { analyzeEdit, assertEditPlanCanApply } from './analyzer';
 import { applyEditInTransaction, ScopeLockHeldError } from './apply';
+import { fieldChanged } from './storedfieldcomparison';
 import {
   EditOperationRecord,
   EditOperationStateRow,
@@ -201,9 +202,11 @@ export async function revertEdit(cm: ConnectionManager, input: RevertInput): Pro
     } else {
       const targetID = locked.targetID as number;
       const newRow = reconstructNewRow(locked);
+      const restoredAttributeCodes = locked.dataType === 'measurementssummary' ? (findAttributeCodesToRestore(locked) ?? undefined) : undefined;
 
       const restorePlan = await analyzeEdit(cm, input.schema, locked.dataType, locked.plotID, locked.censusID, targetID, newRow, txID, {
-        role: input.role
+        role: input.role,
+        restoredAttributeCodes
       });
 
       assertEditPlanCanApply(restorePlan);
@@ -226,6 +229,7 @@ export async function revertEdit(cm: ConnectionManager, input: RevertInput): Pro
         role: input.role,
         assertAuthorizationFresh: input.assertAuthorizationFresh,
         transactionID: txID,
+        restoredAttributeCodes,
         // ensureEditOperationsTable already ran pre-transaction above; passing
         // schemaEnsured: true skips the per-call DDL inside the tx, which
         // MySQL treats as an implicit commit even when the table already exists.
@@ -426,6 +430,18 @@ function originalEditChangedSpeciesCode(record: EditOperationRecord, beforeCore:
   return toStringOrNull(beforeCore.RawSpCode) !== toStringOrNull(afterCore.RawSpCode);
 }
 
+// The writer captures cmattributes only when the edit changed Attributes, so an
+// empty list is proof of "no links" only when the code text also changed.
+// null means the original edit never touched the links.
+function findAttributeCodesToRestore(record: EditOperationRecord): string[] | null {
+  const beforeCore = findStateRow(record.beforeState, 'coremeasurements')?.row;
+  const afterCore = findStateRow(record.afterState, 'coremeasurements')?.row;
+  const linkStates = findStateRows(record.beforeState, 'cmattributes');
+  const codeTextChanged = !!beforeCore && !!afterCore && fieldChanged('Attributes', beforeCore.RawCodes, afterCore.RawCodes);
+  if (linkStates.length === 0 && !codeTextChanged) return null;
+  return linkStates.map(state => (state.row ? toStringOrNull(state.row.Code) : null)).filter((code): code is string => code !== null && code.length > 0);
+}
+
 function reconstructMeasurementsSummaryRow(record: EditOperationRecord): Record<string, unknown> {
   const coreState = findStateRow(record.beforeState, 'coremeasurements');
   if (!coreState || !coreState.row) {
@@ -435,8 +451,6 @@ function reconstructMeasurementsSummaryRow(record: EditOperationRecord): Record<
 
   const stemState = findStateRow(record.beforeState, 'stems');
   const stem = stemState?.row ?? null;
-
-  const cmattrStates = findStateRows(record.beforeState, 'cmattributes');
 
   const newRow: Record<string, unknown> = {
     TreeTag: toStringOrNull(core.RawTreeTag),
@@ -460,16 +474,7 @@ function reconstructMeasurementsSummaryRow(record: EditOperationRecord): Record<
     newRow.StemLocalY = toNumberOrNull(core.RawY);
   }
 
-  if (cmattrStates.length > 0) {
-    const codes = cmattrStates
-      .map(s => (s.row ? toStringOrNull((s.row as Record<string, unknown>).Code) : null))
-      .filter((code): code is string => code !== null && code.length > 0);
-    // Match the seed/display format used by revision exports and
-    // measurementssummary.RawCodes: '; ' separator with a trailing space.
-    newRow.Attributes = codes.join('; ');
-  } else {
-    newRow.Attributes = toStringOrNull(core.RawCodes);
-  }
+  newRow.Attributes = toStringOrNull(core.RawCodes);
 
   return newRow;
 }

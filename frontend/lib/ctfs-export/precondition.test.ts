@@ -27,6 +27,7 @@ import {
   type PreconditionFailure
 } from './precondition';
 import { countPublishPreconditions } from './export-preview';
+import { selectMeasurements } from './select-measurements';
 import { EXPORT_SKIP_REASON_KINDS } from '@/config/censusoverview';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -140,26 +141,67 @@ describe('checkFinishedCensus', () => {
   // Check 2: unresolved-error
   // -------------------------------------------------------------------------
 
-  it('fails with unresolved-error when an unresolved measurement_error_log row exists', async () => {
+  async function logUnresolvedError(measurementId: number): Promise<void> {
     // measurement_errors requires a row before measurement_error_log can reference it.
-    // Insert a minimal error type then log an unresolved entry.
     await conn.query(`
-      INSERT INTO measurement_errors (ErrorID, ErrorSource, ErrorCode, ErrorMessage)
+      INSERT IGNORE INTO measurement_errors (ErrorID, ErrorSource, ErrorCode, ErrorMessage)
       VALUES (9001, 'validation', 'TEST_ERR', 'Test error for precondition')
     `);
-    await conn.query(`
-      INSERT INTO measurement_error_log (MeasurementID, ErrorID, IsResolved)
-      VALUES (1, 9001, 0)
-    `);
+    await conn.query('INSERT INTO measurement_error_log (MeasurementID, ErrorID, IsResolved) VALUES (?, 9001, 0)', [measurementId]);
+  }
+
+  async function exportedMeasurementIds(): Promise<number[]> {
+    const { measurementRows } = await selectMeasurements(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
+    return measurementRows.map(row => row.CoreMeasurementID);
+  }
+
+  it('#546: reports an exported row with an unresolved error as exported-with-unresolved-error, not as left out', async () => {
+    // The seed row is validated and fully linked, so the export ships it even with an open error log.
+    await logUnresolvedError(1);
+
+    const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
+    const exported = await exportedMeasurementIds();
+    const reasons = result.ok ? [] : result.reasons;
+    console.log('[#546 exported+unresolved] reasons:', JSON.stringify(reasons), 'exported IDs:', exported);
+
+    expect(exported, 'selectMeasurements still ships the row').toEqual([1]);
+    expect(result.ok).toBe(false);
+    expect(
+      reasons.find(r => r.kind === 'unresolved-error'),
+      'unresolved-error describes rows the export leaves out, and this row is exported'
+    ).toBeUndefined();
+    expect(reasons.find(r => r.kind === 'exported-with-unresolved-error')?.coreMeasurementIds).toEqual([1]);
+    expect(partitionPreconditionFailures(reasons).blocking, 'neither kind blocks').toEqual([]);
+  });
+
+  it('#546: reports a skipped row with an unresolved error as unresolved-error, and the export really leaves it out', async () => {
+    await conn.query(
+      `INSERT INTO coremeasurements
+         (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
+       VALUES (201, 1, 1, FALSE, '2024-07-01', 10.1, 1.3, 1)`
+    );
+    await logUnresolvedError(201);
+
+    const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
+    const exported = await exportedMeasurementIds();
+    const reasons = result.ok ? [] : result.reasons;
+    console.log('[#546 skipped+unresolved] reasons:', JSON.stringify(reasons), 'exported IDs:', exported);
+
+    expect(exported, 'the unvalidated row is not exported').toEqual([1]);
+    expect(reasons.find(r => r.kind === 'unresolved-error')?.coreMeasurementIds).toEqual([201]);
+    expect(reasons.find(r => r.kind === 'exported-with-unresolved-error')).toBeUndefined();
+  });
+
+  it('#546: counts a row with two unresolved logs once', async () => {
+    await logUnresolvedError(1);
+    await conn.query(
+      `INSERT INTO measurement_errors (ErrorID, ErrorSource, ErrorCode, ErrorMessage) VALUES (9003, 'validation', 'TEST_ERR_2', 'Second error')`
+    );
+    await conn.query('INSERT INTO measurement_error_log (MeasurementID, ErrorID, IsResolved) VALUES (1, 9003, 0)');
 
     const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
 
-    expect(result.ok, 'expected ok=false when unresolved error log exists').toBe(false);
-    if (!result.ok) {
-      const failure = result.reasons.find(r => r.kind === 'unresolved-error');
-      expect(failure, 'unresolved-error failure should be present').toBeDefined();
-      expect(failure!.coreMeasurementIds).toContain(1);
-    }
+    expect(result.ok ? [] : result.reasons.find(r => r.kind === 'exported-with-unresolved-error')?.coreMeasurementIds).toEqual([1]);
   });
 
   it('does not fail with unresolved-error when all measurement_error_log rows are resolved', async () => {
@@ -215,16 +257,16 @@ describe('checkFinishedCensus', () => {
     }
   });
 
-  it('fails with inactive-join when the joined stem has DeletedAt set', async () => {
+  it('#546: does not report an active stem or tree with DeletedAt set, because the export ships it', async () => {
     await conn.query("UPDATE stems SET DeletedAt = '2024-12-31 23:59:59' WHERE StemGUID = 1");
+    await conn.query("UPDATE trees SET DeletedAt = '2024-12-31 23:59:59' WHERE TreeID = 1");
 
     const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
+    const exported = await exportedMeasurementIds();
+    console.log('[#546 DeletedAt] gate:', JSON.stringify(result), 'exported IDs:', exported);
 
-    expect(result.ok, 'expected ok=false for measurement joined to soft-deleted stem').toBe(false);
-    if (!result.ok) {
-      const failure = result.reasons.find(r => r.kind === 'inactive-join');
-      expect(failure, 'inactive-join failure should be present for soft-deleted stem').toBeDefined();
-    }
+    expect(exported, 'selectMeasurements ignores DeletedAt').toEqual([1]);
+    expect(result.ok, 'nothing about this row is excluded, so the census is clean').toBe(true);
   });
 
   it('fails with inactive-join when the joined tree has IsActive = 0', async () => {
@@ -452,10 +494,10 @@ describe('checkFinishedCensus', () => {
   // Check 8: insufficient-exportable-rows (proportional gate)
   // -------------------------------------------------------------------------
 
-  it('blocks with insufficient-exportable-rows when quality exclusions leave less than half the census', async () => {
+  it('#545: warns with insufficient-exportable-rows when quality exclusions leave less than half the census', async () => {
     // Seed: 1 exportable row. Add 2 unvalidated rows → 1 of 3 active rows exportable
-    // (33%), below MIN_EXPORTABLE_FRACTION. Before the proportional gate this
-    // published "successfully" while silently omitting most of the census.
+    // (33%), below MIN_EXPORTABLE_FRACTION. The artifact still loads, so this warns;
+    // the export route makes a real publish acknowledge it.
     await conn.query(
       `INSERT INTO coremeasurements
          (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
@@ -470,23 +512,21 @@ describe('checkFinishedCensus', () => {
       const failure = result.reasons.find(r => r.kind === 'insufficient-exportable-rows');
       expect(failure, 'insufficient-exportable-rows failure should be present').toBeDefined();
       expect(failure!.message, 'message should carry the exact shortfall').toContain('1 of 3');
+      expect(failure!.message, 'message should carry the omitted row count').toContain('omit 2 rows');
       const { blocking, warnings } = partitionPreconditionFailures(result.reasons);
-      expect(
-        blocking.map(r => r.kind),
-        'the proportional gate must BLOCK, not warn'
-      ).toEqual(['insufficient-exportable-rows']);
+      expect(blocking, 'the proportional rule no longer blocks').toEqual([]);
       expect(
         warnings.map(r => r.kind),
-        'the underlying quality warning is preserved'
-      ).toEqual(['not-validated']);
+        'the underlying quality warning comes first, then the shortfall'
+      ).toEqual(['not-validated', 'insufficient-exportable-rows']);
       expect(result.count, 'exportable count is reported for the audit log').toBe(1);
       expect(result.totalActiveCount, 'total active count is reported for the audit log').toBe(3);
     }
   });
 
-  it('does not block when the exportable fraction is exactly at MIN_EXPORTABLE_FRACTION', async () => {
-    // 1 exportable + 1 unvalidated → exactly the floor. The gate blocks strictly
-    // below MIN_EXPORTABLE_FRACTION, so this census proceeds on the warn path.
+  it('does not report the shortfall when the exportable fraction is exactly at MIN_EXPORTABLE_FRACTION', async () => {
+    // 1 exportable + 1 unvalidated → exactly the floor. The shortfall fires strictly
+    // below MIN_EXPORTABLE_FRACTION.
     await conn.query(
       `INSERT INTO coremeasurements
          (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
@@ -593,6 +633,29 @@ describe('checkFinishedCensus', () => {
     }
   });
 
+  it('reports the exact count of rows left out for a missing link even when more than MAX_DISPLAY_FAILURES are left out', async () => {
+    const leftOutRows = MAX_DISPLAY_FAILURES + 10;
+    await conn.query(`INSERT INTO stems (StemGUID, TreeID, QuadratID, CensusID, StemTag, LocalX, LocalY, IsActive) VALUES (2, NULL, 1, 1, '2', 3.0, 4.0, 1)`);
+    for (let index = 0; index < leftOutRows; index++) {
+      await conn.query(
+        `INSERT INTO coremeasurements
+           (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
+         VALUES (?, 1, 2, TRUE, '2024-07-01', ?, 1.3, 1)`,
+        [300 + index, 10 + index]
+      );
+    }
+
+    const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      const missingLink = result.reasons.find(reason => reason.kind === 'missing-link');
+      console.log('[missing-link above the cap]', JSON.stringify({ ids: missingLink?.coreMeasurementIds.length, message: missingLink?.message }));
+      expect(missingLink?.coreMeasurementIds.length, 'the ID list stays capped').toBe(MAX_DISPLAY_FAILURES);
+      expect(missingLink?.message).toBe(`${leftOutRows} measurements are left out because their tree, quadrat, species, genus or family link is missing`);
+    }
+  });
+
   // -------------------------------------------------------------------------
   // Task 10C: an all-quality-warning census still catches "nothing left to export"
   // -------------------------------------------------------------------------
@@ -622,18 +685,20 @@ describe('checkFinishedCensus', () => {
   // -------------------------------------------------------------------------
 
   it('classifies data-quality kinds as warnings and destination-integrity kinds as blocking', () => {
-    // Data-quality: rows the export already excludes → warn, don't block.
-    for (const kind of ['not-validated', 'unresolved-error', 'no-stem-guid', 'inactive-join'] as const) {
+    // Data-quality notices and the #545 shortfall: the artifact still loads → warn, don't block.
+    for (const kind of [
+      'not-validated',
+      'unresolved-error',
+      'exported-with-unresolved-error',
+      'no-stem-guid',
+      'inactive-join',
+      'missing-link',
+      'insufficient-exportable-rows'
+    ] as const) {
       expect(isBlockingPreconditionKind(kind), `${kind} should be a WARNING`).toBe(false);
     }
     // Destination-integrity: an artifact violating these breaks the CTFS load → block.
-    for (const kind of [
-      'unknown-attribute-code',
-      'missing-taxonomy-fields',
-      'string-too-long',
-      'zero-exportable-rows',
-      'insufficient-exportable-rows'
-    ] as const) {
+    for (const kind of ['unknown-attribute-code', 'missing-taxonomy-fields', 'string-too-long', 'zero-exportable-rows'] as const) {
       expect(isBlockingPreconditionKind(kind), `${kind} should be BLOCKING`).toBe(true);
     }
   });
@@ -748,9 +813,9 @@ async function insertBelowCapFixture(conn: Connection): Promise<void> {
   ]);
 }
 
-// #545's proposed policy: the 50% rule only warns. Stand-in for the classifier swap.
-const treatsInsufficientRowsAsWarning: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind =>
-  kind !== 'insufficient-exportable-rows' && isBlockingPreconditionKind(kind);
+// The pre-#545 policy, where the 50% rule blocked: proves the classifier, not the counter, decides what is reported.
+const treatsInsufficientRowsAsBlocking: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind =>
+  kind === 'insufficient-exportable-rows' || isBlockingPreconditionKind(kind);
 
 describe('countPublishPreconditions', () => {
   let conn: Connection;
@@ -809,7 +874,7 @@ describe('countPublishPreconditions', () => {
     expect(counted.totalActiveCount, 'active rows worked out from the fixture').toBe(BELOW_CAP_ACTIVE_ROWS);
   });
 
-  it('adds the census-level shortfall with count null under the production classifier, and drops only it under a #545-style classifier', async () => {
+  it('#545: leaves the census-level shortfall out of the production blockers, and adds it with count null under a classifier that blocks it', async () => {
     // 1 of 3 active rows exportable (33%), plus one row-level blocker on the seed row.
     await conn.query("UPDATE cmattributes SET Code = 'UNKNOWN' WHERE CoreMeasurementID = 1");
     await conn.query(
@@ -820,16 +885,16 @@ describe('countPublishPreconditions', () => {
     );
 
     const production = await countPublishPreconditions(conn, publishInput(), isBlockingPreconditionKind);
-    const warnOnly = await countPublishPreconditions(conn, publishInput(), treatsInsufficientRowsAsWarning);
-    console.log('[#547 classification] production:', JSON.stringify(production.blockers), 'warn-only:', JSON.stringify(warnOnly.blockers));
+    const blocksShortfall = await countPublishPreconditions(conn, publishInput(), treatsInsufficientRowsAsBlocking);
+    console.log('[#545 classification] production:', JSON.stringify(production.blockers), 'shortfall blocking:', JSON.stringify(blocksShortfall.blockers));
 
-    expect(production.blockers).toEqual([
+    expect(production.blockers, 'the shortfall is a warning, so the overview no longer lists it').toEqual([{ kind: 'unknown-attribute-code', count: 1 }]);
+    expect(blocksShortfall.blockers).toEqual([
       { kind: 'unknown-attribute-code', count: 1 },
       { kind: 'insufficient-exportable-rows', count: null }
     ]);
-    expect(warnOnly.blockers, 'the stand-in policy drops only the shortfall').toEqual([{ kind: 'unknown-attribute-code', count: 1 }]);
-    expect(warnOnly.count).toBe(production.count);
-    expect(warnOnly.totalActiveCount).toBe(production.totalActiveCount);
+    expect(blocksShortfall.count).toBe(production.count);
+    expect(blocksShortfall.totalActiveCount).toBe(production.totalActiveCount);
   });
 
   it('reports zero-exportable-rows with count null when the census has no active measurements', async () => {

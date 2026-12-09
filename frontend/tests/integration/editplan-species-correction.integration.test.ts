@@ -28,7 +28,7 @@ import { NextRequest, type NextResponse } from 'next/server';
 import type { Session } from 'next-auth';
 import type { TxExecutor } from '@/lib/db/connectionmanager';
 import type { EditAuthorizationScope } from '@/config/editplan/authorization';
-import type { AppliedSpeciesCorrectionBatchSummary } from '@/config/editplan/types';
+import type { AppliedSpeciesCorrectionBatchSummary, TreeStemResolutionPreviewError } from '@/config/editplan/types';
 import type { FileRow } from '@/config/macros/formdetails';
 
 import { setupTestDatabase, teardownTestDatabase, createAdditionalCensus, type TestData, type TestDatabaseConfig } from '../setup/local-db-setup';
@@ -359,6 +359,7 @@ const QUADRAT_NAME_B = 'SCB';
 const TREE_TAG_SCT1 = 'SCT1'; // multi-stem, multi-measurement correction target
 const TREE_TAG_SCT2 = 'SCT2'; // single-stem tree, separate correction target
 const TREE_TAG_COLLIDE = 'SCCOL'; // destination-collision fixture tree
+const TREE_TAG_HELD_BY_OTHER_SPECIES = 'SCOTH'; // active tree of another species, the TreeTag-edit destination in the species_conflict case
 
 const STEM_TAG_S1 = 'SS1';
 const STEM_TAG_S2 = 'SS2';
@@ -1468,6 +1469,45 @@ describe('tree-wide species correction (#427, integration)', () => {
       }
     );
 
+    const STORED_DBH_BEFORE_SUB_HUNDREDTH_EDIT = '21.100000';
+    const SUB_HUNDREDTH_EDIT_DBH = '21.104';
+    const SUB_HUNDREDTH_EDIT_STORED_DBH = '21.104000';
+
+    it('writes a species-correction group member whose own DBH changes by less than 0.01 (#620)', async () => {
+      await connection.query('UPDATE coremeasurements SET MeasuredDBH = ? WHERE CoreMeasurementID = ?', [
+        STORED_DBH_BEFORE_SUB_HUNDREDTH_EDIT,
+        fixture.coreMeasurementIDs.cm1
+      ]);
+      const requestInputWithoutHash = {
+        schema: config.database,
+        plotID: fixture.plotID,
+        censusID: fixture.censusID,
+        matchedRows: [
+          {
+            csvIndex: 0,
+            coreMeasurementID: fixture.coreMeasurementIDs.cm1,
+            csvRow: { spcode: SPECIES_CODE_QUERCO, dbh: SUB_HUNDREDTH_EDIT_DBH } as FileRow
+          },
+          {
+            csvIndex: 1,
+            coreMeasurementID: fixture.coreMeasurementIDs.cm2,
+            csvRow: { spcode: SPECIES_CODE_QUERCO } as FileRow
+          }
+        ]
+      };
+
+      await ensureEditOperationsTable(cm, config.database);
+      const freshBulkPlanHash = await expectStaleBulkPlanHashRejectionAndReturnFreshPlanHash(connection, cm, requestInputWithoutHash);
+      const response = await performRevisionApplyPost({ ...requestInputWithoutHash, bulkPlanHash: freshBulkPlanHash });
+      expect(response.status, 'the fresh-hash apply must succeed').toBe(HTTPResponses.OK);
+
+      const cm1After = await loadCoreMeasurement(connection, fixture.coreMeasurementIDs.cm1);
+      expect(String(cm1After.MeasuredDBH), 'the sub-0.01 DBH change must be stored exactly alongside the group correction').toBe(SUB_HUNDREDTH_EDIT_STORED_DBH);
+      expect(cm1After.RawSpCode).toBe(SPECIES_CODE_QUERCO);
+      const treeAfter = await loadTree(connection, fixture.treeID);
+      expect(Number(treeAfter.SpeciesID)).toBe(fixture.speciesIDs[SPECIES_CODE_QUERCO]);
+    });
+
     const NEGATIVE_SEEDED_MEASURED_DBH = -5.5;
     const ERROR_CODE_NEGATIVE_DBH = 'NEGATIVE_DBH';
     const OMITTED_SPCODE_POSITIVE_DBH_CM2 = '15.5';
@@ -2314,7 +2354,7 @@ describe('tree-wide species correction (#427, integration)', () => {
       expect(Boolean(otherCmAfter.IsActive)).toBe(true);
     });
 
-    it('is a no-op (no speciesCorrection, no effects, no allocation) for a case-only spelling match, and applying it changes nothing', async () => {
+    it('treats a case-only spelling match as no species correction (no speciesCorrection, no effects, no new rows), yet applying it still rewrites the edited row RawSpCode to the typed spelling and clears that row validation errors', async () => {
       const lowerCaseCode = SPECIES_CODE_ACERRU.toLowerCase();
       const plan = await analyzeEdit(
         cm,
@@ -2337,6 +2377,15 @@ describe('tree-wide species correction (#427, integration)', () => {
       const speciesCountBefore = await countRows(connection, 'species');
       const treeCountBefore = await countRows(connection, 'trees');
       const stemCountBefore = await countRows(connection, 'stems');
+
+      // The legacy (non-correction) write path owns this edit: it re-syncs the
+      // edited row's Raw* columns and wipes that row's validation errors
+      // (resetting it to pending), so seed one to observe the wipe.
+      await seedMeasurementErrorLog(connection, fixture.coreMeasurementIDs.cm1, ERROR_SOURCE_VALIDATION, ERROR_CODE_PREVIOUS_CENSUS_SPECIES_MISMATCH, false);
+      const cm1BeforeApply = await loadCoreMeasurement(connection, fixture.coreMeasurementIDs.cm1);
+      expect(cm1BeforeApply.RawSpCode).toBe(SPECIES_CODE_ACERRU);
+      expect(await loadMeasurementErrorLog(connection, fixture.coreMeasurementIDs.cm1)).toHaveLength(1);
+      const cm3BeforeApply = await loadCoreMeasurement(connection, fixture.coreMeasurementIDs.cm3);
 
       // APPLY identity stability: actually applying the case-only edit must
       // not correct/re-link anything. TreeID/StemGUIDs/CoreMeasurementID stay
@@ -2363,6 +2412,19 @@ describe('tree-wide species correction (#427, integration)', () => {
       const cm1 = await loadCoreMeasurement(connection, fixture.coreMeasurementIDs.cm1);
       expect(Number(cm1.CoreMeasurementID)).toBe(fixture.coreMeasurementIDs.cm1);
       expect(Number(cm1.StemGUID)).toBe(fixture.stemGUIDs.s1);
+
+      // What the case-only apply really does to the edited row (measurementssummary writer, legacy path):
+      // RawSpCode takes the typed spelling, not the canonical code...
+      expect(cm1.RawSpCode, `RawSpCode before apply was ${String(cm1BeforeApply.RawSpCode)}`).toBe(lowerCaseCode);
+      // ...its validation errors are deleted and it is reset to pending...
+      const validationErrorsAfterApply = (await loadMeasurementErrorLog(connection, fixture.coreMeasurementIDs.cm1)).filter(
+        row => row.ErrorSource === ERROR_SOURCE_VALIDATION
+      );
+      expect(validationErrorsAfterApply, JSON.stringify(validationErrorsAfterApply)).toHaveLength(0);
+      expect(cm1.IsValidated).toBeNull();
+      // ...and no sibling is touched (this is not a tree-wide correction).
+      const cm3AfterApply = await loadCoreMeasurement(connection, fixture.coreMeasurementIDs.cm3);
+      expect(cm3AfterApply).toEqual(cm3BeforeApply);
     });
 
     it('throws SpeciesNotFoundError for an unknown species code', async () => {
@@ -2518,6 +2580,59 @@ describe('tree-wide species correction (#427, integration)', () => {
       const error = plan.errors!.find(e => e.kind === 'TreeStemResolution') as any;
       expect(error.reason).toBe('mixed_identity');
       expect(error.message).toContain('TreeTag');
+    });
+
+    it('blocks a TreeTag-only edit onto a tag an active tree already holds under another species in the same census (species_conflict), and applying it writes no tree or stem', async () => {
+      await connection.query(`INSERT INTO trees (TreeTag, SpeciesID, CensusID, IsActive) VALUES (?, ?, ?, 1)`, [
+        TREE_TAG_HELD_BY_OTHER_SPECIES,
+        fixture.speciesIDs[SPECIES_CODE_QUERCO],
+        fixture.censusID
+      ]);
+      const treeCountBefore = await countRows(connection, 'trees');
+      const stemCountBefore = await countRows(connection, 'stems');
+
+      const plan = await analyzeEdit(
+        cm,
+        config.database,
+        'measurementssummary',
+        fixture.plotID,
+        fixture.censusID,
+        fixture.coreMeasurementIDs.cm1,
+        { TreeTag: TREE_TAG_HELD_BY_OTHER_SPECIES },
+        undefined,
+        { role: ADMIN_ROLE }
+      );
+      expect(plan.canApply, `plan errors: ${JSON.stringify(plan.errors)}`).toBe(false);
+      expect(plan.speciesCorrection).toBeUndefined();
+      const error = plan.errors!.find(e => e.kind === 'TreeStemResolution' && e.reason === 'species_conflict') as TreeStemResolutionPreviewError | undefined;
+      expect(error, `plan errors: ${JSON.stringify(plan.errors)}`).toBeDefined();
+      expect(error!.subject).toBe('tree');
+      expect(error!.field).toBe('TreeTag');
+      expect(error!.message).toContain(TREE_TAG_HELD_BY_OTHER_SPECIES);
+      expect(error!.message).toContain(SPECIES_CODE_QUERCO);
+      expect(error!.message).toContain(SPECIES_CODE_ACERRU);
+
+      await expect(
+        applyEdit(cm, {
+          dataType: 'measurementssummary',
+          schema: config.database,
+          plotID: fixture.plotID,
+          censusID: fixture.censusID,
+          targetID: fixture.coreMeasurementIDs.cm1,
+          newRow: { TreeTag: TREE_TAG_HELD_BY_OTHER_SPECIES },
+          expectedPlanHash: plan.planHash,
+          createdBy: CREATED_BY_APPLY,
+          role: ADMIN_ROLE
+        })
+      ).rejects.toBeInstanceOf(EditPlanUnapplicableError);
+
+      expect(await countRows(connection, 'trees'), 'a tree was created for the conflicting tag').toBe(treeCountBefore);
+      expect(await countRows(connection, 'stems')).toBe(stemCountBefore);
+      const [tagRows] = await connection.query<RowDataPacket[]>('SELECT SpeciesID FROM trees WHERE TreeTag = ? AND CensusID = ?', [
+        TREE_TAG_HELD_BY_OTHER_SPECIES,
+        fixture.censusID
+      ]);
+      expect(tagRows.map(row => Number(row.SpeciesID))).toEqual([fixture.speciesIDs[SPECIES_CODE_QUERCO]]);
     });
 
     it('allows a species correction to coexist with DBH/coordinate/comment/attribute changes on the same row, writing each accompanying field sparsely and leaving everything else — including the shared stem and every sibling — untouched', async () => {
@@ -2935,6 +3050,63 @@ describe('tree-wide species correction (#427, integration)', () => {
       ]);
       expect(speciesRows).toHaveLength(1);
       expect(speciesRows[0].SpeciesID).toBe(fixture.speciesIDs[SPECIES_CODE_QUERCO]);
+    });
+
+    it('corrects every sibling when the tree stems sit in a different quadrat than the edited stem: tree SpeciesID and each sibling RawSpCode move, quadrat links and tree/stem counts stay put', async () => {
+      await connection.query('UPDATE stems SET QuadratID = ? WHERE StemGUID IN (?, ?)', [
+        fixture.quadratIDs[QUADRAT_NAME_B],
+        fixture.stemGUIDs.s2,
+        fixture.stemGUIDs.s3
+      ]);
+      await connection.query('UPDATE coremeasurements SET RawQuadrat = ? WHERE CoreMeasurementID IN (?, ?)', [
+        QUADRAT_NAME_B,
+        fixture.coreMeasurementIDs.cm3,
+        fixture.coreMeasurementIDs.cm4
+      ]);
+      const treeCountBefore = await countRows(connection, 'trees');
+      const stemCountBefore = await countRows(connection, 'stems');
+
+      const plan = await analyzeEdit(
+        cm,
+        config.database,
+        'measurementssummary',
+        fixture.plotID,
+        fixture.censusID,
+        fixture.coreMeasurementIDs.cm1,
+        { SpeciesCode: SPECIES_CODE_QUERCO },
+        undefined,
+        { role: ADMIN_ROLE }
+      );
+      expect(plan.canApply, `plan errors: ${JSON.stringify(plan.errors)}`).toBe(true);
+      expect(plan.speciesCorrection!.stems.map(stem => stem.stemGUID).sort((a, b) => a - b)).toEqual(
+        [fixture.stemGUIDs.s1, fixture.stemGUIDs.s2, fixture.stemGUIDs.s3].sort((a, b) => a - b)
+      );
+      expect(plan.speciesCorrection!.measurements).toHaveLength(4);
+
+      await applyEdit(cm, {
+        dataType: 'measurementssummary',
+        schema: config.database,
+        plotID: fixture.plotID,
+        censusID: fixture.censusID,
+        targetID: fixture.coreMeasurementIDs.cm1,
+        newRow: { SpeciesCode: SPECIES_CODE_QUERCO },
+        expectedPlanHash: plan.planHash,
+        createdBy: CREATED_BY_APPLY,
+        role: ADMIN_ROLE
+      });
+
+      expect(await countRows(connection, 'trees')).toBe(treeCountBefore);
+      expect(await countRows(connection, 'stems')).toBe(stemCountBefore);
+      expect(Number((await loadTree(connection, fixture.treeID)).SpeciesID)).toBe(fixture.speciesIDs[SPECIES_CODE_QUERCO]);
+
+      for (const [label, coreMeasurementID] of Object.entries(fixture.coreMeasurementIDs)) {
+        const measurement = await loadCoreMeasurement(connection, coreMeasurementID);
+        expect(measurement.RawSpCode, `${label} RawSpCode after correction`).toBe(SPECIES_CODE_QUERCO);
+      }
+      expect(Number((await loadStem(connection, fixture.stemGUIDs.s1)).QuadratID)).toBe(fixture.quadratIDs[QUADRAT_NAME_A]);
+      expect(Number((await loadStem(connection, fixture.stemGUIDs.s2)).QuadratID)).toBe(fixture.quadratIDs[QUADRAT_NAME_B]);
+      expect(Number((await loadStem(connection, fixture.stemGUIDs.s3)).QuadratID)).toBe(fixture.quadratIDs[QUADRAT_NAME_B]);
+      expect((await loadCoreMeasurement(connection, fixture.coreMeasurementIDs.cm3)).RawQuadrat).toBe(QUADRAT_NAME_B);
     });
 
     it("preserves the edited row's own Raw* identity/position snapshot exactly when it started NULL (no fabrication from the canonical join) while correcting its RawSpCode to the canonical code, and leaves every sibling's raw columns completely untouched", async () => {

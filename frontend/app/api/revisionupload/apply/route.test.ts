@@ -20,6 +20,8 @@ import { SpeciesCorrectionGroupMemberContextError } from '@/config/editplan/writ
 // the route's recomputed hash provably the same function, not just two
 // implementations that happen to agree today.
 import { computeInvalidRowsIntegrityHash, REVISION_UPLOAD_FILE_ID } from '../shared/invalidrowintegrity';
+import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
+import { TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
 
 const REVISION_TRANSACTION_ID = 'tx-1';
 const MATCHED_PLAN_HASH = 'plan-hash-matched';
@@ -128,7 +130,13 @@ const mocks = vi.hoisted(() => {
       insertedCount: rows.length,
       updatedCount: 0,
       unchangedCount: 0
-    }))
+    })),
+    // The new-row batch's coremeasurements rows are read through the audit
+    // diff's `after` snapshot; the real diff is covered by
+    // lib/changelog/ingestion-audit.test.ts and the real-MySQL suite
+    // revision-apply-new-row-counts.integration.test.ts.
+    snapshotCoreMeasurementsScope: vi.fn<(...args: any[]) => Promise<Map<number, Record<string, unknown>>>>(async () => new Map()),
+    auditCoreMeasurementsScopeDiff: vi.fn<(...args: any[]) => Promise<any>>()
   };
 });
 
@@ -233,6 +241,15 @@ vi.mock('@/config/editoperations', () => ({
 vi.mock('@/lib/changelog/ingestion-failure-audit', () => ({
   recordAuditedIngestionFailureRows: mocks.recordAuditedIngestionFailureRows
 }));
+
+vi.mock('@/lib/changelog/ingestion-audit', async importOriginal => {
+  const actual = await importOriginal<typeof import('@/lib/changelog/ingestion-audit')>();
+  return {
+    ...actual,
+    snapshotCoreMeasurementsScope: mocks.snapshotCoreMeasurementsScope,
+    auditCoreMeasurementsScopeDiff: mocks.auditCoreMeasurementsScopeDiff
+  };
+});
 
 vi.mock('@/ailogger', () => ({
   default: {
@@ -394,6 +411,27 @@ function buildSpeciesCorrectionGroup(members: Array<{ rowIndex: number; coreMeas
     affectedCoreMeasurementIDs: members.map(m => m.coreMeasurementID),
     affectedStemGUIDs: []
   };
+}
+
+const NO_STEM = null;
+
+// What the new-row batch holds in coremeasurements once bulkingestionprocess has run:
+// one entry per staged row, StemGUID NULL for a row that failed ingestion.
+function ingestedBatchSnapshot(stemGUIDPerStagedRow: Array<number | null>): Map<number, Record<string, unknown>> {
+  return new Map(stemGUIDPerStagedRow.map((stemGUID, index) => [500 + index, { CoreMeasurementID: 500 + index, StemGUID: stemGUID }]));
+}
+
+function mockIngestionOutcome(stemGUIDPerStagedRow: Array<number | null>, stagedRowCount = stemGUIDPerStagedRow.length) {
+  mocks.executeQuery.mockImplementation(async (query: string) => {
+    if (query.includes('INSERT INTO ??.temporarymeasurements')) return { affectedRows: stagedRowCount, warningStatus: 0 };
+    return [];
+  });
+  mocks.auditCoreMeasurementsScopeDiff.mockResolvedValue({
+    insertedCount: stemGUIDPerStagedRow.length,
+    updatedCount: 0,
+    deletedCount: 0,
+    after: ingestedBatchSnapshot(stemGUIDPerStagedRow)
+  });
 }
 
 // Mirrors the two FIXED, unexported `code` constants route.ts attaches to
@@ -580,7 +618,7 @@ describe('POST /api/revisionupload/apply', () => {
         return [];
       }
       if (query.includes('FROM ??.validation_runs')) {
-        return [{ RunID: 99, StartedAt: new Date().toISOString() }];
+        return [{ RunID: 99, IsAlive: 1 }];
       }
       return [];
     });
@@ -694,10 +732,7 @@ describe('POST /api/revisionupload/apply', () => {
   });
 
   it('stages new rows with plot coordinates into temporarymeasurements PlotX/PlotY', async () => {
-    mocks.executeQuery.mockImplementation(async (query: string) => {
-      if (query.includes('INSERT INTO ??.temporarymeasurements')) return { affectedRows: 1, warningStatus: 0 };
-      return [];
-    });
+    mockIngestionOutcome([41]);
     const response = await POST(
       buildRequest(
         buildValidBody({
@@ -769,7 +804,7 @@ describe('POST /api/revisionupload/apply', () => {
     );
 
     expect(response.status).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
-    await expect(response.json()).resolves.toEqual({ error: clearError.message });
+    await expect(response.json()).resolves.toEqual({ error: INTERNAL_SERVER_ERROR_MESSAGE });
     expect(mocks.discardTransaction).toHaveBeenCalledWith(REVISION_TRANSACTION_ID, FLAG_CLEAR_FAILED_REASON);
     expect(mocks.refreshMeasurementViewsForScope, 'no derived refresh may follow a discarded transaction').not.toHaveBeenCalled();
   });
@@ -1219,6 +1254,35 @@ describe('POST /api/revisionupload/apply', () => {
     expect((beforeState[0].row as Record<string, unknown>).deletedDuplicateCoreMeasurementIDs).toEqual([]);
   });
 
+  it('tells the user the changes may already be saved when the apply COMMIT outcome is unknown', async () => {
+    mocks.executeQuery.mockImplementation(async (query: string) => {
+      if (query.includes('FROM ??.upload_sessions')) return [];
+      if (query.includes('FROM ??.validation_runs')) return [];
+      if (query.includes('cm.MeasuredDBH') && query.includes('cm.CoreMeasurementID IN')) return [buildDbRow(101)];
+      return [];
+    });
+    mocks.applyEditInTransaction.mockImplementation(async () => ({
+      updatedIDs: { CoreMeasurementID: 101 },
+      applyErrors: [],
+      editOperationID: null,
+      validationPending: true
+    }));
+    const commitOutcomeUnknown = new TransactionCommitOutcomeUnknownError('tx-1', 'connection_lost', 1000);
+    mocks.withTransaction.mockImplementation(
+      async (fn: (tx: { query: (sql: string, params?: unknown[]) => Promise<unknown>; id: string }) => Promise<unknown>) => {
+        await fn({ query: (sql: string, params?: unknown[]) => mocks.executeQuery(sql, params), id: 'tx-1' });
+        throw commitOutcomeUnknown;
+      }
+    );
+
+    const response = await POST(buildRequest(buildValidBody({ matchedRows: [{ coreMeasurementID: 101, csvRow: { dbh: '12.5' } }] })));
+    const text = await response.text();
+    console.log('[revision apply commit outcome unknown]', response.status, text);
+
+    expect(response.status).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
+    expect(JSON.parse(text)).toEqual({ error: commitOutcomeUnknown.message });
+  });
+
   it('rolls back the entire batch and surfaces 500 when the writer throws mid-loop', async () => {
     mocks.executeQuery.mockImplementation(async (query: string) => {
       if (query.includes('FROM ??.upload_sessions')) return [];
@@ -1260,7 +1324,7 @@ describe('POST /api/revisionupload/apply', () => {
 
     expect(response.status).toBe(500);
     const body = await response.json();
-    expect(body.error).toBe('writer blew up on row 2');
+    expect(body.error).toBe(INTERNAL_SERVER_ERROR_MESSAGE);
     expect(mocks.applyEditInTransaction).toHaveBeenCalledTimes(2);
     expect(mocks.refreshMeasurementViewsForScope).not.toHaveBeenCalled();
   });
@@ -1948,10 +2012,7 @@ describe('POST /api/revisionupload/apply', () => {
     });
 
     it('writes a ledger summary for an insert-only batch (regression: #507 extends the write guard to insertedCount, previously silent)', async () => {
-      mocks.executeQuery.mockImplementation(async (query: string) => {
-        if (query.includes('INSERT INTO ??.temporarymeasurements')) return { affectedRows: 1, warningStatus: 0 };
-        return [];
-      });
+      mockIngestionOutcome([41]);
 
       const response = await POST(
         buildRequest(
@@ -1971,6 +2032,80 @@ describe('POST /api/revisionupload/apply', () => {
       const summaryRow = (summaryArgs[2].beforeState as Array<Record<string, unknown>>)[0].row as Record<string, unknown>;
       expect(summaryRow.insertedCount).toBe(1);
       expect(summaryRow.failedRowCount).toBe(0);
+    });
+
+    describe('new rows that fail ingestion (#616)', () => {
+      const TWO_NEW_ROWS = [
+        { csvIndex: 0, csvRow: { tag: 'T1', stemtag: 'S1', spcode: 'AAA', quadrat: 'Q1', dbh: '10', date: '2026-04-01' } },
+        { csvIndex: 1, csvRow: { tag: 'T2', stemtag: 'S2', spcode: 'NOPE', quadrat: 'Q1', dbh: '10', date: '2026-04-01' } }
+      ];
+
+      function readLedgerSummaryRow(): Record<string, unknown> {
+        const summaryArgs = mocks.writeEditOperation.mock.calls[0] as unknown as [unknown, string, Record<string, unknown>, string];
+        return (summaryArgs[2].beforeState as Array<Record<string, unknown>>)[0].row as Record<string, unknown>;
+      }
+
+      it('counts the row the procedure stored without a stem as failed, not inserted', async () => {
+        mockIngestionOutcome([41, NO_STEM]);
+
+        const response = await POST(buildRequest(buildValidBody({ newRows: TWO_NEW_ROWS, confirmNewRows: true })));
+
+        expect(response.status).toBe(HTTPResponses.OK);
+        const body = await response.json();
+        expect(body).toMatchObject({ insertedCount: 1, failedRowCount: 1, validationPending: true });
+        expect(readLedgerSummaryRow()).toMatchObject({ insertedCount: 1, failedRowCount: 1 });
+      });
+
+      it('reports a staged row the procedure stored nowhere as an apply error instead of a silent success', async () => {
+        mockIngestionOutcome([41], TWO_NEW_ROWS.length);
+
+        const response = await POST(buildRequest(buildValidBody({ newRows: TWO_NEW_ROWS, confirmNewRows: true })));
+
+        expect(response.status, 'the rows that were stored stay stored').toBe(HTTPResponses.OK);
+        const body = await response.json();
+        expect(body).toMatchObject({ insertedCount: 1, failedRowCount: 0 });
+        expect(body.applyErrors, 'two rows staged, one stored: exactly one is missing').toHaveLength(1);
+        expect(readLedgerSummaryRow()).toMatchObject({ insertedCount: 1, unaccountedNewRowCount: 1 });
+      });
+
+      it('adds the ingestion failures to the rows rejected at review', async () => {
+        mockIngestionOutcome([41, NO_STEM]);
+
+        const response = await POST(
+          buildRequest(
+            buildValidBody({
+              newRows: TWO_NEW_ROWS,
+              invalidRows: [{ csvIndex: 2, csvRow: { tag: 'BAD' }, reason: 'duplicate stemid' }],
+              confirmNewRows: true
+            })
+          )
+        );
+
+        const body = await response.json();
+        expect(body).toMatchObject({ insertedCount: 1, failedRowCount: 2 });
+        expect(readLedgerSummaryRow()).toMatchObject({ insertedCount: 1, failedRowCount: 2 });
+      });
+
+      it('still refreshes the views, writes the ledger summary and requests validation when every new row fails ingestion', async () => {
+        mockIngestionOutcome([NO_STEM, NO_STEM]);
+
+        const response = await POST(buildRequest(buildValidBody({ newRows: TWO_NEW_ROWS, confirmNewRows: true })));
+
+        const body = await response.json();
+        expect(body).toMatchObject({ insertedCount: 0, failedRowCount: 2, updatedCount: 0, validationPending: true });
+        expect(mocks.refreshMeasurementViewsForScope, 'the staged rows changed coremeasurements, so the views refresh as before').toHaveBeenCalledTimes(1);
+        expect(mocks.writeEditOperation, 'an all-failed insert still gets its ledger summary').toHaveBeenCalledTimes(1);
+        expect(readLedgerSummaryRow()).toMatchObject({ insertedCount: 0, failedRowCount: 2 });
+      });
+
+      it('reports every row as inserted when none failed, leaving failedRowCount at the rejected-row count', async () => {
+        mockIngestionOutcome([41, 42]);
+
+        const response = await POST(buildRequest(buildValidBody({ newRows: TWO_NEW_ROWS, confirmNewRows: true })));
+
+        const body = await response.json();
+        expect(body).toMatchObject({ insertedCount: 2, failedRowCount: 0 });
+      });
     });
 
     it('omits the ledger summary entirely when every rejected row is an unchanged same-attempt retry and nothing else mutated', async () => {

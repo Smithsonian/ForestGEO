@@ -68,6 +68,7 @@ import CustomGridPagination, { DEFAULT_PAGE_SIZE_OPTIONS, getPersistedGridPageSi
 import InfiniteGridScrollBridge from '@/components/datagrids/infinitegridscrollbridge';
 import { RowSaveFinalizationError } from '@/components/datagrids/rowsaveerror';
 import { NEW_ROW_ADDED_MESSAGE, ROW_DELETED_MESSAGE, ROW_UPDATED_MESSAGE } from '@/components/datagrids/rowmutationmessages';
+import { FOREIGN_KEY_CONFLICT_MESSAGE } from '@/lib/errorhelpers';
 
 const sanitizeCsvValue = (value: unknown, options?: { isDate?: boolean }) => {
   if (value === undefined || value === null || value === '') {
@@ -632,6 +633,15 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
   const gridRows = isInfiniteOn ? infinite.rows : rows;
   const gridRowCount = isInfiniteOn ? infinite.rows.length : rowCount;
 
+  // A refetch that returns the page SWR already holds leaves gridData unchanged, so the load
+  // effect never runs again and a row committed locally after the server dropped it would stay.
+  const refetchAndReplaceRows = useCallback(async () => {
+    const refreshedPage = await refetch({ strict: true });
+    if (!refreshedPage) return;
+    setRows(refreshedPage.output);
+    setRowCount(refreshedPage.totalCount);
+  }, [refetch]);
+
   const handleRefresh = useCallback(async () => {
     if (isInfiniteOn) {
       await infinite.refresh();
@@ -669,6 +679,16 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         }
         return acc;
       }, {} as GridRowModesModel);
+
+      // A row whose own save is in flight can leave the grid before that save finishes: the
+      // failed-rows grid refetches after a reingest promotes the row. MUI reads a dropped entry
+      // as a plain stop-editing and runs processRowUpdate again, which the in-flight guard
+      // rejects with an error toast on a successful save (#264). End its edit mode without one.
+      for (const [id, rowMode] of Object.entries(prevRowModesModel)) {
+        if (!(id in updatedRowModesModel) && rowMode.mode === GridRowModes.Edit && saveInFlightRef.current.has(rowKey(id))) {
+          updatedRowModesModel[id] = { mode: GridRowModes.View, ignoreModifications: true };
+        }
+      }
 
       // Remove any entries with key '0' (invalid row IDs)
       const cleanedRowModesModel = Object.fromEntries(Object.entries(updatedRowModesModel).filter(([key]) => key !== '0'));
@@ -939,10 +959,11 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
           requestRow.date = parsedDate.format('YYYY-MM-DD');
         }
       }
-      let fetchProcessQuery =
-        gridType !== 'quadrats'
-          ? createPostPatchQuery(schemaName ?? '', gridType, gridID)
-          : createPostPatchQuery(schemaName ?? '', gridType, gridID, currentPlot?.plotID, currentCensus?.dateRanges?.[0]?.censusID);
+      // Only a personnel PATCH names the census: the personnel POST takes one as a request to link an existing person.
+      const sendsOnScreenScope = gridType === 'quadrats' || (gridType === 'personnel' && !isExplicitNewRow(oldRow));
+      let fetchProcessQuery = sendsOnScreenScope
+        ? createPostPatchQuery(schemaName ?? '', gridType, gridID, currentPlot?.plotID, currentCensus?.dateRanges?.[0]?.censusID)
+        : createPostPatchQuery(schemaName ?? '', gridType, gridID);
       if (adminEmail) fetchProcessQuery = `/api/administrative/fetch/${gridType}?email=${encodeURIComponent(adminEmail)}`;
       const response = await fetch(fetchProcessQuery, {
         method: isExplicitNewRow(oldRow) ? 'POST' : 'PATCH',
@@ -1028,13 +1049,13 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         if (isInfiniteOn) await infinite.refresh();
         if (onDataUpdate) await onDataUpdate(updatedRow, oldRow);
         triggerRefresh([gridType as keyof UnifiedValidityFlags]);
-        await refetch();
+        await refetchAndReplaceRows();
       } catch (error: unknown) {
         return asError(error);
       }
       return undefined;
     },
-    [isInfiniteOn, infinite, setRows, onDataUpdate, triggerRefresh, gridType, refetch]
+    [isInfiniteOn, infinite, setRows, onDataUpdate, triggerRefresh, gridType, refetchAndReplaceRows]
   );
 
   const performSaveAction = useCallback(
@@ -1128,7 +1149,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
           const error = await response.json();
           if (response.status === HTTPResponses.FOREIGN_KEY_CONFLICT) {
             setSnackbar({
-              children: `Error: Cannot delete row due to foreign key constraint in table ${error.referencingTable}`,
+              children: `Error: ${FOREIGN_KEY_CONFLICT_MESSAGE}`,
               severity: 'error'
             });
           } else {

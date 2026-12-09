@@ -24,6 +24,7 @@ export interface UploadStateType {
   personnelRecording: string;
   isDataUnsaved: boolean;
   uploadOutcome?: UploadOutcome;
+  validationRequested: boolean;
   dataViewActive: number;
 }
 
@@ -36,8 +37,9 @@ type UploadStateAction =
   | { type: 'SET_PERSONNEL'; payload: string }
   | { type: 'SET_DATA_UNSAVED'; payload: boolean }
   | { type: 'SET_UPLOAD_OUTCOME'; payload: UploadOutcome | undefined }
+  | { type: 'SET_VALIDATION_REQUESTED'; payload: boolean }
   | { type: 'SET_DATA_VIEW_ACTIVE'; payload: number }
-  | { type: 'RESET_TO_START' }
+  | { type: 'RESET_TO_START'; payload: Pick<UploadStateType, 'uploadForm' | 'uploadMode' | 'sourceFormat'> }
   | { type: 'INITIALIZE'; payload: { uploadForm?: FormType; uploadMode?: UploadMode; reviewState?: ReviewStates } };
 
 // Initial state
@@ -49,8 +51,14 @@ const initialState: UploadStateType = {
   personnelRecording: '',
   isDataUnsaved: false,
   uploadOutcome: undefined,
+  validationRequested: false,
   dataViewActive: 1
 };
+
+/** A caller that already chose the form has nothing to pick on the START step, so its upload begins at file selection. */
+function firstReviewStateFor(uploadForm: FormType | undefined): ReviewStates {
+  return uploadForm ? ReviewStates.UPLOAD_FILES : ReviewStates.START;
+}
 
 // Reducer for complex state management
 function uploadStateReducer(state: UploadStateType, action: UploadStateAction): UploadStateType {
@@ -76,15 +84,17 @@ function uploadStateReducer(state: UploadStateType, action: UploadStateAction): 
     case 'SET_UPLOAD_OUTCOME':
       return { ...state, uploadOutcome: action.payload };
 
+    case 'SET_VALIDATION_REQUESTED':
+      return { ...state, validationRequested: action.payload };
+
     case 'SET_DATA_VIEW_ACTIVE':
       return { ...state, dataViewActive: action.payload };
 
     case 'RESET_TO_START':
       return {
         ...initialState,
-        uploadForm: undefined,
-        sourceFormat: SourceFormat.csv,
-        reviewState: ReviewStates.START
+        ...action.payload,
+        reviewState: firstReviewStateFor(action.payload.uploadForm)
       };
 
     case 'INITIALIZE':
@@ -113,6 +123,7 @@ export interface UseUploadStateReturn {
   setPersonnelRecording: Dispatch<React.SetStateAction<string>>;
   setIsDataUnsaved: Dispatch<React.SetStateAction<boolean>>;
   setUploadOutcome: Dispatch<React.SetStateAction<UploadOutcome | undefined>>;
+  setValidationRequested: Dispatch<React.SetStateAction<boolean>>;
   setDataViewActive: Dispatch<React.SetStateAction<number>>;
 
   // Complex actions
@@ -165,8 +176,7 @@ export function useUploadState(
   // 3. Otherwise, start at START state
   const getInitialReviewState = (): ReviewStates => {
     if (skipToProcessing) return ReviewStates.UPLOAD_SQL;
-    if (overrideUploadForm) return ReviewStates.UPLOAD_FILES;
-    return ReviewStates.START;
+    return firstReviewStateFor(overrideUploadForm);
   };
 
   // Use reducer for complex state management
@@ -219,15 +229,25 @@ export function useUploadState(
     dispatch({ type: 'SET_UPLOAD_OUTCOME', payload: outcome });
   }, []);
 
+  const setValidationRequested = useCallback((value: React.SetStateAction<boolean>) => {
+    const requested = typeof value === 'function' ? value(stateRef.current.validationRequested) : value;
+    dispatch({ type: 'SET_VALIDATION_REQUESTED', payload: requested });
+  }, []);
+
   const setDataViewActive = useCallback((value: React.SetStateAction<number>) => {
     const page = typeof value === 'function' ? value(stateRef.current.dataViewActive) : value;
     dispatch({ type: 'SET_DATA_VIEW_ACTIVE', payload: page });
   }, []);
 
   // Complex actions
+  // Returns to the beginning of the upload the caller opened: its form, mode and source format are kept, because the
+  // START step cannot choose them (#515).
   const resetToStart = useCallback(() => {
-    dispatch({ type: 'RESET_TO_START' });
-  }, []);
+    dispatch({
+      type: 'RESET_TO_START',
+      payload: { uploadForm: overrideUploadForm, uploadMode: overrideUploadMode, sourceFormat: overrideSourceFormat ?? SourceFormat.csv }
+    });
+  }, [overrideUploadForm, overrideUploadMode, overrideSourceFormat]);
 
   const initialize = useCallback((uploadForm?: FormType, reviewState?: ReviewStates, uploadMode?: UploadMode) => {
     dispatch({ type: 'INITIALIZE', payload: { uploadForm, uploadMode, reviewState } });
@@ -253,6 +273,7 @@ export function useUploadState(
     setPersonnelRecording,
     setIsDataUnsaved,
     setUploadOutcome,
+    setValidationRequested,
     setDataViewActive,
 
     // Complex actions

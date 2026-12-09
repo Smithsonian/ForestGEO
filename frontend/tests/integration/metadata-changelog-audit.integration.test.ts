@@ -26,7 +26,9 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import { setupTestDatabase, teardownTestDatabase, DEFAULT_TEST_CONFIG, type TestDatabaseConfig } from '../setup/local-db-setup';
 import { HTTPResponses } from '@/config/macros';
 import { CHANGED_BY_MAX_LENGTH } from '@/lib/changelog/identity';
-import type { Connection, RowDataPacket } from 'mysql2/promise';
+import type { Connection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import { classifyChangesAfter, describeExportedRows, exportedRowsForPlot } from './helpers/changeexportprobe';
+import { SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
 
 // The write path calls getCookie('censusID'); every route calls auth(). Mock
 // both so the real handlers + real mapper + real DB run unimpeded. The
@@ -61,6 +63,7 @@ const STALE_QUADRAT_ID = 999999;
 const OUT_OF_RANGE_CENSUS_ID = 99999999999;
 
 const CHANGELOG_OPERATION = { INSERT: 'INSERT', UPDATE: 'UPDATE', DELETE: 'DELETE' } as const;
+const NO_EARLIER_CHANGE = 0;
 
 let setupConnection: Connection | null = null;
 let config: TestDatabaseConfig;
@@ -146,8 +149,14 @@ function buildRequest(method: string, dataType: string, slugs: string[], body: u
   });
 }
 
-async function patchRow(dataType: string, gridIDName: string, oldRow: unknown, newRow: unknown): Promise<Response> {
-  const slugs = [schema, gridIDName];
+interface RequestScope {
+  plotID: number | string;
+  censusID?: number | string;
+}
+
+async function patchRow(dataType: string, gridIDName: string, oldRow: unknown, newRow: unknown, scope?: RequestScope): Promise<Response> {
+  const scopeSlugs = scope ? [String(scope.plotID), ...(scope.censusID === undefined ? [] : [String(scope.censusID)])] : [];
+  const slugs = [schema, gridIDName, ...scopeSlugs];
   return PATCH(buildRequest('PATCH', dataType, slugs, { oldRow, newRow }), { params: Promise.resolve({ dataType, slugs }) });
 }
 
@@ -314,6 +323,47 @@ describe('operation shapes', () => {
     expect(gone).toHaveLength(0);
   });
 
+  it('exports a manual grid delete of an uploaded measurement as field-level D rows, never an upload rollup (#592 D5)', async () => {
+    const UPLOADED_FILE_ID = 'grid-delete-census.csv';
+    const UPLOADED_BATCH_ID = 'griddeletebatch__sub001';
+    const plot = await seededPlot();
+    const [censusRows] = await setupConnection!.query<RowDataPacket[]>(`SELECT CensusID FROM \`${schema}\`.census ORDER BY CensusID LIMIT 1`);
+    const [inserted] = await setupConnection!.query<ResultSetHeader>(
+      `INSERT INTO \`${schema}\`.coremeasurements
+         (CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, UploadFileID, UploadBatchID, RawTreeTag, IsActive)
+       VALUES (?, NULL, FALSE, '2026-03-01', 15.5, 1.3, ?, ?, 'GRID-DELETE-T1', 1)`,
+      [censusRows[0].CensusID, UPLOADED_FILE_ID, UPLOADED_BATCH_ID]
+    );
+    const coreMeasurementID = inserted.insertId;
+    await truncateChangelog();
+
+    const response = await deleteRow('measurementssummary', 'coreMeasurementID', { id: 1, coreMeasurementID });
+    expect(response.status, 'the measurement DELETE must succeed').toBe(HTTPResponses.OK);
+
+    const rows = await readChangelog('coremeasurements');
+    logChangelog('measurementssummary DELETE', rows);
+    expect(rows.map(row => [row.Operation, row.RecordID, row.PlotID])).toEqual([[CHANGELOG_OPERATION.DELETE, String(coreMeasurementID), null]]);
+
+    const [classified] = await classifyChangesAfter(setupConnection!, schema, NO_EARLIER_CHANGE);
+    expect(classified, 'a person deleting an uploaded measurement is not the upload pipeline').toMatchObject({
+      tableName: 'coremeasurements',
+      isUploadPipelineRow: false,
+      isDetailRow: true
+    });
+
+    const exportedRows = await exportedRowsForPlot(setupConnection!, schema, Number(plot.PlotID));
+    const deleteRows = exportedRows.filter(row => row.LogID === rows[0].ChangeID);
+    console.log(`[metadata-changelog-audit] grid delete export:\n${describeExportedRows(deleteRows)}`);
+    expect(deleteRows.length, 'one row per recorded column of the deleted measurement').toBeGreaterThan(1);
+    expect(deleteRows.every(row => row.Action === 'D' && row.ChangedColumn !== SUMMARY_COLUMN_MARKER && row.New === '')).toBe(true);
+    expect(deleteRows.find(row => row.ChangedColumn === 'UploadFileID')?.Old).toBe(UPLOADED_FILE_ID);
+    expect(deleteRows.find(row => row.ChangedColumn === 'RawTreeTag')?.Old).toBe('GRID-DELETE-T1');
+    expect(
+      exportedRows.filter(row => row.PrimaryKey === UPLOADED_FILE_ID),
+      'no rollup row is keyed by the uploaded file'
+    ).toEqual([]);
+  });
+
   it('fans a single alltaxonomiesview POST out into family, genus and species rows', async () => {
     const speciesCode = 'CHGLOG';
     const response = await postRow('alltaxonomiesview', 'speciesID', {
@@ -434,16 +484,52 @@ describe('personnel census activity', () => {
    * instead, the branch never ran: no relation row was written or removed, and
    * the request still answered 200 — the exact silent-success failure this audit
    * exists to expose. These tests send the real payload shape.
+   *
+   * REGRESSION: the toggle used to change the census named by the `censusID`
+   * COOKIE, which every browser tab shares. With two tabs it wrote to the other
+   * tab's census and answered 200; with no cookie it answered 400. The grid now
+   * sends the plot and census it shows (URL slugs after the grid id, as POST
+   * does) and the server changes exactly that census, never the cookie's.
+   *
+   * What the grid really sends: the personnel read maps `CensusActive` (0/1 from
+   * EXISTS) through GenericMapper.detransformValue, which turns 0 into undefined
+   * and passes 1 through, so an inactive person's oldRow has no `censusActive`
+   * key and an active person's has the number 1. The toggle's newRow carries a
+   * boolean.
    */
   // personnel is UNIQUE on (FirstName, LastName, IsActive), so each test seeds
   // its own person rather than reusing one across tests.
-  async function seededPersonnel(lastName: string): Promise<{ personnelID: number; censusID: number }> {
+  async function seededPersonnel(lastName: string): Promise<{ personnelID: number; censusID: number; plotID: number }> {
     await setupConnection!.query(`INSERT INTO \`${schema}\`.personnel (FirstName, LastName) VALUES (?, ?)`, ['Ada', lastName]);
     const [people] = await setupConnection!.query<RowDataPacket[]>(`SELECT PersonnelID FROM \`${schema}\`.personnel WHERE LastName = ?`, [lastName]);
     expect(people, 'exactly one seeded person').toHaveLength(1);
-    const [censuses] = await setupConnection!.query<RowDataPacket[]>(`SELECT CensusID FROM \`${schema}\`.census ORDER BY CensusID LIMIT 1`);
+    const [censuses] = await setupConnection!.query<RowDataPacket[]>(`SELECT CensusID, PlotID FROM \`${schema}\`.census ORDER BY CensusID LIMIT 1`);
     expect(censuses.length, 'the harness must seed one census').toBe(1);
-    return { personnelID: Number(people[0].PersonnelID), censusID: Number(censuses[0].CensusID) };
+    return { personnelID: Number(people[0].PersonnelID), censusID: Number(censuses[0].CensusID), plotID: Number(censuses[0].PlotID) };
+  }
+
+  async function seededCensusOfPlot(plotID: number, isActive = true): Promise<number> {
+    const [numbers] = await setupConnection!.query<RowDataPacket[]>(
+      `SELECT COALESCE(MAX(PlotCensusNumber), 0) + 1 AS NextNumber FROM \`${schema}\`.census WHERE PlotID = ?`,
+      [plotID]
+    );
+    await setupConnection!.query(
+      `INSERT INTO \`${schema}\`.census (PlotID, PlotCensusNumber, StartDate, EndDate, IsActive) VALUES (?, ?, '2025-01-01', '2025-12-31', ?)`,
+      [plotID, Number(numbers[0].NextNumber), isActive ? 1 : 0]
+    );
+    const [rows] = await setupConnection!.query<RowDataPacket[]>(`SELECT MAX(CensusID) AS CensusID FROM \`${schema}\`.census WHERE PlotID = ?`, [plotID]);
+    return Number(rows[0].CensusID);
+  }
+
+  async function seededOtherPlotCensus(): Promise<{ plotID: number; censusID: number }> {
+    await setupConnection!.query(
+      `INSERT INTO \`${schema}\`.plots (PlotName, LocationName, CountryName, DimensionX, DimensionY, Area, GlobalX, GlobalY, GlobalZ, PlotShape, PlotDescription)
+       VALUES (?, 'Other Location', 'Panama', 100, 100, 10000, 0, 0, 0, 'square', 'A second plot')`,
+      [`Other Plot ${Date.now()}-${Math.random()}`]
+    );
+    const [plots] = await setupConnection!.query<RowDataPacket[]>(`SELECT MAX(PlotID) AS PlotID FROM \`${schema}\`.plots`);
+    const plotID = Number(plots[0].PlotID);
+    return { plotID, censusID: await seededCensusOfPlot(plotID) };
   }
 
   async function readRelations(personnelID: number): Promise<RowDataPacket[]> {
@@ -451,13 +537,18 @@ describe('personnel census activity', () => {
     return rows;
   }
 
+  const INACTIVE_PERSON_AS_READ = {};
+  const ACTIVE_PERSON_AS_READ = { censusActive: 1 };
+
   it('activates and deactivates a person from the payload the grid actually sends', async () => {
     const lastName = 'Toggled';
-    const { personnelID, censusID } = await seededPersonnel(lastName);
+    const { personnelID, censusID, plotID } = await seededPersonnel(lastName);
     vi.mocked(getCookie).mockResolvedValue(String(censusID));
-    const gridRow = { id: 1, personnelID, firstName: 'Ada', lastName };
+    const scope = { plotID, censusID };
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName, ...INACTIVE_PERSON_AS_READ };
+    const activeRow = { ...inactiveRow, ...ACTIVE_PERSON_AS_READ };
 
-    const activation = await patchRow('personnel', 'personnelID', gridRow, { ...gridRow, censusActive: true });
+    const activation = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, scope);
     expect(activation.status, 'the personnel PATCH must succeed').toBe(HTTPResponses.OK);
 
     const activationBody = await activation.json();
@@ -480,7 +571,7 @@ describe('personnel census activity', () => {
 
     await truncateChangelog();
 
-    const deactivation = await patchRow('personnel', 'personnelID', gridRow, { ...gridRow, censusActive: false });
+    const deactivation = await patchRow('personnel', 'personnelID', activeRow, { ...activeRow, censusActive: false }, scope);
     expect(deactivation.status).toBe(HTTPResponses.OK);
 
     const deactivationBody = await deactivation.json();
@@ -495,20 +586,158 @@ describe('personnel census activity', () => {
     expect(deactivationRows[0].Operation).toBe(CHANGELOG_OPERATION.DELETE);
     expect(deactivationRows[0].NewRowState).toBeNull();
     expect(rowState(deactivationRows[0].OldRowState)!.PersonnelID).toBe(personnelID);
+    expect(deactivationRows[0].CensusID, 'the log row is stamped with the census that was changed').toBe(censusID);
+  });
+
+  it('changes the census named in the request, not the one in the shared census cookie', async () => {
+    const { personnelID, censusID: shownCensusID, plotID } = await seededPersonnel('TwoTabs');
+    const otherTabCensusID = await seededCensusOfPlot(plotID);
+    vi.mocked(getCookie).mockResolvedValue(String(otherTabCensusID));
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'TwoTabs' };
+
+    const activation = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, { plotID, censusID: shownCensusID });
+    expect(activation.status).toBe(HTTPResponses.OK);
+
+    const relations = await readRelations(personnelID);
+    logChangelog('toggle with another tab in a different census', await readChangelog());
+    expect(
+      relations.map(relation => Number(relation.CensusID)),
+      'the link belongs to the census shown on screen; the other tab census must stay untouched'
+    ).toEqual([shownCensusID]);
+
+    const logged = await readChangelog('censusactivepersonnel');
+    expect(logged).toHaveLength(1);
+    expect(logged[0].CensusID, 'the log row carries the census that was changed').toBe(shownCensusID);
+  });
+
+  it('removes the link of the census named in the request and leaves the cookie census link alone', async () => {
+    const { personnelID, censusID: shownCensusID, plotID } = await seededPersonnel('TwoTabsOff');
+    const otherTabCensusID = await seededCensusOfPlot(plotID);
+    await setupConnection!.query(`INSERT INTO \`${schema}\`.censusactivepersonnel (CensusID, PersonnelID) VALUES (?, ?), (?, ?)`, [
+      shownCensusID,
+      personnelID,
+      otherTabCensusID,
+      personnelID
+    ]);
+    vi.mocked(getCookie).mockResolvedValue(String(otherTabCensusID));
+    const activeRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'TwoTabsOff', censusActive: 1 };
+
+    const deactivation = await patchRow('personnel', 'personnelID', activeRow, { ...activeRow, censusActive: false }, { plotID, censusID: shownCensusID });
+    expect(deactivation.status).toBe(HTTPResponses.OK);
+
+    const remaining = (await readRelations(personnelID)).map(relation => Number(relation.CensusID));
+    expect(remaining, 'only the census shown on screen loses the link').toEqual([otherTabCensusID]);
+  });
+
+  it('toggles with no census cookie when the request names the census', async () => {
+    const { personnelID, censusID, plotID } = await seededPersonnel('NoCookie');
+    vi.mocked(getCookie).mockResolvedValue('');
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'NoCookie' };
+
+    const activation = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, { plotID, censusID });
+    expect(activation.status, 'a lost census cookie must not stop the toggle').toBe(HTTPResponses.OK);
+    expect((await readRelations(personnelID)).map(relation => Number(relation.CensusID))).toEqual([censusID]);
+  });
+
+  it('refuses a census that belongs to another plot and writes nothing', async () => {
+    const { personnelID, plotID, censusID } = await seededPersonnel('OtherPlot');
+    const otherPlot = await seededOtherPlotCensus();
+    vi.mocked(getCookie).mockResolvedValue(String(censusID));
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'OtherPlot' };
+
+    const response = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, { plotID, censusID: otherPlot.censusID });
+    logResponseBody('toggle with a census of another plot', await response.clone().json());
+    expect(response.status, 'a census of another plot must be refused with a client error').toBeGreaterThanOrEqual(HTTPResponses.BAD_REQUEST);
+    expect(response.status).toBeLessThan(HTTPResponses.INTERNAL_SERVER_ERROR);
+    expect(await readRelations(personnelID)).toHaveLength(0);
+    expect(await readChangelog('censusactivepersonnel')).toHaveLength(0);
+  });
+
+  it('refuses a census that does not exist and writes nothing', async () => {
+    const { personnelID, plotID } = await seededPersonnel('NoSuchCensus');
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'NoSuchCensus' };
+
+    const response = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, { plotID, censusID: 987654 });
+    expect(response.status).toBe(HTTPResponses.NOT_FOUND);
+    expect(await readRelations(personnelID)).toHaveLength(0);
+  });
+
+  it('refuses a census that is no longer active and writes nothing', async () => {
+    const { personnelID, plotID } = await seededPersonnel('InactiveCensus');
+    const inactiveCensusID = await seededCensusOfPlot(plotID, false);
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'InactiveCensus' };
+
+    const response = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, { plotID, censusID: inactiveCensusID });
+    logResponseBody('toggle with an inactive census', await response.clone().json());
+    expect(response.status).toBe(HTTPResponses.CONFLICT);
+    expect(await readRelations(personnelID)).toHaveLength(0);
+  });
+
+  it.each([
+    ['a non-numeric census', 'abc'],
+    ['a zero census', '0'],
+    ['a negative census', '-4'],
+    ['a decimal census', '1.5']
+  ])('refuses %s as a bad request and writes nothing', async (_label, badCensusID) => {
+    const { personnelID, plotID } = await seededPersonnel(`Bad${badCensusID.replace(/\W/g, '')}`);
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: `Bad${badCensusID.replace(/\W/g, '')}` };
+
+    const response = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, { plotID, censusID: badCensusID });
+    expect(response.status).toBe(HTTPResponses.BAD_REQUEST);
+    expect(await readRelations(personnelID)).toHaveLength(0);
+  });
+
+  it('answers 400 and never falls back to the cookie when the toggle names no census', async () => {
+    const { personnelID, censusID } = await seededPersonnel('NoCensusInRequest');
+    vi.mocked(getCookie).mockResolvedValue(String(censusID));
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'NoCensusInRequest' };
+
+    const response = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true });
+    logResponseBody('toggle without a census in the request', await response.clone().json());
+    expect(response.status).toBe(HTTPResponses.BAD_REQUEST);
+    expect(await readRelations(personnelID), 'the cookie census must not be used').toHaveLength(0);
+  });
+
+  it('answers 400 when the request names a plot but no census', async () => {
+    const { personnelID, censusID, plotID } = await seededPersonnel('PlotOnly');
+    vi.mocked(getCookie).mockResolvedValue(String(censusID));
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'PlotOnly' };
+
+    const response = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, { plotID });
+    expect(response.status).toBe(HTTPResponses.BAD_REQUEST);
+    expect(await readRelations(personnelID)).toHaveLength(0);
+  });
+
+  it('rolls back the whole request, a name edit included, when the toggle census is refused', async () => {
+    const { personnelID, plotID } = await seededPersonnel('Atomic');
+    const otherPlot = await seededOtherPlotCensus();
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'Atomic' };
+
+    await patchRow(
+      'personnel',
+      'personnelID',
+      inactiveRow,
+      { ...inactiveRow, firstName: 'Changed', censusActive: true },
+      { plotID, censusID: otherPlot.censusID }
+    );
+
+    const [people] = await setupConnection!.query<RowDataPacket[]>(`SELECT FirstName FROM \`${schema}\`.personnel WHERE PersonnelID = ?`, [personnelID]);
+    expect(people[0].FirstName, 'a refused toggle rolls back the whole request, the name edit included').toBe('Ada');
   });
 
   it('leaves an existing relation untouched when the edit changes only a name', async () => {
-    const { personnelID, censusID } = await seededPersonnel('Unchanged');
+    const { personnelID, censusID, plotID } = await seededPersonnel('Unchanged');
     vi.mocked(getCookie).mockResolvedValue(String(censusID));
-    const gridRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'Unchanged' };
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'Unchanged' };
 
-    await patchRow('personnel', 'personnelID', gridRow, { ...gridRow, censusActive: true });
+    await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, censusActive: true }, { plotID, censusID });
     const [existing] = await readRelations(personnelID);
     await truncateChangelog();
 
     // The grid re-sends the whole row, censusActive included, for any edit. An
     // active person staying active must not churn the relation or the log.
-    const rename = await patchRow('personnel', 'personnelID', gridRow, { ...gridRow, lastName: 'Renamed', censusActive: true });
+    const activeRow = { ...inactiveRow, ...ACTIVE_PERSON_AS_READ };
+    const rename = await patchRow('personnel', 'personnelID', activeRow, { ...activeRow, lastName: 'Renamed', censusActive: true }, { plotID, censusID });
     expect(rename.status).toBe(HTTPResponses.OK);
 
     const relations = await readRelations(personnelID);
@@ -522,6 +751,50 @@ describe('personnel census activity', () => {
       'only the personnel row changed'
     ).toEqual(['personnel']);
     expect(rowState(rows[0].NewRowState)!.LastName).toBe('Renamed');
+  });
+
+  it('renames an active person with no census chosen and keeps the link', async () => {
+    const { personnelID, censusID } = await seededPersonnel('RenameNoCensus');
+    await setupConnection!.query(`INSERT INTO \`${schema}\`.censusactivepersonnel (CensusID, PersonnelID) VALUES (?, ?)`, [censusID, personnelID]);
+    vi.mocked(getCookie).mockResolvedValue('');
+    const activeRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'RenameNoCensus', censusActive: 1 };
+
+    const rename = await patchRow('personnel', 'personnelID', activeRow, { ...activeRow, lastName: 'RenamedNoCensus', censusActive: 1 });
+    expect(rename.status, 'an ordinary edit needs no census').toBe(HTTPResponses.OK);
+    expect((await readRelations(personnelID)).map(relation => Number(relation.CensusID))).toEqual([censusID]);
+  });
+
+  it('writes no link when a name edit is made under a cookie for a census the person is not in', async () => {
+    const { personnelID, censusID } = await seededPersonnel('NameEditCookie');
+    vi.mocked(getCookie).mockResolvedValue(String(censusID));
+    const inactiveRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'NameEditCookie' };
+
+    const rename = await patchRow('personnel', 'personnelID', inactiveRow, { ...inactiveRow, lastName: 'NameEdited' });
+    expect(rename.status).toBe(HTTPResponses.OK);
+    expect(await readRelations(personnelID), 'a name edit must never add a census link').toHaveLength(0);
+    expect((await readChangelog('censusactivepersonnel')).length).toBe(0);
+  });
+
+  it('writes no link when a re-sent unchecked row reaches the server with a different cookie census', async () => {
+    const { personnelID, censusID } = await seededPersonnel('ResentFalse');
+    vi.mocked(getCookie).mockResolvedValue(String(censusID));
+    const justToggledOffRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'ResentFalse', censusActive: false };
+
+    const rename = await patchRow('personnel', 'personnelID', justToggledOffRow, { ...justToggledOffRow, lastName: 'ResentFalseEdited' });
+    expect(rename.status, 'false re-sent unchanged is not a toggle').toBe(HTTPResponses.OK);
+    expect(await readRelations(personnelID)).toHaveLength(0);
+  });
+
+  it('does not remove a link when a name edit re-sends the person as active under another census cookie', async () => {
+    const { personnelID, censusID, plotID } = await seededPersonnel('NameEditActive');
+    const otherCensusID = await seededCensusOfPlot(plotID);
+    await setupConnection!.query(`INSERT INTO \`${schema}\`.censusactivepersonnel (CensusID, PersonnelID) VALUES (?, ?)`, [censusID, personnelID]);
+    vi.mocked(getCookie).mockResolvedValue(String(otherCensusID));
+    const activeRow = { id: 1, personnelID, firstName: 'Ada', lastName: 'NameEditActive', censusActive: 1 };
+
+    const rename = await patchRow('personnel', 'personnelID', activeRow, { ...activeRow, lastName: 'NameEditActiveRenamed' });
+    expect(rename.status).toBe(HTTPResponses.OK);
+    expect((await readRelations(personnelID)).map(relation => Number(relation.CensusID))).toEqual([censusID]);
   });
 });
 

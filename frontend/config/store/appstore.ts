@@ -9,6 +9,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { Plot, Quadrat, Site, PlotRDS, QuadratRDS, SitesRDS } from '@/lib/db/definitions/zones';
 import { OrgCensus } from '@/lib/db/definitions/timekeeping';
 import { UnifiedValidityFlags } from '@/config/macros';
+import type { ValidationRunScope } from '@/config/validation-runner-utils';
 
 // ============================================================================
 // Types
@@ -21,7 +22,25 @@ interface LoadingOperation {
   category?: 'api' | 'upload' | 'processing' | 'general';
 }
 
-interface AppState {
+export type BackgroundValidationStatus = 'idle' | 'running' | 'completed' | 'failed' | 'waiting' | 'not_started';
+export type ValidationNotStartedReason = 'scope-locked' | 'creation-failed';
+
+export interface BackgroundValidationView {
+  /** The census this state describes; replies for another census are not applied. */
+  validationScope: ValidationRunScope | null;
+  /** The attempt (or the view, when no attempt exists) the state belongs to; a reply sent under another number is discarded. */
+  validationAttempt: number | null;
+  validationDrivenByThisTab: boolean;
+  validationRunID: number | null;
+  validationStatus: BackgroundValidationStatus;
+  validationProgress: { completed: number; total: number; current: string | null };
+  validationErrors: string[];
+  validationNotStartedReason: ValidationNotStartedReason | null;
+  /** An upload's validation for this census has been asked for and has not run. */
+  validationHasPendingRequest: boolean;
+}
+
+interface AppState extends BackgroundValidationView {
   // ===== Loading State =====
   isLoading: boolean;
   loadingMessage: string;
@@ -42,12 +61,6 @@ interface AppState {
 
   // ===== Data Validity =====
   validity: UnifiedValidityFlags;
-
-  // ===== Background Validation =====
-  validationRunID: number | null;
-  validationStatus: 'idle' | 'running' | 'completed' | 'failed';
-  validationProgress: { completed: number; total: number; current: string | null };
-  validationErrors: string[];
 
   // ===== UI State =====
   isPulsing: boolean;
@@ -81,10 +94,7 @@ interface AppState {
   triggerValidityRefresh: (types?: (keyof UnifiedValidityFlags)[]) => void;
 
   // ===== Background Validation Actions =====
-  startValidationRun: (runID: number | null, totalSteps: number) => void;
-  updateValidationProgress: (update: { completed?: number; total?: number; current?: string | null; errors?: string[] }) => void;
-  completeValidationRun: (status: 'completed' | 'failed', errors?: string[]) => void;
-  clearValidationRun: () => void;
+  setBackgroundValidation: (patch: Partial<BackgroundValidationView>) => void;
 
   // ===== UI Actions =====
   setPulsing: (isPulsing: boolean) => void;
@@ -135,6 +145,11 @@ const initialState = {
   validationStatus: 'idle' as const,
   validationProgress: { completed: 0, total: 0, current: null },
   validationErrors: [] as string[],
+  validationScope: null,
+  validationAttempt: null,
+  validationDrivenByThisTab: false,
+  validationNotStartedReason: null,
+  validationHasPendingRequest: false,
 
   // UI State
   isPulsing: false,
@@ -425,54 +440,7 @@ export const useAppStore = create<AppState>()(
         },
 
         // ===== Background Validation Actions =====
-        startValidationRun: (runID, totalSteps) =>
-          set(
-            {
-              validationRunID: runID,
-              validationStatus: 'running',
-              validationProgress: { completed: 0, total: totalSteps, current: null },
-              validationErrors: []
-            },
-            false,
-            'startValidationRun'
-          ),
-
-        updateValidationProgress: update =>
-          set(
-            state => ({
-              validationProgress: {
-                completed: update.completed ?? state.validationProgress.completed,
-                total: update.total ?? state.validationProgress.total,
-                current: update.current !== undefined ? update.current : state.validationProgress.current
-              },
-              validationErrors: update.errors ?? state.validationErrors
-            }),
-            false,
-            'updateValidationProgress'
-          ),
-
-        completeValidationRun: (status, errors) =>
-          set(
-            state => ({
-              validationStatus: status,
-              validationProgress: { ...state.validationProgress, current: null },
-              validationErrors: errors ?? state.validationErrors
-            }),
-            false,
-            'completeValidationRun'
-          ),
-
-        clearValidationRun: () =>
-          set(
-            {
-              validationRunID: null,
-              validationStatus: 'idle',
-              validationProgress: { completed: 0, total: 0, current: null },
-              validationErrors: []
-            },
-            false,
-            'clearValidationRun'
-          ),
+        setBackgroundValidation: patch => set(patch, false, 'setBackgroundValidation'),
 
         // ===== UI Actions =====
         setPulsing: isPulsing => set({ isPulsing }, false, 'setPulsing'),
@@ -640,9 +608,9 @@ export const useBackgroundValidationState = () =>
       status: state.validationStatus,
       progress: state.validationProgress,
       errors: state.validationErrors,
-      startValidationRun: state.startValidationRun,
-      updateValidationProgress: state.updateValidationProgress,
-      completeValidationRun: state.completeValidationRun,
-      clearValidationRun: state.clearValidationRun
+      scope: state.validationScope,
+      drivenByThisTab: state.validationDrivenByThisTab,
+      notStartedReason: state.validationNotStartedReason,
+      hasPendingRequest: state.validationHasPendingRequest
     }))
   );

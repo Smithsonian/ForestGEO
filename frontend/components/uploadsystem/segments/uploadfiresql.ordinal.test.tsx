@@ -41,6 +41,7 @@ vi.mock('@lottiefiles/dotlottie-react', () => ({
 }));
 
 const SQL_PACKET_LOAD_ENDPOINT = '/api/sqlpacketload';
+const CENSUS_REPLACEMENT_ENDPOINT = '/api/uploadsession/censusreplacement';
 const MEASUREMENT_ROW_COUNT = 30_001;
 const MINIMUM_CHUNK_COUNT = 3;
 const FIRST_REQUEST_RESOLVE_DELAY_MS = 300;
@@ -87,6 +88,7 @@ describe('UploadFireSQL — firstRowOrdinal on /api/sqlpacketload', () => {
     startValidation.mockReset();
     let sqlPacketLoadCallCount = 0;
     fetchMock.mockImplementation(async (url: RequestInfo | URL) => {
+      if (String(url).includes(CENSUS_REPLACEMENT_ENDPOINT)) return jsonResponse({ completed: true, deletedRows: 0 });
       if (!String(url).includes(SQL_PACKET_LOAD_ENDPOINT)) {
         return jsonResponse({ transactionCompleted: true });
       }
@@ -121,7 +123,8 @@ describe('UploadFireSQL — firstRowOrdinal on /api/sqlpacketload', () => {
       setUploadError,
       setErrorComponent: vi.fn(),
       setReviewState,
-      setAllRowToCMID: vi.fn()
+      setAllRowToCMID: vi.fn(),
+      setValidationRequested: vi.fn()
     };
     return render(<UploadFireSQL {...props} />);
   }
@@ -197,5 +200,19 @@ describe('UploadFireSQL — firstRowOrdinal on /api/sqlpacketload', () => {
       expect(body.formType).toBe(FormType.attributes);
       expect('firstRowOrdinal' in body).toBe(false);
     }
+  });
+
+  it('fails the upload, naming the row, when a quote past the previewed rows is never closed', async () => {
+    const rows = ['1,ABAL,Q0001,1.5,2.5,2020-01-01,fine', '2,ABAL,Q0001,1.5,2.5,2020-01-01,"never closed', '3,ABAL,Q0001,1.5,2.5,2020-01-01,fine'];
+    const content = ['tag,spcode,quadrat,lx,ly,date,comments', ...rows].join('\n');
+    renderUpload(
+      FormType.measurements,
+      UploadMode.CLEAN_REUPLOAD,
+      new FileWithStream(new File([content], MEASUREMENTS_FILE_NAME, { type: 'text/csv' }), false)
+    );
+
+    await waitFor(() => expect(setUploadError).toHaveBeenCalled(), { timeout: UPLOAD_TIMEOUT_MS });
+    expect(String(setUploadError.mock.calls[0][0])).toContain('"2, ABAL"');
+    expect(recordedRequests(), 'the chunk with the swallowed row is never sent').toHaveLength(0);
   });
 });

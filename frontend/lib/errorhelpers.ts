@@ -6,6 +6,17 @@
  */
 
 /**
+ * Client-facing text for an unexpected server failure. The cause belongs in ailogger: a raw
+ * exception message can carry schema names, table names or SQL text (#574).
+ */
+export const INTERNAL_SERVER_ERROR_MESSAGE = 'The server could not complete this request. The error has been logged.';
+
+export const FOREIGN_KEY_CONFLICT_MESSAGE = 'Other records still use this row, so it cannot be deleted. Remove or reassign those records first.';
+
+export const CONCURRENT_UPLOAD_MESSAGE =
+  'Only one upload at a time is currently supported for a census. Another upload or data change is already in progress for this plot and census. Please try again once it finishes.';
+
+/**
  * MySQL-specific error interface
  * Extends Error with MySQL error properties
  */

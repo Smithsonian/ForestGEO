@@ -12,25 +12,25 @@ import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { EXPORT_SKIP_REASON_KINDS, type ExportSkipReasonCount, type ExportSkipReasonKind } from '@/config/censusoverview';
 import {
   ALL_MEASUREMENT_LINK_ALIASES,
-  EXPORTABLE_ROW_CONDITION,
+  EXPORTABLE_IN_MEASUREMENT_GRAPH,
   exportableMeasurementIdSelect,
   joinMeasurementLinks,
   measurementLinksMatched
 } from './exportable-measurement';
 import {
   exportableShortfallKind,
+  countFlaggedMeasurements,
   MEASUREMENT_SCOPE_FROM,
   MEASUREMENT_SCOPE_WHERE,
+  MISSING_LINK_CONDITION,
   NO_STEM_GUID_CONDITION,
   NOT_VALIDATED_CONDITION,
   PRECONDITION_ROW_CHECKS,
-  rowCheckFromWhere,
   UNRESOLVED_ERROR_LOG_CONDITION,
   type BlockingKindClassifier,
   type MeasurementGraphRowCheck,
   type PreconditionInput,
-  type PublishBlockerCount,
-  type RelatedRowsRowCheck
+  type PublishBlockerCount
 } from './precondition';
 
 // One condition per clause of the export predicate, built from the shared check
@@ -41,7 +41,7 @@ const SKIP_REASON_CONDITIONS: Record<Exclude<ExportSkipReasonKind, 'other'>, str
   'not-validated': `(${NOT_VALIDATED_CONDITION})`,
   'no-stem-guid': `(${NO_STEM_GUID_CONDITION})`,
   'inactive-stem-or-tree': '(COALESCE(s.IsActive, 1) <> 1 OR COALESCE(t.IsActive, 1) <> 1)',
-  'missing-link': `(NOT (${NO_STEM_GUID_CONDITION}) AND NOT (${measurementLinksMatched(ALL_MEASUREMENT_LINK_ALIASES)}))`
+  'missing-link': `(${MISSING_LINK_CONDITION})`
 };
 
 function skipReasonCondition(kind: ExportSkipReasonKind): string {
@@ -75,9 +75,6 @@ function countWhenColumn(condition: string, column: string): string {
 
 const MEASUREMENT_GRAPH_ROW_CHECKS = PRECONDITION_ROW_CHECKS.filter((check): check is MeasurementGraphRowCheck => check.joinShape === 'measurement-graph');
 
-// NULL, not FALSE, when cm.IsValidated is NULL: negate it with IS NOT TRUE, never NOT.
-const EXPORTABLE_IN_MEASUREMENT_GRAPH = `(${measurementLinksMatched(ALL_MEASUREMENT_LINK_ALIASES)}) AND (${EXPORTABLE_ROW_CONDITION})`;
-
 /**
  * One scan of the census's active measurements, LEFT JOINed to every link: one
  * row per measurement, because each link is keyed on its table's primary key.
@@ -103,14 +100,6 @@ function readCount(row: RowDataPacket, column: string): number {
   return count;
 }
 
-async function countRelatedRowsCheck(conn: Connection, input: PreconditionInput, check: RelatedRowsRowCheck): Promise<number> {
-  const [rows] = await conn.query<RowDataPacket[]>(
-    safeFormatQuery(input.schema, `SELECT COUNT(DISTINCT cm.CoreMeasurementID) AS n ${rowCheckFromWhere(check)}`),
-    [input.plotId, input.censusId]
-  );
-  return Number(rows[0].n);
-}
-
 /**
  * Uncapped counterpart of checkFinishedCensus for the census overview: the
  * single pass, then one COUNT(DISTINCT) per related-rows check the classifier
@@ -129,7 +118,7 @@ export async function countPublishPreconditions(
   for (const check of PRECONDITION_ROW_CHECKS) {
     const { kind } = check;
     if (!isBlocking(kind)) continue;
-    const flaggedMeasurements = check.joinShape === 'measurement-graph' ? readCount(pass, kind) : await countRelatedRowsCheck(conn, input, check);
+    const flaggedMeasurements = check.joinShape === 'measurement-graph' ? readCount(pass, kind) : await countFlaggedMeasurements(conn, input, check);
     if (flaggedMeasurements > 0) blockers.push({ kind, count: flaggedMeasurements });
   }
 

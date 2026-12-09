@@ -14,7 +14,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import UploadParent, { mergeFreshRevisionPlan } from './uploadparent';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
-import { ReviewStates } from '@/config/macros/uploadsystemmacros';
+import { ReviewStates, UploadCloseConsequence } from '@/config/macros/uploadsystemmacros';
 import { UploadMode } from '@/config/uploadmodes';
 import { RevisionUploadResponse } from '@/config/revisionuploadtypes';
 import { BulkEditPlan } from '@/config/editplan/types';
@@ -160,13 +160,18 @@ vi.mock('@/components/shared/ContextValidationGuard', () => ({
 // tests, and leaving it un-mocked makes every UPLOAD_SQL-reaching test depend on the
 // global fetch queue in tests/mocks/auth-mocks.ts having a response staged. Pin it to
 // disabled so every test deterministically renders UploadFireSQL (mocked below).
+const mockAsyncUpload = vi.hoisted(() => ({ enabled: false }));
 vi.mock('@/app/hooks/useasyncuploadfeature', () => ({
-  useAsyncUploadFeature: () => false
+  useAsyncUploadFeature: () => mockAsyncUpload.enabled
+}));
+
+vi.mock('@/components/uploadsystem/segments/uploadasyncjob', () => ({
+  default: () => <div data-testid="upload-async-job">Background job</div>
 }));
 
 // Mock upload segment components
 vi.mock('@/components/uploadsystem/segments/uploadstart', () => ({
-  default: ({ uploadForm, setUploadForm, setUploadMode, setReviewState, personnelRecording, setPersonnelRecording }: any) => (
+  default: ({ uploadForm, setUploadForm, setReviewState, personnelRecording, setPersonnelRecording }: any) => (
     <div data-testid="upload-start">
       <button
         onClick={() => {
@@ -176,10 +181,6 @@ vi.mock('@/components/uploadsystem/segments/uploadstart', () => ({
       >
         Select Measurements
       </button>
-      {/* Only exercised by the cross-upload identity-reset test below, which needs
-          uploadMode restored to REVISIONS after a real resetToStart() (the reducer
-          clears it) to re-enter revision mode without remounting the component. */}
-      <button onClick={() => setUploadMode(UploadMode.REVISIONS)}>Select Revision Mode</button>
       {/* Mirrors the real UploadStart: selecting a form and finalizing are separate
           steps (see FinalizeSelectionsButton in uploadstart.tsx), and only finalizing
           advances reviewState to UPLOAD_FILES. */}
@@ -246,6 +247,17 @@ vi.mock('@/components/uploadsystem/segments/uploadparsefiles', () => ({
       >
         Replace First File With New Object
       </button>
+      <button
+        onClick={() => {
+          const fileWithSpeciesCode = new File(['tag,stemtag,quadrat,dbh,date,spcode\nT001,S1,Q1,10,2024-01-01,ACACDR\n'], 'species-fix.csv', {
+            type: 'text/csv'
+          });
+          Object.assign(fileWithSpeciesCode, { path: '/species-fix.csv' });
+          handleAddFile(fileWithSpeciesCode as any);
+        }}
+      >
+        Add File With Species Code
+      </button>
       <button onClick={() => handleInitialSubmit()}>Continue Upload</button>
     </div>
   )
@@ -263,18 +275,21 @@ vi.mock('@/components/uploadsystem/segments/uploadarcgispreflight', () => ({
 // because `vi.mock` factories are hoisted above the rest of the module: a plain
 // module-scope `const` referenced inside the factory below would still be in its
 // temporal dead zone when the factory actually runs.
-const { mockUploadFireSqlBehavior, mockUploadFireAzureBehavior } = vi.hoisted(() => ({
+const { mockUploadFireSqlBehavior, mockUploadFireAzureBehavior, uploadErrorCallbacksPassed } = vi.hoisted(() => ({
   mockUploadFireSqlBehavior: {
-    mode: 'complete' as 'complete' | 'error',
+    mode: 'complete' as 'complete' | 'error' | 'stay',
     errorMessage: 'Upload failed',
     errorComponent: 'UploadFireSQL'
   },
-  mockUploadFireAzureBehavior: { advanceToComplete: false }
+  mockUploadFireAzureBehavior: { advanceToComplete: false, leaveFileNotStored: null as string | null },
+  uploadErrorCallbacksPassed: new Set<unknown>()
 }));
 
 vi.mock('@/components/uploadsystem/segments/uploadfiresql', () => {
-  const MockUploadFireSQL = ({ acceptedFiles, personnelRecording, setReviewState, setUploadError, setErrorComponent }: any) => {
+  const MockUploadFireSQL = ({ acceptedFiles, personnelRecording, setReviewState, setUploadError, setErrorComponent, onCensusReplacementStarting }: any) => {
+    uploadErrorCallbacksPassed.add(setUploadError);
     React.useEffect(() => {
+      if (mockUploadFireSqlBehavior.mode === 'stay') return;
       if (mockUploadFireSqlBehavior.mode === 'error') {
         // Mirrors the real UploadFireSQL: every error path pairs setUploadError with
         // setReviewState(ERRORS) -- neither ever fires alone in production.
@@ -292,6 +307,16 @@ vi.mock('@/components/uploadsystem/segments/uploadfiresql', () => {
       <div data-testid="upload-fire-sql">
         <div>Processing {acceptedFiles.length} files</div>
         <div>Personnel: {personnelRecording}</div>
+        <button onClick={() => onCensusReplacementStarting?.()}>Start census replacement</button>
+        <button
+          onClick={() => {
+            setUploadError(new Error('Upload failed'));
+            setErrorComponent('UploadFireSQL');
+            setReviewState(ReviewStates.ERRORS);
+          }}
+        >
+          Fail upload
+        </button>
       </div>
     );
   };
@@ -310,10 +335,12 @@ vi.mock('@/components/uploadsystem/segments/uploaderror', () => ({
 }));
 
 vi.mock('@/components/uploadsystem/segments/uploadcomplete', () => ({
-  default: ({ handleCloseUploadModal, uploadOutcome }: any) => (
+  default: ({ handleCloseUploadModal, uploadOutcome, validationRequested, sourceFilesNotStored }: any) => (
     <div data-testid="upload-complete">
+      <div data-testid="upload-complete-source-files-not-stored">{JSON.stringify(sourceFilesNotStored?.files.map((file: File) => file.name) ?? null)}</div>
       <div>Upload Complete!</div>
       <div data-testid="upload-complete-outcome">{JSON.stringify(uploadOutcome ?? null)}</div>
+      <div data-testid="upload-complete-validation-requested">{String(validationRequested)}</div>
       <button onClick={() => handleCloseUploadModal()}>Close</button>
     </div>
   )
@@ -328,17 +355,39 @@ vi.mock('@/components/uploadsystem/segments/uploadupdatevalidations', () => ({
 }));
 
 vi.mock('@/components/uploadsystem/segments/uploadfireazure', () => {
-  const MockUploadFireAzure = ({ setReviewState }: any) => {
+  const MockUploadFireAzure = ({ setReviewState, setSourceFilesNotStored }: any) => {
     React.useEffect(() => {
+      if (mockUploadFireAzureBehavior.leaveFileNotStored) {
+        setSourceFilesNotStored({ scope: null, files: [new File([], mockUploadFireAzureBehavior.leaveFileNotStored)] });
+      }
       if (mockUploadFireAzureBehavior.advanceToComplete) setReviewState(ReviewStates.COMPLETE);
-    }, [setReviewState]);
+    }, [setReviewState, setSourceFilesNotStored]);
     return <div data-testid="upload-fire-azure">Fire Azure</div>;
   };
   return { default: MockUploadFireAzure };
 });
 
 vi.mock('@/components/uploadsystem/segments/uploadreingestion', () => ({
-  default: () => <div data-testid="upload-reingestion">Reingestion</div>
+  default: ({ setReviewState, setValidationRequested }: any) => (
+    <div data-testid="upload-reingestion">
+      Reingestion
+      <button onClick={() => setReviewState(ReviewStates.ERRORS)}>Fail Reingestion</button>
+      <button
+        onClick={() => {
+          setValidationRequested(true);
+          setReviewState(ReviewStates.UPLOAD_AZURE);
+        }}
+      >
+        Finish Reingestion
+      </button>
+    </div>
+  )
+}));
+
+const { startValidation } = vi.hoisted(() => ({ startValidation: vi.fn() }));
+
+vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
+  useBackgroundValidation: () => ({ startValidation })
 }));
 
 describe('UploadParent - Hook Integration Tests', () => {
@@ -351,6 +400,7 @@ describe('UploadParent - Hook Integration Tests', () => {
     mockUploadFireSqlBehavior.errorMessage = 'Upload failed';
     mockUploadFireSqlBehavior.errorComponent = 'UploadFireSQL';
     mockUploadFireAzureBehavior.advanceToComplete = false;
+    mockUploadFireAzureBehavior.leaveFileNotStored = null;
   });
 
   describe('Hook Integration - useUploadState', () => {
@@ -539,18 +589,14 @@ describe('UploadParent - Hook Integration Tests', () => {
 
       await user.click(screen.getByText('Return to Start'));
 
+      // The modal chose the form, so the start of this upload is the file step, not the form-less START card (#515).
       await waitFor(() => {
-        expect(screen.getByTestId('upload-start')).toBeInTheDocument();
+        expect(screen.getByTestId('upload-parse-files')).toBeInTheDocument();
       });
-
-      // Re-select the form and confirm the file list came back empty, proving
-      // clearFiles ran rather than merely resetting reviewState.
-      await user.click(screen.getByText('Select Measurements'));
-      await user.click(screen.getByText('Finalize Selection'));
-
-      await waitFor(() => {
-        expect(screen.getByTestId('file-count')).toHaveTextContent('0');
-      });
+      expect(screen.queryByTestId('upload-start'), 'START has nothing to choose when the form is preset').not.toBeInTheDocument();
+      expect(screen.queryByTestId('upload-error')).not.toBeInTheDocument();
+      // The file list came back empty, proving clearFiles ran rather than merely resetting reviewState.
+      expect(screen.getByTestId('file-count')).toHaveTextContent('0');
     });
   });
 
@@ -649,6 +695,45 @@ describe('UploadParent - Hook Integration Tests', () => {
       await waitFor(() => {
         expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument();
       });
+    });
+
+    it('closes the modal on Return to Start after a failed reingestion, instead of offering a file step nobody opened (#515)', async () => {
+      const user = userEvent.setup();
+      render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} skipToProcessing={true} />);
+      await waitFor(() => expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument());
+
+      await user.click(screen.getByText('Fail Reingestion'));
+      await waitFor(() => expect(screen.getByTestId('upload-error')).toBeInTheDocument());
+      expect(mockOnReset).not.toHaveBeenCalled();
+      await user.click(screen.getByText('Return to Start'));
+
+      await waitFor(() => expect(mockOnReset).toHaveBeenCalledTimes(1));
+      expect(screen.queryByTestId('upload-parse-files'), 'a reingestion must not turn into a file upload').not.toBeInTheDocument();
+    });
+
+    it('hands the completion screen the source files the storage step could not store', async () => {
+      mockUploadFireAzureBehavior.advanceToComplete = true;
+      mockUploadFireAzureBehavior.leaveFileNotStored = 'left-behind.csv';
+      const user = userEvent.setup();
+      render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} skipToProcessing={true} />);
+      await waitFor(() => expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument());
+
+      await user.click(screen.getByText('Finish Reingestion'));
+
+      expect(await screen.findByTestId('upload-complete-source-files-not-stored')).toHaveTextContent('["left-behind.csv"]');
+    });
+
+    it('hands the completion screen the fact that the re-ingestion asked for validation', async () => {
+      mockUploadFireAzureBehavior.advanceToComplete = true;
+      const user = userEvent.setup();
+      render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} skipToProcessing={true} />);
+      await waitFor(() => expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument());
+
+      await user.click(screen.getByText('Finish Reingestion'));
+
+      const requestedNode = await screen.findByTestId('upload-complete-validation-requested');
+      console.log(`[#611] validationRequested UploadComplete received after a re-ingestion: ${requestedNode.textContent}`);
+      expect(requestedNode).toHaveTextContent('true');
     });
   });
 });
@@ -856,6 +941,28 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
     expect(screen.getByTestId('revision-match-apply')).not.toBeDisabled();
   });
 
+  it('warns a non-admin, before matching, that a species change blocks Apply for the whole upload and says what to do', async () => {
+    const user = userEvent.setup();
+    const matchResponse = {
+      matchedRows: [],
+      newRows: [],
+      invalidRows: [],
+      counts: { matched: 0, matchedWithChanges: 0, new: 0, invalid: 0, total: 1 }
+    };
+    mockRevisionUploadFetch({ matchResponse });
+    render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} overrideUploadMode={UploadMode.REVISIONS} />);
+
+    await user.click(screen.getByText('Add File With Species Code'));
+    await waitFor(() => expect(screen.getByTestId('file-count')).toHaveTextContent('1'));
+    await user.click(screen.getByText('Continue Upload'));
+
+    const warning = await screen.findByTestId('revision-preflight-warning', undefined, { timeout: 3000 });
+    expect(warning, 'names the file that carries the species column').toHaveTextContent('species-fix.csv');
+    expect(warning, 'says Apply is disabled for the whole upload, not only the species rows').toHaveTextContent(/Apply is disabled for the whole upload/);
+    expect(warning, 'tells the user how to get past it').toHaveTextContent(/take those rows out, or ask a global or db admin user to apply it/i);
+    expect(warning.textContent, 'must not promise that the other fields are applied').not.toMatch(/will still be applied/i);
+  });
+
   it('opens on the Unchanged tab for an unchanged-only revision upload, and keeps Apply disabled', async () => {
     const user = userEvent.setup();
 
@@ -901,9 +1008,10 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
 
     await user.click(cancelButton);
 
-    // Returns to the start screen (UploadStart, mocked above) rather than staying on
-    // the loading state or falling through to the error screen.
-    await waitFor(() => expect(screen.getByTestId('upload-start')).toBeInTheDocument());
+    // Returns to the first step of this upload (file selection; the form is preset) rather than staying on
+    // the loading state, landing on the form-less START card (#515) or falling through to the error screen.
+    await waitFor(() => expect(screen.getByTestId('upload-parse-files')).toBeInTheDocument());
+    expect(screen.queryByTestId('upload-start')).not.toBeInTheDocument();
     expect(screen.queryByTestId('upload-error')).not.toBeInTheDocument();
 
     expect(signals).toHaveLength(1);
@@ -1139,16 +1247,10 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
     expect(matchRequestBodies).toHaveLength(1);
     expect(matchRequestBodies[0].previousUploadAttemptID).toBeUndefined();
 
-    // The REAL reset path: resetToStart() clears uploadMode too, so revision
-    // mode must be explicitly re-selected before re-entering handleInitialSubmit's
-    // revision branch -- exercising the actual production code (handleReturnToStart,
-    // handleInitialSubmit's currentUploadAttemptIDRef reset), not a remount.
+    // The REAL reset path: resetToStart() keeps the modal's form and revision mode and returns to the file step,
+    // exercising the actual production code (handleReturnToStart, handleInitialSubmit's
+    // currentUploadAttemptIDRef reset), not a remount.
     await user.click(screen.getByText('Cancel'));
-    await waitFor(() => expect(screen.getByTestId('upload-start')).toBeInTheDocument());
-
-    await user.click(screen.getByText('Select Measurements'));
-    await user.click(screen.getByText('Select Revision Mode'));
-    await user.click(screen.getByText('Finalize Selection'));
     await waitFor(() => expect(screen.getByTestId('upload-parse-files')).toBeInTheDocument());
 
     // Upload #2: a genuinely new upload, same mount.
@@ -1209,6 +1311,50 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
       applyErrorCount: 0,
       hasDuplicateCleanupOnlyRows: false
     });
+    const requestedNode = screen.getByTestId('upload-complete-validation-requested');
+    console.log(`[#611] validationRequested UploadComplete received when apply left no validation pending: ${requestedNode.textContent}`);
+    expect(requestedNode).toHaveTextContent('false');
+    expect(startValidation).not.toHaveBeenCalled();
+  });
+
+  it('hands the completion screen the fact that the revisions apply asked for validation (#611)', async () => {
+    const REVISION_APPLY_TO_COMPLETE_TIMEOUT_MS = 6000;
+    mockUploadFireAzureBehavior.advanceToComplete = true;
+    const user = userEvent.setup();
+    const changedRow = { tag: 'T611', stemtag: 'S1', quadrat: 'Q1', dbh: '12.5', date: '2024-01-01' };
+    const matchResponse = {
+      matchedRows: [
+        {
+          csvIndex: 0,
+          csvRow: changedRow,
+          coreMeasurementID: 611,
+          changes: { dbh: { from: '10', to: '12.5' } },
+          existingValues: { measuredDBH: 10, measuredHOM: null, measurementDate: '2024-01-01', rawCodes: null, description: null }
+        }
+      ],
+      newRows: [],
+      invalidRows: [],
+      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, total: 1 }
+    };
+    const applyResponse = {
+      updatedCount: 1,
+      skippedCount: 0,
+      insertedCount: 0,
+      deletedDuplicateCount: 0,
+      failedRowCount: 0,
+      applyErrors: [],
+      validationPending: true
+    };
+    mockRevisionUploadFetch({ matchResponse, applyResponse });
+
+    await driveToRevisionMatch(user);
+    await waitFor(() => expect(screen.getByText('1 rows to update')).toBeInTheDocument(), { timeout: 3000 });
+    await user.click(screen.getByTestId('revision-match-apply'));
+
+    const requestedNode = await screen.findByTestId('upload-complete-validation-requested', {}, { timeout: REVISION_APPLY_TO_COMPLETE_TIMEOUT_MS });
+    console.log(`[#611] validationRequested UploadComplete received when apply left validation pending: ${requestedNode.textContent}`);
+    expect(requestedNode).toHaveTextContent('true');
+    expect(startValidation).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1218,7 +1364,8 @@ describe('mergeFreshRevisionPlan', () => {
     newRows: [],
     invalidRows: [],
     collapsedRows: [],
-    counts: { matched: 0, matchedWithChanges: 0, new: 0, invalid: 0, collapsed: 0, total: 0 },
+    unchangedFailedRows: [],
+    counts: { matched: 0, matchedWithChanges: 0, new: 0, invalid: 0, collapsed: 0, unchangedFailed: 0, total: 0 },
     bulkPlan: {
       dataType: 'measurementssummary',
       rowCount: 0,
@@ -1266,7 +1413,7 @@ describe('mergeFreshRevisionPlan', () => {
           existingValues: { measuredDBH: 20, measuredHOM: null, measurementDate: null, rawCodes: null, description: null }
         }
       ],
-      counts: { matched: 2, matchedWithChanges: 2, new: 0, invalid: 0, collapsed: 0, total: 2 }
+      counts: { matched: 2, matchedWithChanges: 2, new: 0, invalid: 0, collapsed: 0, unchangedFailed: 0, total: 2 }
     };
 
     const freshInvalidRows = [{ csvRow: { tag: 'T1' }, csvIndex: 0, reason: 'Quadrat 999 was not found in this plot/census' }];
@@ -1278,7 +1425,7 @@ describe('mergeFreshRevisionPlan', () => {
     expect(merged.invalidRowsIntegrityHash).toBe('b'.repeat(64));
     expect(merged.matchedRows.map(row => row.coreMeasurementID)).toEqual([202]);
     expect(merged.bulkPlan).toBe(freshPlan);
-    expect(merged.counts).toEqual({ matched: 1, matchedWithChanges: 1, new: 0, invalid: 1, collapsed: 0, total: 2 });
+    expect(merged.counts).toEqual({ matched: 1, matchedWithChanges: 1, new: 0, invalid: 1, collapsed: 0, unchangedFailed: 0, total: 2 });
     // uploadAttemptID must survive the merge untouched -- a re-applied attempt
     // after a conflict is still the same attempt, not a new upload.
     expect(merged.uploadAttemptID).toBe(baseResult.uploadAttemptID);
@@ -1298,7 +1445,7 @@ describe('mergeFreshRevisionPlan', () => {
           existingValues: { measuredDBH: 10, measuredHOM: null, measurementDate: null, rawCodes: null, description: null }
         }
       ],
-      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, collapsed: 0, total: 1 }
+      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, collapsed: 0, unchangedFailed: 0, total: 1 }
     };
     const freshInvalidRows = [{ csvRow: { tag: 'T1' }, csvIndex: 10, reason: 'Quadrat 999 was not found in this plot/census' }];
 
@@ -1320,7 +1467,7 @@ describe('mergeFreshRevisionPlan', () => {
           existingValues: { measuredDBH: 10, measuredHOM: null, measurementDate: null, rawCodes: null, description: null }
         }
       ],
-      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, collapsed: 0, total: 1 }
+      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, collapsed: 0, unchangedFailed: 0, total: 1 }
     };
     const freshPlan = buildFreshPlan({
       rowPlans: [
@@ -1344,6 +1491,19 @@ describe('mergeFreshRevisionPlan', () => {
     const merged = mergeFreshRevisionPlan(result, freshPlan, [], 'd'.repeat(64));
 
     expect(merged.matchedRows[0].changes).toEqual({ dbh: { from: '10', to: '13.0' } });
+  });
+
+  it('keeps unchanged failed rows in the total so the accounting still adds up after a plan conflict', () => {
+    const result: RevisionUploadResponse = {
+      ...baseResult,
+      unchangedFailedRows: [{ csvRow: { stemid: null, tag: 'F1' }, csvIndex: 0, coreMeasurementID: 77 }],
+      counts: { ...baseResult.counts, unchangedFailed: 1, total: 1 }
+    };
+
+    const merged = mergeFreshRevisionPlan(result, buildFreshPlan(), [], 'e'.repeat(64));
+
+    expect(merged.counts).toMatchObject({ unchangedFailed: 1, total: 1 });
+    expect(merged.unchangedFailedRows).toHaveLength(1);
   });
 });
 
@@ -1677,4 +1837,228 @@ describe('UploadParent - Measurements Clean Re-Upload replacement confirmation (
       return previous(input, init);
     }) as unknown as typeof global.fetch;
   }
+});
+
+describe('UploadParent - what closing the dialog would leave behind', () => {
+  const mockOnReset = vi.fn();
+  const onCloseConsequenceChange = vi.fn();
+  let originalFetch: typeof global.fetch;
+
+  const reportedConsequences = () => onCloseConsequenceChange.mock.calls.map(([consequence]) => consequence);
+  const latestConsequence = () => reportedConsequences()[reportedConsequences().length - 1];
+
+  const emptyCensusPreviewResponse = () =>
+    new Response(JSON.stringify({ existingRowCount: 0 }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  function renderUploadParent(props: Partial<React.ComponentProps<typeof UploadParent>> = {}) {
+    return render(
+      <UploadParent
+        onReset={mockOnReset}
+        overrideUploadForm={FormType.measurements}
+        overrideUploadMode={UploadMode.CLEAN_REUPLOAD}
+        onCloseConsequenceChange={onCloseConsequenceChange}
+        {...props}
+      />
+    );
+  }
+
+  async function addFileAndContinue(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByText('Add File'));
+    await waitFor(() => expect(screen.getByTestId('file-count')).toHaveTextContent('1'));
+    await user.click(screen.getByText('Continue Upload'));
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockUploadFireSqlBehavior.mode = 'stay';
+    mockAsyncUpload.enabled = false;
+    originalFetch = global.fetch;
+    global.fetch = vi.fn(async () => emptyCensusPreviewResponse()) as unknown as typeof global.fetch;
+    compatCensusValue = { plotCensusNumber: 3, dateRanges: [{ censusID: 1 }] };
+    compatPlotValue = { plotID: 1, plotName: 'Test Plot' };
+    compatSiteValue = { schemaName: 'forestgeo_testing', siteName: 'Test Site' };
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    mockUploadFireSqlBehavior.mode = 'complete';
+    mockAsyncUpload.enabled = false;
+  });
+
+  it('reports nothing on the file step, where nothing has been stored or changed', async () => {
+    renderUploadParent();
+
+    await waitFor(() => expect(screen.getByTestId('upload-parse-files')).toBeInTheDocument());
+
+    expect(reportedConsequences().filter(consequence => consequence !== null)).toEqual([]);
+  });
+
+  it('measurements Clean Re-Upload: the existing data is unchanged until the replacement starts, and the census may be incomplete from then on', async () => {
+    const user = userEvent.setup();
+    renderUploadParent();
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+
+    expect(latestConsequence()).toBe(UploadCloseConsequence.EXISTING_DATA_UNCHANGED);
+
+    await user.click(screen.getByText('Start census replacement'));
+
+    expect(latestConsequence()).toBe(UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE);
+  });
+
+  it('keeps the same error callback when the dialog re-renders, so opening the stop question does not cancel the running upload recovery', async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderUploadParent();
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+    uploadErrorCallbacksPassed.clear();
+
+    for (let render = 0; render < 3; render++) {
+      rerender(
+        <UploadParent
+          onReset={() => mockOnReset()}
+          overrideUploadForm={FormType.measurements}
+          overrideUploadMode={UploadMode.CLEAN_REUPLOAD}
+          onCloseConsequenceChange={onCloseConsequenceChange}
+        />
+      );
+    }
+
+    expect(uploadErrorCallbacksPassed.size, 'different setUploadError callbacks handed to UploadFireSQL').toBe(1);
+  });
+
+  it('ArcGIS import: the census may be incomplete from the start of the commit, and nothing is reported on the preflight screen', async () => {
+    const user = userEvent.setup();
+    renderUploadParent({ overrideSourceFormat: SourceFormat.arcgis_xlsx });
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-arcgis-preflight')).toBeInTheDocument());
+    expect(latestConsequence() ?? null).toBeNull();
+
+    await user.click(screen.getByText('Proceed with import'));
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+
+    expect(latestConsequence()).toBe(UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE);
+  });
+
+  it('reference tables: changes already saved are kept', async () => {
+    const user = userEvent.setup();
+    renderUploadParent({ overrideUploadForm: FormType.species });
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+
+    expect(latestConsequence()).toBe(UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED);
+  });
+
+  it('reingestion: changes already saved are kept while it runs, and nothing is reported once it fails', async () => {
+    const user = userEvent.setup();
+    renderUploadParent({ skipToProcessing: true });
+    await waitFor(() => expect(screen.getByTestId('upload-reingestion')).toBeInTheDocument());
+    expect(latestConsequence()).toBe(UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED);
+
+    await user.click(screen.getByText('Fail Reingestion'));
+
+    expect(latestConsequence()).toBeNull();
+  });
+
+  it('reports nothing once the upload fails, so the error screen closes as before', async () => {
+    const user = userEvent.setup();
+    renderUploadParent();
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+    await user.click(screen.getByText('Start census replacement'));
+    expect(latestConsequence()).toBe(UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE);
+
+    await user.click(screen.getByText('Fail upload'));
+
+    await waitFor(() => expect(screen.getByTestId('upload-error')).toBeInTheDocument());
+    expect(latestConsequence()).toBeNull();
+  });
+
+  it('reports nothing for the background-job step, whose submission carries on after the dialog closes', async () => {
+    mockAsyncUpload.enabled = true;
+    const user = userEvent.setup();
+    renderUploadParent();
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-async-job')).toBeInTheDocument());
+
+    expect(latestConsequence() ?? null).toBeNull();
+  });
+
+  it('a second upload after Return to Start begins as existing-data-unchanged again, not as the replacement of the first', async () => {
+    const user = userEvent.setup();
+    renderUploadParent();
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+    await user.click(screen.getByText('Start census replacement'));
+    await user.click(screen.getByText('Fail upload'));
+    await waitFor(() => expect(screen.getByTestId('upload-error')).toBeInTheDocument());
+    await user.click(screen.getByText('Return to Start'));
+
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+
+    expect(latestConsequence()).toBe(UploadCloseConsequence.EXISTING_DATA_UNCHANGED);
+  });
+
+  it('reports nothing when the wizard is unmounted mid-upload', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderUploadParent();
+    await addFileAndContinue(user);
+    await waitFor(() => expect(screen.getByTestId('upload-fire-sql')).toBeInTheDocument());
+    expect(latestConsequence()).toBe(UploadCloseConsequence.EXISTING_DATA_UNCHANGED);
+
+    unmount();
+
+    expect(latestConsequence()).toBeNull();
+  });
+
+  describe('revisions apply', () => {
+    const matchResponse = {
+      matchedRows: [
+        {
+          csvIndex: 0,
+          csvRow: { tag: 'T1', stemtag: 'S1', quadrat: 'Q1', dbh: '12.5', date: '2024-01-01' },
+          coreMeasurementID: 101,
+          changes: { dbh: { from: '10', to: '12.5' } },
+          existingValues: { measuredDBH: 10, measuredHOM: null, measurementDate: '2024-01-01', rawCodes: null, description: null }
+        }
+      ],
+      newRows: [],
+      invalidRows: [],
+      counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, total: 1 }
+    };
+    const jsonResponse = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+    async function driveToApply(user: ReturnType<typeof userEvent.setup>, applyAnswer: () => Promise<Response>) {
+      global.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/revisionupload') return jsonResponse(matchResponse);
+        if (url === '/api/revisionupload/apply') return applyAnswer();
+        throw new Error(`Unexpected fetch call to ${url}`);
+      }) as unknown as typeof global.fetch;
+      renderUploadParent({ overrideUploadMode: UploadMode.REVISIONS });
+      await addFileAndContinue(user);
+      await waitFor(() => expect(screen.getByText('1 rows to update')).toBeInTheDocument(), { timeout: 3000 });
+      expect(latestConsequence() ?? null, 'the match review is not an upload in progress').toBeNull();
+      await user.click(screen.getByTestId('revision-match-apply'));
+    }
+
+    it('keeps saved changes while the apply request runs', async () => {
+      const user = userEvent.setup();
+      await driveToApply(user, () => new Promise<Response>(() => undefined));
+
+      await waitFor(() => expect(screen.getByText('Applying revisions...')).toBeInTheDocument());
+
+      expect(latestConsequence()).toBe(UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED);
+    });
+
+    it('reports nothing on its own error screen', async () => {
+      const user = userEvent.setup();
+      await driveToApply(user, async () => jsonResponse({ error: 'Apply failed upstream' }, 500));
+
+      await waitFor(() => expect(screen.getByText('Failed to Apply Revisions')).toBeInTheDocument());
+
+      expect(latestConsequence()).toBeNull();
+    });
+  });
 });

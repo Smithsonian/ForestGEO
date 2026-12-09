@@ -6,6 +6,7 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import MapperFactory from '@/config/datamapper';
 import { applyEdit } from '@/config/editplan/apply';
 import { getCookie } from '@/app/actions/cookiemanager';
+import { FOREIGN_KEY_CONFLICT_MESSAGE } from '@/lib/errorhelpers';
 // Keep measurementerrors mocked even though no test reads the mock directly; it
 // prevents the module from hitting the real DB stack when imported transitively.
 
@@ -156,6 +157,10 @@ async function useRealMapper(): Promise<void> {
 const PERSONNEL_GRID_ROW = { id: 1, personnelID: 1, firstName: 'Ada', lastName: 'Audit' } as const;
 const PERSISTED_PERSONNEL_ROW = { PersonnelID: 1, FirstName: 'Ada', LastName: 'Audit', RoleID: null, IsActive: 1 };
 const SEEDED_RELATION_ID = 91;
+const SHOWN_PLOT_ID = 1;
+const SHOWN_CENSUS_ID = 1;
+const SHOWN_PLOT_AND_CENSUS_SLUGS = [String(SHOWN_PLOT_ID), String(SHOWN_CENSUS_ID)];
+const ACTIVE_CENSUS_OF_SHOWN_PLOT = { CensusID: SHOWN_CENSUS_ID, PlotID: SHOWN_PLOT_ID, IsActive: 1 };
 
 /** True only for the allowlist's own rejection, not other 405s or failures. */
 async function rejectedAsUnsupportedDataType(response: Response): Promise<boolean> {
@@ -173,10 +178,18 @@ describe('CoreAPIFunctions', () => {
    * their real prior state. Model both statement shapes: a SELECT yields rows, a
    * DELETE yields a ResultSetHeader.
    */
-  function mockDeleteCapture(rowsToRemove: Record<string, unknown>[]) {
-    mockConnectionManager.executeQuery.mockImplementation(async (sql: string) =>
-      typeof sql === 'string' && sql.trimStart().toUpperCase().startsWith('SELECT') ? rowsToRemove : { affectedRows: rowsToRemove.length }
-    );
+  function mockDeleteCapture(rowsToRemove: Record<string, unknown>[], linkedMeasurementCount = 0) {
+    mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
+      if (typeof sql !== 'string') return { affectedRows: rowsToRemove.length };
+      if (sql.includes('MeasurementCount')) return [{ MeasurementCount: linkedMeasurementCount }];
+      return sql.trimStart().toUpperCase().startsWith('SELECT') ? rowsToRemove : { affectedRows: rowsToRemove.length };
+    });
+  }
+
+  function deletedStatements(): string[] {
+    return mockConnectionManager.executeQuery.mock.calls
+      .map(([sql]: [unknown]) => String(sql))
+      .filter((sql: string) => sql.trimStart().toUpperCase().startsWith('DELETE'));
   }
 
   function mockPatchSnapshots(before: Record<string, unknown>, after: Record<string, unknown>, affectedRows = 1) {
@@ -507,9 +520,13 @@ describe('CoreAPIFunctions', () => {
      * These two tests go through the REAL mapper, so the key the handler reads
      * has to be the key the real mapper produces from the real client field.
      */
-    function mockPersonnelRelationQueries(existingRelation: Record<string, unknown> | null) {
+    function mockPersonnelRelationQueries(
+      existingRelation: Record<string, unknown> | null,
+      census: Record<string, unknown> | null = ACTIVE_CENSUS_OF_SHOWN_PLOT
+    ) {
       mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
         if (sql.includes(CHANGELOG_TABLE)) return { affectedRows: 1 };
+        if (sql.includes('`census`') && sql.trimStart().toUpperCase().startsWith('SELECT')) return census ? [census] : [];
         if (sql.includes('censusactivepersonnel')) {
           if (sql.trimStart().toUpperCase().startsWith('SELECT')) {
             // The CAPID read-back follows the INSERT; the lookup precedes it.
@@ -526,25 +543,42 @@ describe('CoreAPIFunctions', () => {
       });
     }
 
+    // The grid reads an active person as censusActive 1 and an inactive one with no key at all.
+    const ACTIVE_PERSON_AS_READ = { ...PERSONNEL_GRID_ROW, censusActive: 1 };
+
     function personnelPatchRequest(censusActive: boolean): NextRequest {
       return new NextRequest('http://localhost/api/test', {
         method: 'PATCH',
         body: JSON.stringify({
           newRow: { ...PERSONNEL_GRID_ROW, censusActive },
-          oldRow: PERSONNEL_GRID_ROW
+          oldRow: censusActive ? PERSONNEL_GRID_ROW : ACTIVE_PERSON_AS_READ
         })
       });
+    }
+
+    function relationWritesAndTheirParameters(): { insertParameters: unknown[][]; deleteCount: number } {
+      const calls = mockConnectionManager.executeQuery.mock.calls as [string, unknown[]?][];
+      const relationCalls = calls.filter(([sql]) => typeof sql === 'string' && sql.includes('censusactivepersonnel'));
+      return {
+        insertParameters: relationCalls.filter(([sql]) => sql.trimStart().toUpperCase().startsWith('INSERT')).map(([, parameters]) => parameters ?? []),
+        deleteCount: relationCalls.filter(([sql]) => sql.trimStart().toUpperCase().startsWith('DELETE')).length
+      };
     }
 
     it('creates the census relation when the grid toggles censusActive on', async () => {
       await useRealMapper();
       mockPersonnelRelationQueries(null);
 
+      vi.mocked(getCookie).mockResolvedValue(String(SHOWN_CENSUS_ID + 1));
+
       const response = await PATCH(personnelPatchRequest(true), {
-        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID'] })
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID', ...SHOWN_PLOT_AND_CENSUS_SLUGS] })
       });
 
       expect(response.status).toBe(HTTPResponses.OK);
+      expect(relationWritesAndTheirParameters().insertParameters, 'the link is written for the census in the request, not the cookie census').toEqual([
+        [SHOWN_CENSUS_ID, PERSISTED_PERSONNEL_ROW.PersonnelID]
+      ]);
       const queries = mockConnectionManager.executeQuery.mock.calls.map((call: any) => call[0]);
       const hasInsertQuery = queries.some((q: string) => typeof q === 'string' && q.includes('INSERT INTO') && q.includes('censusactivepersonnel'));
       expect(hasInsertQuery, 'toggling censusActive on must write the relation, not silently no-op').toBe(true);
@@ -566,7 +600,7 @@ describe('CoreAPIFunctions', () => {
       mockPersonnelRelationQueries({ CAPID: SEEDED_RELATION_ID, CensusID: 1, PersonnelID: 1 });
 
       const response = await PATCH(personnelPatchRequest(false), {
-        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID'] })
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID', ...SHOWN_PLOT_AND_CENSUS_SLUGS] })
       });
 
       expect(response.status).toBe(HTTPResponses.OK);
@@ -583,6 +617,50 @@ describe('CoreAPIFunctions', () => {
       expect(auditRows[0].tableName).toBe('censusactivepersonnel');
       expect(auditRows[0].operation).toBe('DELETE');
       expect(auditRows[0].newRowState, 'a removal has no after-state').toBeNull();
+    });
+
+    it('answers 400 and writes nothing when a toggle names no census, whatever the cookie holds', async () => {
+      await useRealMapper();
+      mockPersonnelRelationQueries(null);
+      vi.mocked(getCookie).mockResolvedValue(String(SHOWN_CENSUS_ID));
+
+      const response = await PATCH(personnelPatchRequest(true), {
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID'] })
+      });
+
+      expect(response.status).toBe(HTTPResponses.INVALID_REQUEST);
+      expect(relationWritesAndTheirParameters()).toEqual({ insertParameters: [], deleteCount: 0 });
+    });
+
+    it('refuses a toggle for a census that belongs to another plot, with a client error and no write', async () => {
+      await useRealMapper();
+      mockPersonnelRelationQueries(null, { ...ACTIVE_CENSUS_OF_SHOWN_PLOT, PlotID: SHOWN_PLOT_ID + 1 });
+
+      const response = await PATCH(personnelPatchRequest(true), {
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID', ...SHOWN_PLOT_AND_CENSUS_SLUGS] })
+      });
+
+      expect(response.status).toBe(HTTPResponses.CONFLICT);
+      expect(relationWritesAndTheirParameters()).toEqual({ insertParameters: [], deleteCount: 0 });
+    });
+
+    it('re-sending the unchanged flag with a name edit adds or removes no link, with or without a census', async () => {
+      await useRealMapper();
+      mockPersonnelRelationQueries({ CAPID: SEEDED_RELATION_ID, CensusID: 1, PersonnelID: 1 });
+      const renameWithResentFlag = new NextRequest('http://localhost/api/test', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          newRow: { ...ACTIVE_PERSON_AS_READ, lastName: 'Renamed' },
+          oldRow: ACTIVE_PERSON_AS_READ
+        })
+      });
+
+      const response = await PATCH(renameWithResentFlag, {
+        params: Promise.resolve({ dataType: 'personnel', slugs: [TEST_SCHEMA, 'personnelID'] })
+      });
+
+      expect(response.status, 'an ordinary edit needs no census').toBe(HTTPResponses.OK);
+      expect(relationWritesAndTheirParameters()).toEqual({ insertParameters: [], deleteCount: 0 });
     });
 
     it('rejects a censusActive flag that is not a boolean', async () => {
@@ -922,14 +1000,14 @@ describe('CoreAPIFunctions', () => {
       expect(mockConnectionManager.commitTransaction).not.toHaveBeenCalled();
     });
 
-    it('does not trim text for a non-attributes dataType', async () => {
-      mockInsertReadback(5, { SpeciesID: 5, SpeciesCode: ' ACA ', Description: ' padded  text ', IsActive: 1 });
+    it('trims a species code, which uploads look up, but not a species description', async () => {
+      mockInsertReadback(5, { SpeciesID: 5, SpeciesCode: 'ACA', Description: ' padded  text ', IsActive: 1 });
 
       const response = await postRow('species', 'speciesID', { SpeciesCode: ' ACA ', Description: ' padded  text ' });
 
       expect(response.status).toBe(HTTPResponses.OK);
       const [insert] = sqlStartingWith('INSERT');
-      expect(insert).toContain("`SpeciesCode` = ' ACA '");
+      expect(insert).toContain("`SpeciesCode` = 'ACA'");
       expect(insert).toContain("`Description` = ' padded  text '");
     });
   });
@@ -960,7 +1038,7 @@ describe('CoreAPIFunctions', () => {
     it('should begin and commit transaction for valid insert', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: { name: 'New Item' } })
+        body: JSON.stringify({ newRow: { PlotName: 'New Item' } })
       });
 
       mockInsertReadback(456, { PlotID: 456, PlotName: 'New Item', IsActive: 1 });
@@ -984,7 +1062,7 @@ describe('CoreAPIFunctions', () => {
     it('should remove isNew field from newRow if present', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: { name: 'Test', isNew: true } })
+        body: JSON.stringify({ newRow: { PlotName: 'Test', isNew: true } })
       });
 
       mockInsertReadback(789, { PlotID: 789, Name: 'Test', IsActive: 1 });
@@ -1041,10 +1119,30 @@ describe('CoreAPIFunctions', () => {
       expect(response.status).toBe(200);
     });
 
+    it.each([
+      { column: 'Code', expected: 'The value entered for Code is too long. Shorten it and try again.' },
+      { column: 'SpeciesName', expected: 'The value entered for Species Name is too long. Shorten it and try again.' },
+      { column: 'unique_sig', expected: 'These values are too long together. Shorten the longer text fields and try again.' }
+    ])('answers MySQL data-too-long on $column with a 400 that carries no SQL text', async ({ column, expected }) => {
+      const mockRequest = new NextRequest('http://localhost/api/test', {
+        method: 'POST',
+        body: JSON.stringify({ newRow: { PlotName: 'Too Long Plot' } })
+      });
+      const mysqlError = Object.assign(new Error(`Data too long for column '${column}' at row 1`), { code: 'ER_DATA_TOO_LONG' });
+      mockConnectionManager.executeQuery.mockRejectedValue(mysqlError);
+
+      const response = await POST(mockRequest, { params: Promise.resolve({ dataType: 'plots', slugs: [TEST_SCHEMA, 'plotID', '1', '1'] }) });
+      const body = await response.json();
+
+      console.log(`[data too long] ${column} -> ${response.status} ${JSON.stringify(body)}`);
+      expect(response.status).toBe(HTTPResponses.INVALID_REQUEST);
+      expect(body).toEqual({ error: expected, message: expected });
+    });
+
     it('rolls back via withTransaction when a write fails in POST', async () => {
       const mockRequest = new NextRequest('http://localhost/api/test', {
         method: 'POST',
-        body: JSON.stringify({ newRow: {} })
+        body: JSON.stringify({ newRow: { PlotName: 'Rollback Plot' } })
       });
 
       mockConnectionManager.executeQuery.mockRejectedValue(new Error('DB Error'));
@@ -1376,6 +1474,65 @@ describe('CoreAPIFunctions', () => {
       // so the assertion includes the threaded transaction id as the trailing arg.
       expect(mockConnectionManager.executeQuery).toHaveBeenCalledWith(`DELETE FROM \`${TEST_SCHEMA}\`.species WHERE SpeciesID = ?`, [99], 'transaction-123');
       expect(response.status).toBe(200);
+    });
+
+    describe.each([
+      { dataType: 'alltaxonomiesview', gridID: 'speciesID', demapped: { SpeciesID: 99 }, removed: { SpeciesID: 99 }, owner: 'species' },
+      { dataType: 'species', gridID: 'speciesID', demapped: { SpeciesID: 99 }, removed: { SpeciesID: 99 }, owner: 'species' },
+      { dataType: 'quadrats', gridID: 'quadratID', demapped: { QuadratID: 7 }, removed: { QuadratID: 7 }, owner: 'quadrat' },
+      { dataType: 'attributes', gridID: 'code', demapped: { Code: 'ZQ' }, removed: { Code: 'ZQ' }, owner: 'stem code' }
+    ])('measurements linked to a $dataType row', ({ dataType, gridID, demapped, removed, owner }) => {
+      const LINKED_MEASUREMENTS = 4;
+
+      async function deleteRow() {
+        const request = new NextRequest('http://localhost/api/test', { method: 'DELETE', body: JSON.stringify({ newRow: demapped }) });
+        mockMapper.demapData.mockReturnValue([demapped]);
+        return DELETE(request, { params: Promise.resolve({ dataType, slugs: [TEST_SCHEMA, gridID, '1'] }) });
+      }
+
+      it('refuses with a conflict naming the count and issues no DELETE', async () => {
+        mockDeleteCapture([removed], LINKED_MEASUREMENTS);
+
+        const response = await deleteRow();
+        const body = await response.json();
+
+        expect(response.status).toBe(HTTPResponses.CONFLICT);
+        expect(body.message).toContain(`${LINKED_MEASUREMENTS} measurements`);
+        expect(body.message).toContain(owner);
+        expect(body.error).toBe(body.message);
+        expect(deletedStatements()).toEqual([]);
+        expect(changelogRows(mockConnectionManager)).toHaveLength(0);
+      });
+
+      it('deletes when no measurement is linked', async () => {
+        mockDeleteCapture([removed]);
+
+        const response = await deleteRow();
+
+        expect(response.status).toBe(HTTPResponses.OK);
+        expect(deletedStatements()).toHaveLength(1);
+      });
+    });
+
+    it('answers a foreign-key refusal with fixed guidance instead of a table name parsed from the MySQL message', async () => {
+      const mockRequest = new NextRequest('http://localhost/api/test', {
+        method: 'DELETE',
+        body: JSON.stringify({ newRow: { QuadratID: 7 } })
+      });
+      const foreignKeyRefusal = Object.assign(
+        new Error(
+          'Cannot delete or update a parent row: a foreign key constraint fails (`forestgeo_secretsite`.`stems`, CONSTRAINT `stems_quadrats` FOREIGN KEY (`QuadratID`) REFERENCES `quadrats` (`QuadratID`))'
+        ),
+        { code: 'ER_ROW_IS_REFERENCED_2' }
+      );
+      mockConnectionManager.executeQuery.mockRejectedValue(foreignKeyRefusal);
+
+      const response = await DELETE(mockRequest, { params: Promise.resolve({ dataType: 'quadrats', slugs: [TEST_SCHEMA, 'quadratID', '7'] }) });
+      const text = await response.text();
+      console.log('[DELETE foreign key refusal]', response.status, text);
+
+      expect(response.status).toBe(HTTPResponses.FOREIGN_KEY_CONFLICT);
+      expect(JSON.parse(text)).toEqual({ message: FOREIGN_KEY_CONFLICT_MESSAGE });
     });
 
     it('rolls back via withTransaction when a write fails in DELETE', async () => {

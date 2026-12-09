@@ -3,6 +3,7 @@ import { HTTPResponses } from '@/config/macros';
 import { buildMeasuredStemCountSql, buildMeasuredTreeCountSql } from '@/config/dashboardmetricsqueries';
 import { GET } from './route';
 import ConnectionManager from '@/lib/db/connectionmanager';
+import { findUnknownSchemaResponse, unknownSchemaResponse } from '@/lib/schema-existence';
 
 // ===== hoisted spies/fixtures used by mocks =====
 const { loggerInfo, loggerError, mockAuth, mockAssertSchemaAccess } = vi.hoisted(() => {
@@ -133,6 +134,31 @@ describe('GET /api/dashboardmetrics/all/[schema]/[plotID]/[censusID]', () => {
     it('returns error when schema validation fails', async () => {
       const res = await callGET('invalid_schema', '1', '2');
       expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    });
+  });
+
+  describe('unknown schema', () => {
+    it('returns 404 UNKNOWN_SCHEMA after the access check and never queries the database', async () => {
+      vi.mocked(findUnknownSchemaResponse).mockResolvedValueOnce(unknownSchemaResponse());
+      const exec = vi.spyOn((ConnectionManager as any).getInstance(), 'executeQuery');
+
+      const res = await callGET('testschema', '1', '2');
+      const body = await res.json();
+      console.log(`[dashboardmetrics unknown schema] status=${res.status} body=${JSON.stringify(body)} queries=${exec.mock.calls.length}`);
+
+      expect(res.status).toBe(HTTPResponses.NOT_FOUND);
+      expect(body.code).toBe('UNKNOWN_SCHEMA');
+      expect(findUnknownSchemaResponse).toHaveBeenCalledWith('testschema', 'dashboardmetrics/all');
+      expect(exec).not.toHaveBeenCalled();
+    });
+
+    it('answers 403 without any existence lookup when the caller may not see the schema', async () => {
+      mockAssertSchemaAccess.mockReturnValue(new Response(JSON.stringify({ error: 'forbidden' }), { status: HTTPResponses.FORBIDDEN }) as any);
+
+      const res = await callGET('testschema', '1', '2');
+
+      expect(res.status).toBe(HTTPResponses.FORBIDDEN);
+      expect(findUnknownSchemaResponse).not.toHaveBeenCalled();
     });
   });
 

@@ -1,4 +1,5 @@
 import { InvalidFieldValueError, PER_COLUMN_DECIMAL_PRECISION, isDateField, normalizeNumericValue } from './fieldpolicy';
+import { roundDecimalTextToStoredScale, STORED_DECIMAL_SCALE } from './storedfieldcomparison';
 
 export type RowMode = 'revision-update' | 'revision-insert';
 
@@ -89,11 +90,16 @@ function normalizeDate(value: unknown): string | null {
   return datePrefix ?? normalized;
 }
 
-function normalizeDecimal(field: string, value: unknown, precision: number): number | null {
+/**
+ * Rounds the way MySQL stores a DECIMAL(12,6): half away from zero on the decimal text, never through a
+ * double, so `-0.0000004` becomes 0 (not -0) and `1.2345665` becomes 1.234567.
+ */
+function normalizeDecimal(field: string, value: unknown): number | null {
   if (value === null || value === undefined) return null;
   if (typeof value === 'string' && normalizeString(value) === null) return null;
   const parsed = normalizeNumericValue(field, value);
-  return Number(parsed.toFixed(precision));
+  const roundedText = roundDecimalTextToStoredScale(typeof value === 'string' ? value.trim() : String(value));
+  return Number(roundedText ?? parsed.toFixed(STORED_DECIMAL_SCALE));
 }
 
 /**
@@ -107,6 +113,9 @@ function normalizeDecimal(field: string, value: unknown, precision: number): num
  * revision-upload work removed the row-local-only restriction on
  * `revision-update` so identity edits flow through the same analyzer + writer
  * as the single-row PATCH path.
+ *
+ * Numeric fields are rounded to the stored DECIMAL(12,6) scale (Revisions compare and store six decimals;
+ * the 2-decimal grid precision applies to hand edits only).
  *
  * Keys absent in the input are absent in the output (no `undefined`
  * pollution). Unknown keys are silently dropped. The function is idempotent:
@@ -125,9 +134,8 @@ export function canonicalizeRowForHash(row: Record<string, unknown>, mode: RowMo
       continue;
     }
 
-    const precision = PER_COLUMN_DECIMAL_PRECISION[canonical];
-    if (precision !== undefined) {
-      out[canonical] = normalizeDecimal(canonical, rawValue, precision);
+    if (PER_COLUMN_DECIMAL_PRECISION[canonical] !== undefined) {
+      out[canonical] = normalizeDecimal(canonical, rawValue);
       continue;
     }
 

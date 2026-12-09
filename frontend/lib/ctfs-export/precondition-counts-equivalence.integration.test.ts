@@ -78,11 +78,13 @@ const CTFS_WIDTH = { treeTag: 20, stemTag: 32, quadratName: 8, tsmCode: 10, dbhC
 const MODELLED_ROW_KINDS = [
   'not-validated',
   'unresolved-error',
+  'exported-with-unresolved-error',
   'no-stem-guid',
   'inactive-join',
   'unknown-attribute-code',
   'missing-taxonomy-fields',
-  'string-too-long'
+  'string-too-long',
+  'missing-link'
 ] as const satisfies readonly PreconditionFailureKind[];
 type ModelledRowKind = (typeof MODELLED_ROW_KINDS)[number];
 
@@ -729,28 +731,32 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
       longerThan(genus?.genus, CTFS_WIDTH.taxonomyName) ||
       longerThan(family?.family, CTFS_WIDTH.taxonomyName) ||
       row.attributeCodes.some(code => longerThan(code, CTFS_WIDTH.tsmCode)));
-  const flags: Record<ModelledRowKind, boolean> = {
-    'not-validated': row.isValidated !== true,
-    'unresolved-error': row.errorLogs.some(log => !log.isResolved),
-    'no-stem-guid': row.stemGUID === null,
-    'inactive-join': stem !== undefined && tree !== undefined && (!stem.isActive || stem.isDeleted || !tree.isActive || tree.isDeleted),
-    'unknown-attribute-code': row.attributeCodes.some(code => code === null || !world.activeAttributeCodes.has(code)),
-    'missing-taxonomy-fields': taxonomyChain && (species?.speciesCode === null || species?.speciesCode === ''),
-    'string-too-long': stringTooLong
-  };
   // The export ignores DeletedAt; only IsActive excludes a stem or tree.
   const exportable = fullChain && row.isValidated === true && row.stemGUID !== null && stem?.isActive === true && tree?.isActive === true;
+  const hasUnresolvedError = row.errorLogs.some(log => !log.isResolved);
+  const missingLink = row.stemGUID !== null && !fullChain;
+  const flags: Record<ModelledRowKind, boolean> = {
+    'not-validated': row.isValidated !== true,
+    'unresolved-error': hasUnresolvedError && !exportable,
+    'exported-with-unresolved-error': hasUnresolvedError && exportable,
+    'no-stem-guid': row.stemGUID === null,
+    'inactive-join': stem !== undefined && tree !== undefined && (!stem.isActive || !tree.isActive),
+    'unknown-attribute-code': row.attributeCodes.some(code => code === null || !world.activeAttributeCodes.has(code)),
+    'missing-taxonomy-fields': taxonomyChain && (species?.speciesCode === null || species?.speciesCode === ''),
+    'string-too-long': stringTooLong,
+    'missing-link': missingLink
+  };
   const namedSkipReasons = {
     'not-validated': row.isValidated !== true,
     'no-stem-guid': row.stemGUID === null,
     'inactive-stem-or-tree': (stem !== undefined && !stem.isActive) || (tree !== undefined && !tree.isActive),
-    'missing-link': row.stemGUID !== null && !fullChain
+    'missing-link': missingLink
   };
   const skipReasons: Record<ModelledSkipReasonKind, boolean> = {
     ...namedSkipReasons,
     other: !Object.values(namedSkipReasons).some(Boolean)
   };
-  return { flags, exportable, skipReasons, exportedWithUnresolvedError: exportable && flags['unresolved-error'] };
+  return { flags, exportable, skipReasons, exportedWithUnresolvedError: flags['exported-with-unresolved-error'] };
 }
 
 function modelShortfall(exportableCount: number, activeCount: number): ModelledShortfallKind | null {
@@ -850,6 +856,7 @@ function uncoveredFeatures(world: World): string[] {
       if (row.stemGUID === null) covered.add('a failed (StemGUID NULL) row');
       if (row.attributeCodes.filter(code => code !== null && !world.activeAttributeCodes.has(code)).length >= 2) covered.add('a row with two unknown codes');
       if (row.errorLogs.filter(log => !log.isResolved).length >= 2) covered.add('a row with two unresolved logs');
+      if (verdict.exportable && (links.stem?.isDeleted || links.tree?.isDeleted)) covered.add('an exported row on a stem or tree with DeletedAt set');
       if (hasEveryLink(links)) {
         covered.add(`description length ${row.description?.length ?? 'NULL'}`);
         covered.add(`species code length ${links.species?.speciesCode?.length ?? 'NULL'}`);
@@ -886,6 +893,7 @@ function uncoveredFeatures(world: World): string[] {
     'a failed (StemGUID NULL) row',
     'a row with two unknown codes',
     'a row with two unresolved logs',
+    'an exported row on a stem or tree with DeletedAt set',
     ...BOUNDARY_DESCRIPTION_LENGTHS.map(length => `description length ${length}`),
     `species code length ${CTFS_WIDTH.speciesMnemonic}`,
     `species code length ${CTFS_WIDTH.speciesMnemonic + 1}`,
@@ -1103,13 +1111,13 @@ function differingRows(world: World, census: CensusRow, modelSays: (row: Measure
 // Deliberately lying type guard, test-only: every kind name is non-empty, so it reports every kind as blocking and
 // every kind's count becomes visible.
 const reportsEveryKind: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind => kind.length > 0;
-// #545's proposed policy: the 50% rule only warns.
-const treatsInsufficientRowsAsWarning: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind =>
-  kind !== 'insufficient-exportable-rows' && isBlockingPreconditionKind(kind);
+// The pre-#545 policy, where the 50% rule blocked.
+const treatsInsufficientRowsAsBlocking: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind =>
+  kind === 'insufficient-exportable-rows' || isBlockingPreconditionKind(kind);
 const CLASSIFIERS: readonly { label: string; isBlocking: BlockingKindClassifier }[] = [
   { label: 'every kind blocks', isBlocking: reportsEveryKind },
   { label: 'isBlockingPreconditionKind', isBlocking: isBlockingPreconditionKind },
-  { label: "#545's 50% rule as a warning", isBlocking: treatsInsufficientRowsAsWarning }
+  { label: 'the 50% rule blocking (pre-#545)', isBlocking: treatsInsufficientRowsAsBlocking }
 ];
 
 // ---------------------------------------------------------------------------
@@ -1293,17 +1301,21 @@ describe('publish-precondition counts equal the model, the gate and each other (
       JSON.stringify(Object.values(WITNESS_ROW_IDS).map(id => ({ id, flags: flaggedKinds(id), skip: skipped(id) })))
     );
 
-    expect(flaggedKinds(WITNESS_ROW_IDS.W1a), 'W1a: the inner join to species drops the row, so no check flags it').toEqual([]);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W1a), 'W1a: the inner join to species drops the row from every check but missing-link').toEqual(['missing-link']);
     expect(skipped(WITNESS_ROW_IDS.W1a), 'W1a').toEqual(['missing-link']);
-    expect(flaggedKinds(WITNESS_ROW_IDS.W1b), 'W1b: the inner join to quadrats drops the row from check 7').toEqual([]);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W1b), 'W1b: the inner join to quadrats drops the row from check 7, so only missing-link flags it').toEqual([
+      'missing-link'
+    ]);
     expect(skipped(WITNESS_ROW_IDS.W1b), 'W1b').toEqual(['missing-link']);
     expect(flaggedKinds(WITNESS_ROW_IDS.W2), 'W2').toEqual(['not-validated']);
     expect(skipped(WITNESS_ROW_IDS.W2), 'W2: counted in skip:not-validated').toEqual(['not-validated']);
     expect(flaggedKinds(WITNESS_ROW_IDS.W3), 'W3: 128 characters is not over the width').toEqual([]);
     expect(verdictOf(WITNESS_ROW_IDS.W3).exportable, 'W3 is exported').toBe(true);
-    expect(flaggedKinds(WITNESS_ROW_IDS.W4), 'W4: the inner join to trees drops the row from inactive-join').toEqual([]);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W4), 'W4: the inner join to trees drops the row from inactive-join, so only missing-link flags it').toEqual([
+      'missing-link'
+    ]);
     expect(skipped(WITNESS_ROW_IDS.W4), 'W4').toEqual(['inactive-stem-or-tree', 'missing-link']);
-    expect(flaggedKinds(WITNESS_ROW_IDS.W5), 'W5: the inner join to family drops the row from checks 6 and 7').toEqual(['not-validated']);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W5), 'W5: the inner join to family drops the row from checks 6 and 7').toEqual(['not-validated', 'missing-link']);
     expect(skipped(WITNESS_ROW_IDS.W5), 'W5: skipped as not-validated and missing-link').toEqual(['not-validated', 'missing-link']);
   });
 

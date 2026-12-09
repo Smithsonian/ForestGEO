@@ -125,6 +125,7 @@ describe('Revision Upload Segments', () => {
         setIsDataUnsaved={setIsDataUnsaved}
         onPlanConflict={cy.stub().as('onPlanConflict')}
         setUploadOutcome={cy.stub().as('setUploadOutcome')}
+        setValidationRequested={cy.stub().as('setValidationRequested')}
       />
     );
 
@@ -137,6 +138,7 @@ describe('Revision Upload Segments', () => {
     cy.get('@applyFetch').should('have.been.calledTwice');
     cy.contains('Revisions Applied').should('be.visible');
     cy.get('@setIsDataUnsaved').should('have.been.calledWith', false);
+    cy.get('@setValidationRequested').should('have.been.calledWith', true);
     cy.get('@startValidation').should('have.been.calledWith', {
       schema: 'forestgeo_testing',
       plotID: 1,

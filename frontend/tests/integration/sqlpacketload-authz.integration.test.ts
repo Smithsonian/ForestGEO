@@ -3,6 +3,7 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import { insertIngestionFailureRows } from '@/config/measurementerrors';
 import { resetTemporaryMeasurementsSourceFormatColumnCacheForTests } from '@/lib/ingestion/temporary-measurements';
 import { resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
+import { UploadMode } from '@/config/uploadmodes';
 import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
 
 /**
@@ -39,7 +40,6 @@ const FAMILY_SCOPE_SAMPLE_SQL_FRAGMENT = 'SELECT PlotID AS plotID, CensusID AS c
 const TEST_CENSUS_ID = 32;
 const TEST_BATCH_ID = 'batch-1';
 const TEST_FILE_NAME = 'SERC_census1_2025.csv';
-const REPLACEMENT_MARKER_TIMESTAMP = '2026-10-27 12:00:00';
 
 const { getCookieMock, authMock, handleUpsertMock } = vi.hoisted(() => ({
   getCookieMock: vi.fn(),
@@ -167,7 +167,7 @@ describe('POST /api/sqlpacketload authz', () => {
     handleUpsertMock.mockResolvedValue({ id: 1, operation: 'inserted' });
     getCookieMock.mockResolvedValue(undefined);
     // Token check mocked to WOULD-PASS so any 403 must originate from the membership check.
-    requireUploadSessionOwnershipMock.mockResolvedValue(undefined);
+    requireUploadSessionOwnershipMock.mockResolvedValue({ mode: UploadMode.CLEAN_REUPLOAD });
     resetTemporaryMeasurementsSourceFormatColumnCacheForTests();
     resetUploadSessionReplacementMarkerCacheForTests();
     mockConnectionManager.beginTransaction.mockResolvedValue('tx-test');
@@ -201,17 +201,11 @@ describe('POST /api/sqlpacketload authz', () => {
     // Staging measures insertedCount as the row-count delta across its INSERT,
     // so the staged-row count must read 0 before and 1 after.
     let stagedRowCount = 0;
-    let replacementMarkerSetAt: string | null = null;
     mockConnectionManager.executeQuery.mockImplementation(async (sql: string) => {
       const text = String(sql);
       if (CENSUS_REPLACEMENT_STATEMENT.MARKER_COLUMN_STATE.test(text)) return [{ tableCount: 1, columnCount: 1 }];
       if (CENSUS_REPLACEMENT_STATEMENT.SESSION_LOCK.test(text)) {
-        return [{ state: 'uploading', plot_id: TEST_PLOT_ID, census_id: TEST_CENSUS_ID, census_replacement_completed_at: replacementMarkerSetAt }];
-      }
-      if (CENSUS_REPLACEMENT_STATEMENT.MARKER_PROBE.test(text)) return [{ census_replacement_completed_at: replacementMarkerSetAt }];
-      if (CENSUS_REPLACEMENT_STATEMENT.MARKER_UPDATE.test(text)) {
-        replacementMarkerSetAt = REPLACEMENT_MARKER_TIMESTAMP;
-        return { affectedRows: 1 };
+        return [{ state: 'uploading', plot_id: TEST_PLOT_ID, census_id: TEST_CENSUS_ID, census_replacement_completed_at: null }];
       }
       // Must stay before the broader includes('SELECT PlotID') branch, which would also match it.
       if (text.includes(FAMILY_SCOPE_SAMPLE_SQL_FRAGMENT)) return [];

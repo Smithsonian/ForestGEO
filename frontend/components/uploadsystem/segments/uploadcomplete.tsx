@@ -14,6 +14,8 @@ import { useAppStore } from '@/config/store/appstore';
 import { withTimeout } from '@/components/uploadsystemhelpers/withtimeout';
 import ailogger from '@/ailogger';
 import RevisionApplyCounts from '@/components/uploadsystem/segments/revisionapplycounts';
+import ValidationRunNotice from '@/components/client/validationrunnotice';
+import SourceFileStorageNotice from '@/components/uploadsystem/segments/sourcefilestoragenotice';
 
 type LoadStatus = 'pending' | 'success' | 'warning' | 'error' | 'skipped';
 const CLEANUP_TIMEOUT_MS = 5000;
@@ -48,7 +50,7 @@ function IngestionOutcomeSummary({ outcome }: Readonly<{ outcome: IngestionUploa
 }
 
 export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
-  const { handleCloseUploadModal, uploadForm, uploadOutcome } = props;
+  const { handleCloseUploadModal, uploadForm, uploadOutcome, validationRequested, sourceFilesNotStored } = props;
   const [progress, setProgress] = useState({ census: 0, plots: 0, quadrats: 0 });
   const [progressText, setProgressText] = useState({ census: '', plots: '', quadrats: '' });
   const [loadStatus, setLoadStatus] = useState<{ census: LoadStatus; plots: LoadStatus; quadrats: LoadStatus }>({
@@ -63,6 +65,14 @@ export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
   const currentPlot = usePlotContext();
   const currentSite = useSiteContext();
   const currentCensus = useOrgCensusContext();
+
+  const schemaName = currentSite?.schemaName;
+  const plotID = currentPlot?.plotID;
+  const censusID = currentCensus?.dateRanges?.[0]?.censusID;
+  const validationNotice =
+    validationRequested && schemaName && plotID && censusID ? (
+      <ValidationRunNotice scope={{ schema: schemaName, plotID, censusID }} surface="completion-dialog" />
+    ) : null;
 
   const censusListDispatch = useOrgCensusListDispatch();
   const censusDispatch = useOrgCensusDispatch();
@@ -387,6 +397,7 @@ export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
         px: 3
       }}
     >
+      <SourceFileStorageNotice sourceFilesNotStored={sourceFilesNotStored} />
       {!allLoadsCompleted ? (
         <Stack spacing={4} sx={{ width: '100%', alignItems: 'center', mt: 4 }} role="status" aria-live="polite">
           {/* Header */}
@@ -430,6 +441,7 @@ export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
                 ? progressText.plots || 'Loading plot data...'
                 : progressText.quadrats || 'Loading quadrat data...'}
           </Typography>
+          {validationNotice}
         </Stack>
       ) : (
         <Stack spacing={3} sx={{ alignItems: 'center', textAlign: 'center', mt: 4, width: '100%' }}>
@@ -466,6 +478,8 @@ export default function UploadComplete(props: Readonly<UploadCompleteProps>) {
               </Box>
             </Alert>
           )}
+
+          {validationNotice}
 
           <Button variant="solid" color={hasIssues ? 'warning' : 'success'} size="lg" onClick={() => handleCloseUploadModal()} sx={{ mt: 2 }}>
             Close

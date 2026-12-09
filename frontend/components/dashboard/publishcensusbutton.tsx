@@ -16,7 +16,9 @@
  * triggers a browser download. Server-side preconditions ("Finished Census"
  * checks) surface here as a structured 400 with a `reasons` array; the modal
  * lists each disqualifying CoreMeasurementID so operators can fix the row in
- * the app and retry.
+ * the app and retry. A census where less than half the rows are exportable
+ * answers 409 instead (#545): the modal shows the shortfall and the operator
+ * must tick a confirmation before the publish is sent again.
  */
 
 import { useCallback, useState } from 'react';
@@ -24,6 +26,15 @@ import { Alert, Box, Button, Checkbox, DialogActions, DialogContent, DialogTitle
 import PublishIcon from '@mui/icons-material/Publish';
 import WarningIcon from '@mui/icons-material/Warning';
 import ailogger from '@/ailogger';
+import { HTTPResponses } from '@/config/macros';
+import {
+  isShortfallConfirmationBody,
+  orderShortfallFirst,
+  SHORTFALL_ACKNOWLEDGED_PARAM,
+  SHORTFALL_ACKNOWLEDGED_VALUE,
+  shortfallConfirmationLabel,
+  type ShortfallConfirmationBody
+} from '@/config/publishcensus';
 
 const DEFAULT_DESTINATION_PLOT_ID = '1';
 
@@ -49,7 +60,7 @@ interface PreconditionErrorBody {
   reasons?: PreconditionFailure[];
 }
 
-type PublishStatus = 'idle' | 'pending' | 'success' | 'error';
+type PublishStatus = 'idle' | 'pending' | 'success' | 'error' | 'awaiting-confirmation';
 
 export default function PublishCensusButton(props: PublishCensusButtonProps) {
   const { schema, appPlotId, appCensusId, plotCensusNumber, canReload = false, disabled = false } = props;
@@ -62,12 +73,16 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reasons, setReasons] = useState<PreconditionFailure[]>([]);
   const [warnings, setWarnings] = useState<PreconditionFailure[]>([]);
+  const [shortfall, setShortfall] = useState<ShortfallConfirmationBody | null>(null);
+  const [shortfallConfirmed, setShortfallConfirmed] = useState(false);
 
   const reset = useCallback(() => {
     setStatus('idle');
     setErrorMessage(null);
     setReasons([]);
     setWarnings([]);
+    setShortfall(null);
+    setShortfallConfirmed(false);
   }, []);
 
   const handleClose = useCallback(() => {
@@ -92,6 +107,7 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
     const query = new URLSearchParams({ destinationPlotID: String(parsed) });
     if (canReload && allowReload) query.set('allowReload', 'true');
     if (canReload && reloadDryRun) query.set('reloadDryRun', 'true');
+    if (shortfall && shortfallConfirmed) query.set(SHORTFALL_ACKNOWLEDGED_PARAM, SHORTFALL_ACKNOWLEDGED_VALUE);
 
     const url = `/api/export/ctfs-sql/${encodeURIComponent(schema)}/${appPlotId}/${appCensusId}?${query.toString()}`;
 
@@ -104,6 +120,12 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
         } catch {
           body = undefined;
         }
+        if (response.status === HTTPResponses.CONFLICT && isShortfallConfirmationBody(body)) {
+          setShortfall(body);
+          setShortfallConfirmed(false);
+          setStatus('awaiting-confirmation');
+          return;
+        }
         setStatus('error');
         setErrorMessage(body?.error ?? `Export failed with HTTP ${response.status}`);
         setReasons(body?.reasons ?? []);
@@ -115,7 +137,7 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
       const warnHeader = response.headers.get('X-CTFS-Precondition-Warnings');
       if (warnHeader) {
         try {
-          setWarnings(JSON.parse(warnHeader) as PreconditionFailure[]);
+          setWarnings(orderShortfallFirst(JSON.parse(warnHeader) as PreconditionFailure[]));
         } catch {
           // Malformed header — surface nothing rather than crash the download.
         }
@@ -148,7 +170,9 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
       setStatus('error');
       setErrorMessage(error.message);
     }
-  }, [destinationPlotId, allowReload, reloadDryRun, canReload, schema, appPlotId, appCensusId, plotCensusNumber]);
+  }, [destinationPlotId, allowReload, reloadDryRun, canReload, shortfall, shortfallConfirmed, schema, appPlotId, appCensusId, plotCensusNumber]);
+
+  const awaitingShortfallConfirmation = status === 'awaiting-confirmation' && !shortfallConfirmed;
 
   return (
     <>
@@ -217,6 +241,27 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
                 </Stack>
               )}
 
+              {shortfall && status !== 'success' && (
+                <Alert color="warning" variant="soft" startDecorator={<WarningIcon />}>
+                  <Stack spacing={1}>
+                    <Typography level="title-sm">
+                      Only {shortfall.exportableCount} of {shortfall.totalActiveCount} measurements will be published
+                    </Typography>
+                    {shortfall.reasons.map(reason => (
+                      <Typography key={reason.kind} level="body-sm">
+                        {reason.message}
+                      </Typography>
+                    ))}
+                    {/* eslint-disable-next-line jsx-a11y/control-has-associated-label -- Joy UI Checkbox `label` prop renders an associated <label> at runtime */}
+                    <Checkbox
+                      label={shortfallConfirmationLabel(shortfall.exportableCount, shortfall.totalActiveCount)}
+                      checked={shortfallConfirmed}
+                      onChange={e => setShortfallConfirmed(e.target.checked)}
+                    />
+                  </Stack>
+                </Alert>
+              )}
+
               {status === 'error' && (
                 <Alert color="danger" variant="soft" startDecorator={<WarningIcon />}>
                   <Box>
@@ -251,7 +296,7 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
               {warnings.length > 0 && (
                 <Alert color="warning" variant="soft" startDecorator={<WarningIcon />}>
                   <Box>
-                    <Typography level="title-sm">Dry run: these would block a real publish</Typography>
+                    <Typography level="title-sm">{reloadDryRun ? 'Dry run: these would block a real publish' : 'Published with these warnings'}</Typography>
                     <Box sx={{ mt: 1 }}>
                       {warnings.map(warning => (
                         <Box key={warning.kind} sx={{ mt: 1 }}>
@@ -273,7 +318,13 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
             </Stack>
           </DialogContent>
           <DialogActions>
-            <Button variant="solid" color="primary" onClick={handlePublish} loading={status === 'pending'} disabled={status === 'success'}>
+            <Button
+              variant="solid"
+              color="primary"
+              onClick={handlePublish}
+              loading={status === 'pending'}
+              disabled={status === 'success' || awaitingShortfallConfirmation}
+            >
               {reloadDryRun ? 'Download dry-run artifact' : 'Download SQL artifact'}
             </Button>
             <Button variant="plain" color="neutral" onClick={handleClose} disabled={status === 'pending'}>

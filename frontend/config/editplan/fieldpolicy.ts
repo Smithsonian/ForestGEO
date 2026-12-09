@@ -116,6 +116,7 @@ export const CLEAR_POLICY: Record<string, ClearSemantics> = {
   Attributes: 'clear-on-blank'
 };
 
+// Decimals a hand edit (grid, preview, undo) compares and hashes at. Revisions use the full stored scale instead (DecimalPrecisionMode).
 export const PER_COLUMN_DECIMAL_PRECISION: Record<string, number> = {
   MeasuredDBH: 2,
   MeasuredHOM: 2,

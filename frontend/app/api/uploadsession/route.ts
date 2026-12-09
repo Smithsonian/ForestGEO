@@ -13,6 +13,7 @@ import { HTTPResponses } from '@/config/macros';
 import {
   createUploadSession,
   getSession,
+  abandonActiveSession,
   updateSessionState,
   updateSessionProgress,
   sendHeartbeat,
@@ -72,7 +73,9 @@ async function requireOwnedUploadSession(schema: string, sessionId: string, sess
  *   userId: string, // ignored server-side; authenticated session identity is used
  *   fileId: string,
  *   totalChunks: number,
- *   fileHash?: string  // Optional, for idempotency
+ *   fileHash?: string,  // Optional, for idempotency
+ *   mode?: string,
+ *   formType?: string  // 'measurements' marks the session as a measurement upload
  * }
  */
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -110,7 +113,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       });
     }
 
-    const { plotId, censusId, fileId, totalChunks, fileHash, mode } = body;
+    const { plotId, censusId, fileId, totalChunks, fileHash, mode, formType } = body;
     const parsedPlotId = parsePositiveInteger(plotId);
     const parsedCensusId = parsePositiveInteger(censusId);
 
@@ -131,7 +134,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     await ensureUploadSessionsTable(schema);
 
     // Generate idempotency key if file hash provided
-    const idempotencyKey = fileHash ? generateUploadSessionIdempotencyKey(schema, parsedPlotId, parsedCensusId, userId, fileHash, mode) : undefined;
+    const idempotencyKey = fileHash ? generateUploadSessionIdempotencyKey(schema, parsedPlotId, parsedCensusId, userId, fileHash, mode, formType) : undefined;
 
     const uploadSession = await connectionManager.withTransaction(async tx => {
       const scopeLockAcquired = await connectionManager.acquireApplicationLock(
@@ -156,7 +159,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     ailogger.error('[UploadSession API] POST error:', error);
 
     // Check for concurrent upload error
-    if (error instanceof UploadSessionOwnershipError || error.message?.includes('Another upload is in progress')) {
+    if (error instanceof UploadSessionOwnershipError) {
       return new NextResponse(JSON.stringify({ error: error.message }), {
         status: HTTPResponses.CONFLICT
       });
@@ -168,7 +171,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       });
     }
 
-    return new NextResponse(JSON.stringify({ error: error.message || 'Failed to create session' }), {
+    return new NextResponse(JSON.stringify({ error: 'Failed to create session' }), {
       status: HTTPResponses.INTERNAL_SERVER_ERROR
     });
   }
@@ -230,7 +233,7 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     });
   } catch (error: any) {
     ailogger.error('[UploadSession API] GET error:', error);
-    return new NextResponse(JSON.stringify({ error: error.message || 'Failed to get session' }), {
+    return new NextResponse(JSON.stringify({ error: 'Failed to get session' }), {
       status: HTTPResponses.INTERNAL_SERVER_ERROR
     });
   }
@@ -315,7 +318,7 @@ export async function PATCH(request: NextRequest): Promise<NextResponse> {
     }
   } catch (error: any) {
     ailogger.error('[UploadSession API] PATCH error:', error);
-    return new NextResponse(JSON.stringify({ error: error.message || 'Failed to update session' }), {
+    return new NextResponse(JSON.stringify({ error: 'Failed to update session' }), {
       status: HTTPResponses.INTERNAL_SERVER_ERROR
     });
   }
@@ -358,7 +361,7 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
     if (ownership instanceof NextResponse) return ownership;
 
     // Mark session as abandoned
-    await updateSessionState(schema, sessionId, UploadSessionState.ABANDONED, 'Session cancelled by user');
+    await abandonActiveSession(schema, sessionId, 'Session cancelled by user');
 
     // Optionally trigger immediate cleanup
     if (cleanup) {
@@ -374,7 +377,7 @@ export async function DELETE(request: NextRequest): Promise<NextResponse> {
     });
   } catch (error: any) {
     ailogger.error('[UploadSession API] DELETE error:', error);
-    return new NextResponse(JSON.stringify({ error: error.message || 'Failed to cancel session' }), {
+    return new NextResponse(JSON.stringify({ error: 'Failed to cancel session' }), {
       status: HTTPResponses.INTERNAL_SERVER_ERROR
     });
   }

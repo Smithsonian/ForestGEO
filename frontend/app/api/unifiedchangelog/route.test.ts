@@ -1,6 +1,7 @@
 import { buildFileUploadChangelogRecordID } from '@/lib/uploads/file-names';
 import { handleUpsert } from '@/config/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { UploadSessionState } from '@/config/uploadsessiontracker';
 import { HTTPResponses } from '@/config/macros';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { resetTemporaryMeasurementsSourceFormatColumnCacheForTests } from '@/lib/ingestion/temporary-measurements';
@@ -18,20 +19,22 @@ import { resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/
  * since 2025-05-12.
  *
  * Exclusions:
- * - Bulk census deletions (would flood the log with thousands of entries)
  * - Raw-SQL changes made outside the app, which only a trigger or the binlog
  *   could catch
  *
  * Test Coverage:
  * 1. Single-row UPDATE operations create ONE changelog entry
  * 2. Single-row DELETE operations create ONE changelog entry
- * 3. Census deletions do NOT create changelog entries
- * 4. File uploads create ONE changelog entry per file (not per batch)
- * 5. Multiple batches from same file UPDATE the same changelog entry
+ * 3. File uploads create ONE changelog entry per file (not per batch)
+ * 4. Multiple batches from same file UPDATE the same changelog entry
+ *
+ * Census deletions are covered against real MySQL in
+ * tests/integration/recent-changes-admin-routes-audit.integration.test.ts.
  */
 
 // ========== Mocks ==========
-vi.mock('@/lib/db/sqlsecurity', () => ({
+vi.mock('@/lib/db/sqlsecurity', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/lib/db/sqlsecurity')>()),
   validateSchemaOrThrow: vi.fn(),
   safeFormatQuery: vi.fn((schema, query) => query),
   safeEscapeId: vi.fn((identifier: string) => `\`${identifier}\``),
@@ -128,7 +131,7 @@ vi.mock('@/auth', () => ({
 }));
 
 vi.mock('@/config/uploadsessiontracker', () => ({
-  requireUploadSessionOwnership: vi.fn(async () => undefined),
+  requireUploadSessionOwnership: vi.fn(async () => ({ mode: 'clean_reupload' })),
   UploadSessionOwnershipError: class UploadSessionOwnershipError extends Error {
     status: number;
 
@@ -146,7 +149,6 @@ vi.mock('@/config/uploadsessiontracker', () => ({
 
 // Import handlers AFTER mocks
 import { PATCH, DELETE } from '@/config/macros/coreapifunctions';
-import { POST as CLEARCENSUS_POST } from '../clearcensus/route';
 import { POST as SQLPACKETLOAD_POST } from '../sqlpacketload/route';
 
 // ========== Helpers ==========
@@ -185,16 +187,14 @@ function mockMeasurementUploadQueries(
     .mockResolvedValueOnce([{ PlotID: 1 }])
     // sqlpacketload family scope sample: nothing staged for this batch family yet.
     .mockResolvedValueOnce([])
-    // ensureUploadSessionReplacementMarkerColumn: upload_sessions exists and already has the marker column.
-    .mockResolvedValueOnce([{ tableCount: 1, columnCount: 1 }])
-    // uploadSessionHasCompletedReplacement: this session has not replaced the census yet.
-    .mockResolvedValueOnce([{ census_replacement_completed_at: null }])
-    // replaceCensusForCleanReupload's familyHasStagedRows: an earlier chunk is already staged, so the replacement ends as upload_in_progress.
-    .mockResolvedValueOnce([{ staged: 1 }])
     // ensureTemporaryMeasurementsSourceFormatColumn: information_schema column existence check
     // (count > 0 means the SourceFormat column already exists, so no ALTER TABLE runs).
     .mockResolvedValueOnce([{ count: 1 }])
-    // stageMeasurementChunk's familyHasStagedRows: the same answer, so no stale cleanup runs.
+    // ensureUploadSessionReplacementMarkerColumn: upload_sessions exists and already has the marker column.
+    .mockResolvedValueOnce([{ tableCount: 1, columnCount: 1 }])
+    // requireSessionAcceptingChunks: the session row lock finds an upload still taking chunks.
+    .mockResolvedValueOnce([{ state: UploadSessionState.UPLOADING, plot_id: 1, census_id: 10, census_replacement_completed_at: null }])
+    // stageMeasurementChunk's familyHasStagedRows: an earlier chunk is already staged, so no stale cleanup runs.
     .mockResolvedValueOnce([{ staged: 1 }])
     // temporarymeasurements INSERT: the server reports the rows it inserted.
     .mockResolvedValueOnce({ affectedRows: insertedRowCount });
@@ -296,8 +296,9 @@ describe('Unified Changelog Tracking System', () => {
       const exec = vi
         .spyOn(cm, 'executeQuery')
         // DELETE reads the row it is about to remove so the changelog can record
-        // its real prior state, then issues the DELETE.
+        // its real prior state, counts the measurements using it, then issues the DELETE.
         .mockResolvedValueOnce([{ Code: 'B', Description: 'To Delete', Status: 'dead' }])
+        .mockResolvedValueOnce([{ MeasurementCount: 0 }])
         .mockResolvedValueOnce({ affectedRows: 1 });
 
       const rowToDelete = { code: 'B', description: 'To Delete', status: 'dead' };
@@ -325,68 +326,7 @@ describe('Unified Changelog Tracking System', () => {
     });
   });
 
-  describe('3. Census Deletion Exclusion', () => {
-    it('should NOT create changelog entries during full census deletion', async () => {
-      const cm = (ConnectionManager as any).getInstance();
-
-      const _begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-4');
-      const _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
-      vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
-      // clearcensus flow: resolve target plot, latest-census guard, destructive CALL
-      const exec = vi
-        .spyOn(cm, 'executeQuery')
-        .mockResolvedValueOnce([{ PlotID: 1 }])
-        .mockResolvedValueOnce([{ PlotID: 1, PlotCensusNumber: 1, MaxPlotCensusNumber: 1 }])
-        .mockResolvedValueOnce({});
-
-      const req = makeRequest('http://localhost/api/clearcensus', 'POST', { schema: 'testschema', censusID: 5, type: 'full' });
-
-      const res = await CLEARCENSUS_POST(req);
-
-      expect(res.status).toBe(HTTPResponses.OK);
-      const body = await res.json();
-      expect(body).toEqual({ message: 'Census cleared successfully' });
-
-      // Verify the stored procedure is called with correct parameters
-      const [sql, params] = exec.mock.calls[2];
-      expect(String(sql)).toMatch(/CALL testschema\.clearcensusfull\((5|\?)\);?/i);
-      expect(params).toEqual([]);
-
-      // The stored procedure sets @disable_triggers = 1
-      // This prevents changelog entries from being created during bulk deletion
-      expect(_commit).toHaveBeenCalledWith('tx-4');
-    });
-
-    it('should NOT create changelog entries during partial census deletion (measurements only)', async () => {
-      const cm = (ConnectionManager as any).getInstance();
-
-      const _begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-5');
-      const _commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
-      vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
-      // clearcensus flow: resolve target plot, latest-census guard, destructive CALL
-      const exec = vi
-        .spyOn(cm, 'executeQuery')
-        .mockResolvedValueOnce([{ PlotID: 1 }])
-        .mockResolvedValueOnce([{ PlotID: 1, PlotCensusNumber: 1, MaxPlotCensusNumber: 1 }])
-        .mockResolvedValueOnce({});
-
-      const req = makeRequest('http://localhost/api/clearcensus', 'POST', { schema: 'testschema', censusID: 7, type: 'msmts' });
-
-      const res = await CLEARCENSUS_POST(req);
-
-      expect(res.status).toBe(HTTPResponses.OK);
-
-      // Verify the stored procedure is called
-      const [sql, params] = exec.mock.calls[2];
-      expect(String(sql)).toMatch(/CALL testschema\.clearcensusmsmts\((7|\?)\);?/i);
-      expect(params).toEqual([]);
-
-      // The stored procedure sets @disable_triggers = 1
-      expect(_commit).toHaveBeenCalledWith('tx-5');
-    });
-  });
-
-  describe('4. File Upload Tracking - Single Row Per File', () => {
+  describe('3. File Upload Tracking - Single Row Per File', () => {
     it('should create ONE changelog entry for measurements file upload (first batch)', async () => {
       const cm = (ConnectionManager as any).getInstance();
 
@@ -667,7 +607,7 @@ describe('Unified Changelog Tracking System', () => {
     });
   });
 
-  describe('5. Additional Intent-Based Test Cases', () => {
+  describe('4. Additional Intent-Based Test Cases', () => {
     it('should handle concurrent edits from multiple users without conflicts', async () => {
       // Test that multiple users editing different rows doesn't cause conflicts
       const cm = (ConnectionManager as any).getInstance();

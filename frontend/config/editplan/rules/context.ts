@@ -1,6 +1,11 @@
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { EditPlanDataType } from '../types';
 
+export interface AttributeLinkChange {
+  currentCodes: readonly string[];
+  restoredCodes: readonly string[];
+}
+
 export interface RuleContext {
   cm: ConnectionManager;
   schema: string;
@@ -11,6 +16,8 @@ export interface RuleContext {
   oldRow: Record<string, unknown>;
   newRow: Record<string, unknown>;
   changedFields: Set<string>;
+  /** Set only by an undo: the stored links now and the links it restores, which can differ from what the code text says. */
+  attributeLinkChange?: AttributeLinkChange;
 }
 
 export class SpeciesNotFoundError extends Error {

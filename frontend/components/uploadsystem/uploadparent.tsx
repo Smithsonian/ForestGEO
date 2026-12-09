@@ -1,6 +1,6 @@
 'use client';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ReviewStates } from '@/config/macros/uploadsystemmacros';
+import { ReviewStates, UploadCloseConsequence } from '@/config/macros/uploadsystemmacros';
 import { FileCollectionRowSet, FileRow, FormType, RequiredTableHeadersByFormType, SourceFormat } from '@/config/macros/formdetails';
 import { FileWithPath } from 'react-dropzone';
 import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
@@ -26,6 +26,7 @@ import FailedMeasurementsModal from '@/components/client/modals/failedmeasuremen
 import ailogger from '@/ailogger';
 import { useFileManagement } from '@/app/hooks/usefilemanagement';
 import { ColumnMapping } from '@/lib/column-mapping/types';
+import type { SourceFilesNotStored } from '@/components/uploadsystemhelpers/storesourcefile';
 import { useUploadState } from '@/app/hooks/useuploadstate';
 import { useErrorHandling } from '@/app/hooks/useerrorhandling';
 import { ErrorBoundary } from '@/components/errorboundary';
@@ -109,7 +110,8 @@ export function mergeFreshRevisionPlan(
       matched: matchedRows.length,
       matchedWithChanges,
       invalid: freshInvalidRows.length,
-      total: matchedRows.length + result.newRows.length + freshInvalidRows.length + (result.collapsedRows?.length ?? 0)
+      total:
+        matchedRows.length + result.newRows.length + freshInvalidRows.length + (result.collapsedRows?.length ?? 0) + (result.unchangedFailedRows?.length ?? 0)
     },
     bulkPlan: freshPlan,
     invalidRowsIntegrityHash: freshInvalidRowsIntegrityHash
@@ -123,10 +125,42 @@ interface UploadParentProps {
   overrideSourceFormat?: SourceFormat;
   skipToProcessing?: boolean;
   onUploadComplete?: () => void;
+  /** Reports what closing the dialog would leave behind right now; null when closing loses nothing. */
+  onCloseConsequenceChange?: (consequence: UploadCloseConsequence | null) => void;
+}
+
+interface UploadCloseConsequenceInputs {
+  reviewState: ReviewStates;
+  isReingestionMode: boolean;
+  asyncUploadEnabled: boolean;
+  uploadForm: FormType | undefined;
+  uploadMode: UploadMode | undefined;
+  sourceFormat: SourceFormat | undefined;
+  censusReplacementStarted: boolean;
+  revisionApplyRunning: boolean;
+}
+
+/**
+ * What closing the upload dialog right now would leave behind, or null when closing loses nothing.
+ * Only the screens that are storing or processing rows have one; the background-job step does not,
+ * because its submission carries on after the dialog closes.
+ */
+function deriveUploadCloseConsequence(inputs: UploadCloseConsequenceInputs): UploadCloseConsequence | null {
+  if (inputs.reviewState === ReviewStates.REVISION_APPLY) {
+    return inputs.revisionApplyRunning ? UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED : null;
+  }
+  if (inputs.reviewState !== ReviewStates.UPLOAD_SQL) return null;
+  if (inputs.isReingestionMode) return UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED;
+  if (inputs.asyncUploadEnabled) return null;
+  if (inputs.sourceFormat === SourceFormat.arcgis_xlsx) return UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE;
+
+  const replacesCensus = inputs.uploadForm === FormType.measurements && inputs.uploadMode === UploadMode.CLEAN_REUPLOAD;
+  if (!replacesCensus) return UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED;
+  return inputs.censusReplacementStarted ? UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE : UploadCloseConsequence.EXISTING_DATA_UNCHANGED;
 }
 
 function UploadParentInner(props: UploadParentProps) {
-  const { onReset, overrideUploadForm, overrideUploadMode, overrideSourceFormat, skipToProcessing, onUploadComplete } = props;
+  const { onReset, overrideUploadForm, overrideUploadMode, overrideSourceFormat, skipToProcessing, onUploadComplete, onCloseConsequenceChange } = props;
 
   // Custom hooks for state management
   const fileManagement = useFileManagement();
@@ -138,6 +172,7 @@ function UploadParentInner(props: UploadParentProps) {
   const [parsedData, setParsedData] = useState<FileCollectionRowSet>({});
   const [allRowToCMID, setAllRowToCMID] = useState<DetailedCMIDRow[]>([]);
   const [selectedDelimiters, setSelectedDelimiters] = useState<Record<string, string>>({});
+  const [sourceFilesNotStored, setSourceFilesNotStored] = useState<SourceFilesNotStored | null>(null);
   // The uploader's confirmation that overlapping quadrat footprints reflect field measurements.
   // Held here (rather than inside UploadParseFiles) because it is confirmed in UploadParseFiles but
   // UploadFireSQL, in a later ReviewStates screen, must still see it when it sends the requests.
@@ -178,6 +213,13 @@ function UploadParentInner(props: UploadParentProps) {
       return rest;
     });
   }, []);
+  const dropSelectedDelimiter = useCallback((fileName: string) => {
+    setSelectedDelimiters(prev => {
+      if (!(fileName in prev)) return prev;
+      const { [fileName]: _dropped, ...rest } = prev;
+      return rest;
+    });
+  }, []);
 
   // Track if we've already initialized reingestion to prevent re-triggering
   const reingestionInitializedRef = useRef(false);
@@ -207,6 +249,29 @@ function UploadParentInner(props: UploadParentProps) {
     schema: currentSite?.schemaName,
     formType: uploadState.state.uploadForm
   });
+
+  const [censusReplacementStarted, setCensusReplacementStarted] = useState(false);
+  const [revisionApplyRunning, setRevisionApplyRunning] = useState(false);
+  const closeConsequence = deriveUploadCloseConsequence({
+    reviewState: uploadState.state.reviewState,
+    isReingestionMode,
+    asyncUploadEnabled,
+    uploadForm: uploadState.state.uploadForm,
+    uploadMode: uploadState.state.uploadMode,
+    sourceFormat: uploadState.state.sourceFormat,
+    censusReplacementStarted,
+    revisionApplyRunning
+  });
+  const onCloseConsequenceChangeRef = useRef(onCloseConsequenceChange);
+  onCloseConsequenceChangeRef.current = onCloseConsequenceChange;
+  useEffect(() => {
+    onCloseConsequenceChangeRef.current?.(closeConsequence);
+  }, [closeConsequence]);
+  useEffect(() => () => onCloseConsequenceChangeRef.current?.(null), []);
+  const { setError } = errorHandling;
+  // UploadFireSQL stops confirming a lost ingestion answer when this callback changes, so a re-render must not change it.
+  const reportUploadError = useCallback((error: any) => setError(error), [setError]);
+  const handleCensusReplacementStarting = useCallback(() => setCensusReplacementStarted(true), []);
 
   // Measurements Clean Re-Upload replacement confirmation (issue #504): a header-only
   // CSV previously reached this destructive path and silently deleted an existing
@@ -376,6 +441,8 @@ function UploadParentInner(props: UploadParentProps) {
       uploadState.resetToStart();
       fileManagement.clearFiles();
       setColumnMappings({});
+      setSelectedDelimiters({});
+      setSourceFilesNotStored(null);
       setParsedData({});
       setIsReingestionMode(false);
       setRevisionMatchResult(null);
@@ -406,9 +473,16 @@ function UploadParentInner(props: UploadParentProps) {
   }
 
   async function handleReturnToStart() {
+    // A reingestion never chose files or a mode, so its start is the screen that launched it, not a file step (#515).
+    if (skipToProcessing) {
+      onReset();
+      return;
+    }
     uploadState.resetToStart();
     fileManagement.clearFiles();
     setColumnMappings({});
+    setSelectedDelimiters({});
+    setSourceFilesNotStored(null);
     setParsedData({});
     setIsReingestionMode(false);
     setRevisionMatchResult(null);
@@ -417,6 +491,7 @@ function UploadParentInner(props: UploadParentProps) {
     setArcgisImportSession(null);
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
+    setCensusReplacementStarted(false);
   }
 
   async function resetError() {
@@ -436,7 +511,10 @@ function UploadParentInner(props: UploadParentProps) {
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
     const removed = fileManagement.files[fileIndex];
-    if (removed) dropColumnMapping(removed.name);
+    if (removed) {
+      dropColumnMapping(removed.name);
+      dropSelectedDelimiter(removed.name);
+    }
     const remainingFileCount = fileManagement.files.length - 1;
     uploadState.setDataViewActive(current => {
       const selectedFileIndex = current - FIRST_FILE_VIEW_INDEX;
@@ -451,7 +529,10 @@ function UploadParentInner(props: UploadParentProps) {
     setQuadratOverlapAcknowledgment(null);
     setServerQuadratOverlapSummaries([]);
     const replaced = fileManagement.files[fileIndex];
-    if (replaced) dropColumnMapping(replaced.name);
+    if (replaced) {
+      dropColumnMapping(replaced.name);
+      dropSelectedDelimiter(replaced.name);
+    }
     fileManagement.replaceFile(fileIndex, newFile);
   };
 
@@ -522,7 +603,8 @@ function UploadParentInner(props: UploadParentProps) {
           if (filesWithSpCode.length > 0) {
             setRevisionRolePreflightWarning(
               `Heads up: ${filesWithSpCode.length === 1 ? `${filesWithSpCode[0]} contains` : `${filesWithSpCode.length} files contain`} a "spcode" column. ` +
-                `Species-code changes require global or db admin role and will be blocked at Apply. Other fields will still be applied.`
+                `If any row changes a species code or adds a new measurement with one, Apply is disabled for the whole upload. ` +
+                `Take those rows out, or ask a global or db admin user to apply it.`
             );
           } else {
             setRevisionRolePreflightWarning(null);
@@ -722,6 +804,7 @@ function UploadParentInner(props: UploadParentProps) {
               schema={currentSite?.schemaName || ''}
               setReviewState={uploadState.setReviewState}
               setIsDataUnsaved={uploadState.setIsDataUnsaved}
+              setValidationRequested={uploadState.setValidationRequested}
             />
           );
         }
@@ -757,13 +840,15 @@ function UploadParentInner(props: UploadParentProps) {
             setIsDataUnsaved={uploadState.setIsDataUnsaved}
             schema={currentSite?.schemaName || ''}
             setUploadOutcome={uploadState.setUploadOutcome}
-            setUploadError={(error: any) => errorHandling.setError(error)}
+            setValidationRequested={uploadState.setValidationRequested}
+            setUploadError={reportUploadError}
             setErrorComponent={errorHandling.setErrorComponent}
             setAllRowToCMID={setAllRowToCMID}
             selectedDelimiters={selectedDelimiters}
             columnMappings={columnMappings}
             quadratOverlapAcknowledgment={quadratOverlapAcknowledgment}
             onQuadratOverlapAcknowledgmentRequired={handleQuadratOverlapAcknowledgmentRequired}
+            onCensusReplacementStarting={handleCensusReplacementStarting}
           />
         );
       case ReviewStates.REVISION_MATCH:
@@ -795,6 +880,7 @@ function UploadParentInner(props: UploadParentProps) {
             newRows={revisionMatchResult.newRows}
             invalidRows={revisionMatchResult.invalidRows}
             collapsedRows={revisionMatchResult.collapsedRows}
+            unchangedFailedRows={revisionMatchResult.unchangedFailedRows}
             counts={revisionMatchResult.counts}
             bulkPlan={revisionMatchResult.bulkPlan}
             schema={currentSite?.schemaName || ''}
@@ -829,6 +915,8 @@ function UploadParentInner(props: UploadParentProps) {
             setReviewState={uploadState.setReviewState}
             setIsDataUnsaved={uploadState.setIsDataUnsaved}
             setUploadOutcome={uploadState.setUploadOutcome}
+            setValidationRequested={uploadState.setValidationRequested}
+            onApplyRunningChange={setRevisionApplyRunning}
             onPlanConflict={(freshPlan, freshInvalidRows, freshInvalidRowsIntegrityHash) => {
               setRevisionMatchResult(current =>
                 current ? mergeFreshRevisionPlan(current, freshPlan, freshInvalidRows, freshInvalidRowsIntegrityHash) : current
@@ -854,10 +942,19 @@ function UploadParentInner(props: UploadParentProps) {
             setErrorComponent={errorHandling.setErrorComponent}
             user={session?.user?.name ? session?.user?.name : ''}
             allRowToCMID={allRowToCMID}
+            setSourceFilesNotStored={setSourceFilesNotStored}
           />
         );
       case ReviewStates.COMPLETE:
-        return <UploadComplete handleCloseUploadModal={onReset} uploadForm={uploadState.state.uploadForm} uploadOutcome={uploadState.state.uploadOutcome} />;
+        return (
+          <UploadComplete
+            handleCloseUploadModal={onReset}
+            uploadForm={uploadState.state.uploadForm}
+            uploadOutcome={uploadState.state.uploadOutcome}
+            validationRequested={uploadState.state.validationRequested}
+            sourceFilesNotStored={sourceFilesNotStored}
+          />
+        );
       default:
         return (
           <UploadError

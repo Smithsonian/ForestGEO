@@ -6,7 +6,9 @@ import { isValidSchema } from '@/lib/db/sqlsecurity';
 import { ROUTE_POLICIES, type RouteKey } from '@/lib/route-policy';
 import { HTTPResponses } from '@/config/macros';
 import { findSchemaQuarantine, schemaGateUnavailableResponse, schemaQuarantinedResponse } from '@/lib/schema-quarantine';
+import { findUnknownSchemaResponse } from '@/lib/schema-existence';
 import ailogger from '@/ailogger';
+import { toError } from '@/lib/errorhelpers';
 
 export interface RouteContext {
   params: Promise<Record<string, string | string[] | undefined>>;
@@ -77,8 +79,10 @@ type Handler = (request: NextRequest, context: RouteContext) => Promise<Response
  *   - `site-scoped` → resolves a schema via `options.schema` and enforces
  *                     per-site access (400 on missing/invalid schema, 403 on
  *                     out-of-scope, 503 when permissions are unavailable), then
- *                     503 SCHEMA_QUARANTINED when the schema is quarantined by
- *                     the deploy contract gate (see lib/schema-quarantine.ts).
+ *                     404 UNKNOWN_SCHEMA when the database does not exist (see
+ *                     lib/schema-existence.ts), then 503 SCHEMA_QUARANTINED when
+ *                     the schema is quarantined by the deploy contract gate (see
+ *                     lib/schema-quarantine.ts).
  *
  * The schema is resolved by an EXPLICIT per-route resolver
  * ({@link fromQuery}/{@link fromPath}/{@link fromBody}), never inferred from
@@ -121,14 +125,18 @@ export function withRouteAuthz(routeKey: RouteKey, handler: Handler, options: Au
     const denied = assertSchemaAccess(session, schema);
     if (denied) return denied;
 
+    // Checked only after authz so a caller without access learns nothing about which schemas exist.
+    const unknownSchema = await findUnknownSchemaResponse(schema, routeKey);
+    if (unknownSchema) return unknownSchema;
+
     // Quarantine is a schema-integrity state, not a permission: it is checked only
     // after authz so an out-of-scope caller learns nothing, and admins are not exempt.
     let quarantine;
     try {
       quarantine = await findSchemaQuarantine(schema);
     } catch (error) {
-      ailogger.error(`[route-authz] schema quarantine lookup failed for '${schema}' on '${routeKey}'`, error instanceof Error ? error : undefined);
-      return schemaGateUnavailableResponse(error);
+      ailogger.error(`[route-authz] schema quarantine lookup failed for '${schema}' on '${routeKey}'`, toError(error));
+      return schemaGateUnavailableResponse();
     }
     if (quarantine) return schemaQuarantinedResponse(quarantine);
 

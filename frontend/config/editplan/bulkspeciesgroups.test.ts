@@ -94,11 +94,12 @@ const DESCRIPTION_CHANGED_VALUE = 'updated note';
 
 const STEM_LOCAL_X_VALUE_LOW = 12.3;
 const STEM_LOCAL_X_VALUE_HIGH = 99.9;
-// Both round to the same stored 2-decimal value (PER_COLUMN_DECIMAL_PRECISION.StemLocalX)
-// via normalizeFieldValueForComparison, so comparing them actually exercises the shared
-// rounding logic rather than mere strict/string equality.
+// Both round to the same stored DECIMAL(12,6) value via normalizeFieldValueForComparison,
+// so comparing them actually exercises the shared rounding logic rather than mere
+// strict/string equality. Revisions compare at the stored scale, so 12.3049 is a DIFFERENT value.
 const STEM_LOCAL_X_PRECISE_VARIANT_A = 12.3;
-const STEM_LOCAL_X_PRECISE_VARIANT_B = 12.3049;
+const STEM_LOCAL_X_PRECISE_VARIANT_B = 12.30000004;
+const STEM_LOCAL_X_DIFFERS_BELOW_GRID_STEP = 12.3049;
 
 const CONFLICTING_DBH_VALUE_1 = 11;
 const CONFLICTING_DBH_VALUE_2 = 12;
@@ -732,7 +733,7 @@ describe('detectSpeciesGroupConflicts (check D: group_field_conflict)', () => {
     expect(detectSpeciesGroupConflicts(rows, groups, [])).toEqual([]);
   });
 
-  it('does not flag two in-group rows requesting numerically-equal-but-differently-precise StemLocalX values (normalizeFieldValueForComparison rounds both to the same stored value)', () => {
+  it('does not flag two in-group rows requesting numerically-equal-but-differently-precise StemLocalX values (normalizeFieldValueForComparison rounds both to the same stored DECIMAL(12,6) value)', () => {
     const correction = buildSharedStemCorrection();
     const requesting = buildRequestingRowWithFieldChanges(ROW_INDEX_0, CM_ID_1, correction, [
       { field: 'StemLocalX', from: 0, to: STEM_LOCAL_X_PRECISE_VARIANT_A }
@@ -742,6 +743,22 @@ describe('detectSpeciesGroupConflicts (check D: group_field_conflict)', () => {
     const { groups } = buildSpeciesCorrectionGroups(rows);
 
     expect(detectSpeciesGroupConflicts(rows, groups, [])).toEqual([]);
+  });
+
+  it('flags two in-group rows on the SAME stemGUID requesting StemLocalX values that differ by less than 0.01 (the stored values differ, so the last write would silently win)', () => {
+    const correction = buildSharedStemCorrection();
+    const requesting = buildRequestingRowWithFieldChanges(ROW_INDEX_0, CM_ID_1, correction, [
+      { field: 'StemLocalX', from: 0, to: STEM_LOCAL_X_PRECISE_VARIANT_A }
+    ]);
+    const sibling = buildFieldChangeOnlyRow(ROW_INDEX_1, CM_ID_5, [{ field: 'StemLocalX', from: 0, to: STEM_LOCAL_X_DIFFERS_BELOW_GRID_STEP }]);
+    const rows = [requesting, sibling];
+    const { groups } = buildSpeciesCorrectionGroups(rows);
+
+    const errors = detectSpeciesGroupConflicts(rows, groups, []);
+
+    expect(errors).toHaveLength(1);
+    expect(errors[0].reason).toBe('group_field_conflict');
+    expect(errors[0].message).toContain('StemLocalX');
   });
 
   it('does not flag two in-group rows on DIFFERENT stemGUIDs requesting different StemLocalX values (they write different stem rows)', () => {

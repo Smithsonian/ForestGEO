@@ -6,8 +6,8 @@
  */
 
 import Papa, { ParseResult } from 'papaparse';
-import { parseLineWithDelimiter } from './csvparserutils';
 import { analyzeDelimiters, calculateVariance, DelimiterDetectionResult } from '@/lib/uploads/detect-delimiter';
+import { findUnclosedQuote, unclosedQuoteMessage } from './unclosedquote';
 
 export type { DelimiterDetectionResult } from '@/lib/uploads/detect-delimiter';
 
@@ -20,7 +20,8 @@ export enum DelimiterIssueCode {
   MISSING_REQUIRED_COLUMNS = 'MISSING_REQUIRED_COLUMNS',
   TOO_FEW_COLUMNS = 'TOO_FEW_COLUMNS',
   ROW_COLUMN_COUNT_MISMATCH = 'ROW_COLUMN_COUNT_MISMATCH',
-  INCONSISTENT_COLUMNS = 'INCONSISTENT_COLUMNS'
+  INCONSISTENT_COLUMNS = 'INCONSISTENT_COLUMNS',
+  UNCLOSED_QUOTE = 'UNCLOSED_QUOTE'
 }
 
 export interface DelimiterIssue {
@@ -45,15 +46,32 @@ interface CacheEntry<T> {
 // Cache configuration
 const CACHE_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_CACHE_SIZE = 100;
+const VALIDATION_SAMPLE_BYTES = 5 * 1024;
+const VALIDATED_RECORD_COUNT = 5; // header plus four data records
+const LINE_BREAK = /\r\n|\r|\n/;
 
 // Session-scoped caches with timestamps
 const delimiterCache = new Map<string, CacheEntry<DelimiterDetectionResult>>();
+
+// Name, size and modification time cannot tell apart two exports of one file (a comma and a
+// semicolon version are the same size), so each File object gets its own identity.
+const fileIdentities = new WeakMap<File, number>();
+let nextFileIdentity = 0;
+
+function fileIdentityOf(file: File): number {
+  let identity = fileIdentities.get(file);
+  if (identity === undefined) {
+    identity = nextFileIdentity++;
+    fileIdentities.set(file, identity);
+  }
+  return identity;
+}
 
 /**
  * Generate a session-aware cache key
  */
 function getCacheKey(file: File, sessionId?: string, ...extras: string[]): string {
-  const fileKey = `${file.name}-${file.size}-${file.lastModified}`;
+  const fileKey = `${file.name}-${fileIdentityOf(file)}`;
   const sessionPart = sessionId ? `-session:${sessionId}` : '';
   const extraPart = extras.length > 0 ? `-${extras.join('-')}` : '';
   return `${fileKey}${sessionPart}${extraPart}`;
@@ -191,14 +209,19 @@ export async function validateDelimiter(file: File, delimiter: string, expectedH
 
   // Read first 5KB for every OTHER check (header parsing, missing columns,
   // consistency, preview) -- unchanged for performance.
-  const content = await readTextSlice(file, 0, 5 * 1024);
+  const content = await readTextSlice(file, 0, VALIDATION_SAMPLE_BYTES);
+  const sampleEndsBeforeFileEnd = file.size > VALIDATION_SAMPLE_BYTES;
 
   // The 5KB sample can be all header + padding even when a real row exists further
   // into the file, so only fall back to scanning the whole file when the sample alone
   // shows no data row.
   const hasDataRowBeyondHeader = hasAtLeastOneDataRow(content, delimiter) || (await fileHasDataRowBeyondHeader(file, delimiter));
 
-  const result = validateDelimiterContent(content, delimiter, expectedHeaders, hasDataRowBeyondHeader);
+  const sampleErrors = Papa.parse<string[]>(content, { delimiter, header: false }).errors;
+  const sampleEndsInsideQuotes = unclosedQuoteMessage(sampleErrors, null) !== null;
+  const unclosedQuote = sampleEndsInsideQuotes ? await findUnclosedQuote(file, delimiter) : null;
+
+  const result = validateDelimiterContent(content, delimiter, expectedHeaders, hasDataRowBeyondHeader, sampleEndsBeforeFileEnd, unclosedQuote);
 
   // Cache the result with timestamp
   validationCache.set(cacheKey, {
@@ -261,8 +284,8 @@ function fileHasDataRowBeyondHeader(file: File, delimiter: string): Promise<bool
 
 /**
  * Strips a single matching pair of surrounding quotes from a trimmed cell.
- * `parseLineWithDelimiter` retains quote characters for other callers, so header
- * comparisons here must strip them directly (e.g. R's `write.table` emits `"Spcode"`).
+ * Papa unquotes double-quoted cells but keeps single quotes, so header
+ * comparisons here strip them directly (e.g. `'Spcode'`).
  * Only removes a matching first/last quote char; mismatched or mid-cell quotes are untouched.
  */
 function stripSurroundingQuotes(h: string): string {
@@ -296,41 +319,73 @@ function hasAtLeastOneDataRow(content: string, delimiter: string): boolean {
   return parsed.data.length > 1;
 }
 
+interface SampleRecord {
+  cells: string[];
+  sourceLine: number;
+}
+
+/**
+ * Parses the sampled text with Papa, the parser the real upload uses, so a quoted line break
+ * stays inside its record. `sourceLine` is the physical line the record starts on (header = 1).
+ */
+function parseSampleRecords(content: string, delimiter: string): SampleRecord[] {
+  const records: SampleRecord[] = [];
+  let recordStartOffset = 0;
+  let sourceLine = 1;
+  Papa.parse<string[]>(content, {
+    delimiter,
+    header: false,
+    skipEmptyLines: false,
+    step(result) {
+      records.push({ cells: result.data.map(cell => cell.trim()), sourceLine });
+      const consumedText = content.slice(recordStartOffset, result.meta.cursor);
+      sourceLine += consumedText.split(LINE_BREAK).length - 1;
+      recordStartOffset = result.meta.cursor;
+    }
+  });
+  return records;
+}
+
+/** A line of nothing but whitespace, which includes the tabs of a tab-separated file. */
+function isBlankRecord(record: SampleRecord, delimiter: string): boolean {
+  const delimiterIsWhitespace = delimiter.trim() === '';
+  return (record.cells.length === 1 || delimiterIsWhitespace) && record.cells.every(cell => cell === '');
+}
+
 /**
  * Validates delimiter against content and expected headers.
  * @param hasDataRowBeyondHeader - Whether a real data record exists anywhere in the
  * file, beyond the header (already resolved by the caller, including the whole-file
  * fallback scan when the sampled `content` alone did not show one).
+ * @param sampleEndsBeforeFileEnd - The sample is a prefix of a longer file, so its last
+ * record may be cut off (possibly inside a quoted cell) and is judged only if it is already too wide.
+ * @param unclosedQuote - What to report about a quote the file never closes, or null.
  */
 function validateDelimiterContent(
   content: string,
   delimiter: string,
   expectedHeaders: string[] | undefined,
-  hasDataRowBeyondHeader: boolean
+  hasDataRowBeyondHeader: boolean,
+  sampleEndsBeforeFileEnd: boolean,
+  unclosedQuote: string | null
 ): DelimiterValidationResult {
-  const lines = content.split('\n').slice(0, 5); // Check first 5 lines
+  const parsedRecords = parseSampleRecords(content, delimiter);
+  const lastRecordIsTooWide = parsedRecords.length > 1 && parsedRecords[parsedRecords.length - 1].cells.length > parsedRecords[0].cells.length;
+  const mayBeCutOff = sampleEndsBeforeFileEnd && parsedRecords.length > 1 && !lastRecordIsTooWide;
+  const records = (mayBeCutOff ? parsedRecords.slice(0, -1) : parsedRecords).slice(0, VALIDATED_RECORD_COUNT);
   const issues: DelimiterIssue[] = [];
   const preview: string[][] = [];
 
-  if (lines.length === 0) {
-    return {
-      isValid: false,
-      delimiter,
-      issues: [
-        { code: DelimiterIssueCode.EMPTY_FIRST_ROW, message: 'File appears to be empty' },
-        { code: DelimiterIssueCode.NO_DATA_ROWS, message: 'The file appears to be empty: no data rows were found beyond the header.' }
-      ],
-      preview: []
-    };
+  if (unclosedQuote) {
+    issues.push({ code: DelimiterIssueCode.UNCLOSED_QUOTE, message: unclosedQuote });
   }
 
-  // Parse header row
-  const headerLine = lines[0].trim();
-  if (!headerLine) {
+  const headerRecord = records[0] ?? { cells: [''], sourceLine: 1 };
+  if (isBlankRecord(headerRecord, delimiter)) {
     issues.push({ code: DelimiterIssueCode.EMPTY_FIRST_ROW, message: 'First row is empty or contains only whitespace' });
   }
 
-  const headers = parseLineWithDelimiter(headerLine, delimiter);
+  const headers = headerRecord.cells;
   preview.push(headers);
 
   // Structural: a header-only file (or one padded only with blank/whitespace/
@@ -345,8 +400,8 @@ function validateDelimiterContent(
   // Check if headers match expected ones (if provided)
   if (expectedHeaders && expectedHeaders.length > 0) {
     // Normalize a header string for comparison:
-    // - strip a single matching pair of surrounding quotes (parseLineWithDelimiter
-    //   intentionally retains them, e.g. R's write.table emits `"Spcode"`)
+    // - strip a single matching pair of surrounding single quotes
+    //   (Papa already unquotes double-quoted cells)
     // - lowercase
     // - remove common separators (underscores, hyphens, spaces)
     // This allows "first_name", "FirstName", "first-name" to all match "firstname"
@@ -389,21 +444,17 @@ function validateDelimiterContent(
   // Parse data rows and check consistency
   const columnCounts: number[] = [];
 
-  for (let i = 1; i < lines.length && i <= 4; i++) {
-    if (lines[i].trim()) {
-      const columns = parseLineWithDelimiter(lines[i], delimiter);
-      preview.push(columns);
-      columnCounts.push(columns.length);
+  for (const record of records.slice(1)) {
+    if (isBlankRecord(record, delimiter)) continue;
+    const columns = record.cells;
+    preview.push(columns);
+    columnCounts.push(columns.length);
 
-      if (columns.length !== headers.length) {
-        // `lines` comes from a plain split on '\n' and blank lines are skipped by index
-        // (not removed), so lines[i] is exactly physical source line i + 1 (header = line 1).
-        // No data-row ordinal is reported: blank lines would make it ambiguous.
-        issues.push({
-          code: DelimiterIssueCode.ROW_COLUMN_COUNT_MISMATCH,
-          message: `Line ${i + 1} has ${columns.length} columns, expected ${headers.length}`
-        });
-      }
+    if (columns.length !== headers.length) {
+      issues.push({
+        code: DelimiterIssueCode.ROW_COLUMN_COUNT_MISMATCH,
+        message: `Line ${record.sourceLine} has ${columns.length} columns, expected ${headers.length}`
+      });
     }
   }
 

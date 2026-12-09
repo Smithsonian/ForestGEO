@@ -8,6 +8,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { HTTPResponses } from '@/config/macros';
+import { SHORTFALL_ACKNOWLEDGED_PARAM, SHORTFALL_ACKNOWLEDGED_VALUE, SHORTFALL_CONFIRMATION_REQUIRED_ERROR } from '@/config/publishcensus';
 
 // ---------------------------------------------------------------------------
 // Hoisted mock state — must be declared before any vi.mock() call so that the
@@ -394,38 +395,108 @@ describe('GET /api/export/ctfs-sql/:schema/:plotID/:censusID', () => {
     expect(mocks.connRelease).toHaveBeenCalledTimes(1);
   });
 
-  it('returns 400 when quality exclusions leave less than half the census (insufficient-exportable-rows)', async () => {
-    // The proportional gate: a census that is mostly unvalidated must not publish a
-    // sliver of itself as an apparent success. insufficient-exportable-rows is NOT in
-    // WARNING_PRECONDITION_KINDS, so the real partition (importActual) must block it.
-    const warning = { kind: 'not-validated', message: '55411 rows not yet validated', coreMeasurementIds: [10, 11] };
-    const blocker = {
+  describe('#545: the 50% rule warns, and a real publish must acknowledge it', () => {
+    // SERC census 4 (PR #405): 156 of 55,567 rows exportable.
+    const SERC_EXPORTABLE = 156;
+    const SERC_TOTAL_ACTIVE = 55567;
+    const notValidated = { kind: 'not-validated', message: '55411 rows not yet validated', coreMeasurementIds: [10, 11] };
+    const shortfall = {
       kind: 'insufficient-exportable-rows',
-      message: 'Only 156 of 55567 active measurements are exportable (0.3%)',
+      message: `Only ${SERC_EXPORTABLE} of ${SERC_TOTAL_ACTIVE} active measurements are exportable (0.3%)`,
       coreMeasurementIds: []
     };
-    mocks.checkFinishedCensus.mockResolvedValue({ ok: false, reasons: [warning, blocker], count: 156, totalActiveCount: 55567 });
 
-    const res = await GET(makeRequest(), makeProps());
+    beforeEach(() => {
+      mocks.checkFinishedCensus.mockResolvedValue({
+        ok: false,
+        reasons: [notValidated, shortfall],
+        count: SERC_EXPORTABLE,
+        totalActiveCount: SERC_TOTAL_ACTIVE
+      });
+    });
 
-    expect(res.status).toBe(HTTPResponses.BAD_REQUEST);
-    const body = await res.json();
-    expect(body.error).toMatch(/cannot be published/i);
-    expect(body.reasons).toEqual([blocker]);
-    expect(mocks.renderArtifact).not.toHaveBeenCalled();
-    expect(mocks.loggerWarn).toHaveBeenCalledWith(
-      'ctfs-sql export blocked by preconditions',
-      expect.objectContaining({
-        userId: 'researcher@example.com',
-        exportableMeasurementCount: 156,
-        totalActiveMeasurements: 55567,
-        preconditionBlockingKinds: ['insufficient-exportable-rows'],
-        preconditionWarningKinds: ['not-validated']
-      })
-    );
-    expect(mocks.connCommit).not.toHaveBeenCalled();
-    expect(mocks.connRollback).toHaveBeenCalledTimes(1);
-    expect(mocks.connRelease).toHaveBeenCalledTimes(1);
+    it('answers an unacknowledged real publish with 409 and the counts the modal needs to ask for confirmation', async () => {
+      const res = await GET(makeRequest(), makeProps());
+
+      const body = await res.json();
+      console.log('[#545 unacknowledged] status', res.status, 'body', JSON.stringify(body));
+      expect(res.status, 'an unacknowledged shortfall is a confirmation request, not a 400 block').toBe(HTTPResponses.CONFLICT);
+      expect(body).toEqual({
+        error: SHORTFALL_CONFIRMATION_REQUIRED_ERROR,
+        confirmationRequired: 'insufficient-exportable-rows',
+        exportableCount: SERC_EXPORTABLE,
+        totalActiveCount: SERC_TOTAL_ACTIVE,
+        reasons: [shortfall]
+      });
+      expect(mocks.selectMeasurements, 'no rows are read for an unconfirmed publish').not.toHaveBeenCalled();
+      expect(mocks.renderArtifact).not.toHaveBeenCalled();
+      expect(mocks.loggerWarn).toHaveBeenCalledWith(
+        'ctfs-sql export awaiting shortfall acknowledgement',
+        expect.objectContaining({
+          userId: 'researcher@example.com',
+          exportableMeasurementCount: SERC_EXPORTABLE,
+          totalActiveMeasurements: SERC_TOTAL_ACTIVE,
+          preconditionWarningKinds: ['not-validated', 'insufficient-exportable-rows']
+        })
+      );
+      expect(mocks.connCommit).not.toHaveBeenCalled();
+      expect(mocks.connRollback).toHaveBeenCalledTimes(1);
+      expect(mocks.connRelease).toHaveBeenCalledTimes(1);
+    });
+
+    it('ships the artifact once acknowledged, with the shortfall in the warning header and the audit entry', async () => {
+      const res = await GET(makeRequest(makeUrl({ [SHORTFALL_ACKNOWLEDGED_PARAM]: SHORTFALL_ACKNOWLEDGED_VALUE })), makeProps());
+
+      console.log('[#545 acknowledged] status', res.status, 'warnings header', res.headers.get('X-CTFS-Precondition-Warnings'));
+      expect(res.status).toBe(HTTPResponses.OK);
+      expect(await res.text()).toBe(STUB_RENDER_RESULT.sql);
+      expect(JSON.parse(res.headers.get('X-CTFS-Precondition-Warnings')!)).toEqual([notValidated, shortfall]);
+      expect(mocks.renderArtifact).toHaveBeenCalledWith(expect.objectContaining({ reloadDryRun: false, preconditionWarnings: [notValidated, shortfall] }));
+      expect(mocks.loggerInfo).toHaveBeenCalledWith(
+        'ctfs-sql export generated',
+        expect.objectContaining({
+          measurementCount: STUB_MEASUREMENT_ROWS.length,
+          totalActiveMeasurements: SERC_TOTAL_ACTIVE,
+          preconditionWarningKinds: ['not-validated', 'insufficient-exportable-rows'],
+          shortfallAcknowledged: true
+        })
+      );
+    });
+
+    it('treats any acknowledgement value other than the exact one as unacknowledged', async () => {
+      const res = await GET(makeRequest(makeUrl({ [SHORTFALL_ACKNOWLEDGED_PARAM]: '1' })), makeProps());
+
+      expect(res.status).toBe(HTTPResponses.CONFLICT);
+      expect(mocks.renderArtifact).not.toHaveBeenCalled();
+    });
+
+    it('still blocks with 400 when a destination-integrity blocker accompanies an acknowledged shortfall', async () => {
+      const blocker = { kind: 'string-too-long', message: 'Destination-bound value exceeds CTFS legacy column width', coreMeasurementIds: [7] };
+      mocks.checkFinishedCensus.mockResolvedValue({
+        ok: false,
+        reasons: [notValidated, blocker, shortfall],
+        count: SERC_EXPORTABLE,
+        totalActiveCount: SERC_TOTAL_ACTIVE
+      });
+
+      const res = await GET(makeRequest(makeUrl({ [SHORTFALL_ACKNOWLEDGED_PARAM]: SHORTFALL_ACKNOWLEDGED_VALUE })), makeProps());
+
+      const body = await res.json();
+      expect(res.status).toBe(HTTPResponses.BAD_REQUEST);
+      expect(body.reasons, 'only the real blocker is reported as blocking').toEqual([blocker]);
+      expect(mocks.renderArtifact).not.toHaveBeenCalled();
+    });
+
+    it('does not ask a dry run for an acknowledgement', async () => {
+      mocks.auth.mockResolvedValue({
+        user: { email: 'admin@example.com', name: 'Admin', userStatus: 'db admin', sites: [], allsites: [] }
+      });
+
+      const res = await GET(makeRequest(makeUrl({ reloadDryRun: 'true' })), makeProps());
+
+      expect(res.status).toBe(HTTPResponses.OK);
+      expect(JSON.parse(res.headers.get('X-CTFS-Precondition-Warnings')!)).toEqual([notValidated, shortfall]);
+    });
   });
 
   it('durably records the shortfall and warning kinds in the audit log entry on a warned publish', async () => {
@@ -640,6 +711,8 @@ describe('GET /api/export/ctfs-sql/:schema/:plotID/:censusID', () => {
   // Unexpected error / 500 path
   // -------------------------------------------------------------------------
 
+  const CTFS_EXPORT_FAILED_MESSAGE = 'Export failed';
+
   it('returns 500 and logs ailogger.error when an unexpected error is thrown', async () => {
     mocks.selectMeasurements.mockRejectedValue(new Error('DB exploded'));
 
@@ -647,7 +720,7 @@ describe('GET /api/export/ctfs-sql/:schema/:plotID/:censusID', () => {
 
     expect(res.status).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
     const body = await res.json();
-    expect(body.error).toMatch(/DB exploded/i);
+    expect(body).toEqual({ error: CTFS_EXPORT_FAILED_MESSAGE });
 
     expect(mocks.loggerError).toHaveBeenCalledTimes(1);
     const [message, meta] = mocks.loggerError.mock.calls[0];
@@ -669,6 +742,7 @@ describe('GET /api/export/ctfs-sql/:schema/:plotID/:censusID', () => {
 
     expect(res.status).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
     const body = await res.json();
-    expect(body.error).toBe('a plain string error');
+    expect(body).toEqual({ error: CTFS_EXPORT_FAILED_MESSAGE });
+    expect(mocks.loggerError.mock.calls[0][1].message).toBe('a plain string error');
   });
 });

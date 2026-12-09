@@ -14,12 +14,15 @@
  * @see /app/api/bulkcrud/route.ts
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describeBulkcrudSubmitFailure } from '@/components/datagrids/bulkcrudsubmitfailure';
 import { POST } from './route';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { insertOrUpdate } from '@/components/processors/processorhelperfunctions';
 import { HTTPResponses } from '@/config/macros';
 import { BULKCRUD_REJECTION_MESSAGES } from '@/lib/bulkcrud/required-context';
 import { CALLER_OWNS_TRANSACTION_SQL, CLEAR_CALLER_TRANSACTION_SQL, FLAG_CLEAR_FAILED_REASON } from '@/lib/ingestion/bulk-ingestion-call';
+import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
+import ailogger from '@/ailogger';
 
 vi.mock('@/lib/db/connectionmanager', async () => {
   // Pull whatever the environment currently exports
@@ -150,6 +153,30 @@ describe('bulkcrud POST route', () => {
     expect(await res.json()).toEqual({ error: BULKCRUD_REJECTION_MESSAGES.missingRows });
   });
 
+  it('quadrats form: refuses a fractional Dimension X or Y before opening a transaction, and the form shows the sentence', async () => {
+    const instance = (ConnectionManager as any).getInstance();
+    const beginSpy = vi.spyOn(instance, 'beginTransaction');
+    const wholeRow = { quadrat: 'Q1', startx: 0, starty: 0, dimx: 20, dimy: 20, area: 400, quadratshape: 'square' };
+
+    const res = await POST(
+      makeRequest({
+        gridType: 'quadrats',
+        schema: 'forestgeo_testing',
+        plot: { plotID: 1 },
+        census: { dateRanges: [{ censusID: 2 }] },
+        fileRowSet: { r1: wholeRow, r2: { ...wholeRow, quadrat: 'Q2', dimy: '7.25' } }
+      })
+    );
+
+    const shown = await describeBulkcrudSubmitFailure(res.clone());
+    console.log(`[bulkcrud fractional quadrat] ${res.status} ${shown}`);
+    expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(shown).toContain('"Q2"');
+    expect(shown).toContain('Dimension Y=7.25');
+    expect(beginSpy, 'nothing may be written before the whole batch is checked').not.toHaveBeenCalled();
+    expect(insertOrUpdate).not.toHaveBeenCalled();
+  });
+
   it('rejects an unknown grid type with a JSON error naming it', async () => {
     const res = await POST(
       makeRequest({ gridType: 'trees', schema: 'forestgeo_testing', plot: { plotID: 1 }, census: { dateRanges: [{ censusID: 2 }] }, fileRowSet: { r1: {} } })
@@ -224,10 +251,10 @@ describe('bulkcrud POST route', () => {
 
     const rows = {
       r1: {
-        tag: 'A-1',
-        stemtag: 'S1',
-        spcode: 'ABCD',
-        quadrat: 'Q1',
+        tag: ' A-1',
+        stemtag: 'S1 ',
+        spcode: ' ABCD ',
+        quadrat: 'Q1\t',
         lx: 1.23,
         ly: 4.56,
         dbh: 12.3,
@@ -276,6 +303,8 @@ describe('bulkcrud POST route', () => {
     const values = (firstParams as unknown as any)[0];
     expect(Array.isArray(values)).toBe(true);
     expect(values).toHaveLength(2);
+    expect(values[0].slice(4, 8), 'tag, stem tag, species code and quadrat are staged without outer spaces').toEqual(['A-1', 'S1', 'ABCD', 'Q1']);
+    expect(values[1][5], 'a missing stem tag stays null').toBeNull();
 
     const [setFlagSQL, , setFlagTransactionID] = execSpy.mock.calls[1];
     expect(setFlagSQL).toBe(CALLER_OWNS_TRANSACTION_SQL);
@@ -374,8 +403,8 @@ describe('bulkcrud POST route', () => {
 
     expect(res.status).toBe(500);
     const body = await res.json();
-    expect(body.error).toMatch(/Failed to record INSERT audit for coremeasurements/i);
-    expect(body.error).toMatch(/unifiedchangelog deadlock/i);
+    expect(body.error).toBe(INTERNAL_SERVER_ERROR_MESSAGE);
+    expect(JSON.stringify(body)).not.toMatch(/unifiedchangelog deadlock/i);
 
     expect(commitSpy).not.toHaveBeenCalled();
     expect(rollbackSpy).toHaveBeenCalledWith('tx-audit-fail');
@@ -436,7 +465,7 @@ describe('bulkcrud POST route', () => {
     };
 
     const req = makeRequest({
-      gridType: 'quadrats', // anything not in ['measurementssummary','measurementssummaryview']
+      gridType: 'quadrats', // any grid type isMeasurementGridType rejects
       schema: 'forestgeo_testing',
       plot: { plotID: 99 },
       census: { dateRanges: [{ censusID: 5 }] },
@@ -508,6 +537,32 @@ describe('bulkcrud POST route', () => {
     expect(commitSpy).toHaveBeenCalledWith('tx-generic-forge');
   });
 
+  it('generic path: answers an over-long value with a 400 naming the field, after rolling back', async () => {
+    const instance = (ConnectionManager as any).getInstance();
+    vi.spyOn(instance, 'beginTransaction').mockResolvedValueOnce('tx-long');
+    const rollbackSpy = vi.spyOn(instance, 'rollbackTransaction').mockResolvedValue(undefined);
+    const commitSpy = vi.spyOn(instance, 'commitTransaction').mockResolvedValue(undefined);
+    vi.spyOn(ailogger, 'error').mockImplementation(() => undefined);
+    vi.mocked(insertOrUpdate).mockRejectedValueOnce(Object.assign(new Error("Data too long for column 'Code' at row 1"), { code: 'ER_DATA_TOO_LONG' }));
+
+    const res = await POST(
+      makeRequest({
+        gridType: 'attributes',
+        schema: 'forestgeo_testing',
+        plot: { plotID: 1 },
+        census: { dateRanges: [{ censusID: 2 }] },
+        fileRowSet: { r1: { code: 'A_CODE_THAT_IS_TOO_LONG' } }
+      })
+    );
+
+    const body = await res.json();
+    console.log(`[bulkcrud data too long] ${res.status} ${JSON.stringify(body)}`);
+    expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(body).toEqual({ error: 'The value entered for Code is too long. Shorten it and try again.' });
+    expect(rollbackSpy).toHaveBeenCalledWith('tx-long');
+    expect(commitSpy).not.toHaveBeenCalled();
+  });
+
   /**
    * @test Validates error handling and transaction rollback behavior.
    *
@@ -527,6 +582,7 @@ describe('bulkcrud POST route', () => {
     const commitSpy = vi.spyOn(instance, 'commitTransaction').mockResolvedValue(undefined);
     const closeSpy = vi.spyOn(instance, 'closeConnection');
 
+    const loggedError = vi.spyOn(ailogger, 'error').mockImplementation(() => undefined);
     // Force the summary path so we hit executeQuery early
     const req = makeRequest({
       gridType: 'measurementssummary',
@@ -553,8 +609,8 @@ describe('bulkcrud POST route', () => {
     const res = await POST(req);
     expect(res.status).toBe(500);
     const body = await res.json();
-    expect(body.responseMessage).toMatch(/Failure in connecting to SQL/i);
-    expect(body.error).toMatch(/kaboom/i);
+    expect(body).toEqual({ error: INTERNAL_SERVER_ERROR_MESSAGE });
+    expect(loggedError).toHaveBeenCalledWith(expect.stringContaining('bulkcrud'), expect.objectContaining({ message: expect.stringMatching(/kaboom/i) }));
 
     expect(beginSpy).toHaveBeenCalledTimes(1);
     expect(execSpy).toHaveBeenCalled(); // failed on first insert exec
@@ -589,7 +645,7 @@ describe('bulkcrud POST route', () => {
     );
 
     expect(res.status).toBe(500);
-    expect((await res.json()).error).toBe(clearError.message);
+    expect((await res.json()).error).toBe(INTERNAL_SERVER_ERROR_MESSAGE);
     expect(discardSpy).toHaveBeenCalledWith('tx-flag', FLAG_CLEAR_FAILED_REASON);
     expect(rollbackSpy).toHaveBeenCalledWith('tx-flag');
     expect(commitSpy).not.toHaveBeenCalled();

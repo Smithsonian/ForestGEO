@@ -144,7 +144,7 @@ export function FileListEnhanced(props: Readonly<FileListEnhancedProps>) {
           </TabList>
 
           {acceptedFiles.map((file, index) => (
-            <TabPanel key={index} value={index} sx={{ p: 2 }}>
+            <TabPanel key={index} value={index} keepMounted sx={{ p: 2 }}>
               <Stack spacing={2}>
                 {/* File Details */}
                 <Stack spacing={1}>

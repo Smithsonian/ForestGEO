@@ -56,6 +56,11 @@ const UploadError = (props: Readonly<UploadErrorProps>) => {
     setReviewState(ReviewStates.UPLOAD_FILES);
   };
 
+  const handleStartOver = async () => {
+    await resetError();
+    await handleReturnToStart();
+  };
+
   const handleReviewError = async (errorFile: FileWithPath) => {
     if (errorFile) {
       const updatedFiles = acceptedFiles.filter(file => file !== errorFile);
@@ -85,7 +90,7 @@ const UploadError = (props: Readonly<UploadErrorProps>) => {
       case 'UploadFire':
         return <Button onClick={() => handleFireError(error.file)}>Return to Review</Button>;
       default:
-        return <Button onClick={handleReturnToStart}>Return to Start</Button>;
+        return <Button onClick={handleStartOver}>Return to Start</Button>;
     }
   };
 
@@ -195,20 +200,6 @@ const UploadError = (props: Readonly<UploadErrorProps>) => {
         }}
       >
         {renderErrorAction()}
-        <Button
-          onClick={resetError}
-          variant="outlined"
-          color="neutral"
-          sx={{
-            transition: 'all 0.3s ease',
-            '&:hover': {
-              transform: 'translateY(-2px)',
-              boxShadow: 'sm'
-            }
-          }}
-        >
-          Retry
-        </Button>
       </Stack>
     </Box>
   );

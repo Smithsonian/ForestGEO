@@ -119,11 +119,13 @@ describe('MeasurementsSummaryViewGridColumns plot coordinates', () => {
 describe('MeasurementsSummaryViewGridColumns DBH display (#524 item 6)', () => {
   const DECIMAL_STRING_FROM_MYSQL = '120.000000';
   const FRACTIONAL_DECIMAL_STRING_FROM_MYSQL = '12.345000';
+  const ONE_DECIMAL_STRING_FROM_MYSQL = '12.300000';
 
   it.each([
-    [DECIMAL_STRING_FROM_MYSQL, '120'],
+    [DECIMAL_STRING_FROM_MYSQL, '120.00'],
     [FRACTIONAL_DECIMAL_STRING_FROM_MYSQL, '12.35'],
-    [null, '0']
+    [ONE_DECIMAL_STRING_FROM_MYSQL, '12.30'],
+    [null, '0.00']
   ])('shows %j in the DBH column exactly as the delete confirmation does (%s)', (storedValue, expectedDisplay) => {
     const dbhColumn = MeasurementsSummaryViewGridColumns.find(candidate => candidate.field === 'measuredDBH');
     expect(dbhColumn?.valueFormatter).toBeTypeOf('function');
@@ -135,6 +137,30 @@ describe('MeasurementsSummaryViewGridColumns DBH display (#524 item 6)', () => {
 
     expect(gridDisplay).toBe(expectedDisplay);
     expect(confirmationDisplay).toBe(gridDisplay);
+  });
+});
+
+describe('ViewFullTableGridColumns DBH and HOM display (#612)', () => {
+  it.each(['measuredDBH', 'measuredHOM'])('%s shows a stored DECIMAL(12,6) string at two decimals, always, and a NULL as blank', field => {
+    const column = ViewFullTableGridColumns.find(candidate => candidate.field === field);
+    expect(column?.valueFormatter, `the ${field} column must format its value`).toBeTypeOf('function');
+    const format = column!.valueFormatter as (value: unknown) => string;
+
+    const displayed = {
+      sixDecimals: format('12.345679'),
+      trailingZeros: format('12.300000'),
+      wholeNumber: format('120.000000'),
+      storedNull: format(null),
+      missing: format(undefined),
+      emptyText: format('')
+    };
+
+    expect(displayed).toEqual({ sixDecimals: '12.35', trailingZeros: '12.30', wholeNumber: '120.00', storedNull: '', missing: '', emptyText: '' });
+  });
+
+  it.each(['measuredDBH', 'measuredHOM'])('%s stays read-only, so the two-decimal text can never be saved back', field => {
+    const column = ViewFullTableGridColumns.find(candidate => candidate.field === field);
+    expect(column?.editable).toBe(false);
   });
 });
 

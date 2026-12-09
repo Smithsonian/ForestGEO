@@ -24,6 +24,7 @@ describe('UploadRevisionApply', () => {
   const setIsDataUnsaved = vi.fn();
   const onPlanConflict = vi.fn();
   const setUploadOutcome = vi.fn();
+  const setValidationRequested = vi.fn();
 
   const DEFAULT_UPLOAD_ATTEMPT_ID = '11111111-1111-4111-8111-111111111111';
   const DEFAULT_INVALID_ROWS_INTEGRITY_HASH = 'a'.repeat(64);
@@ -43,6 +44,7 @@ describe('UploadRevisionApply', () => {
         setIsDataUnsaved={setIsDataUnsaved}
         onPlanConflict={onPlanConflict}
         setUploadOutcome={setUploadOutcome}
+        setValidationRequested={setValidationRequested}
         {...overrides}
       />
     );
@@ -54,6 +56,7 @@ describe('UploadRevisionApply', () => {
     setIsDataUnsaved.mockReset();
     onPlanConflict.mockReset();
     setUploadOutcome.mockReset();
+    setValidationRequested.mockReset();
     startValidation.mockReset();
     vi.stubGlobal('fetch', fetchMock);
   });
@@ -154,6 +157,7 @@ describe('UploadRevisionApply', () => {
         setIsDataUnsaved={setIsDataUnsaved}
         onPlanConflict={onPlanConflict}
         setUploadOutcome={setUploadOutcome}
+        setValidationRequested={setValidationRequested}
       />
     );
 
@@ -243,6 +247,32 @@ describe('UploadRevisionApply', () => {
     expect(setReviewState).not.toHaveBeenCalledWith(ReviewStates.REVISION_MATCH);
   });
 
+  it('asks for validation, setting the request before starting it, when the apply leaves validation pending (#611)', async () => {
+    fetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        updatedCount: 1,
+        skippedCount: 0,
+        insertedCount: 0,
+        deletedDuplicateCount: 0,
+        failedRowCount: 0,
+        applyErrors: [],
+        validationPending: true
+      })
+    });
+
+    renderComponent({ matchedRows: [{ coreMeasurementID: 101, csvRow: { dbh: '12.3' } }] });
+
+    await waitFor(() => expect(startValidation).toHaveBeenCalledTimes(1));
+    console.log(
+      `[#611] setValidationRequested=${JSON.stringify(setValidationRequested.mock.calls)} startValidation=${JSON.stringify(startValidation.mock.calls)}`
+    );
+    expect(startValidation).toHaveBeenCalledWith({ schema: 'forestgeo_testing', plotID: 1, censusID: 2 });
+    expect(setValidationRequested).toHaveBeenCalledTimes(1);
+    expect(setValidationRequested).toHaveBeenCalledWith(true);
+    expect(setValidationRequested.mock.invocationCallOrder[0]).toBeLessThan(startValidation.mock.invocationCallOrder[0]);
+  });
+
   it('reports duplicate cleanup separately from field updates on success', async () => {
     fetchMock.mockResolvedValue({
       ok: true,
@@ -322,6 +352,52 @@ describe('UploadRevisionApply', () => {
     await screen.findByText('Revisions Applied');
     expect(screen.queryByTestId('revision-apply-failed-count')).not.toBeInTheDocument();
   });
+
+  describe('reporting that the apply request is running', () => {
+    const onApplyRunningChange = vi.fn();
+    const lastReport = () => onApplyRunningChange.mock.calls[onApplyRunningChange.mock.calls.length - 1]?.[0];
+
+    beforeEach(() => onApplyRunningChange.mockReset());
+
+    it('reports running while the request is in flight, and stops reporting it when the request fails', async () => {
+      let failRequest: () => void = () => undefined;
+      fetchMock.mockImplementation(
+        () =>
+          new Promise<Response>(resolve => {
+            failRequest = () => resolve(new Response(JSON.stringify({ error: 'Apply failed upstream' }), { status: 500 }));
+          })
+      );
+
+      renderComponent({ onApplyRunningChange });
+
+      await waitFor(() => expect(lastReport()).toBe(true));
+      failRequest();
+      await screen.findByText('Failed to Apply Revisions');
+      expect(lastReport(), 'its own error screen is not an apply in progress').toBe(false);
+    });
+
+    it('reports running again when Retry Apply sends the request again', async () => {
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'Apply failed upstream' }), { status: 500 }));
+      fetchMock.mockImplementationOnce(() => new Promise<Response>(() => undefined));
+      renderComponent({ onApplyRunningChange });
+      await screen.findByText('Failed to Apply Revisions');
+      expect(lastReport()).toBe(false);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Retry Apply' }));
+
+      await waitFor(() => expect(lastReport()).toBe(true));
+    });
+
+    it('reports not running when the screen is left while the request is in flight', async () => {
+      fetchMock.mockImplementation(() => new Promise<Response>(() => undefined));
+      const { unmount } = renderComponent({ onApplyRunningChange });
+      await waitFor(() => expect(lastReport()).toBe(true));
+
+      unmount();
+
+      expect(lastReport()).toBe(false);
+    });
+  });
 });
 
 describe('upload outcome (#525 item 4)', () => {
@@ -330,6 +406,7 @@ describe('upload outcome (#525 item 4)', () => {
   const setIsDataUnsaved = vi.fn();
   const onPlanConflict = vi.fn();
   const setUploadOutcome = vi.fn();
+  const setValidationRequested = vi.fn();
   const UPLOAD_ATTEMPT_ID = '11111111-1111-4111-8111-111111111111';
   const INVALID_ROWS_INTEGRITY_HASH = 'a'.repeat(64);
   const HTTP_CONFLICT = 409;
@@ -360,13 +437,15 @@ describe('upload outcome (#525 item 4)', () => {
         setIsDataUnsaved={setIsDataUnsaved}
         onPlanConflict={onPlanConflict}
         setUploadOutcome={setUploadOutcome}
+        setValidationRequested={setValidationRequested}
         {...overrides}
       />
     );
   }
 
   beforeEach(() => {
-    for (const mock of [fetchMock, setReviewState, setIsDataUnsaved, onPlanConflict, setUploadOutcome, startValidation]) mock.mockReset();
+    for (const mock of [fetchMock, setReviewState, setIsDataUnsaved, onPlanConflict, setUploadOutcome, setValidationRequested, startValidation])
+      mock.mockReset();
     vi.stubGlobal('fetch', fetchMock);
   });
 
@@ -401,6 +480,19 @@ describe('upload outcome (#525 item 4)', () => {
     expect(screen.getByTestId('revision-apply-failed-count')).toHaveTextContent('4 rejected row(s) recorded as failed measurements');
     expect(screen.getByText('1 matched row(s) required no field updates')).toBeInTheDocument();
     expect(screen.getByText('1 row(s) had errors and were skipped')).toBeInTheDocument();
+  });
+
+  it('asks for no validation when the apply leaves none pending (#611)', async () => {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => APPLY_RESPONSE_WITH_EVERY_CATEGORY });
+    renderComponent({ matchedRows: [DUPLICATE_ONLY_MATCHED_ROW] });
+
+    await screen.findByText('Revisions Applied');
+
+    console.log(
+      `[#611] setValidationRequested=${JSON.stringify(setValidationRequested.mock.calls)} startValidation=${JSON.stringify(startValidation.mock.calls)}`
+    );
+    expect(setValidationRequested).not.toHaveBeenCalled();
+    expect(startValidation).not.toHaveBeenCalled();
   });
 
   it('records 0 rejected rows when an older server omits failedRowCount', async () => {

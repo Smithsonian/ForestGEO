@@ -1,4 +1,5 @@
 import { CHANGED_BY_MAX_LENGTH } from '@/lib/changelog/identity';
+import { buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
 /**
  * In-process background upload worker (async-upload remediation Task 10).
  *
@@ -27,7 +28,7 @@ import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
 import { getContainerClient } from '@/config/macros/azurestorage';
 import { FileRow, SourceFormat } from '@/config/macros/formdetails';
 import { generateShortBatchID } from '@/config/utils';
-import { normalizeUploadMode } from '@/config/uploadmodes';
+import { normalizeUploadMode, UploadMode } from '@/config/uploadmodes';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import {
   createUploadSession,
@@ -39,23 +40,25 @@ import {
   UploadSessionOwnershipError,
   UploadSessionState
 } from '@/config/uploadsessiontracker';
-import { ArcgisImportSessionError } from '@/lib/arcgis/import-session';
+import { ArcgisCommitSupersededError, ArcgisImportSessionError } from '@/lib/arcgis/import-session';
 import type { ColumnMapping } from '@/lib/column-mapping/types';
-import { commitArcgisImport } from '@/lib/uploads/arcgis-commit';
+import { commitArcgisImport, type CommitArcgisImportResult } from '@/lib/uploads/arcgis-commit';
 import { collapseCensus } from '@/lib/uploads/collapse-census';
 import { detectDelimiter } from '@/lib/uploads/detect-delimiter';
 import { sanitizeUploadFileName } from '@/lib/uploads/file-names';
 import { ingestBatch, IngestBatchAbortedError, OversizedSubBatchError, type IngestBatchResult, type SetupDiagnostic } from '@/lib/uploads/ingest-batch';
 import { setupFailureSummary } from '@/lib/uploads/setup-failure';
 import { deleteUnresolvedRowsForBatchFamily, recordInvalidRows } from '@/lib/uploads/record-invalid-rows';
-import { buildSubBatchPattern, LIKE_ESCAPE_CLAUSE } from '@/lib/uploads/batch-family';
+import { buildSubBatchPattern, deriveArcgisCommitBatchID, InvalidArcgisImportSessionIDError, LIKE_ESCAPE_CLAUSE } from '@/lib/uploads/batch-family';
 import { isBlankMeasurementRow, isEffectivelyEmptyMeasurementInput } from '@/lib/uploads/blank-measurement-input';
 import {
+  completeCensusReplacement,
   countStagedRows,
   MeasurementChunkResolutionError,
+  NothingStoredForReplacementError,
   replaceCensusForCleanReupload,
   stageMeasurementChunk,
-  type CensusReplacementParams
+  type StageChunkInput
 } from '@/lib/uploads/stage-measurements';
 import { runCensusValidations } from '@/lib/uploads/validation-orchestrator';
 import { NonRetryableJobError, WorkerLeaseLostError } from './errors';
@@ -233,6 +236,10 @@ class UploadScopeConflictError extends Error {
     this.name = 'UploadScopeConflictError';
   }
 }
+
+const validationRunInProgressMessage = (plotID: number, censusID: number) => `A validation run is already in progress for plot ${plotID}, census ${censusID}`;
+const validationRunLostMessage = (plotID: number, censusID: number) =>
+  `The validation run for plot ${plotID}, census ${censusID} is no longer active (cancelled, taken over or expired); validation will run again`;
 
 // ---------------------------------------------------------------------------
 // Run context and lifecycle helpers
@@ -472,8 +479,11 @@ async function handleRunFailure(ctx: WorkerRunContext, error: unknown): Promise<
     return;
   }
   if (error instanceof WorkerLeaseLostError) {
-    // Another owner exists (sweeper reclaim or re-claim). Abandon silently —
-    // any write we attempt now would stomp the new owner's state.
+    // Another owner exists (sweeper reclaim, re-claim, or a newer ArcGIS commit
+    // attempt). Abandon silently — any write we attempt now would stomp the new
+    // owner's state — and mark the lease lost so the finally block does not
+    // release an upload session the new owner may have reused.
+    ctx.leaseLost = true;
     ailogger.info(`[UploadWorker] Lease lost for job ${job.jobID} (worker ${workerID}); abandoning silently`);
     return;
   }
@@ -513,6 +523,7 @@ async function handleRunFailure(ctx: WorkerRunContext, error: unknown): Promise<
     });
   } catch (finalizeError) {
     if (finalizeError instanceof WorkerLeaseLostError) {
+      ctx.leaseLost = true;
       ailogger.info(`[UploadWorker] Lease lost while finalizing job ${job.jobID}; abandoning silently`);
       return;
     }
@@ -526,8 +537,10 @@ async function handleRunFailure(ctx: WorkerRunContext, error: unknown): Promise<
 // Upload-session serialization
 // ---------------------------------------------------------------------------
 
+export const BACKGROUND_JOB_FILE_ID_PREFIX = 'async-job-';
+
 function uploadSessionFileID(jobID: number): string {
-  return `async-job-${jobID}`;
+  return `${BACKGROUND_JOB_FILE_ID_PREFIX}${jobID}`;
 }
 
 async function registerUploadSession(ctx: WorkerRunContext): Promise<string> {
@@ -543,7 +556,12 @@ async function registerUploadSession(ctx: WorkerRunContext): Promise<string> {
   // reused rather than treated as a conflict; foreign stale sessions are left
   // for createUploadSession's stale-scope reclaim.
   const ownSession = activeSessions.find(session => session.fileId === ownFileID);
-  if (ownSession) {
+  const uploadMode = normalizeUploadMode(job.uploadMode);
+  const isCsvMeasurements = job.sourceFormat !== SourceFormat.arcgis_xlsx;
+  if (ownSession && isCsvMeasurements && uploadMode === UploadMode.CLEAN_REUPLOAD) {
+    // Each attempt of a Clean Re-Upload owns a session of its own, so a worker that lost its lease can no longer delete or stage.
+    await updateSessionState(schema, ownSession.sessionId, UploadSessionState.FAILED, `Replaced by a new attempt of job ${job.jobID}`);
+  } else if (ownSession) {
     ailogger.info(`[UploadWorker] Reusing upload session ${ownSession.sessionId} from a previous attempt of job ${job.jobID}`);
     await updateSessionState(schema, ownSession.sessionId, UploadSessionState.UPLOADING);
     return ownSession.sessionId;
@@ -558,7 +576,16 @@ async function registerUploadSession(ctx: WorkerRunContext): Promise<string> {
 
   const totalChunksEstimate = Math.max(1, Math.ceil(job.totalRows / getChunkRows()));
   try {
-    const session = await createUploadSession(schema, job.plotID, job.censusID, job.createdBy, ownFileID, totalChunksEstimate);
+    const session = await createUploadSession(
+      schema,
+      job.plotID,
+      job.censusID,
+      job.createdBy,
+      ownFileID,
+      totalChunksEstimate,
+      undefined,
+      isCsvMeasurements ? uploadMode : undefined
+    );
     await updateSessionState(schema, session.sessionId, UploadSessionState.UPLOADING);
     return session.sessionId;
   } catch (error) {
@@ -833,6 +860,73 @@ function failFastOnDeterministicChunkError(error: unknown, fileName: string): un
   return error;
 }
 
+/** A file whose rows are stored and verified, waiting for its ingest. */
+interface StagedJobFile {
+  file: BackgroundJobFileRecord;
+  batchID: string;
+  insertedRows: number;
+  droppedRows: number;
+  invalidRows: FileRow[];
+}
+
+const REPLACING_CENSUS_MESSAGE = 'Replacing existing census data';
+
+/** True when any batch family of the job already has an uploadmetrics row: an earlier attempt replaced the census and began ingesting. */
+async function anyJobFamilyHasMetrics(ctx: WorkerRunContext, batchIDs: string[]): Promise<boolean> {
+  const { schemaName, plotID, censusID } = ctx.job;
+  const familyConditions = batchIDs.map(() => `(batchID = ? OR batchID LIKE ? ${LIKE_ESCAPE_CLAUSE})`).join(' OR ');
+  const metricsSQL = safeFormatQuery(schemaName, `SELECT 1 FROM ??.uploadmetrics WHERE plotID = ? AND censusID = ? AND (${familyConditions}) LIMIT 1`);
+  const familyParams = batchIDs.flatMap(batchID => [batchID, buildSubBatchPattern(batchID)]);
+  const rows = await ctx.connectionManager.executeQuery(metricsSQL, [plotID, censusID, ...familyParams]);
+  return Array.isArray(rows) && rows.length > 0;
+}
+
+/**
+ * Between storing every file and ingesting the first. Renewing the lease keeps the sweeper from handing the job to
+ * another worker as the first delete starts. The cancellation check comes last: the renewal accepts a cancel request.
+ */
+async function replaceCensusOnceEveryFileIsStored(ctx: WorkerRunContext, stagedFiles: StagedJobFile[]): Promise<void> {
+  const { job, connectionManager } = ctx;
+  if (!ctx.sessionID) throw new Error(`Upload session was not registered before replacing the census for job ${job.jobID}`);
+  const scope = { schema: job.schemaName, plotID: job.plotID, censusID: job.censusID, uploadSessionID: ctx.sessionID };
+
+  await transitionSessionState(ctx, UploadSessionState.UPLOADED);
+  const alreadyIngesting = await anyJobFamilyHasMetrics(
+    ctx,
+    [...ctx.assignedBatches.values()].map(assigned => assigned.batchID)
+  );
+  await setProgress(ctx, 'staging', UPLOAD_JOB_PHASE_PROGRESS.staging, REPLACING_CENSUS_MESSAGE);
+  if (!(await heartbeatBackgroundJob(ctx.catalogPool, job.jobID, ctx.workerID))) throw new WorkerLeaseLostError(job.jobID, ctx.workerID);
+  await assertStillOwned(ctx);
+
+  if (alreadyIngesting) {
+    await completeCensusReplacement(connectionManager, scope);
+    return;
+  }
+  try {
+    await replaceCensusForCleanReupload(connectionManager, {
+      ...scope,
+      incomingBatches: stagedFiles.map(staged => ({ fileName: staged.file.fileName, batchID: staged.batchID, expectedRows: staged.insertedRows })),
+      changedBy: job.createdBy?.trim().slice(0, CHANGED_BY_MAX_LENGTH) ?? null,
+      summaryRecordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.backgroundJobFile, job.files[0].jobFileID)
+    });
+  } catch (error) {
+    if (error instanceof NothingStoredForReplacementError) throw new NonRetryableJobError(error.message, { cause: error });
+    throw error;
+  }
+}
+
+/** First-census recovery during an earlier file's ingest deletes staged rows of later files that have failed or processing metrics. */
+async function requireStagedRowsIntact(ctx: WorkerRunContext, staged: StagedJobFile): Promise<void> {
+  const { job, connectionManager } = ctx;
+  const stagedCount = await countStagedRows(connectionManager, job.schemaName, staged.file.fileName, staged.batchID, job.plotID, job.censusID);
+  if (stagedCount !== staged.insertedRows) {
+    throw new Error(
+      `Staged rows of ${staged.file.fileName} (batch ${staged.batchID}) changed before ingestion: ${staged.insertedRows} stored, ${stagedCount} found. Retrying.`
+    );
+  }
+}
+
 async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
   const { job, connectionManager } = ctx;
   const schema = job.schemaName;
@@ -841,8 +935,7 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
   const uploadMode = normalizeUploadMode(job.uploadMode);
   const chunkRows = getChunkRows();
 
-  for (let fileIndex = 0; fileIndex < job.files.length; fileIndex++) {
-    const file = job.files[fileIndex];
+  const stageFile = async (file: BackgroundJobFileRecord): Promise<StagedJobFile | null> => {
     ctx.latestSetupDiagnostic = null;
     await assertStillOwned(ctx);
 
@@ -856,7 +949,7 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
       ctx.processedRows += file.processedRows;
       ctx.failedRows += file.failedRows;
       await updateBackgroundJobFileStatus(ctx.catalogPool, job.jobID, ctx.workerID, file.jobFileID, { status: 'processed', errorMessage: null });
-      continue;
+      return null;
     }
 
     await transitionSessionState(ctx, UploadSessionState.UPLOADING);
@@ -885,9 +978,7 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
     await updateBackgroundJobFileExpectedRows(ctx.catalogPool, job.jobID, ctx.workerID, file.jobFileID, rawRows.length);
 
     // Issue #504: a header-only/blank CSV must never reach the chunk/staging loop —
-    // for CLEAN_REUPLOAD, the first chunk triggers replaceCensusForCleanReupload's
-    // census-wide DELETE before any row count check, which previously let a blank file
-    // silently wipe a census while the job still reported success.
+    // a Clean Re-Upload that stored nothing must not go on to replace the census.
     if (isEffectivelyEmptyMeasurementInput(rawRows)) {
       throw new NonRetryableJobError(
         `${file.fileName} has no data rows after parsing (header-only or entirely blank file). ` +
@@ -922,7 +1013,7 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
 
       const chunk = rawRows.slice(chunkIndex * chunkRows, (chunkIndex + 1) * chunkRows);
 
-      const chunkParams: CensusReplacementParams = {
+      const chunkParams: StageChunkInput = {
         schema,
         fileName: file.fileName,
         batchID,
@@ -937,9 +1028,6 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
         uploadSessionID: ctx.sessionID,
         firstRowOrdinal: chunkIndex * chunkRows,
         changedBy: job.createdBy?.trim().slice(0, CHANGED_BY_MAX_LENGTH) ?? null,
-        // Census replacement may only run while staging the job's FIRST
-        // file — later files would wipe earlier files' completed batches.
-        suppressCensusReplacementCleanup: fileIndex > 0,
         // Every chunk of this file shares `batchID` (#507) — chunkIndex is
         // this chunk's own stable identity for the file_upload changelog
         // running totals, so a worker retry of this exact chunk replaces
@@ -947,11 +1035,6 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
         // overwriting it.
         chunkIdentity: `${batchID}:chunk${chunkIndex}`
       };
-      try {
-        await replaceCensusForCleanReupload(connectionManager, chunkParams);
-      } catch (error) {
-        throw failFastOnDeterministicChunkError(error, file.fileName);
-      }
 
       // The worker owns one staging transaction per chunk: begin/commit per chunk,
       // rollback + rethrow on error (the whole attempt then retries the file).
@@ -1002,9 +1085,11 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
       errorMessage: null
     });
 
-    await assertStillOwned(ctx);
-    await transitionSessionState(ctx, UploadSessionState.UPLOADED);
+    return { file, batchID, insertedRows: fileInsertedRows, droppedRows: fileDroppedRows, invalidRows: fileInvalidRows };
+  };
 
+  const ingestStagedFile = async (staged: StagedJobFile): Promise<void> => {
+    const { file, batchID, insertedRows: fileInsertedRows, droppedRows: fileDroppedRows, invalidRows: fileInvalidRows } = staged;
     let fileUnresolvedRows = 0;
     if (fileInsertedRows > 0) {
       await setProgress(ctx, 'ingestion', UPLOAD_JOB_PHASE_PROGRESS.ingestion, `Ingesting ${file.fileName}`);
@@ -1080,6 +1165,29 @@ async function runMeasurementsPipeline(ctx: WorkerRunContext): Promise<void> {
             ? `${fileUnresolvedRows} row(s) preserved as unresolved failures during ingestion`
             : null
     });
+  };
+
+  if (uploadMode === UploadMode.CLEAN_REUPLOAD) {
+    // The old census stays whole until every file is stored and verified; only then is it replaced, once.
+    const stagedFiles: StagedJobFile[] = [];
+    for (const file of job.files) {
+      const staged = await stageFile(file);
+      if (staged) stagedFiles.push(staged);
+    }
+    await replaceCensusOnceEveryFileIsStored(ctx, stagedFiles);
+    for (const staged of stagedFiles) {
+      await requireStagedRowsIntact(ctx, staged);
+      await assertStillOwned(ctx);
+      await ingestStagedFile(staged);
+    }
+  } else {
+    for (const file of job.files) {
+      const staged = await stageFile(file);
+      if (!staged) continue;
+      await assertStillOwned(ctx);
+      await transitionSessionState(ctx, UploadSessionState.UPLOADED);
+      await ingestStagedFile(staged);
+    }
   }
 
   for (const deferred of ctx.deferredInvalidRows) {
@@ -1163,37 +1271,55 @@ async function runArcgisPipeline(ctx: WorkerRunContext): Promise<void> {
       throw new NonRetryableJobError(`ArcGIS async upload file ${file.fileName} does not match pre-flight file ${arcgisSession.fileName}`);
     }
 
-    const batchID = await assignFileBatchID(ctx.catalogPool, file.jobFileID, generateShortBatchID());
-    ctx.assignedBatches.set(file.jobFileID, { file, batchID });
+    let derivedBatchID: string;
+    try {
+      derivedBatchID = deriveArcgisCommitBatchID(arcgisSession.importSessionId);
+    } catch (error) {
+      if (error instanceof InvalidArcgisImportSessionIDError) throw new NonRetryableJobError(error.message, { cause: error });
+      throw error;
+    }
+    // A job assigned before #561 keeps its old random batch in the catalog; it is sent as the request batch and only
+    // matters for replaying a session committed before the deploy. Ingestion always uses the batch the commit returns.
+    const assignedBatchID = await assignFileBatchID(ctx.catalogPool, file.jobFileID, derivedBatchID);
+    ctx.assignedBatches.set(file.jobFileID, { file, batchID: assignedBatchID });
 
     await setProgress(ctx, 'staging', UPLOAD_JOB_PHASE_PROGRESS.staging, `Committing ArcGIS import ${file.fileName}`);
     await transitionSessionState(ctx, UploadSessionState.UPLOADING);
 
     // No blob download and no parsing here: the pre-flight already staged the
-    // parsed rows in the import session. commitArcgisImport is idempotent for
-    // same-batch retries via its alreadyCommitted claim path.
-    let rowCount: number;
+    // parsed rows in the import session. commitArcgisImport restarts on every
+    // retry and returns alreadyCommitted once the import is committed.
+    let commitResult: CommitArcgisImportResult;
     try {
-      const commitResult = await commitArcgisImport(ctx.connectionManager, {
+      commitResult = await commitArcgisImport(ctx.connectionManager, {
         schema: job.schemaName,
         plotID: job.plotID,
         censusID: job.censusID,
         importSessionId: arcgisSession.importSessionId,
         fileName: file.fileName,
-        batchID,
+        batchID: assignedBatchID,
         uploadMode,
         // MUST equal the pre-flight user or the session claim throws FORBIDDEN.
         userId: job.createdBy,
         uploadSessionID: sessionID
       });
-      rowCount = commitResult.rowCount;
     } catch (error) {
+      if (error instanceof ArcgisCommitSupersededError) {
+        // A newer attempt holds this import, so another owner holds this job: relinquish like a lost lease, so the
+        // finally block leaves the (possibly reused) upload session to the winner.
+        ailogger.info(`[UploadWorker] ${error.message}; relinquishing job ${job.jobID}`);
+        ctx.leaseLost = true;
+        throw new WorkerLeaseLostError(job.jobID, ctx.workerID);
+      }
       if (error instanceof ArcgisImportSessionError) {
         // Ownership/expiry/empty-session failures cannot heal on retry.
         throw new NonRetryableJobError(`ArcGIS import session commit failed: ${error.message}`, { cause: error });
       }
       throw error;
     }
+    const batchID = commitResult.batchID;
+    ctx.assignedBatches.set(file.jobFileID, { file, batchID });
+    const rowCount = commitResult.rowCount;
 
     ctx.processedRows += rowCount;
     await updateBackgroundJobFileStatus(ctx.catalogPool, job.jobID, ctx.workerID, file.jobFileID, {
@@ -1238,9 +1364,11 @@ async function runPostIngestionPhases(ctx: WorkerRunContext): Promise<void> {
   });
 
   if (summary.conflict) {
-    // Another validation run owns the scope right now — park without burning
-    // retry budget, exactly like an upload-session conflict.
-    throw new UploadScopeConflictError(`A validation run is already in progress for plot ${job.plotID}, census ${job.censusID}`);
+    // Another validation run owns the scope, or this worker's own run was lost —
+    // park without burning retry budget, exactly like an upload-session conflict.
+    throw new UploadScopeConflictError(
+      summary.runLost ? validationRunLostMessage(job.plotID, job.censusID) : validationRunInProgressMessage(job.plotID, job.censusID)
+    );
   }
   if (summary.failedSteps > 0) {
     throw new NonRetryableJobError(`Validation completed with ${summary.failedSteps} failed step(s): ${summary.errors.join('; ')}`);

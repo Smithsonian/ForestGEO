@@ -228,7 +228,7 @@ export const ERROR_DETAILS_SHEET_WIDTH = 440;
 export const DBH_CHANGE_VALIDATION_CODES: ReadonlySet<string> = new Set(['1', '2']);
 export const DBH_CHANGE_PERCENT_FRACTION_DIGITS = 1;
 const PERCENT_SCALE = 100;
-const DBH_DISPLAY_FRACTION_DIGITS = 2;
+const DBH_HOM_DISPLAY_FRACTION_DIGITS = 2;
 const POSITIVE_SIGN = '+';
 const NEGATIVE_SIGN = '−';
 const PERCENT_SUFFIX = '%';
@@ -258,9 +258,9 @@ export function formatDbhChange(percent: number | null | undefined): string {
 export function formatDbhChangeFact(priorDBH: number, priorCensusNumber: number | null, currentDBH: unknown, percent: number | null): string {
   const current = toFiniteNumberOrNull(currentDBH);
   const priorPlace = priorCensusNumber === null ? 'the previous census' : `Census ${priorCensusNumber}`;
-  const now = current === null ? '—' : current.toFixed(DBH_DISPLAY_FRACTION_DIGITS);
+  const now = current === null ? '—' : current.toFixed(DBH_HOM_DISPLAY_FRACTION_DIGITS);
   const change = percent === null ? '' : `, a change of ${formatDbhChange(percent)}`;
-  return `DBH went from ${priorDBH.toFixed(DBH_DISPLAY_FRACTION_DIGITS)} in ${priorPlace} to ${now}${change}`;
+  return `DBH went from ${priorDBH.toFixed(DBH_HOM_DISPLAY_FRACTION_DIGITS)} in ${priorPlace} to ${now}${change}`;
 }
 
 function errorTypeCodeKey({ source, code }: Pick<ErrorTypeIdentity, 'source' | 'code'>): string {
@@ -292,6 +292,7 @@ export const DETAILS_SHEET_TEXT = {
   compareTitle: 'Compare with the other row',
   inspectRow: 'Inspect this row',
   codesHeading: 'Codes',
+  descriptionHeading: 'Description',
   uploadedCodes: 'Uploaded',
   materializedCodes: 'Materialized',
   retry: 'Retry',
@@ -300,6 +301,18 @@ export const DETAILS_SHEET_TEXT = {
   ingestionChip: 'Ingestion',
   unavailable: '—'
 } as const;
+
+const FACT_SEPARATOR = ' · ';
+const HOM_CHANGED_SUFFIX = ' (HOM changed)';
+
+export function formatErrorCodeLine(code: string, procedureName: string | null | undefined): string {
+  return procedureName ? `Code ${code}${FACT_SEPARATOR}${procedureName}` : `Code ${code}`;
+}
+
+export function formatPriorHomFact(priorHOM: number | null, homChanged: boolean): string | null {
+  if (priorHOM === null) return null;
+  return `Prior HOM ${priorHOM.toFixed(DBH_HOM_DISPLAY_FRACTION_DIGITS)}${homChanged ? HOM_CHANGED_SUFFIX : ''}`;
+}
 
 export function formatMeasurementHeading(measurementID: number): string {
   return `Measurement ${measurementID}`;
@@ -394,7 +407,7 @@ export const INGESTION_ERROR_FIELD_MAP: Record<string, string[]> = {
   // range) — the reason text doesn't say which pair, so route to both local and plot fields rather
   // than falsely pinning it on lx/ly alone.
   INVALID_COORDINATE: ['stemLocalX', 'stemLocalY', 'stemPlotX', 'stemPlotY'],
-  FIELD_TOO_LONG: [],
+  FIELD_TOO_LONG: ['treeTag', 'stemTag'],
   MISSING_MEASUREMENT_DATA: ['measuredDBH', 'measuredHOM'],
   // No field is at fault — the upload was cut off before the row was judged.
   INTERRUPTED_UPLOAD: [],
@@ -446,6 +459,10 @@ export const EMPTY_ERROR_CENSUS_TOTALS: ErrorCensusTotals = {
 
 export function buildErrorTypeKey({ source, code, message }: ErrorTypeIdentity): string {
   return JSON.stringify([source, code, message]);
+}
+
+export function formatExportErrorType(label: string): string {
+  return `${VIEW_ERRORS_TEXT.exportCsv}: ${label}`;
 }
 
 export function toErrorTypeIdentity({ source, code, message }: ErrorTypeIdentity): ErrorTypeIdentity {
@@ -627,11 +644,13 @@ export const VIEW_ERRORS_TEXT = {
   footnote: 'A measurement with several errors appears under each of them.',
   filteredToPrefix: 'Filtered to:',
   removeFilter: 'Remove filter',
+  selectCensus: 'Select a census to see its errors.',
   emptyCensus: 'No unresolved errors in this census.',
   emptyFiltered: 'No unresolved errors match these filters.',
   clearFilters: 'Clear filters',
   totalsLoadFailed: "Couldn't load the census totals.",
   totalsStale: 'These totals may be out of date.',
+  groupsUnavailable: 'The error totals could not be loaded, so the rows are shown without grouping.',
   rowsLoadFailed: "Couldn't load these rows.",
   rowsStale: DETAILS_SHEET_TEXT.rowsStale,
   retry: DETAILS_SHEET_TEXT.retry,

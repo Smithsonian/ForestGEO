@@ -701,6 +701,16 @@ describe('an audit write failure rolls back the mutation it was supposed to desc
   });
 });
 
+describe('a species code from the manual form', () => {
+  it('is stored without outer spaces, as measurement uploads look it up', async () => {
+    const species: FileRow = { family: 'Paddedaceae', genus: 'Paddedus', spcode: ' PADSP1 ', species: 'spatiosus', authority: null };
+    await inTransaction(tx => processSpecies({ connectionManager, rowData: species, schema, transactionID: tx, fullName: TEST_CHANGED_BY }));
+
+    const [stored] = await setupConnection!.query<RowDataPacket[]>(`SELECT SpeciesCode FROM \`${schema}\`.species WHERE SpeciesCode LIKE '%PADSP1%'`);
+    expect(stored).toEqual([{ SpeciesCode: 'PADSP1' }]);
+  });
+});
+
 describe('generic reference upserts racing a first insert (#507)', () => {
   it('audits a first insert and a changed update, but skips an identical retry', async () => {
     for (const description of ['first', 'updated', 'updated']) {

@@ -4,12 +4,15 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import ailogger from '@/ailogger';
 import { validateSchemaOrThrow } from '@/lib/db/sqlsecurity';
 import { requireUploadSessionOwnership, UploadSessionOwnershipError, UploadSessionState } from '@/config/uploadsessiontracker';
+import { buildCensusNotReplacedConflictBody, isUnreplacedCleanReuploadSession } from '@/lib/uploads/upload-session-replacement-marker';
 import { ingestBatch, IngestBatchAbortedError, OversizedSubBatchError, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
-import { BatchFamilyScopeError, discoverBatchFamily } from '@/lib/uploads/batch-family';
+import { BatchFamilyScopeError, discoverBatchFamily, familyRootOf, isArcgisCommitBatchShape } from '@/lib/uploads/batch-family';
 import { SETUP_FAILURE_CODES, setupFailureSummary } from '@/lib/uploads/setup-failure';
 import { fromQuery, withRouteAuthz, type RouteContext } from '@/lib/route-authz';
 import { auth } from '@/auth';
 import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
+import { getErrorCode } from '@/lib/errorhelpers';
+import { TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
 
 // Force Node.js runtime for database and Azure SDK compatibility
 // mysql2 and @azure/storage-* are not compatible with Edge Runtime
@@ -79,6 +82,10 @@ async function handler(request: NextRequest, context: RouteContext) {
   // 106,227 rows were still staged. Only a genuinely empty family may return
   // early; otherwise authorize the discovered scope and let ingestBatch resume.
   try {
+    if (!isArcgisCommitBatchShape(familyRootOf(batchID)) && (await isUnreplacedCleanReuploadSession(connectionManager, schema, sessionId))) {
+      ailogger.warn(`Refused ${fileID}-${batchID} for session ${sessionId}: its Clean Re-Upload has not replaced the census`);
+      return new NextResponse(JSON.stringify(buildCensusNotReplacedConflictBody(sessionId, fileID, batchID)), { status: HTTPResponses.CONFLICT });
+    }
     const family = await discoverBatchFamily((sql, sqlParams) => connectionManager.executeQuery(sql, sqlParams), schema, fileID, batchID);
 
     if (!family) {
@@ -106,7 +113,9 @@ async function handler(request: NextRequest, context: RouteContext) {
       return new NextResponse(JSON.stringify({ error: setupError.message, fileID, batchID }), { status: HTTPResponses.CONFLICT });
     }
     ailogger.error(`Setup phase failed for ${fileID}-${batchID}: ${setupError.message}`, setupError);
-    return new NextResponse(JSON.stringify({ error: `Setup failed: ${setupError.message}`, fileID, batchID }), { status: HTTPResponses.SERVICE_UNAVAILABLE });
+    return new NextResponse(JSON.stringify({ error: setupFailureSummary(getErrorCode(setupError)), fileID, batchID }), {
+      status: HTTPResponses.SERVICE_UNAVAILABLE
+    });
   }
 
   // withRouteAuthz already authenticated this request and does not forward the
@@ -141,7 +150,9 @@ async function handler(request: NextRequest, context: RouteContext) {
       );
     }
     ailogger.error(`Ingestion failed for ${fileID}-${batchID}: ${error.message}`, error);
-    return new NextResponse(JSON.stringify({ error: `Ingestion failed: ${error.message}`, fileID, batchID }), { status: HTTPResponses.SERVICE_UNAVAILABLE });
+    return new NextResponse(JSON.stringify({ error: ingestionFailureMessage(error), fileID, batchID }), {
+      status: HTTPResponses.SERVICE_UNAVAILABLE
+    });
   }
 
   if (result.noDataFound) {
@@ -164,6 +175,12 @@ async function handler(request: NextRequest, context: RouteContext) {
     }),
     { status: HTTPResponses.OK }
   );
+}
+
+/** These two errors carry app-written text; any other failure may carry SQL text. */
+function ingestionFailureMessage(error: unknown): string {
+  if (error instanceof BatchFamilyScopeError || error instanceof TransactionCommitOutcomeUnknownError) return error.message;
+  return setupFailureSummary(getErrorCode(error));
 }
 
 export const GET = withRouteAuthz('setupbulkprocedure/[fileID]/[batchID]', handler, { schema: fromQuery('schema') });

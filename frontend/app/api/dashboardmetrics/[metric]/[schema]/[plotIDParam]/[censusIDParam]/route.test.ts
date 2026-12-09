@@ -4,6 +4,7 @@ import { buildMeasuredStemCountSql, buildMeasuredTreeCountSql } from '@/config/d
 // ===== import the handler AFTER mocks =====
 import { GET } from './route';
 import ConnectionManager from '@/lib/db/connectionmanager';
+import { findUnknownSchemaResponse, unknownSchemaResponse } from '@/lib/schema-existence';
 
 // ===== hoisted spies/fixtures used by mocks =====
 const { _listBlobsIterable, getContainerClientMock, loggerInfo, loggerError, mockAuth, mockValidateContextualValues, mockAssertSchemaAccess } = vi.hoisted(
@@ -601,6 +602,21 @@ describe('GET /api/dashboardmetrics/[metric]/[schema]/[plotIDParam]/[censusIDPar
 
       // executeQuery was reached — the authorized fallback path completed normally
       expect(exec).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the 404 UNKNOWN_SCHEMA when context validation failed and the fallback authorized a schema that does not exist', async () => {
+      mockValidateContextualValues.mockResolvedValue({ success: false, response: unknownSchemaResponse() });
+      vi.mocked(findUnknownSchemaResponse).mockResolvedValueOnce(unknownSchemaResponse());
+      const exec = vi.spyOn((ConnectionManager as any).getInstance(), 'executeQuery');
+
+      const res = await callGET('CountTrees', 'myschema', '5', '3', 'GoodPlot');
+      const body = await res.json();
+      console.log(`[dashboardmetrics metric unknown schema] status=${res.status} body=${JSON.stringify(body)} queries=${exec.mock.calls.length}`);
+
+      expect(res.status).toBe(HTTPResponses.NOT_FOUND);
+      expect(body.code).toBe('UNKNOWN_SCHEMA');
+      expect(findUnknownSchemaResponse).toHaveBeenCalledWith('myschema', 'dashboardmetrics/[metric]');
+      expect(exec).not.toHaveBeenCalled();
     });
   });
 });

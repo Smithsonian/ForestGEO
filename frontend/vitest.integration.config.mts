@@ -25,8 +25,9 @@ export default defineConfig({
 
     // Route suites queue ConnectionManager responses; the per-request schema
     // quarantine lookup would consume one. See the file's comment for why the
-    // default is "nothing quarantined" and where the real behavior is proven.
-    setupFiles: ['tests/integration/setup/schema-quarantine-mock.ts'],
+    // default is "nothing quarantined" and where the real behavior is proven. The
+    // schema-existence lookup is stubbed the same way, to "every schema exists".
+    setupFiles: ['tests/integration/setup/schema-quarantine-mock.ts', 'tests/integration/setup/schema-existence-mock.ts'],
 
     // SAFETY: ConnectionManager connects via getPoolMonitorInstance(), whose
     // sqlConfig.host = process.env.AZURE_SQL_SERVER — which points at PRODUCTION

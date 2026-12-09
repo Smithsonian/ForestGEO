@@ -3,7 +3,14 @@
 import React, { useState } from 'react';
 import { Alert, Button, Chip, Sheet, Stack, Tab, TabList, TabPanel, Table, Tabs, Typography } from '@mui/joy';
 import { ReviewStates } from '@/config/macros/uploadsystemmacros';
-import { RevisionCollapsedRow, RevisionInvalidRow, RevisionMatchCounts, RevisionMatchedRow, RevisionNewRowCandidate } from '@/config/revisionuploadtypes';
+import {
+  RevisionCollapsedRow,
+  RevisionInvalidRow,
+  RevisionMatchCounts,
+  RevisionMatchedRow,
+  RevisionNewRowCandidate,
+  RevisionUnchangedFailedRow
+} from '@/config/revisionuploadtypes';
 import { BulkEditPlan } from '@/config/editplan/types';
 import ImpactSummary from '@/components/editplan/impactsummary';
 
@@ -11,8 +18,9 @@ interface UploadRevisionMatchProps {
   matchedRows: RevisionMatchedRow[];
   newRows: RevisionNewRowCandidate[];
   invalidRows: RevisionInvalidRow[];
-  /** Rows collapsed into an earlier same-key row that differed only beyond stored DECIMAL(12,6) precision. See RevisionCollapsedRow. */
+  /** Rows collapsed into an earlier same-key row that store the same values. See RevisionCollapsedRow. */
   collapsedRows?: RevisionCollapsedRow[];
+  unchangedFailedRows?: RevisionUnchangedFailedRow[];
   counts: RevisionMatchCounts;
   bulkPlan?: BulkEditPlan;
   schema: string;
@@ -113,7 +121,19 @@ export const NEW_ROWS_TAB_EXPLANATION =
   'These rows did not match an existing measurement in the active census and will be inserted as new measurements if you include them when applying.';
 
 export default function UploadRevisionMatch(props: Readonly<UploadRevisionMatchProps>) {
-  const { matchedRows, newRows, invalidRows, collapsedRows = [], counts, bulkPlan, preflightWarning, onApply, handleReturnToStart, onRefreshMatch } = props;
+  const {
+    matchedRows,
+    newRows,
+    invalidRows,
+    collapsedRows = [],
+    unchangedFailedRows = [],
+    counts,
+    bulkPlan,
+    preflightWarning,
+    onApply,
+    handleReturnToStart,
+    onRefreshMatch
+  } = props;
 
   const [includeNewRows, setIncludeNewRows] = useState(false);
   const [impactSummaryOpen, setImpactSummaryOpen] = useState(false);
@@ -199,7 +219,12 @@ export default function UploadRevisionMatch(props: Readonly<UploadRevisionMatchP
         )}
         {collapsedRows.length > 0 && (
           <Chip color="neutral" variant="soft" size="lg" data-testid="revision-collapsed-chip">
-            {collapsedRows.length} {collapsedRows.length === 1 ? 'row' : 'rows'} collapsed (precision-only duplicate)
+            {collapsedRows.length} {collapsedRows.length === 1 ? 'row' : 'rows'} collapsed (same values as an earlier row)
+          </Chip>
+        )}
+        {unchangedFailedRows.length > 0 && (
+          <Chip color="neutral" variant="soft" size="lg" data-testid="revision-unchanged-failed-chip">
+            {unchangedFailedRows.length} failed {unchangedFailedRows.length === 1 ? 'row' : 'rows'} unchanged
           </Chip>
         )}
         {rowsWithIdentityChanges.length > 0 && (
@@ -431,7 +456,8 @@ export default function UploadRevisionMatch(props: Readonly<UploadRevisionMatchP
           <TabPanel value="collapsed">
             <Stack spacing={2}>
               <Typography level="body-md" color="neutral">
-                These rows match an earlier row in this upload at the stored measurement precision. The earlier row is kept; see which row below.
+                These rows store the same values as an earlier row in this upload: a number written differently (11.50 and 11.5) or a difference beyond the
+                stored precision. The earlier row is kept; see which row below.
               </Typography>
               <Sheet variant="outlined" sx={{ borderRadius: 'sm', overflow: 'auto', maxHeight: 480 }}>
                 <Table stickyHeader hoverRow size="sm">

@@ -27,8 +27,10 @@ import {
   FALLBACK_ERROR_MESSAGE,
   formatContradictionCaption,
   formatDbhChange,
+  formatErrorCodeLine,
   formatErrorTypeLabel,
   formatFixFailedUploads,
+  formatPriorHomFact,
   formatViewErrorsFactsLine,
   INGESTION_ERROR_FIELD_MAP,
   isErrorExplorerNumberField,
@@ -58,6 +60,10 @@ describe('INGESTION_ERROR_FIELD_MAP', () => {
     expect(INGESTION_ERROR_FIELD_MAP.NON_NUMERIC_COORDINATE).toEqual(['stemLocalX', 'stemLocalY', 'stemPlotX', 'stemPlotY']);
     expect(INGESTION_ERROR_FIELD_MAP.INVALID_DATE).toEqual(['measurementDate']);
     expect(INGESTION_ERROR_FIELD_MAP.MALFORMED_ROW).toEqual(['treeTag', 'stemTag']);
+  });
+
+  it('points FIELD_TOO_LONG at the tag cells an upload rejects for length', () => {
+    expect(INGESTION_ERROR_FIELD_MAP.FIELD_TOO_LONG).toEqual(['treeTag', 'stemTag']);
   });
 
   it('keeps the retired MISSING_FIELD_COORDINATES entry so pre-split rows still highlight their coordinates', () => {
@@ -293,6 +299,26 @@ describe('text helpers', () => {
 
   it('maps DUPLICATE_TAG_STEMTAG to the tree and stem tag columns (P2-6)', () => {
     expect(INGESTION_ERROR_FIELD_MAP.DUPLICATE_TAG_STEMTAG).toEqual(['treeTag', 'stemTag']);
+  });
+});
+
+describe('details sheet fact formatters', () => {
+  it.each([
+    ['14', 'ValidateFindInvalidAttributeCodes', 'Code 14 · ValidateFindInvalidAttributeCodes'],
+    ['14', null, 'Code 14'],
+    ['14', '', 'Code 14'],
+    ['INVALID_SPECIES', undefined, 'Code INVALID_SPECIES']
+  ])('formats code %s with procedure %s', (code, procedureName, expected) => {
+    expect(formatErrorCodeLine(code, procedureName)).toBe(expected);
+  });
+
+  it.each([
+    [1.3, false, 'Prior HOM 1.30'],
+    [1.3, true, 'Prior HOM 1.30 (HOM changed)'],
+    [1.345679, false, 'Prior HOM 1.35'],
+    [null, true, null]
+  ])('formats prior HOM %s changed=%s', (priorHOM, homChanged, expected) => {
+    expect(formatPriorHomFact(priorHOM, homChanged)).toBe(expected);
   });
 });
 

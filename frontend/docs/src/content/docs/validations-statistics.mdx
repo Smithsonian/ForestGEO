@@ -31,6 +31,32 @@ The validation system performs automated checks on your measurement data to iden
 Validation errors do **not** prevent your data from being saved. Data is saved but flagged for review, allowing you to fix issues after upload.
 :::
 
+### Following the Validation Pass
+
+For most uploads the validation pass is driven by the browser tab that started it. When your upload is processed in the background (see [Background uploads](/ForestGEO/upload-process-breakdown/#background-uploads)), the server runs the validation and no tab needs to stay open. A small indicator beside the selected census in the sidebar shows how it is going. Select it to open **Background Validation**, which gives the details.
+
+| Indicator                       | Meaning                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A spinner with `n/m`            | Validation is running; `n` of `m` steps are done. If another tab or session is running it, opening the indicator says "Validation is running in another tab or session. This page shows its progress."                                                                                                                                                                                                       |
+| **Validation waiting**          | Validation of your upload has not started: another validation of this census is running, or stopped in the last few minutes. It starts by itself when that one finishes, at the next check (about every 10 seconds) or when you return to the tab, as long as the tab stays open. **Run validation** tries again at once, but it cannot start while the other validation is still running.                                                                                              |
+| **Validation not started**      | Nothing is being validated. The message says why, and **Run validation** tries again at once in either case. See the two cases below the table. |
+| A green check, or a warning icon | The last validation of this census passed, or reported failures.                                                                                                                                                                                                                                                                                                                                               |
+
+When **Validation not started** appears, the message tells you which case it is:
+
+- "Validation could not start because another change to this census was being saved." Validation of your upload starts by itself at the next check (about every 10 seconds) once that change has finished.
+- "Validation could not be started." For example, the server did not answer. The validation tries again when you return to the tab, but not at the 10-second check.
+
+The "Upload Complete!" screen of the upload that asked for the validation shows the same message and **Run validation** button when validation is waiting or was not started. If it adds "The checks for this upload have not completed.", the checks on the uploaded rows are not finished, and **Run validation** runs them.
+
+If a tab loses the validation it was running (for example, the computer slept for several minutes and another tab took it over), it stops and shows the validation that replaced it. If nothing else is running it, the tab starts it again at its next check.
+
+:::note
+When the tab runs the validation, keep it open until validation finishes. If you close it while validation is running, validation stops. Your next visit to the census (a page load) picks it up, and so does another tab that is already showing the validation's progress or waiting on it, after about two and a half minutes; the validation then starts again. A tab that is showing a finished result or nothing does not check until you return to it. Until it has run, the uploaded rows show as **Pending** in View Data.
+
+A waiting validation is remembered only by the tab of the upload. If you reload or close that tab before the validation starts, it is not started for you: run it from View Data with **More actions → Run validations**.
+:::
+
 ### Accessing the Validations Page
 
 Navigate to **Census Hub → Validations** to:

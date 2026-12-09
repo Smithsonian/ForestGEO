@@ -522,6 +522,7 @@ export async function analyzeBulk(
   options: AnalyzeEditOptions = {}
 ): Promise<BulkEditPlan> {
   const rowPlans: RowPlan[] = [];
+  const rowOptions: AnalyzeEditOptions = { ...options, decimalPrecision: 'stored' };
 
   // --- Phase 1: analyze, do not decide. ---
   // Every matched row is run through `analyzeEdit` and its data blockers are
@@ -539,7 +540,7 @@ export async function analyzeBulk(
     // into an invalid-row entry keeps the whole batch analyzable and forces
     // a plan-hash drift that the apply endpoint surfaces to the UI.
     try {
-      const plan = await analyzeEdit(cm, schema, dataType, plotID, censusID, matched.targetID, matched.newRow, transactionID, options);
+      const plan = await analyzeEdit(cm, schema, dataType, plotID, censusID, matched.targetID, matched.newRow, transactionID, rowOptions);
       const dataBlockers = (plan.errors ?? []).filter(isBlockingDataError);
       analyzedRows.push({ rowIndex: matched.rowIndex, targetID: matched.targetID, plan, explicitSpeciesCode: matched.explicitSpeciesCode, dataBlockers });
     } catch (err) {

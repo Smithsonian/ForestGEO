@@ -17,6 +17,9 @@ import { SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 import { buildFileUploadChangelogRecordID } from '@/lib/uploads/file-names';
+import { classifyChanges, describeExportedRows, exportedRowsForPlot } from './helpers/changeexportprobe';
+import { SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
+import { familyRootOf } from '@/lib/uploads/batch-family';
 
 // ---------------------------------------------------------------------------
 // Safety guard — setupTestDatabase DROPs/CREATEs its schema; never run remote.
@@ -122,10 +125,13 @@ import {
   EmptyMeasurementUploadError,
   replaceCensusForCleanReupload,
   stageMeasurementChunk,
+  StagedRowsMismatchError,
   type CensusReplacementParams,
+  type IncomingBatch,
+  type StageChunkInput,
   type StageMeasurementChunkParams
 } from '@/lib/uploads/stage-measurements';
-import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
+import { ensureUploadSessionsTable, UploadSessionOwnershipError, UploadSessionState } from '@/config/uploadsessiontracker';
 import { TEMPORARY_MEASUREMENT_INSERT_COLUMNS } from '@/lib/ingestion/temporary-measurements';
 import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
 import { resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
@@ -295,15 +301,10 @@ describe('stageMeasurementChunk — integration', () => {
     return rows.length === 0 || rows[0].marker === null ? null : String(rows[0].marker);
   }
 
-  /** The sync route's and worker's production sequence: finish the census replacement, then open the staging transaction. */
-  async function replaceThenBegin(overrides: Partial<StageMeasurementChunkParams> = {}): Promise<string> {
-    const replacementParams = baseReplacementParams(overrides);
-    if (replacementParams.uploadSessionID !== null) await ensureUploadSession(replacementParams.uploadSessionID);
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
-    console.log(
-      `[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount} ` +
-        `session=${replacementParams.uploadSessionID}`
-    );
+  /** A Clean Re-Upload stages first: this seeds the session the chunk needs and opens the staging transaction. Nothing is replaced. */
+  async function beginStagingTransaction(overrides: Partial<StageMeasurementChunkParams> = {}): Promise<string> {
+    const { uploadSessionID } = baseChunkParams(overrides);
+    if (uploadSessionID !== null) await ensureUploadSession(uploadSessionID);
     return connectionManager.beginTransaction();
   }
 
@@ -312,11 +313,38 @@ describe('stageMeasurementChunk — integration', () => {
     if (existing.length === 0) await seedUploadSession(sessionID);
   }
 
-  function baseParams(transactionID: string, overrides: Partial<StageMeasurementChunkParams> = {}): StageMeasurementChunkParams {
-    return { ...baseReplacementParams(overrides), transactionID, ...overrides };
+  async function setSessionState(sessionID: string, state: UploadSessionState): Promise<void> {
+    await connection.query(`UPDATE upload_sessions SET state = ? WHERE session_id = ?`, [state, sessionID]);
   }
 
-  function baseReplacementParams(overrides: Partial<StageMeasurementChunkParams> = {}): CensusReplacementParams {
+  /** What a finished upload declares to the replacement: the file stored under FILE_NAME and BATCH_ID unless told otherwise. */
+  function replacementParams(incomingBatches: IncomingBatch[] = [storedFile()], uploadSessionID: string = UPLOAD_SESSION_ID): CensusReplacementParams {
+    return { schema, plotID, censusID, uploadSessionID, incomingBatches, changedBy: CHANGED_BY };
+  }
+
+  function storedFile(overrides: Partial<IncomingBatch> = {}): IncomingBatch {
+    return { fileName: FILE_NAME, batchID: BATCH_ID, expectedRows: EXPECTED_STAGED_ROW_COUNT, ...overrides };
+  }
+
+  /** The upload has stored every file: the session finishes uploading, then the census is replaced. */
+  async function replaceAfterUpload(params: CensusReplacementParams = replacementParams()) {
+    await setSessionState(params.uploadSessionID, UploadSessionState.UPLOADED);
+    const replacement = await replaceCensusForCleanReupload(connectionManager, params);
+    console.log(`[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
+    return replacement;
+  }
+
+  async function stageCommitted(overrides: Partial<StageMeasurementChunkParams> = {}): Promise<void> {
+    const transactionID = await beginStagingTransaction(overrides);
+    await stageMeasurementChunk(connectionManager, baseParams(transactionID, overrides));
+    await connectionManager.commitTransaction(transactionID);
+  }
+
+  function baseParams(transactionID: string, overrides: Partial<StageMeasurementChunkParams> = {}): StageMeasurementChunkParams {
+    return { ...baseChunkParams(overrides), transactionID, ...overrides };
+  }
+
+  function baseChunkParams(overrides: Partial<StageMeasurementChunkParams> = {}): StageChunkInput {
     return {
       schema,
       fileName: FILE_NAME,
@@ -352,7 +380,7 @@ describe('stageMeasurementChunk — integration', () => {
   }
 
   it('stages a fixture chunk through server-side resolution and inserts the exact column values', async () => {
-    const transactionID = await replaceThenBegin();
+    const transactionID = await beginStagingTransaction();
     const result = await stageMeasurementChunk(connectionManager, baseParams(transactionID));
     await connectionManager.commitTransaction(transactionID);
 
@@ -398,7 +426,7 @@ describe('stageMeasurementChunk — integration', () => {
     }
 
     // Row 1 — proves alias headers resolved (treetag→TreeTag, speciescode→SpeciesCode)
-    // and that lx/ly keep 6-decimal precision while dbh/hom round to 2.
+    // and that lx/ly keep 6-decimal precision.
     const row1 = staged[0];
     expect(row1.TreeTag).toBe('T0001');
     expect(row1.StemTag).toBe('1');
@@ -423,7 +451,7 @@ describe('stageMeasurementChunk — integration', () => {
     const row3 = staged[2];
     expect(row3.TreeTag).toBe('T0003');
     expect(row3.SpeciesCode).toBe('PINUST');
-    expect(Number(row3.DBHText)).toBeCloseTo(30.13, 2); // 30.125 rounds to 2 decimals
+    expect(row3.DBHText, 'a three-decimal DBH is staged unrounded (contract 7, #612)').toBe('30.125000');
     expect(row3.Codes).toBeNull();
 
     // Row 4
@@ -533,7 +561,7 @@ describe('stageMeasurementChunk — integration', () => {
       });
 
     try {
-      const transactionID = await replaceThenBegin({
+      const transactionID = await beginStagingTransaction({
         fileName: 'stage-measurements-drop-fixture.csv',
         batchID: 'stage-drop-batch-0001',
         rawRows,
@@ -670,7 +698,7 @@ describe('stageMeasurementChunk — integration', () => {
     const firstFixture = buildTwoRowDropFixture(DROPPED_TREETAG, '-0.271', '267.5');
     const firstSpy = buildTreeTagDropSpy(DROPPED_TREETAG);
     try {
-      const tx1 = await replaceThenBegin({ fileName, batchID, ...firstFixture });
+      const tx1 = await beginStagingTransaction({ fileName, batchID, ...firstFixture });
       await stageMeasurementChunk(connectionManager, baseParams(tx1, { fileName, batchID, ...firstFixture }));
       await connectionManager.commitTransaction(tx1);
     } finally {
@@ -689,7 +717,7 @@ describe('stageMeasurementChunk — integration', () => {
     const secondFixture = buildTwoRowDropFixture(DROPPED_TREETAG, '-0.512', '301.25');
     const secondSpy = buildTreeTagDropSpy(DROPPED_TREETAG);
     try {
-      const tx2 = await replaceThenBegin({ fileName, batchID, ...secondFixture });
+      const tx2 = await beginStagingTransaction({ fileName, batchID, ...secondFixture });
       await stageMeasurementChunk(connectionManager, baseParams(tx2, { fileName, batchID, ...secondFixture }));
       await connectionManager.commitTransaction(tx2);
     } finally {
@@ -732,7 +760,7 @@ describe('stageMeasurementChunk — integration', () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       const spy = buildTreeTagDropSpy(DROPPED_TREETAG);
       try {
-        const tx = await replaceThenBegin({ fileName, batchID, ...fixture });
+        const tx = await beginStagingTransaction({ fileName, batchID, ...fixture });
         await stageMeasurementChunk(connectionManager, baseParams(tx, { fileName, batchID, ...fixture }));
         await connectionManager.commitTransaction(tx);
       } finally {
@@ -776,7 +804,7 @@ describe('stageMeasurementChunk — integration', () => {
     });
 
     try {
-      const transactionID = await replaceThenBegin({ fileName, batchID, ...fixture });
+      const transactionID = await beginStagingTransaction({ fileName, batchID, ...fixture });
       // finally-bounded: if the `rejects` assertion itself throws (e.g. the
       // call unexpectedly resolves), the transaction must still be rolled
       // back, or it dangles open and every later test's beginTransaction in
@@ -803,7 +831,7 @@ describe('stageMeasurementChunk — integration', () => {
   });
 
   it('countStagedRows matches insertedCount for the staged scope and 0 elsewhere', async () => {
-    const transactionID = await replaceThenBegin();
+    const transactionID = await beginStagingTransaction();
     const result = await stageMeasurementChunk(connectionManager, baseParams(transactionID));
     await connectionManager.commitTransaction(transactionID);
 
@@ -818,11 +846,11 @@ describe('stageMeasurementChunk — integration', () => {
   });
 
   it('re-staging the identical chunk with the same batchID re-inserts rows (no unique key on temporarymeasurements) and reports droppedCount=0', async () => {
-    const firstTransactionID = await replaceThenBegin();
+    const firstTransactionID = await beginStagingTransaction();
     const firstResult = await stageMeasurementChunk(connectionManager, baseParams(firstTransactionID));
     await connectionManager.commitTransaction(firstTransactionID);
 
-    const secondTransactionID = await replaceThenBegin();
+    const secondTransactionID = await beginStagingTransaction();
     const secondResult = await stageMeasurementChunk(connectionManager, baseParams(secondTransactionID));
     await connectionManager.commitTransaction(secondTransactionID);
 
@@ -875,11 +903,11 @@ describe('stageMeasurementChunk — integration', () => {
   it('staging a genuinely NEW batchID for the same attempt accumulates into the running total (#507)', async () => {
     const NEW_CHUNK_BATCH_ID = 'stage-batch-0001-chunk2';
 
-    const firstTransactionID = await replaceThenBegin();
+    const firstTransactionID = await beginStagingTransaction();
     const firstResult = await stageMeasurementChunk(connectionManager, baseParams(firstTransactionID));
     await connectionManager.commitTransaction(firstTransactionID);
 
-    const secondTransactionID = await replaceThenBegin({ batchID: NEW_CHUNK_BATCH_ID });
+    const secondTransactionID = await beginStagingTransaction({ batchID: NEW_CHUNK_BATCH_ID });
     const secondResult = await stageMeasurementChunk(connectionManager, baseParams(secondTransactionID, { batchID: NEW_CHUNK_BATCH_ID }));
     await connectionManager.commitTransaction(secondTransactionID);
 
@@ -914,11 +942,11 @@ describe('stageMeasurementChunk — integration', () => {
     const CHUNK_0_IDENTITY = `${BATCH_ID}:chunk0`;
     const CHUNK_1_IDENTITY = `${BATCH_ID}:chunk1`;
 
-    const chunk0TransactionID = await replaceThenBegin({ chunkIdentity: CHUNK_0_IDENTITY });
+    const chunk0TransactionID = await beginStagingTransaction({ chunkIdentity: CHUNK_0_IDENTITY });
     const chunk0Result = await stageMeasurementChunk(connectionManager, baseParams(chunk0TransactionID, { chunkIdentity: CHUNK_0_IDENTITY }));
     await connectionManager.commitTransaction(chunk0TransactionID);
 
-    const chunk1TransactionID = await replaceThenBegin({ chunkIdentity: CHUNK_1_IDENTITY });
+    const chunk1TransactionID = await beginStagingTransaction({ chunkIdentity: CHUNK_1_IDENTITY });
     const chunk1Result = await stageMeasurementChunk(connectionManager, baseParams(chunk1TransactionID, { chunkIdentity: CHUNK_1_IDENTITY }));
     await connectionManager.commitTransaction(chunk1TransactionID);
 
@@ -938,7 +966,7 @@ describe('stageMeasurementChunk — integration', () => {
     // A worker retry of chunk 0 (same batchID, same chunkIdentity — the
     // worker reprocesses the file from chunkIndex 0 again after a transient
     // failure further down the file).
-    const chunk0RetryTransactionID = await replaceThenBegin({ chunkIdentity: CHUNK_0_IDENTITY });
+    const chunk0RetryTransactionID = await beginStagingTransaction({ chunkIdentity: CHUNK_0_IDENTITY });
     const chunk0RetryResult = await stageMeasurementChunk(connectionManager, baseParams(chunk0RetryTransactionID, { chunkIdentity: CHUNK_0_IDENTITY }));
     await connectionManager.commitTransaction(chunk0RetryTransactionID);
     expect(chunk0RetryResult.insertedCount).toBe(EXPECTED_STAGED_ROW_COUNT);
@@ -961,12 +989,12 @@ describe('stageMeasurementChunk — integration', () => {
     const rowsA = Array.from({ length: 100 }, (_, index) => fixtureRow({ treetag: `SIZEDA${index}`, quadrat: 'Q01', speciescode: 'ACERRU' }));
     const rowsB = Array.from({ length: 50 }, (_, index) => fixtureRow({ treetag: `SIZEDB${index}`, quadrat: 'Q01', speciescode: 'ACERRU' }));
 
-    const txA = await replaceThenBegin({ chunkIdentity: CHUNK_A_IDENTITY, rawRows: rowsA });
+    const txA = await beginStagingTransaction({ chunkIdentity: CHUNK_A_IDENTITY, rawRows: rowsA });
     const resultA = await stageMeasurementChunk(connectionManager, baseParams(txA, { chunkIdentity: CHUNK_A_IDENTITY, rawRows: rowsA }));
     await connectionManager.commitTransaction(txA);
     expect(resultA.insertedCount).toBe(100);
 
-    const txB = await replaceThenBegin({ chunkIdentity: CHUNK_B_IDENTITY, rawRows: rowsB });
+    const txB = await beginStagingTransaction({ chunkIdentity: CHUNK_B_IDENTITY, rawRows: rowsB });
     const resultB = await stageMeasurementChunk(connectionManager, baseParams(txB, { chunkIdentity: CHUNK_B_IDENTITY, rawRows: rowsB }));
     await connectionManager.commitTransaction(txB);
     expect(resultB.insertedCount).toBe(50);
@@ -978,7 +1006,7 @@ describe('stageMeasurementChunk — integration', () => {
 
     // A retry of chunk A (same chunkIdentity) must REPLACE its own
     // contribution, not add a third 100 on top of the existing 150.
-    const txARetry = await replaceThenBegin({ chunkIdentity: CHUNK_A_IDENTITY, rawRows: rowsA });
+    const txARetry = await beginStagingTransaction({ chunkIdentity: CHUNK_A_IDENTITY, rawRows: rowsA });
     const resultARetry = await stageMeasurementChunk(connectionManager, baseParams(txARetry, { chunkIdentity: CHUNK_A_IDENTITY, rawRows: rowsA }));
     await connectionManager.commitTransaction(txARetry);
     expect(resultARetry.insertedCount).toBe(100);
@@ -994,11 +1022,11 @@ describe('stageMeasurementChunk — integration', () => {
     const POSITION_1_IDENTITY = `${BATCH_ID}:chunk1`;
     const POSITION_2_IDENTITY = `${BATCH_ID}:chunk2`;
 
-    const tx1 = await replaceThenBegin({ chunkIdentity: POSITION_1_IDENTITY, rawRows: sharedRows });
+    const tx1 = await beginStagingTransaction({ chunkIdentity: POSITION_1_IDENTITY, rawRows: sharedRows });
     await stageMeasurementChunk(connectionManager, baseParams(tx1, { chunkIdentity: POSITION_1_IDENTITY, rawRows: sharedRows }));
     await connectionManager.commitTransaction(tx1);
 
-    const tx2 = await replaceThenBegin({ chunkIdentity: POSITION_2_IDENTITY, rawRows: sharedRows });
+    const tx2 = await beginStagingTransaction({ chunkIdentity: POSITION_2_IDENTITY, rawRows: sharedRows });
     await stageMeasurementChunk(connectionManager, baseParams(tx2, { chunkIdentity: POSITION_2_IDENTITY, rawRows: sharedRows }));
     await connectionManager.commitTransaction(tx2);
 
@@ -1012,7 +1040,7 @@ describe('stageMeasurementChunk — integration', () => {
     const SECOND_ATTEMPT_SESSION_ID = 'stage-int-test-session-second-attempt';
     await seedUploadSession(UPLOAD_SESSION_ID);
 
-    const firstAttemptTransactionID = await replaceThenBegin({ uploadSessionID: UPLOAD_SESSION_ID });
+    const firstAttemptTransactionID = await beginStagingTransaction({ uploadSessionID: UPLOAD_SESSION_ID });
     await stageMeasurementChunk(connectionManager, baseParams(firstAttemptTransactionID, { uploadSessionID: UPLOAD_SESSION_ID }));
     await connectionManager.commitTransaction(firstAttemptTransactionID);
 
@@ -1033,7 +1061,10 @@ describe('stageMeasurementChunk — integration', () => {
     // attempt's session ended). This must never be merged into the first
     // attempt's running totals: buildFileUploadChangelogRecordID keys the
     // changelog row by attempt, not by filename alone.
-    const secondAttemptTransactionID = await replaceThenBegin({ uploadSessionID: SECOND_ATTEMPT_SESSION_ID, batchID: 'stage-batch-0001-second-attempt' });
+    const secondAttemptTransactionID = await beginStagingTransaction({
+      uploadSessionID: SECOND_ATTEMPT_SESSION_ID,
+      batchID: 'stage-batch-0001-second-attempt'
+    });
     await stageMeasurementChunk(
       connectionManager,
       baseParams(secondAttemptTransactionID, { uploadSessionID: SECOND_ATTEMPT_SESSION_ID, batchID: 'stage-batch-0001-second-attempt' })
@@ -1055,6 +1086,89 @@ describe('stageMeasurementChunk — integration', () => {
       expect(metadata.rowCount, `attempt ${row.RecordID} must report its OWN count, not the other attempt's`).toBe(EXPECTED_STAGED_ROW_COUNT);
       expect(metadata.batchCount).toBe(1);
     }
+  });
+
+  it('exports two attempts of one file name as two file_upload rows and two measurement rollups, one per base batch (#592 D3, D5)', async () => {
+    const DROPPED_TREETAG = 'T0001';
+    const DROPPED_PER_ATTEMPT = 1;
+    const SECOND_ATTEMPT_SESSION_ID = 'stage-int-test-session-export-second';
+    const SECOND_ATTEMPT_BATCH_ID = 'stage-batch-0001-export-second';
+    await seedUploadSession(UPLOAD_SESSION_ID);
+
+    const firstSpy = buildTreeTagDropSpy(DROPPED_TREETAG);
+    try {
+      const firstAttemptTransactionID = await beginStagingTransaction({ uploadSessionID: UPLOAD_SESSION_ID });
+      await stageMeasurementChunk(connectionManager, baseParams(firstAttemptTransactionID, { uploadSessionID: UPLOAD_SESSION_ID }));
+      await connectionManager.commitTransaction(firstAttemptTransactionID);
+    } finally {
+      firstSpy.mockRestore();
+    }
+
+    // Only one session per scope may be active (see the test above); end the first before seeding the second.
+    await connection.query(`UPDATE upload_sessions SET state = 'completed' WHERE session_id = ?`, [UPLOAD_SESSION_ID]);
+    await seedUploadSession(SECOND_ATTEMPT_SESSION_ID);
+
+    const secondSpy = buildTreeTagDropSpy(DROPPED_TREETAG);
+    try {
+      const secondOverrides = { uploadSessionID: SECOND_ATTEMPT_SESSION_ID, batchID: SECOND_ATTEMPT_BATCH_ID };
+      const secondAttemptTransactionID = await beginStagingTransaction(secondOverrides);
+      await stageMeasurementChunk(connectionManager, baseParams(secondAttemptTransactionID, secondOverrides));
+      await connectionManager.commitTransaction(secondAttemptTransactionID);
+    } finally {
+      secondSpy.mockRestore();
+    }
+
+    // 1. Classification first: each attempt's parked row must be an upload-pipeline row (§6.3).
+    const [parkedAuditRows] = await connection.query<RowDataPacket[]>(
+      `SELECT ChangeID, NewRowState FROM unifiedchangelog WHERE TableName = 'coremeasurements' AND Operation = 'INSERT' ORDER BY ChangeID`
+    );
+    console.log(`[export two-attempts] parked audit rows: ${JSON.stringify(parkedAuditRows)}`);
+    expect(parkedAuditRows, 'one parked row audited per attempt').toHaveLength(2);
+    const parkedClassification = await classifyChanges(
+      connection,
+      schema,
+      parkedAuditRows.map(row => Number(row.ChangeID))
+    );
+    console.log(`[export two-attempts] classification: ${JSON.stringify(parkedClassification)}`);
+    for (const change of parkedClassification) {
+      expect(change, `parked row change ${change.changeID} must be an upload-pipeline row; if not, STOP and report (see the plan)`).toMatchObject({
+        isUploadPipelineRow: true,
+        isDetailRow: false
+      });
+    }
+
+    // 2. The export: one summary row per attempt, and one "added" rollup per base batch under the same file.
+    const exportedRows = await exportedRowsForPlot(connection, schema, plotID);
+    console.log(`[export two-attempts] exported rows:\n${describeExportedRows(exportedRows)}`);
+
+    const fileUploadExportRows = exportedRows.filter(row => row.ChangedTable === 'file_upload');
+    expect(fileUploadExportRows.map(row => String(row.PrimaryKey)).sort(), 'the stored RecordID is never split or merged').toEqual(
+      [buildFileUploadChangelogRecordID(FILE_NAME, UPLOAD_SESSION_ID), buildFileUploadChangelogRecordID(FILE_NAME, SECOND_ATTEMPT_SESSION_ID)].sort()
+    );
+    for (const row of fileUploadExportRows) {
+      expect([row.ChangedColumn, row.Action]).toEqual([SUMMARY_COLUMN_MARKER, 'I']);
+      expect(String(row.Description).startsWith(`Uploaded ${FILE_NAME} (measurements, `), String(row.Description)).toBe(true);
+      expect(
+        String(row.Description).endsWith(`: ${EXPECTED_STAGED_ROW_COUNT - DROPPED_PER_ATTEMPT} rows staged, ${DROPPED_PER_ATTEMPT} dropped, in 1 chunk(s)`),
+        String(row.Description)
+      ).toBe(true);
+    }
+
+    // The second attempt's census replacement may also remove the first attempt's parked row (a D rollup); only the I rollups are counted here.
+    const addedRollups = exportedRows.filter(
+      row => row.ChangedTable === 'coremeasurements' && row.ChangedColumn === SUMMARY_COLUMN_MARKER && row.Action === 'I'
+    );
+    expect(
+      addedRollups.map(row => [row.PrimaryKey, row.Description]),
+      'the same file name under two base batches is two uploads'
+    ).toEqual([
+      [FILE_NAME, `Upload ${FILE_NAME}: added ${DROPPED_PER_ATTEMPT} measurement rows (batch ${familyRootOf(BATCH_ID)})`],
+      [FILE_NAME, `Upload ${FILE_NAME}: added ${DROPPED_PER_ATTEMPT} measurement rows (batch ${familyRootOf(SECOND_ATTEMPT_BATCH_ID)})`]
+    ]);
+    expect(
+      exportedRows.filter(row => row.ChangedTable === 'coremeasurements' && row.ChangedColumn !== SUMMARY_COLUMN_MARKER),
+      'no parked row is expanded field by field'
+    ).toEqual([]);
   });
 
   // ---------------------------------------------------------------------------
@@ -1144,11 +1258,12 @@ describe('stageMeasurementChunk — integration', () => {
   });
 
   // -------------------------------------------------------------------------
-  // CLEAN_REUPLOAD census replacement runs ONCE per upload session
+  // CLEAN_REUPLOAD: files are staged first, then the census is replaced once
   // -------------------------------------------------------------------------
 
   const SECOND_FILE_NAME = 'stage-measurements-fixture-b.csv';
   const SECOND_BATCH_ID = 'stage-batch-0002';
+  const SESSION_LOCK_PROBE_MS = 750;
 
   /**
    * Stands in for the failure rows an earlier file of the same upload already
@@ -1170,96 +1285,161 @@ describe('stageMeasurementChunk — integration', () => {
     return Number(rows[0].count);
   }
 
-  it('keeps the failure rows an earlier file of the SAME upload session recorded', async () => {
+  it('staging a second file of the same upload session leaves the census untouched, whatever it holds', async () => {
     await seedUploadSession(UPLOAD_SESSION_ID);
-
-    // File A of the upload stages and records two rejected rows.
-    const firstTransactionID = await replaceThenBegin();
-    await stageMeasurementChunk(connectionManager, baseParams(firstTransactionID));
-    await connectionManager.commitTransaction(firstTransactionID);
-    expect(await censusReplacementMarker(UPLOAD_SESSION_ID), 'file A must record that it replaced the census').not.toBeNull();
+    await stageCommitted();
     await seedEarlierFileFailureRow('stage-batch-0001-fail');
     await seedEarlierFileFailureRow('batchedupload-fresh-id');
     expect(await countCensusMeasurements()).toBe(2);
 
-    // File B of the SAME upload stages next. The synchronous route stages every
-    // file before any ingestion, so file A has no uploadmetrics row yet and its
-    // batches are outside file B's family — a second census-wide replacement
-    // here would destroy the only record of what file A rejected.
-    const secondTransactionID = await replaceThenBegin({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID, uploadSessionID: UPLOAD_SESSION_ID });
-    await stageMeasurementChunk(
-      connectionManager,
-      baseParams(secondTransactionID, { fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID, uploadSessionID: UPLOAD_SESSION_ID })
-    );
-    await connectionManager.commitTransaction(secondTransactionID);
+    await stageCommitted({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID });
 
     const surviving = await countCensusMeasurements();
-    console.log(`[same-session] failure rows surviving file B's staging: ${surviving}`);
-    expect(surviving).toBe(2);
+    console.log(`[same-session] census rows surviving file B's staging: ${surviving}`);
+    expect(surviving, 'staging must never delete census rows').toBe(2);
+    expect(await censusReplacementMarker(UPLOAD_SESSION_ID), 'staging must not mark the census as replaced').toBeNull();
   });
 
-  it('still replaces the census when a NEW upload session starts', async () => {
-    const newSessionID = 'a-different-upload-session';
-    await seedUploadSession(newSessionID);
-    // Rows left behind by a genuinely previous upload.
+  it('replaces the census once both files are stored, sparing both files and removing every other row', async () => {
+    await seedUploadSession(UPLOAD_SESSION_ID);
+    await stageCommitted();
+    await stageCommitted({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID });
+    await seedEarlierFileFailureRow(BATCH_ID);
+    await seedEarlierFileFailureRow(SECOND_BATCH_ID);
     await seedEarlierFileFailureRow('previous-upload-batch');
-    expect(await countCensusMeasurements()).toBe(1);
+    expect(await countCensusMeasurements()).toBe(3);
 
-    const transactionID = await replaceThenBegin({ uploadSessionID: newSessionID });
-    await stageMeasurementChunk(connectionManager, baseParams(transactionID, { uploadSessionID: newSessionID }));
-    await connectionManager.commitTransaction(transactionID);
+    const replacement = await replaceAfterUpload(replacementParams([storedFile(), storedFile({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID })]));
 
-    const surviving = await countCensusMeasurements();
-    console.log(`[new-session] prior rows surviving the census replacement: ${surviving}`);
-    expect(surviving).toBe(0);
+    console.log(`[two-files] census rows after replacement: ${await countCensusMeasurements()}`);
+    expect(replacement.outcome).toBe('replaced');
+    expect(replacement.deletedRows, 'only the previous upload is removed').toBe(1);
+    expect(await countCensusMeasurements(), 'each file keeps the rows it recorded itself').toBe(2);
+    expect(await censusReplacementMarker(UPLOAD_SESSION_ID)).not.toBeNull();
+    expect(
+      await countStagedRows(connectionManager, schema, SECOND_FILE_NAME, SECOND_BATCH_ID, plotID, censusID),
+      'replacement leaves staged rows for ingestion'
+    ).toBe(EXPECTED_STAGED_ROW_COUNT);
+  });
+
+  describe('the replacement checks what was stored before it deletes anything', () => {
+    async function expectRefusedWithCensusIntact(params: CensusReplacementParams, expectedError: new (...args: never[]) => Error): Promise<void> {
+      await seedEarlierFileFailureRow('previous-upload-batch');
+      const before = await countCensusMeasurements();
+      await expect(replaceAfterUpload(params)).rejects.toBeInstanceOf(expectedError);
+      console.log(`[refused] census rows before=${before} after=${await countCensusMeasurements()} marker=${await censusReplacementMarker(UPLOAD_SESSION_ID)}`);
+      expect(await countCensusMeasurements(), 'a refused replacement deletes nothing').toBe(before);
+      expect(await censusReplacementMarker(UPLOAD_SESSION_ID)).toBeNull();
+    }
+
+    it('refuses when a file declared more rows than were staged (a lost chunk)', async () => {
+      await stageCommitted();
+      await expectRefusedWithCensusIntact(replacementParams([storedFile({ expectedRows: EXPECTED_STAGED_ROW_COUNT + 1 })]), StagedRowsMismatchError);
+    });
+
+    it('refuses when a declared file has nothing staged', async () => {
+      await stageCommitted();
+      const params = replacementParams([storedFile(), storedFile({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID })]);
+      await expectRefusedWithCensusIntact(params, StagedRowsMismatchError);
+    });
+
+    it('refuses when a second family of one file is staged under the session', async () => {
+      await stageCommitted();
+      await stageCommitted({ batchID: SECOND_BATCH_ID });
+      await expectRefusedWithCensusIntact(replacementParams(), StagedRowsMismatchError);
+    });
+
+    it('refuses while the session is still uploading', async () => {
+      await stageCommitted();
+      await seedEarlierFileFailureRow('previous-upload-batch');
+      await expect(replaceCensusForCleanReupload(connectionManager, replacementParams())).rejects.toBeInstanceOf(CensusReplacementIncompleteError);
+      expect(await countCensusMeasurements()).toBe(1);
+    });
+
+    it.each([UploadSessionState.FAILED, UploadSessionState.ABANDONED])(
+      'a session retired as %s can no longer replace the census (a worker that lost its lease)',
+      async retiredState => {
+        await stageCommitted();
+        await setSessionState(UPLOAD_SESSION_ID, UploadSessionState.UPLOADED);
+        await seedEarlierFileFailureRow('previous-upload-batch');
+        await setSessionState(UPLOAD_SESSION_ID, retiredState);
+        await expect(replaceCensusForCleanReupload(connectionManager, replacementParams())).rejects.toBeInstanceOf(UploadSessionOwnershipError);
+        expect(await countCensusMeasurements(), 'a retired session deletes nothing').toBe(1);
+        expect(await censusReplacementMarker(UPLOAD_SESSION_ID)).toBeNull();
+      }
+    );
+
+    it('accepts a file with no row to store alongside a file that stored rows', async () => {
+      await stageCommitted();
+      await seedEarlierFileFailureRow('previous-upload-batch');
+      const replacement = await replaceAfterUpload(
+        replacementParams([storedFile(), storedFile({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID, expectedRows: 0 })])
+      );
+      expect(replacement.outcome).toBe('replaced');
+      expect(replacement.deletedRows).toBe(1);
+    });
+  });
+
+  it('a chunk in flight delays the end of the upload, so the replacement count includes it and a later chunk is refused (real session lock)', async () => {
+    if (!['localhost', '127.0.0.1'].includes(process.env.AZURE_SQL_SERVER ?? '')) throw new Error('Local DB required');
+    const { default: RealConnectionManager } = await vi.importActual<typeof import('@/lib/db/connectionmanager')>('@/lib/db/connectionmanager');
+    const manager = RealConnectionManager.getInstance();
+    await seedUploadSession(UPLOAD_SESSION_ID);
+    const markUploadedSQL = safeFormatQuery(schema, `UPDATE ??.upload_sessions SET state = ? WHERE session_id = ?`);
+
+    const chunkTransactionID = await manager.beginTransaction();
+    let finishedUploadingAt: number | null = null;
+    let stateChange: Promise<unknown> | undefined;
+    try {
+      await stageMeasurementChunk(manager, baseParams(chunkTransactionID));
+      stateChange = manager.executeQuery(markUploadedSQL, [UploadSessionState.UPLOADED, UPLOAD_SESSION_ID]).then(() => (finishedUploadingAt = Date.now()));
+      await new Promise(resolve => setTimeout(resolve, SESSION_LOCK_PROBE_MS));
+      console.log(`[session-lock] state change finished while the chunk was open: ${finishedUploadingAt !== null}`);
+      expect(finishedUploadingAt, 'the session cannot finish uploading while a chunk holds its lock').toBeNull();
+
+      await manager.commitTransaction(chunkTransactionID);
+      await stateChange;
+    } finally {
+      if (finishedUploadingAt === null) await manager.rollbackTransaction(chunkTransactionID).catch(() => undefined);
+      await stateChange?.catch(() => undefined);
+    }
+
+    try {
+      const replacement = await replaceCensusForCleanReupload(manager, replacementParams());
+      console.log(`[session-lock] replacement after the chunk committed: ${JSON.stringify(replacement)}`);
+      expect(replacement.outcome, 'the count saw the committed chunk, so the declared rows matched').toBe('replaced');
+
+      const lateTransactionID = await manager.beginTransaction();
+      await expect(stageMeasurementChunk(manager, baseParams(lateTransactionID, { batchID: SECOND_BATCH_ID }))).rejects.toBeInstanceOf(
+        UploadSessionOwnershipError
+      );
+      await manager.rollbackTransaction(lateTransactionID);
+      expect(await countStagedRows(manager, schema, FILE_NAME, SECOND_BATCH_ID, plotID, censusID), 'the refused late chunk wrote nothing').toBe(0);
+    } finally {
+      await manager.closeConnection();
+    }
   });
 
   /**
-   * The zero-staged edge the staged-row proxy could not see.
-   *
-   * "Has this session already replaced the census" used to be answered by "has
-   * this session staged any rows". When every row of file A fails row
-   * validation, nothing is staged — so file B read "no staged rows", re-ran
-   * the census-wide cleanup, and deleted the failure rows file A had just
-   * recorded. The durable marker records the replacement itself, so it is
-   * right even when the staging produced nothing.
-   *
-   * Deliberately nonempty-but-all-invalid input (every row is missing the
-   * required `quadrat` field) rather than `rawRows: []` — issue #504's
-   * structural-empty guard (EmptyMeasurementUploadError) now rejects a truly
-   * empty/blank chunk before staging runs at all, so `rawRows: []` can no
-   * longer stand in for "zero VALID rows" here. See the
-   * "empty/blank input guard" tests below for that guard's own coverage.
+   * The zero-staged edge. When every row of file A fails validation nothing is staged, but its rejects are census
+   * rows under A's batch. The replacement must still spare A's family, because the caller declared A with zero rows.
    */
-  it('skips the second file’s cleanup even when the first file staged ZERO rows', async () => {
+  it('spares the rejects of a file that staged ZERO rows when the census is replaced', async () => {
     await seedUploadSession(UPLOAD_SESSION_ID);
-
-    // File A: every row carries real data but fails validation (missing
-    // quadrat), so nothing is staged. Its rejects still land in
-    // coremeasurements, which is what must survive.
     const allInvalidNonblankRows = buildFixtureChunk().map(row => ({ ...row, quadrat: '' }));
-    const firstTransactionID = await replaceThenBegin({ rawRows: allInvalidNonblankRows });
-    await stageMeasurementChunk(connectionManager, baseParams(firstTransactionID, { rawRows: allInvalidNonblankRows }));
-    await connectionManager.commitTransaction(firstTransactionID);
+    await stageCommitted({ rawRows: allInvalidNonblankRows });
+    expect(
+      await countStagedRows(connectionManager, schema, FILE_NAME, BATCH_ID, plotID, censusID),
+      'this test is only meaningful if file A staged nothing'
+    ).toBe(0);
+    await seedEarlierFileFailureRow(BATCH_ID);
+    await seedEarlierFileFailureRow('previous-upload-batch');
+    await stageCommitted({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID });
 
-    const stagedByFileA = await countStagedRows(connectionManager, schema, FILE_NAME, BATCH_ID, plotID, censusID);
-    console.log(`[zero-staged] file A staged ${stagedByFileA} row(s); marker=${await censusReplacementMarker(UPLOAD_SESSION_ID)}`);
-    expect(stagedByFileA, 'this test is only meaningful if file A staged nothing').toBe(0);
-    expect(await censusReplacementMarker(UPLOAD_SESSION_ID), 'a zero-row file still performed the census replacement').not.toBeNull();
-
-    await seedEarlierFileFailureRow('stage-batch-0001-fail');
-    expect(await countCensusMeasurements()).toBe(1);
-
-    // File B of the same session must NOT replace the census again.
-    const secondTransactionID = await replaceThenBegin({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID, uploadSessionID: UPLOAD_SESSION_ID });
-    await stageMeasurementChunk(
-      connectionManager,
-      baseParams(secondTransactionID, { fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID, uploadSessionID: UPLOAD_SESSION_ID })
-    );
-    await connectionManager.commitTransaction(secondTransactionID);
+    await replaceAfterUpload(replacementParams([storedFile({ expectedRows: 0 }), storedFile({ fileName: SECOND_FILE_NAME, batchID: SECOND_BATCH_ID })]));
 
     const surviving = await countCensusMeasurements();
-    console.log(`[zero-staged] file A's failure rows surviving file B: ${surviving}`);
+    console.log(`[zero-staged] file A's reject rows surviving the replacement: ${surviving}`);
     expect(surviving).toBe(1);
   });
 
@@ -1397,16 +1577,16 @@ describe('stageMeasurementChunk — integration', () => {
 
       // Every row carries real data (a tag, species, etc.) but is missing the
       // required `quadrat` field. This must NOT throw EmptyMeasurementUploadError:
-      // it is "zero valid rows", not "empty input", and must still run the
-      // census-replacement cleanup and record the rows as invalid.
+      // it is "zero valid rows", not "empty input", and must still be
+      // staged and record the rows as invalid.
       const allInvalidNonblankRows = buildFixtureChunk().map(row => ({ ...row, quadrat: '' }));
-      const transactionID = await replaceThenBegin({ rawRows: allInvalidNonblankRows });
+      const transactionID = await beginStagingTransaction({ rawRows: allInvalidNonblankRows });
       const result = await stageMeasurementChunk(connectionManager, baseParams(transactionID, { rawRows: allInvalidNonblankRows }));
       await connectionManager.commitTransaction(transactionID);
 
       expect(result.insertedCount).toBe(0);
       expect(result.invalidRows.length).toBe(allInvalidNonblankRows.length);
-      expect(await censusReplacementMarker(UPLOAD_SESSION_ID), 'a nonempty-but-all-invalid chunk is a real CLEAN_REUPLOAD attempt').not.toBeNull();
+      expect(await censusReplacementMarker(UPLOAD_SESSION_ID), 'staging never marks the census as replaced').toBeNull();
     });
   });
 
@@ -1414,6 +1594,7 @@ describe('stageMeasurementChunk — integration', () => {
 
   it('keeps the marker unset when a replacement window rolls back, leaves that window intact, and the retry finishes the replacement', async () => {
     await seedUploadSession(UPLOAD_SESSION_ID);
+    await stageCommitted();
     await seedEarlierFileFailureRow('previous-upload-batch');
     expect(await countCensusMeasurements()).toBe(1);
 
@@ -1426,7 +1607,7 @@ describe('stageMeasurementChunk — integration', () => {
       });
     let replacementError: unknown;
     try {
-      await replaceCensusForCleanReupload(connectionManager, baseReplacementParams());
+      await replaceAfterUpload();
     } catch (error) {
       replacementError = error;
     } finally {
@@ -1441,88 +1622,80 @@ describe('stageMeasurementChunk — integration', () => {
     expect(await censusReplacementMarker(UPLOAD_SESSION_ID), 'a rolled-back window must not leave a marker claiming the replacement finished').toBeNull();
     expect(await countCensusMeasurements(), 'the rolled-back window must not have removed the prior row').toBe(1);
 
-    const retryTransactionID = await replaceThenBegin();
-    await stageMeasurementChunk(connectionManager, baseParams(retryTransactionID));
-    await connectionManager.commitTransaction(retryTransactionID);
+    await replaceAfterUpload();
 
     console.log(`[window-rollback] after retry: marker=${await censusReplacementMarker(UPLOAD_SESSION_ID)} priorRows=${await countCensusMeasurements()}`);
     expect(await censusReplacementMarker(UPLOAD_SESSION_ID)).not.toBeNull();
     expect(await countCensusMeasurements()).toBe(0);
   });
 
-  describe('I6: a staging rollback does not undo the replacement', () => {
+  describe('I6: a staging rollback leaves the census alone, and the retry replaces once', () => {
     const PRIOR_ROW_COUNT = 3;
 
-    async function countDeleteAudits(): Promise<number> {
+    /** The measurement count the census-replacement summary rows record for this census. */
+    async function countSummarizedDeletes(): Promise<number> {
       const [rows] = await connection.query<RowDataPacket[]>(
-        `SELECT COUNT(*) AS count FROM unifiedchangelog WHERE TableName = 'coremeasurements' AND Operation = 'DELETE' AND PlotID = ? AND CensusID = ?`,
+        `SELECT COALESCE(SUM(JSON_EXTRACT(OldRowState, '$.deletedRowCounts.coremeasurements')), 0) AS count
+         FROM unifiedchangelog WHERE TableName = 'census_replacement' AND Operation = 'DELETE' AND PlotID = ? AND CensusID = ?`,
         [plotID, censusID]
       );
       return Number(rows[0].count);
     }
 
-    it('a retry with the same session replaces nothing again, stages, and adds no DELETE audits (catches: a replacement that re-runs, or a marker rolled back with staging)', async () => {
+    it('a rolled-back chunk deletes nothing; the retried upload replaces the census exactly once (catches: staging that deletes, or a replacement that re-runs)', async () => {
       await seedUploadSession(UPLOAD_SESSION_ID);
       for (let priorRow = 0; priorRow < PRIOR_ROW_COUNT; priorRow++) await seedEarlierFileFailureRow(`previous-upload-batch-${priorRow}`);
       expect(await countCensusMeasurements()).toBe(PRIOR_ROW_COUNT);
 
-      const abortedTransactionID = await replaceThenBegin();
+      const abortedTransactionID = await beginStagingTransaction();
       await stageMeasurementChunk(connectionManager, baseParams(abortedTransactionID));
       await connectionManager.rollbackTransaction(abortedTransactionID);
 
-      const auditsAfterReplacement = await countDeleteAudits();
       console.log(
         `[staging-rollback] marker=${await censusReplacementMarker(UPLOAD_SESSION_ID)} priorRows=${await countCensusMeasurements()} ` +
-          `deleteAudits=${auditsAfterReplacement} staged=${await countStagedRows(connectionManager, schema, FILE_NAME, BATCH_ID, plotID, censusID)}`
+          `summarizedDeletes=${await countSummarizedDeletes()} staged=${await countStagedRows(connectionManager, schema, FILE_NAME, BATCH_ID, plotID, censusID)}`
       );
-      expect(await censusReplacementMarker(UPLOAD_SESSION_ID), 'the replacement committed on its own; rolling back staging must not unset it').not.toBeNull();
-      expect(await countCensusMeasurements(), 'the committed replacement stays applied').toBe(0);
-      expect(auditsAfterReplacement, 'every removed row was audited').toBe(PRIOR_ROW_COUNT);
-      expect(await countStagedRows(connectionManager, schema, FILE_NAME, BATCH_ID, plotID, censusID)).toBe(0);
+      expect(await countCensusMeasurements(), 'a rolled-back chunk leaves every old row').toBe(PRIOR_ROW_COUNT);
+      expect(await countSummarizedDeletes()).toBe(0);
+      expect(await censusReplacementMarker(UPLOAD_SESSION_ID)).toBeNull();
 
-      const retryReplacement = await replaceCensusForCleanReupload(connectionManager, baseReplacementParams());
-      console.log(`[staging-rollback] retry replacement: ${JSON.stringify(retryReplacement)}`);
-      expect(retryReplacement).toEqual({ outcome: 'already_completed', deletedRows: 0, windowCount: 0 });
+      await stageCommitted();
+      const replacement = await replaceAfterUpload();
+      expect(replacement.deletedRows).toBe(PRIOR_ROW_COUNT);
+      expect(await countSummarizedDeletes(), 'the summary counts every removed row').toBe(PRIOR_ROW_COUNT);
 
-      const retryTransactionID = await connectionManager.beginTransaction();
-      const retryResult = await stageMeasurementChunk(connectionManager, baseParams(retryTransactionID));
-      await connectionManager.commitTransaction(retryTransactionID);
-
-      expect(retryResult.insertedCount).toBe(EXPECTED_STAGED_ROW_COUNT);
-      expect(await countDeleteAudits(), 'the retry must not delete or audit anything again').toBe(auditsAfterReplacement);
+      const repeated = await replaceCensusForCleanReupload(connectionManager, replacementParams());
+      console.log(`[staging-rollback] repeated replacement: ${JSON.stringify(repeated)}`);
+      expect(repeated).toEqual({ outcome: 'already_completed', deletedRows: 0, windowCount: 0 });
+      expect(await countSummarizedDeletes(), 'the repeat must not delete or count anything again').toBe(PRIOR_ROW_COUNT);
     });
   });
 
-  it('refuses a clean re-upload first chunk whose replacement never ran, without touching the census', async () => {
+  it('stages a clean re-upload chunk without touching the census or the marker', async () => {
     await seedUploadSession(UPLOAD_SESSION_ID);
     await seedEarlierFileFailureRow('previous-upload-batch');
 
-    const transactionID = await connectionManager.beginTransaction();
-    await expect(stageMeasurementChunk(connectionManager, baseParams(transactionID))).rejects.toThrow(CensusReplacementIncompleteError);
-    const stagedInTransaction = await connectionManager.executeQuery(
-      safeFormatQuery(schema, `SELECT COUNT(*) AS count FROM ??.temporarymeasurements WHERE FileID = ? AND BatchID = ?`),
-      [FILE_NAME, BATCH_ID],
-      transactionID
-    );
-    await connectionManager.rollbackTransaction(transactionID);
+    await stageCommitted();
 
-    console.log(`[guard] stagedInTransaction=${stagedInTransaction[0]?.count} priorRows=${await countCensusMeasurements()}`);
-    expect(Number(stagedInTransaction[0]?.count ?? 0), 'nothing may be staged before the guard refuses').toBe(0);
-    expect(await countCensusMeasurements(), 'the guard must not delete census rows').toBe(1);
+    console.log(
+      `[staging] staged=${await countStagedRows(connectionManager, schema, FILE_NAME, BATCH_ID, plotID, censusID)} priorRows=${await countCensusMeasurements()}`
+    );
+    expect(await countStagedRows(connectionManager, schema, FILE_NAME, BATCH_ID, plotID, censusID)).toBe(EXPECTED_STAGED_ROW_COUNT);
+    expect(await countCensusMeasurements(), 'staging must not delete census rows').toBe(1);
     expect(await censusReplacementMarker(UPLOAD_SESSION_ID)).toBeNull();
   });
 
-  it('still removes the stale staged batches of the same file in the staging transaction once the guard passes (catches: dropping the stale-batch cleanup with the census cleanup)', async () => {
+  it('still removes the stale staged batches of the same file in the staging transaction (catches: dropping the stale-batch cleanup with the census cleanup)', async () => {
     const ABANDONED_BATCH_ID = 'abandoned-earlier-attempt-batch';
     await seedUploadSession(UPLOAD_SESSION_ID);
-    const abandonedTransactionID = await replaceThenBegin({ batchID: ABANDONED_BATCH_ID });
+    const abandonedTransactionID = await beginStagingTransaction({ batchID: ABANDONED_BATCH_ID });
     await stageMeasurementChunk(connectionManager, baseParams(abandonedTransactionID, { batchID: ABANDONED_BATCH_ID }));
     await connectionManager.commitTransaction(abandonedTransactionID);
     expect(await countStagedRows(connectionManager, schema, FILE_NAME, ABANDONED_BATCH_ID, plotID, censusID), 'setup: the abandoned batch is staged').toBe(
       EXPECTED_STAGED_ROW_COUNT
     );
 
-    const freshTransactionID = await replaceThenBegin();
+    const freshTransactionID = await beginStagingTransaction();
     await stageMeasurementChunk(connectionManager, baseParams(freshTransactionID));
     await connectionManager.commitTransaction(freshTransactionID);
 
@@ -1533,31 +1706,20 @@ describe('stageMeasurementChunk — integration', () => {
     expect(freshAfter).toBe(EXPECTED_STAGED_ROW_COUNT);
   });
 
-  it('does not re-run cleanup for later chunks of the same file once the marker is committed', async () => {
+  it('later chunks of the same file never touch the census', async () => {
     await seedUploadSession(UPLOAD_SESSION_ID);
-
-    const firstChunkTransactionID = await replaceThenBegin();
-    await stageMeasurementChunk(connectionManager, baseParams(firstChunkTransactionID));
-    await connectionManager.commitTransaction(firstChunkTransactionID);
-    const markerAfterFirstChunk = await censusReplacementMarker(UPLOAD_SESSION_ID);
-    expect(markerAfterFirstChunk).not.toBeNull();
-
-    // Rows an earlier file of this upload rejected, recorded between chunks.
+    await stageCommitted();
     await seedEarlierFileFailureRow('stage-batch-0001-fail');
 
-    // A later chunk of the SAME file and session: same batch id, so it is not
-    // even the multi-file case — it must still not clean.
-    const secondChunkTransactionID = await replaceThenBegin();
-    await stageMeasurementChunk(connectionManager, baseParams(secondChunkTransactionID));
-    await connectionManager.commitTransaction(secondChunkTransactionID);
+    await stageCommitted();
 
-    console.log(`[later-chunk] marker unchanged=${(await censusReplacementMarker(UPLOAD_SESSION_ID)) === markerAfterFirstChunk}`);
-    expect(await countCensusMeasurements(), 'a later chunk must not re-run the census replacement').toBe(1);
-    expect(await censusReplacementMarker(UPLOAD_SESSION_ID), 'the marker is set once, not rewritten').toBe(markerAfterFirstChunk);
+    console.log(`[later-chunk] census rows=${await countCensusMeasurements()}`);
+    expect(await countCensusMeasurements(), 'a later chunk must not delete census rows').toBe(1);
+    expect(await censusReplacementMarker(UPLOAD_SESSION_ID)).toBeNull();
   });
 
   it('rolling back the caller-owned transaction leaves no staged rows behind', async () => {
-    const transactionID = await replaceThenBegin();
+    const transactionID = await beginStagingTransaction();
     const result = await stageMeasurementChunk(connectionManager, baseParams(transactionID));
     expect(result.insertedCount).toBe(EXPECTED_STAGED_ROW_COUNT);
 
@@ -1599,7 +1761,7 @@ describe('stageMeasurementChunk — integration', () => {
       });
 
     try {
-      const transactionID = await replaceThenBegin();
+      const transactionID = await beginStagingTransaction();
       await expect(stageMeasurementChunk(connectionManager, baseParams(transactionID))).rejects.toThrow(SIMULATED_CHANGELOG_FAILURE);
 
       // The temporarymeasurements INSERT ran earlier in the same statement

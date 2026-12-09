@@ -8,6 +8,7 @@ import type { ColumnMapping } from '@/lib/column-mapping/types';
 import type { QuadratOverlapAcknowledgment } from '@/lib/provisioning/types';
 import type { QuadratOverlapSummary } from '@/lib/provisioning/quadrat-collection-validation';
 import type { UploadOutcome } from './uploadoutcome';
+import type { SourceFilesNotStored } from '@/components/uploadsystemhelpers/storesourcefile';
 
 // File upload constraints
 export { MAX_UPLOAD_FILE_BYTES as MAX_FILE_SIZE_BYTES, MAX_UPLOAD_FILE_MB as MAX_FILE_SIZE_MB } from '@/lib/uploads/upload-request-limits';
@@ -83,11 +84,14 @@ export interface UploadFireProps {
   onQuadratOverlapAcknowledgmentRequired: (summaries: QuadratOverlapSummary[]) => void;
   // state setters
   setUploadOutcome: Dispatch<SetStateAction<UploadOutcome | undefined>>;
+  setValidationRequested: Dispatch<SetStateAction<boolean>>;
   setIsDataUnsaved: React.Dispatch<React.SetStateAction<boolean>>;
   setUploadError: React.Dispatch<React.SetStateAction<any>>;
   setErrorComponent: React.Dispatch<React.SetStateAction<string>>;
   setReviewState: Dispatch<SetStateAction<ReviewStates>>;
   setAllRowToCMID: Dispatch<SetStateAction<DetailedCMIDRow[]>>;
+  /** Called before the first request that replaces the census, so the wizard knows closing would now leave the census incomplete. */
+  onCensusReplacementStarting?: () => void;
 }
 
 export interface UploadFireAzureProps {
@@ -103,6 +107,7 @@ export interface UploadFireAzureProps {
   setUploadError: React.Dispatch<React.SetStateAction<any>>;
   setErrorComponent: React.Dispatch<React.SetStateAction<string>>;
   setReviewState: Dispatch<SetStateAction<ReviewStates>>;
+  setSourceFilesNotStored: (sourceFilesNotStored: SourceFilesNotStored | null) => void;
 }
 
 export interface UploadValidationProps {
@@ -135,6 +140,8 @@ export interface UploadCompleteProps {
   // state vars
   uploadForm: FormType | undefined;
   uploadOutcome?: UploadOutcome;
+  validationRequested?: boolean;
+  sourceFilesNotStored?: SourceFilesNotStored | null;
   // state setters
   handleCloseUploadModal: () => void;
 }
@@ -173,6 +180,13 @@ export enum ReviewStates {
   COMPLETE = 'complete',
   ERRORS = 'errors',
   FILE_MISMATCH_ERROR = 'file_mismatch_error'
+}
+
+/** What closing the upload dialog now would leave behind; the dialog asks before closing only while there is one. */
+export enum UploadCloseConsequence {
+  EXISTING_DATA_UNCHANGED = 'existing_data_unchanged',
+  CENSUS_MAY_BE_INCOMPLETE = 'census_may_be_incomplete',
+  CHANGES_MAY_BE_PARTLY_SAVED = 'changes_may_be_partly_saved'
 }
 
 export enum ReviewProgress {

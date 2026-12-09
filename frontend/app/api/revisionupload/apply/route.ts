@@ -7,10 +7,11 @@ import { HTTPResponses } from '@/config/macros';
 import { FileRow } from '@/config/macros/formdetails';
 import { generateShortBatchID } from '@/config/utils';
 import ailogger from '@/ailogger';
-import { toError } from '@/lib/errorhelpers';
+import { toError, INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
 import { ACTIVE_UPLOAD_SESSION_STATES, ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { buildMeasurementScopeLockName, MEASUREMENT_SCOPE_LOCK_TIMEOUT_MS } from '@/config/measurementscopelock';
-import { ACTIVE_UPLOAD_SESSION_HEARTBEAT_TIMEOUT_SECONDS, STALE_VALIDATION_RUN_THRESHOLD_MINUTES } from '@/config/measurementscopepolicy';
+import { ACTIVE_UPLOAD_SESSION_HEARTBEAT_TIMEOUT_SECONDS } from '@/config/measurementscopepolicy';
+import { readNewestRunningValidationRun } from '@/lib/validations/run-records';
 import { refreshMeasurementViewsForScope } from '@/lib/measurementviewrefresh';
 import { applyEditInTransaction, ScopeLockHeldError, SessionExpiredError } from '@/config/editplan/apply';
 import { analyzeBulk, assertBulkPlanCanApply, BulkInput, BulkPlanUnapplicableError, isGroupBlockingPreviewError } from '@/config/editplan/bulkanalyzer';
@@ -48,7 +49,12 @@ import {
 } from '../shared/matchdiff';
 import { requireSession } from '@/lib/auth-helpers';
 import { callBulkIngestionInCallerTransaction, transactionExecutorFor } from '@/lib/ingestion/bulk-ingestion-call';
-import { snapshotCoreMeasurementsScope, auditCoreMeasurementsScopeDiff, recordDeletedCoreMeasurementsAudit } from '@/lib/changelog/ingestion-audit';
+import {
+  snapshotCoreMeasurementsScope,
+  auditCoreMeasurementsScopeDiff,
+  recordDeletedCoreMeasurementsAudit,
+  type CoreMeasurementsScopeSnapshot
+} from '@/lib/changelog/ingestion-audit';
 import { CHANGED_BY_MAX_LENGTH } from '@/lib/changelog/identity';
 import { recordAuditedIngestionFailureRows } from '@/lib/changelog/ingestion-failure-audit';
 import { IngestionFailureRowInput } from '@/config/measurementerrors';
@@ -60,6 +66,7 @@ import {
   isValidUploadAttemptID,
   REVISION_UPLOAD_FILE_ID
 } from '../shared/invalidrowintegrity';
+import { TransactionCommitOutcomeUnknownError } from '@/lib/db/transactionerrors';
 
 export const runtime = 'nodejs';
 
@@ -155,6 +162,13 @@ interface ApplyRequest {
   // invalidRows. Recomputed server-side before any mutation; a mismatch
   // (tampered content, not just a stale value) 409s instead of writing.
   invalidRowsIntegrityHash: string;
+}
+
+interface NewRowIngestionOutcome {
+  /** Rows written to temporarymeasurements. Any not counted below were stored nowhere (the procedure's RECONCILIATION_MISMATCH case). */
+  stagedCount: number;
+  insertedCount: number;
+  failedCount: number;
 }
 
 interface ApplyError {
@@ -726,26 +740,9 @@ async function assertNoConflictingApplyActivity(
     );
   }
 
-  const validationLockSQL = safeFormatQuery(
-    schema,
-    `SELECT RunID, StartedAt
-     FROM ??.validation_runs
-     WHERE PlotID = ? AND CensusID = ? AND Status = 'running'
-     ORDER BY RunID DESC
-     LIMIT 1
-     FOR UPDATE`
-  );
-  const runningValidationRows = await connectionManager.executeQuery(validationLockSQL, [plotID, censusID], transactionID);
-
-  if (Array.isArray(runningValidationRows) && runningValidationRows.length > 0) {
-    const startedAt = new Date(runningValidationRows[0].StartedAt).getTime();
-    const ageMinutes = Number.isNaN(startedAt) ? 0 : (Date.now() - startedAt) / 60_000;
-
-    if (ageMinutes < STALE_VALIDATION_RUN_THRESHOLD_MINUTES) {
-      throw new ScopeBusyError(
-        `Cannot apply revisions while validation run ${runningValidationRows[0].RunID} is active for plot ${plotID}, census ${censusID}`
-      );
-    }
+  const runningValidation = await readNewestRunningValidationRun(connectionManager, schema, plotID, censusID, transactionID);
+  if (runningValidation?.isAlive) {
+    throw new ScopeBusyError(`Cannot apply revisions while validation run ${runningValidation.runID} is active for plot ${plotID}, census ${censusID}`);
   }
 }
 
@@ -758,8 +755,12 @@ async function assertNoConflictingApplyActivity(
  * this request throws) discards the ingested rows and their audit trail
  * together, and a commit keeps both together.
  *
- * Returns the number of rows inserted into temporarymeasurements.
- * The bulkingestionprocess handles its own error logging internally.
+ * Counts the outcome from the coremeasurements rows the batch holds after the
+ * CALL: the procedure stores every staged row exactly once, as a measurement
+ * with a stem (inserted) or as a StemGUID NULL failed measurement. A staged
+ * duplicate of another staged row is stored as a failed DUPLICATE_ENTRY row, so
+ * it counts as failed. The bulkingestionprocess handles its own error logging
+ * internally.
  */
 async function insertNewRowsThroughPipeline(
   connectionManager: ConnectionManager,
@@ -769,7 +770,7 @@ async function insertNewRowsThroughPipeline(
   newRows: FileRow[],
   transactionID: string,
   changedBy: string
-): Promise<number> {
+): Promise<NewRowIngestionOutcome> {
   const batchID = generateShortBatchID();
 
   const rowValues = newRows.map(csvRow => {
@@ -838,7 +839,7 @@ async function insertNewRowsThroughPipeline(
   // Same transaction as the CALL above: rollback discards the ingested rows
   // and this audit trail together (#507). ChangedBy is varchar(64) — a
   // deliberate truncation, not a bug (see identity.ts CHANGED_BY_MAX_LENGTH).
-  await auditCoreMeasurementsScopeDiff({
+  const { after } = await auditCoreMeasurementsScopeDiff({
     before,
     tx,
     schema,
@@ -849,7 +850,27 @@ async function insertNewRowsThroughPipeline(
     censusID
   });
 
-  return stagedCount;
+  const outcome = countNewRowIngestionOutcome(after);
+  if (outcome.insertedCount + outcome.failedCount !== stagedCount) {
+    ailogger.error('[revisionupload/apply] ingested batch does not hold one measurement per staged row', undefined, {
+      schema,
+      batchID,
+      stagedRows: stagedCount,
+      insertedRows: outcome.insertedCount,
+      failedRows: outcome.failedCount
+    });
+  }
+  return { stagedCount, ...outcome };
+}
+
+function countNewRowIngestionOutcome(batchSnapshot: CoreMeasurementsScopeSnapshot): { insertedCount: number; failedCount: number } {
+  let insertedCount = 0;
+  let failedCount = 0;
+  for (const measurement of batchSnapshot.values()) {
+    if (measurement.StemGUID === null) failedCount++;
+    else insertedCount++;
+  }
+  return { insertedCount, failedCount };
 }
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
@@ -1358,9 +1379,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         }
       }
 
-      let insertedCount = 0;
+      let newRowIngestion: NewRowIngestionOutcome = { stagedCount: 0, insertedCount: 0, failedCount: 0 };
       if (confirmNewRows && normalizedNewRows.newRows.length > 0) {
-        insertedCount = await insertNewRowsThroughPipeline(
+        newRowIngestion = await insertNewRowsThroughPipeline(
           connectionManager,
           schema,
           normalizedPlotID,
@@ -1370,8 +1391,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
           createdBy
         );
       }
+      const { insertedCount } = newRowIngestion;
+      failedRowCount += newRowIngestion.failedCount;
+      const newRowsWereStored = newRowIngestion.stagedCount > 0;
+      const unaccountedNewRowCount = Math.max(0, newRowIngestion.stagedCount - insertedCount - newRowIngestion.failedCount);
+      for (let missing = 0; missing < unaccountedNewRowCount; missing++) {
+        applyErrors.push({ coreMeasurementID: 0, error: 'A new row was neither inserted nor recorded as failed. Compare the file with the census.' });
+      }
 
-      if (updatedCount > 0 || insertedCount > 0 || deletedDuplicateCount > 0 || speciesCorrections !== null) {
+      if (updatedCount > 0 || newRowsWereStored || deletedDuplicateCount > 0 || speciesCorrections !== null) {
         const viewRefreshStartedAt = Date.now();
         ailogger.info(
           `${logPrefix} derived view refresh start (tx=${transactionID}, updated=${updatedCount}, inserted=${insertedCount}, deletedDuplicate=${deletedDuplicateCount})`
@@ -1394,7 +1422,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       // already persisted unchanged (failurePersistenceChanged === false) and
       // nothing else mutated must NOT reach this branch: it has nothing new
       // to summarize.
-      if (updatedCount > 0 || insertedCount > 0 || deletedDuplicateCount > 0 || speciesCorrections !== null || failurePersistenceChanged) {
+      if (updatedCount > 0 || newRowsWereStored || deletedDuplicateCount > 0 || speciesCorrections !== null || failurePersistenceChanged) {
         const dedupedUpdatedCoreMeasurementIDs = Array.from(new Set(updatedCoreMeasurementIDs)).sort((a, b) => a - b);
         await writeEditOperation(
           connectionManager,
@@ -1420,6 +1448,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
                   insertedCount,
                   deletedDuplicateCount,
                   ...(speciesCorrections ? { speciesCorrections } : {}),
+                  ...(unaccountedNewRowCount > 0 ? { unaccountedNewRowCount } : {}),
                   // Only rendered by recentchangesexplorer.tsx when present —
                   // never written as 0 for an apply that rejected nothing.
                   failedRowCount
@@ -1433,7 +1462,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         );
       }
 
-      return { updatedCount, skippedCount, insertedCount, deletedDuplicateCount, failedRowCount, applyErrors, speciesCorrections };
+      return { updatedCount, skippedCount, insertedCount, deletedDuplicateCount, failedRowCount, applyErrors, speciesCorrections, newRowsWereStored };
     });
     ailogger.info(`${logPrefix} transaction complete in ${Date.now() - transactionStartedAt}ms`);
 
@@ -1444,7 +1473,7 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       deletedDuplicateCount: result.deletedDuplicateCount,
       failedRowCount: result.failedRowCount,
       applyErrors: result.applyErrors,
-      validationPending: result.updatedCount > 0 || result.insertedCount > 0 || result.deletedDuplicateCount > 0 || result.speciesCorrections !== null,
+      validationPending: result.updatedCount > 0 || result.newRowsWereStored || result.deletedDuplicateCount > 0 || result.speciesCorrections !== null,
       ...(result.speciesCorrections ? { speciesCorrections: result.speciesCorrections } : {})
     };
 
@@ -1560,8 +1589,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (errorObj instanceof ChangelogWriteError) {
       return NextResponse.json({ error: 'Unable to record revision history. Please retry.' }, { status: HTTPResponses.INTERNAL_SERVER_ERROR });
     }
-    const status = errorObj instanceof RevisionApplyConflictError ? HTTPResponses.CONFLICT : HTTPResponses.INTERNAL_SERVER_ERROR;
-    return NextResponse.json({ error: errorObj.message }, { status });
+    if (errorObj instanceof RevisionApplyConflictError) {
+      return NextResponse.json({ error: errorObj.message }, { status: HTTPResponses.CONFLICT });
+    }
+    if (errorObj instanceof TransactionCommitOutcomeUnknownError) {
+      return NextResponse.json({ error: errorObj.message }, { status: HTTPResponses.INTERNAL_SERVER_ERROR });
+    }
+    return NextResponse.json({ error: INTERNAL_SERVER_ERROR_MESSAGE }, { status: HTTPResponses.INTERNAL_SERVER_ERROR });
   } finally {
     try {
       await connectionManager.closeConnection();

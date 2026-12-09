@@ -34,18 +34,20 @@ export interface IsolatedDataGridCommonProps {
   refresh: boolean;
   setRefresh: (refresh: boolean) => void;
   setChangesSubmitted: Dispatch<SetStateAction<boolean>>;
+  setIsSubmittingChanges: Dispatch<SetStateAction<boolean>>;
   initialRow?: GridValidRowModel;
   locked?: boolean;
   clusters?: Record<string, string[]>;
 }
 
 export default function IsolatedMultilineDataGridCommons(props: Readonly<IsolatedDataGridCommonProps>) {
-  const { gridColumns, gridType, refresh: _refresh, setRefresh: _setRefresh, initialRow, setChangesSubmitted } = props;
+  const { gridColumns, gridType, refresh: _refresh, setRefresh: _setRefresh, initialRow, setChangesSubmitted, setIsSubmittingChanges } = props;
   const apiRef = useGridApiRef();
 
   const [rows, setRows] = useState<GridRowsProp>([]);
   const [hasUnsavedRows, setHasUnsavedRows] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [formMessage, setFormMessage] = useState('');
   const [cellModesModel, setCellModesModel] = useState<GridCellModesModel>({});
 
@@ -75,7 +77,8 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
               key={'discard'}
               disabled={unsavedChangesRef.current.unsavedRows[id] === undefined}
               onClick={() => {
-                apiRef.current?.updateRows([unsavedChangesRef.current.rowsBeforeChange[id]]);
+                const rowBeforeChange = unsavedChangesRef.current.rowsBeforeChange[id];
+                if (rowBeforeChange) setRows(previousRows => previousRows.map(previousRow => (previousRow.id === id ? rowBeforeChange : previousRow)));
                 delete unsavedChangesRef.current.rowsBeforeChange[id];
                 delete unsavedChangesRef.current.unsavedRows[id];
                 setHasUnsavedRows(Object.keys(unsavedChangesRef.current.unsavedRows).length > 0);
@@ -116,6 +119,8 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
       unsavedChangesRef.current.rowsBeforeChange[rowId] = oldRow;
     }
     setHasUnsavedRows(true);
+    // The grid re-reads the rows prop whenever it changes (New Row, Save), so the edit must live there too (#510).
+    setRows(previousRows => previousRows.map(row => (row.id === rowId ? newRow : row)));
 
     return newRow;
   }, []);
@@ -130,17 +135,14 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
         .filter(row => row.isNew)
         .map(row => row.id)
     );
-    setRows(previousRows => previousRows.filter(row => !newRowIds.has(row.id)));
-    Object.values(unsavedChangesRef.current.rowsBeforeChange).forEach(row => {
-      // Blurring a new row records a snapshot too; restoring it would reinsert
-      // the row we just discarded.
-      if (!newRowIds.has(row.id)) apiRef.current?.updateRows([row]);
-    });
+    const rowsBeforeChange = unsavedChangesRef.current.rowsBeforeChange;
+    // Blurring a new row records a snapshot too, but the filter drops new rows before any snapshot is restored.
+    setRows(previousRows => previousRows.filter(row => !newRowIds.has(row.id)).map(row => rowsBeforeChange[row.id] ?? row));
     unsavedChangesRef.current = {
       unsavedRows: {},
       rowsBeforeChange: {}
     };
-  }, [apiRef]);
+  }, []);
 
   const saveChanges = useCallback(async () => {
     try {
@@ -294,24 +296,34 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
     }
 
     const fileRowSet: FileRowSet = convertRowsToFileRowSet(rows);
-    const response = await fetch(`/api/bulkcrud`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        gridType: gridType,
-        schema: currentSite?.schemaName,
-        plot: currentPlot,
-        census: currentCensus,
-        fileRowSet: fileRowSet
-      })
-    });
-    if (!response.ok) {
-      setFormMessage(await describeBulkcrudSubmitFailure(response));
-      return;
+    markSubmitting(true);
+    try {
+      const response = await fetch(`/api/bulkcrud`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          gridType: gridType,
+          schema: currentSite?.schemaName,
+          plot: currentPlot,
+          census: currentCensus,
+          fileRowSet: fileRowSet
+        })
+      });
+      if (!response.ok) {
+        setFormMessage(await describeBulkcrudSubmitFailure(response));
+        return;
+      }
+      setChangesSubmitted(true);
+    } finally {
+      markSubmitting(false);
     }
-    setChangesSubmitted(true);
+  }
+
+  function markSubmitting(submitting: boolean) {
+    setIsSubmitting(submitting);
+    setIsSubmittingChanges(submitting);
   }
 
   return (
@@ -367,7 +379,7 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
           getRowHeight={() => 'auto'}
         />
       </Box>
-      <Button sx={{ marginTop: 8 }} onClick={submitChanges} color={'primary'} size={'lg'} disabled={!canFinalize || isSaving}>
+      <Button sx={{ marginTop: 8 }} onClick={submitChanges} color={'primary'} size={'lg'} disabled={!canFinalize || isSaving} loading={isSubmitting}>
         Finalize Changes
       </Button>
     </Box>

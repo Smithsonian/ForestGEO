@@ -128,17 +128,14 @@ vi.mock('@/ailogger', () => ({
 }));
 
 import ConnectionManager from '@/lib/db/connectionmanager';
-import {
-  replaceCensusForCleanReupload,
-  stageMeasurementChunk,
-  type CensusReplacementParams,
-  type StageMeasurementChunkParams
-} from '@/lib/uploads/stage-measurements';
+import { stageMeasurementChunk, type StageChunkInput } from '@/lib/uploads/stage-measurements';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
-import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { startFreshUploadSession, stageThenReplaceCensus } from '../setup/upload-session-fixtures';
 import { ingestBatch, IngestBatchAbortedError, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
-import { BatchFamilyScopeError } from '@/lib/uploads/batch-family';
+import { BatchFamilyScopeError, familyRootOf } from '@/lib/uploads/batch-family';
+import { classifyChangesAfter, describeExportedRows, exportedRowsForPlot } from './helpers/changeexportprobe';
+import { SUMMARY_COLUMN_MARKER } from '@/config/changelogexport';
 import { ChangelogWriteError } from '@/lib/changelog/record-mutation';
 import { auditCoreMeasurementsScopeDiff, snapshotCoreMeasurementsScope } from '@/lib/changelog/ingestion-audit';
 import { CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE } from '@/lib/ingestion/temporary-measurements';
@@ -163,6 +160,7 @@ import {
 
 const FILE_NAME = 'ingest-batch-fixture.csv';
 const BATCH_ID = 'ingest-batch-0001';
+const NO_EARLIER_CHANGE = 0;
 const UPLOAD_SESSION_ID = 'ingest-batch-int-test-session';
 const CHANGED_BY = 'ingest-batch-test@forestgeo.test';
 const CSV_DELIMITER = ',';
@@ -256,7 +254,7 @@ describe('ingestBatch — integration', () => {
   // -------------------------------------------------------------------------
 
   async function stageFixtureRows(fileName: string = FILE_NAME): Promise<void> {
-    const replacementParams: CensusReplacementParams = {
+    const replacementParams: StageChunkInput = {
       schema,
       fileName,
       batchID: BATCH_ID,
@@ -272,12 +270,8 @@ describe('ingestBatch — integration', () => {
       changedBy: CHANGED_BY
     };
     await startFreshUploadSession(connection, { schema, sessionID: UPLOAD_SESSION_ID, plotID, censusID });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    const { stageResult: result, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
     console.log(`[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = { ...replacementParams, transactionID };
-    const result = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
     console.log(`[stage] insertedCount=${result.insertedCount} invalidRows=${result.invalidRows.length} droppedCount=${result.droppedCount}`);
     expect(result.insertedCount).toBe(EXPECTED_ROW_COUNT);
     expect(result.invalidRows).toHaveLength(0);
@@ -1105,6 +1099,25 @@ describe('ingestBatch — integration', () => {
         [newRowID]
       );
       expect(newRowAuditRows.map(row => row.Operation)).toEqual(['INSERT']);
+
+      // #592 D5: the scope diff stores the ingestion snapshot, so the export folds it into its upload.
+      const [scopeDiffChange] = (await classifyChangesAfter(connection, schema, NO_EARLIER_CHANGE)).filter(
+        change => change.tableName === 'coremeasurements' && change.recordID === String(newRowID) && change.operation === 'INSERT'
+      );
+      expect(scopeDiffChange, 'the W5 audit row').toMatchObject({ isUploadPipelineRow: true, isDetailRow: false });
+      const scopeExportRows = await exportedRowsForPlot(connection, schema, plotID);
+      expect(
+        scopeExportRows.filter(row => row.ChangedTable === 'coremeasurements' && row.PrimaryKey === String(newRowID)),
+        'an upload-pipeline row is never expanded field by field'
+      ).toEqual([]);
+      const uploadRollups = scopeExportRows.filter(
+        row => row.ChangedTable === 'coremeasurements' && row.ChangedColumn === SUMMARY_COLUMN_MARKER && row.Action === 'I' && row.PrimaryKey === FILE_NAME
+      );
+      console.log(`[partial-commit-accounting] export rollups:\n${describeExportedRows(uploadRollups)}`);
+      expect(
+        uploadRollups.map(row => row.Description),
+        'rolled up under its file and base batch'
+      ).toEqual([`Upload ${FILE_NAME}: added 1 measurement rows (batch ${familyRootOf(BATCH_ID)})`]);
     } catch (error) {
       await connectionManager.rollbackTransaction(transactionID);
       throw error;
@@ -1744,7 +1757,7 @@ describe('ingestBatch — integration', () => {
 
   it('ingests a negative local coordinate instead of hard-failing it', async () => {
     const fileName = 'ingest-batch-negative-coord.csv';
-    const replacementParams: CensusReplacementParams = {
+    const replacementParams: StageChunkInput = {
       schema,
       fileName,
       batchID: BATCH_ID,
@@ -1762,12 +1775,8 @@ describe('ingestBatch — integration', () => {
       changedBy: CHANGED_BY
     };
     await startFreshUploadSession(connection, { schema, sessionID: UPLOAD_SESSION_ID, plotID, censusID });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    const { stageResult: stageResult, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
     console.log(`[negative-coord] replacement outcome=${replacement.outcome} deletedRows=${replacement.deletedRows}`);
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = { ...replacementParams, transactionID };
-    const stageResult = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
     console.log(`[negative-coord] insertedCount=${stageResult.insertedCount} invalidRows=${stageResult.invalidRows.length}`);
     expect(stageResult.insertedCount).toBe(1);
     expect(stageResult.invalidRows).toHaveLength(0);

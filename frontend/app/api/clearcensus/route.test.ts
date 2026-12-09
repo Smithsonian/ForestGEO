@@ -8,7 +8,8 @@ vi.mock('@/auth', () => ({ auth: authMock }));
 // ---- Mock SQL security utilities ----
 vi.mock('@/lib/db/sqlsecurity', () => ({
   validateSchemaOrThrow: vi.fn(),
-  safeFormatQuery: vi.fn((schema, query) => query)
+  safeFormatQuery: vi.fn((schema, query) => query),
+  safeEscapeId: vi.fn((identifier: string) => `\`${identifier}\``)
 }));
 
 // ---- Mock ailogger ----
@@ -82,9 +83,38 @@ function makeRequest(url: string) {
 // ---- Import handler AFTER mocks ----
 import { POST } from './route';
 import ConnectionManager from '@/lib/db/connectionmanager';
+import { INTERNAL_SERVER_ERROR_MESSAGE } from '@/lib/errorhelpers';
+
+interface ClearCensusQueryScript {
+  censusCountInSchema?: number;
+  /** The census's measurements when the route locks them; defaults to the procedure's DeletedMeasurements. */
+  lockedMeasurements?: number;
+  /** Rows each fixed-data table holds when the route locks it (`SELECT COUNT(*) ... FOR UPDATE`). */
+  lockedCounts?: Record<string, number>;
+  deletedCounts?: Record<string, number>;
+}
+
+/** Answers the census reads, the fixed-data locks and the CALL; every other statement (flags, the summary row) finds nothing to do. */
+function scriptClearCensusQueries(exec: ReturnType<typeof vi.spyOn>, script: ClearCensusQueryScript = {}) {
+  exec.mockImplementation(async (rawSQL: unknown) => {
+    const sql = String(rawSQL);
+    if (/SELECT PlotID FROM/i.test(sql)) return [{ PlotID: 1 }];
+    if (/MAX\(PlotCensusNumber\)/i.test(sql)) return [{ PlotID: 1, PlotCensusNumber: 2, MaxPlotCensusNumber: 2 }];
+    if (/SELECT \* FROM \?\?\.census WHERE CensusID/i.test(sql)) return [{ CensusID: 12, PlotID: 1 }];
+    if (/COUNT\(\*\) AS total FROM \?\?\.census$/.test(sql)) return [{ total: script.censusCountInSchema ?? 2 }];
+    if (/COUNT\(\*\) AS total FROM \?\?\.coremeasurements WHERE CensusID = \? FOR UPDATE$/.test(sql)) {
+      return [{ total: script.lockedMeasurements ?? script.deletedCounts?.DeletedMeasurements ?? 0 }];
+    }
+    const lockedTable = /COUNT\(\*\) AS total FROM \?\?\.`(\w+)` FOR UPDATE$/.exec(sql)?.[1];
+    if (lockedTable) return [{ total: script.lockedCounts?.[lockedTable] ?? 0 }];
+    if (/^CALL /i.test(sql)) return [[{ DeletedMeasurements: 0, ...script.deletedCounts }], {}];
+    return [];
+  });
+}
 
 describe('POST /api/clearcensus', () => {
   beforeEach(() => {
+    vi.restoreAllMocks();
     vi.clearAllMocks();
     authMock.mockResolvedValue({ user: { id: 'admin-user', userStatus: 'global' } });
   });
@@ -133,15 +163,12 @@ describe('POST /api/clearcensus', () => {
     expect(await res.text()).toMatch(/Missing required parameters/i);
   });
 
-  it('200 on success: locks the plot, re-checks latest census, calls proc, and commits', async () => {
+  it('200 on success: takes the site lock before the locked latest-census check, then commits once', async () => {
     const cm = (ConnectionManager as any).getInstance();
     const begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-1');
     const acquireLock = vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
-    const exec = vi
-      .spyOn(cm, 'executeQuery')
-      .mockResolvedValueOnce([{ PlotID: 1 }])
-      .mockResolvedValueOnce([{ PlotID: 1, PlotCensusNumber: 2, MaxPlotCensusNumber: 2 }])
-      .mockResolvedValueOnce({});
+    const exec = vi.spyOn(cm, 'executeQuery');
+    scriptClearCensusQueries(exec);
     const commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
     const rollback = vi.spyOn(cm, 'rollbackTransaction');
     const close = vi.spyOn(cm, 'closeConnection').mockResolvedValueOnce(undefined);
@@ -149,36 +176,153 @@ describe('POST /api/clearcensus', () => {
     const res = await POST(makeRequest('http://localhost/api/clearcensus?schema=myschema&censusID=12&type=msmts'));
 
     expect(res.status).toBe(HTTPResponses.OK);
-    const body = await res.json();
-    expect(body).toEqual({ message: 'Census cleared successfully' });
-
+    expect(await res.json()).toEqual({ message: 'Census cleared successfully' });
     expect(begin).toHaveBeenCalledTimes(1);
-    expect(exec).toHaveBeenCalledTimes(3);
 
-    // The target scope is resolved first, then an advisory lock serializes all
-    // clears for that plot even though the stored procedure starts its own tx.
-    expect(begin.mock.invocationCallOrder[0]).toBeLessThan(exec.mock.invocationCallOrder[0]);
-    const [scopeSql, , scopeTx] = exec.mock.calls[0];
-    expect(String(scopeSql)).toMatch(/SELECT PlotID FROM myschema\.census/i);
-    expect(scopeTx).toBe('tx-1');
-    expect(acquireLock).toHaveBeenCalledWith('clear-census:myschema:1', 'tx-1', 0);
-
-    // The latest guard is evaluated only after the plot lock is held.
-    const [guardSql, , guardTx] = exec.mock.calls[1];
-    expect(String(guardSql)).toMatch(/MAX\(PlotCensusNumber\)/i);
-    expect(String(guardSql)).toMatch(/FOR UPDATE/i);
-    expect(guardTx).toBe('tx-1');
+    const statements = exec.mock.calls.map(call => String(call[0]));
+    expect(statements[0]).toMatch(/SELECT PlotID FROM myschema\.census/i);
+    expect(acquireLock).toHaveBeenCalledWith('clear-census:myschema', 'tx-1', 0);
+    expect(statements[1]).toMatch(/MAX\(PlotCensusNumber\)/i);
+    expect(statements[1]).toMatch(/FOR UPDATE/i);
     expect(acquireLock.mock.invocationCallOrder[0]).toBeLessThan(exec.mock.invocationCallOrder[1]);
-
-    const [sql, params, callTx] = exec.mock.calls[2];
-    // format() replaces placeholders, so we get the formatted SQL
-    expect(String(sql)).toMatch(/^CALL myschema\.clearcensusmsmts\((12|\?)\);?$/i);
-    expect(params).toEqual([]);
-    expect(callTx).toBe('tx-1');
 
     expect(commit).toHaveBeenCalledWith('tx-1');
     expect(rollback).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  function changelogInserts(exec: ReturnType<typeof vi.spyOn>): unknown[][] {
+    return exec.mock.calls.filter(call => /INSERT INTO \?\?\.unifiedchangelog/.test(String(call[0]))).map(call => call[1] as unknown[]);
+  }
+
+  it('full on the last census locks its measurements and every fixed-data table, then records one census DELETE summary row with every count, after the CALL', async () => {
+    const cm = (ConnectionManager as any).getInstance();
+    vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-full');
+    vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
+    const exec = vi.spyOn(cm, 'executeQuery');
+    scriptClearCensusQueries(exec, {
+      censusCountInSchema: 1,
+      lockedCounts: { quadrats: 5, species: 3 },
+      deletedCounts: { DeletedMeasurements: 40, DeletedQuadrats: 5, DeletedSpecies: 3, DeletedFamily: 0 }
+    });
+    const commit = vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
+
+    const res = await POST(makeRequest('http://localhost/api/clearcensus?schema=myschema&censusID=12&type=full'));
+
+    expect(res.status, await res.clone().text()).toBe(HTTPResponses.OK);
+    expect(commit).toHaveBeenCalledWith('tx-full');
+    const statements = exec.mock.calls.map(call => String(call[0]));
+    console.log(
+      '[clearcensus full] statements:',
+      statements.map(sql => sql.replace(/\s+/g, ' ').slice(0, 90))
+    );
+    const callIndex = statements.findIndex(sql => /^CALL /.test(sql));
+    const lockedTables = statements.flatMap((sql, index) => {
+      const table = /^SELECT COUNT\(\*\) AS total FROM \?\?\.`?(\w+)`?( WHERE CensusID = \?)? FOR UPDATE$/.exec(sql)?.[1];
+      return table && index < callIndex ? [table] : [];
+    });
+    expect(lockedTables, 'the measurements and every fixed-data table are locked before the procedure empties them').toEqual([
+      'coremeasurements',
+      'attributes',
+      'personnel',
+      'roles',
+      'quadrats',
+      'species',
+      'specieslimits',
+      'genus',
+      'family',
+      'reference'
+    ]);
+    const inserts = changelogInserts(exec);
+    expect(inserts, 'one summary row, not one per deleted row').toHaveLength(1);
+    const [tableName, recordID, operation, oldRowState, newRowState, changedBy, plotID, censusID] = inserts[0];
+    expect([tableName, recordID, operation, newRowState, changedBy, plotID, censusID]).toEqual(['census', '12', 'DELETE', null, 'admin-user', 1, 12]);
+    expect(JSON.parse(String(oldRowState))).toEqual({
+      CensusID: 12,
+      PlotID: 1,
+      summaryKind: 'census-delete',
+      clearType: 'full',
+      deletedRowCounts: { coremeasurements: 40, quadrats: 5, species: 3, family: 0 }
+    });
+    const summaryIndex = statements.findIndex(sql => /INSERT INTO \?\?\.unifiedchangelog/.test(sql));
+    expect(summaryIndex, 'the counts come from the CALL, so the summary follows it').toBeGreaterThan(callIndex);
+  });
+
+  it('full with other censuses left locks no fixed data', async () => {
+    const cm = (ConnectionManager as any).getInstance();
+    vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-not-last');
+    vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
+    const exec = vi.spyOn(cm, 'executeQuery');
+    scriptClearCensusQueries(exec, { censusCountInSchema: 3, deletedCounts: { DeletedMeasurements: 2 } });
+    vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
+
+    const res = await POST(makeRequest('http://localhost/api/clearcensus?schema=myschema&censusID=12&type=full'));
+
+    expect(res.status).toBe(HTTPResponses.OK);
+    const statements = exec.mock.calls.map(call => String(call[0]));
+    expect(
+      statements.filter(sql => /FOR UPDATE$/.test(sql) && /FROM \?\?\.`/.test(sql)),
+      statements.join('\n')
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['a measurement was added to the census after the lock', { lockedMeasurements: 2, deletedCounts: { DeletedMeasurements: 3 } }, 'msmts'],
+    ['a fixed-data row was added after the lock', { censusCountInSchema: 1, lockedCounts: { attributes: 2 }, deletedCounts: { DeletedAttributes: 3 } }, 'full'],
+    ['the procedure emptied fixed data the route did not see as a last-census clear', { censusCountInSchema: 2, deletedCounts: { DeletedQuadrats: 5 } }, 'full']
+  ])('409 and rollback, with no summary row, when %s', async (_case, script, type) => {
+    const cm = (ConnectionManager as any).getInstance();
+    vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-changed');
+    vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
+    const exec = vi.spyOn(cm, 'executeQuery');
+    scriptClearCensusQueries(exec, script);
+    const rollback = vi.spyOn(cm, 'rollbackTransaction').mockResolvedValueOnce(undefined);
+    const commit = vi.spyOn(cm, 'commitTransaction');
+
+    const res = await POST(makeRequest(`http://localhost/api/clearcensus?schema=myschema&censusID=12&type=${type}`));
+
+    expect(res.status).toBe(HTTPResponses.CONFLICT);
+    expect((await res.json()).error).toMatch(/Nothing was deleted/);
+    expect(rollback).toHaveBeenCalledWith('tx-changed');
+    expect(commit).not.toHaveBeenCalled();
+    expect(changelogInserts(exec)).toHaveLength(0);
+  });
+
+  it('msmts records the measurement count alone', async () => {
+    const cm = (ConnectionManager as any).getInstance();
+    vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-msmts');
+    vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
+    const exec = vi.spyOn(cm, 'executeQuery');
+    scriptClearCensusQueries(exec, { deletedCounts: { DeletedMeasurements: 7 } });
+    vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
+
+    const res = await POST(makeRequest('http://localhost/api/clearcensus?schema=myschema&censusID=12&type=msmts'));
+
+    expect(res.status).toBe(HTTPResponses.OK);
+    const inserts = changelogInserts(exec);
+    expect(inserts).toHaveLength(1);
+    const summary = JSON.parse(String(inserts[0][3]));
+    expect(summary.clearType).toBe('msmts');
+    expect(summary.deletedRowCounts).toEqual({ coremeasurements: 7 });
+  });
+
+  it('500 and rollback, with no summary row, when the procedure reports no delete counts', async () => {
+    const cm = (ConnectionManager as any).getInstance();
+    vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-old-procedure');
+    vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
+    const exec = vi.spyOn(cm, 'executeQuery');
+    scriptClearCensusQueries(exec);
+    const defaultAnswer = exec.getMockImplementation()!;
+    exec.mockImplementation(async (rawSQL: unknown, ...rest: unknown[]) => (/^CALL /i.test(String(rawSQL)) ? [{}] : defaultAnswer(rawSQL, ...rest)));
+    const rollback = vi.spyOn(cm, 'rollbackTransaction').mockResolvedValueOnce(undefined);
+    const commit = vi.spyOn(cm, 'commitTransaction');
+
+    const res = await POST(makeRequest('http://localhost/api/clearcensus?schema=myschema&censusID=12&type=msmts'));
+
+    expect(res.status).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
+    expect(rollback).toHaveBeenCalledWith('tx-old-procedure');
+    expect(commit).not.toHaveBeenCalled();
+    expect(changelogInserts(exec)).toHaveLength(0);
   });
 
   it('500 on DB error: rolls back with transaction id and returns error text', async () => {
@@ -204,25 +348,18 @@ describe('POST /api/clearcensus', () => {
 
     expect(res.status).toBe(HTTPResponses.INTERNAL_SERVER_ERROR);
     const text = await res.text();
-    expect(text).toMatch(/boom/i);
+    expect(JSON.parse(text)).toEqual({ error: INTERNAL_SERVER_ERROR_MESSAGE });
   });
 
-  it('builds stored procedure name using `type` param (smoke check)', async () => {
+  it.each(['measurements', 'attributes', 'personnel', 'quadrats'])('400 for type %s, which has no stored procedure, before any SQL runs', async type => {
     const cm = (ConnectionManager as any).getInstance();
-    vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-2');
-    vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(true);
-    const exec = vi
-      .spyOn(cm, 'executeQuery')
-      .mockResolvedValueOnce([{ PlotID: 1 }])
-      .mockResolvedValueOnce([{ PlotID: 1, PlotCensusNumber: 5, MaxPlotCensusNumber: 5 }])
-      .mockResolvedValueOnce({});
-    vi.spyOn(cm, 'commitTransaction').mockResolvedValueOnce(undefined);
+    const begin = vi.spyOn(cm, 'beginTransaction');
 
-    await POST(makeRequest('http://localhost/api/clearcensus?schema=s1&censusID=5&type=attributes'));
+    const res = await POST(makeRequest(`http://localhost/api/clearcensus?schema=s1&censusID=5&type=${type}`));
 
-    const [sql] = exec.mock.calls[2];
-    // format() replaces placeholders, so we get the formatted SQL
-    expect(String(sql)).toMatch(/^CALL s1\.clearcensusattributes\((5|\?)\);?$/i);
+    expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect(await res.json()).toEqual({ error: 'Invalid census type', validTypes: ['msmts', 'full'] });
+    expect(begin).not.toHaveBeenCalled();
   });
 
   it('400 when invalid type is provided', async () => {
@@ -259,7 +396,7 @@ describe('POST /api/clearcensus', () => {
     expect(begin).toHaveBeenCalledTimes(1);
     expect(exec).toHaveBeenCalledTimes(2);
     expect(exec.mock.calls[1][2]).toBe('tx-409');
-    expect(acquireLock).toHaveBeenCalledWith('clear-census:myschema:1', 'tx-409', 0);
+    expect(acquireLock).toHaveBeenCalledWith('clear-census:myschema', 'tx-409', 0);
     expect(rollback).toHaveBeenCalledWith('tx-409');
     expect(commit).not.toHaveBeenCalled();
   });
@@ -280,7 +417,22 @@ describe('POST /api/clearcensus', () => {
     expect(commit).not.toHaveBeenCalled();
   });
 
-  it('409 when another clear holds the plot lock; it never runs the latest-census check or procedure', async () => {
+  it('takes one site-wide lock, so clears of two different plots exclude each other (#507: clearcensusfull counts every plot)', async () => {
+    const cm = (ConnectionManager as any).getInstance();
+    const acquireLock = vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValue(false);
+    vi.spyOn(cm, 'beginTransaction').mockResolvedValue('tx-plot');
+    vi.spyOn(cm, 'rollbackTransaction').mockResolvedValue(undefined);
+    vi.spyOn(cm, 'executeQuery')
+      .mockResolvedValueOnce([{ PlotID: 1 }])
+      .mockResolvedValueOnce([{ PlotID: 2 }]);
+
+    await POST(makeRequest('http://localhost/api/clearcensus?schema=myschema&censusID=12&type=full'));
+    await POST(makeRequest('http://localhost/api/clearcensus?schema=myschema&censusID=13&type=full'));
+
+    expect(acquireLock.mock.calls.map(call => call[0])).toEqual(['clear-census:myschema', 'clear-census:myschema']);
+  });
+
+  it('409 when another clear holds the site lock; it never runs the latest-census check or procedure', async () => {
     const cm = (ConnectionManager as any).getInstance();
     vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce('tx-locked');
     const acquireLock = vi.spyOn(cm, 'acquireApplicationLock').mockResolvedValueOnce(false);
@@ -291,7 +443,7 @@ describe('POST /api/clearcensus', () => {
     const res = await POST(makeRequest('http://localhost/api/clearcensus?schema=myschema&censusID=12&type=msmts'));
 
     expect(res.status).toBe(HTTPResponses.CONFLICT);
-    expect(acquireLock).toHaveBeenCalledWith('clear-census:myschema:4', 'tx-locked', 0);
+    expect(acquireLock).toHaveBeenCalledWith('clear-census:myschema', 'tx-locked', 0);
     expect(exec).toHaveBeenCalledTimes(1);
     expect(rollback).toHaveBeenCalledWith('tx-locked');
     expect(commit).not.toHaveBeenCalled();

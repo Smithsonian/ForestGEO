@@ -35,6 +35,7 @@ import {
   formatViewErrorsFactsLine,
   resolveErrorsExplorerDeepLinkFilters,
   resolveShowValue,
+  toErrorTypeIdentity,
   VIEW_ERRORS_ALERTS,
   VIEW_ERRORS_TEXT,
   type DetailsPanelRow,
@@ -44,6 +45,7 @@ import {
   type ErrorExplorerRow,
   type ErrorsExplorerReadScope,
   type ErrorTypeFacet,
+  type ErrorTypeIdentity,
   type RelatedContradictionRow,
   type RowMutationScope
 } from '@/config/errorsexplorer';
@@ -66,7 +68,9 @@ import LockedControl from './lockedcontrol';
 export { extractFilenameFromContentDisposition } from '@/lib/errorsexplorer/explorertransport';
 
 const FLAT_GRID_KEY = 'flat';
+const PAGE_EXPORT_KEY = 'page';
 const FILTER_STORAGE_PREFIX = 'errors-explorer-filters';
+const DEFAULT_STORED_FILTERS = serializeStoredErrorExplorerFilters(DEFAULT_ERROR_EXPLORER_FILTERS);
 
 export function getFilterStorageKey(schema?: string, plotID?: number, censusID?: number) {
   if (!schema || !plotID || !censusID) return null;
@@ -208,7 +212,7 @@ export default function ErrorsExplorer() {
   const [filters, setFilters] = useState<ErrorExplorerFilters>(defaultFilters);
   const [groupMode, setGroupMode] = useState<ErrorsExplorerGroupMode>('byType');
   const [pageAlert, setPageAlert] = useState<string | null>(null);
-  const [isExportingCsv, setIsExportingCsv] = useState(false);
+  const [exportingKey, setExportingKey] = useState<string | null>(null);
   const [selectableOpts, setSelectableOpts] = useState<{ codes: string[] }>({ codes: [] });
   const codeOptions = selectableOpts.codes;
   const [clearState, setClearState] = useState<ClearOperationState | null>(null);
@@ -255,23 +259,35 @@ export default function ErrorsExplorer() {
   const deepLinkRef = useRef<{ filters: ErrorExplorerFilters | null; appliedStorageKey: string | null } | null>(null);
   if (deepLinkRef.current === null) deepLinkRef.current = { filters: resolveErrorsExplorerDeepLinkFilters(searchParams), appliedStorageKey: null };
 
+  const [restoredStorageKey, setRestoredStorageKey] = useState<string | null>(null);
+  const filtersRestored = storageKey !== null && restoredStorageKey === storageKey;
+
   useEffect(() => {
-    if (!storageKey) return;
     const deepLink = deepLinkRef.current;
+    if (!storageKey) {
+      if (deepLink && deepLink.appliedStorageKey !== null) deepLink.filters = null;
+      setRestoredStorageKey(null);
+      return;
+    }
     if (deepLink?.filters) {
       if (deepLink.appliedStorageKey === null || deepLink.appliedStorageKey === storageKey) {
         deepLink.appliedStorageKey = storageKey;
         setFilters(deepLink.filters);
+        setRestoredStorageKey(storageKey);
         return;
       }
       deepLink.filters = null;
     }
     setFilters(parseStoredErrorExplorerFilters(readStoredFilters(storageKey)));
+    setRestoredStorageKey(storageKey);
   }, [storageKey]);
 
   useEffect(() => {
-    if (storageKey) writeStoredFilters(storageKey, serializeStoredErrorExplorerFilters(filters));
-  }, [filters, storageKey]);
+    if (!storageKey || !filtersRestored) return;
+    const serialized = serializeStoredErrorExplorerFilters(filters);
+    const isUnfilteredCensus = readStoredFilters(storageKey) === null && serialized === DEFAULT_STORED_FILTERS;
+    if (!isUnfilteredCensus) writeStoredFilters(storageKey, serialized);
+  }, [filters, filtersRestored, storageKey]);
 
   useEffect(() => {
     if (!currentSite?.schemaName) return;
@@ -281,7 +297,7 @@ export default function ErrorsExplorer() {
   }, [currentSite, currentPlot, currentCensus]);
 
   const facets = useErrorsExplorerRequest<ErrorExplorerFacetsResponse>({
-    requestKey: readScope ? `facets|${readScopeKey}|${JSON.stringify(filters)}` : null,
+    requestKey: readScope && filtersRestored ? `facets|${readScopeKey}|${JSON.stringify(filters)}` : null,
     load: signal => {
       if (!readScope) throw new Error(VIEW_ERRORS_TEXT.totalsLoadFailed);
       return postErrorsExplorerFacets(readScope, filters, signal);
@@ -412,14 +428,14 @@ export default function ErrorsExplorer() {
     setViewState(previous => ({ ...previous, flatModels: { ...previous.flatModels, filterModel: { items: [] } } }));
   };
 
-  const handleExportCsv = async () => {
+  const exportCsv = async (key: string, errorType?: ErrorTypeIdentity) => {
     if (!readScope) return;
     clearPageAlert();
-    setIsExportingCsv(true);
+    setExportingKey(key);
     let objectUrl: string | null = null;
     let anchor: HTMLAnchorElement | null = null;
     try {
-      const { blob, filename } = await postErrorsExplorerExport(readScope, filters);
+      const { blob, filename } = await postErrorsExplorerExport(readScope, filters, errorType);
       objectUrl = URL.createObjectURL(blob);
       anchor = document.createElement('a');
       anchor.href = objectUrl;
@@ -431,7 +447,7 @@ export default function ErrorsExplorer() {
     } finally {
       anchor?.remove();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
-      setIsExportingCsv(false);
+      setExportingKey(null);
     }
   };
 
@@ -457,10 +473,24 @@ export default function ErrorsExplorer() {
   const sheetStatus: ErrorRowDetailsStatus = details.isStale ? 'stale' : details.status === 'error' ? 'error' : details.data ? 'ready' : 'loading';
   const panelRow = details.data?.row ? toDetailsPanelRow(details.data.row) : (sheet?.row ?? null);
   const censusHasNoErrors = totals !== null && totals.affectedMeasurements === 0;
-  const showsGroupEmptyState = groupMode === 'byType' && facets.status === 'ready' && errorTypes.length === 0;
-  const showsFlatEmptyState = groupMode === 'none' && view.flatTotalRows === 0;
+  const facetsStatus = readScope && !filtersRestored ? 'loading' : facets.status;
+  const groupsUnavailable = groupMode === 'byType' && facetsStatus === 'error' && !facets.data;
+  const effectiveGroupMode: ErrorsExplorerGroupMode = groupsUnavailable ? 'none' : groupMode;
+  const showsGroupEmptyState = effectiveGroupMode === 'byType' && facetsStatus === 'ready' && errorTypes.length === 0;
+  const showsFlatEmptyState = effectiveGroupMode === 'none' && view.flatTotalRows === 0;
 
   const factsLine = totals ? formatViewErrorsFactsLine(totals.affectedMeasurements, totals.activeMeasurements, totals.errorTypeCount) : null;
+
+  if (!readScope) {
+    return (
+      <Stack spacing={2} sx={{ width: '100%' }}>
+        <Typography level="h1" data-testid="errors-explorer-title">
+          {VIEW_ERRORS_TEXT.pageTitle}
+        </Typography>
+        <Typography level="body-md">{VIEW_ERRORS_TEXT.selectCensus}</Typography>
+      </Stack>
+    );
+  }
 
   return (
     <Stack spacing={2} sx={{ width: '100%' }}>
@@ -494,9 +524,9 @@ export default function ErrorsExplorer() {
             variant="outlined"
             color="neutral"
             startDecorator={<FileDownloadOutlinedIcon />}
-            loading={isExportingCsv}
-            disabled={isExportingCsv}
-            onClick={handleExportCsv}
+            loading={exportingKey === PAGE_EXPORT_KEY}
+            disabled={exportingKey !== null}
+            onClick={() => void exportCsv(PAGE_EXPORT_KEY)}
             data-testid="errorsexplorer-export-csv"
           >
             {VIEW_ERRORS_TEXT.exportCsv}
@@ -530,7 +560,7 @@ export default function ErrorsExplorer() {
 
       <ErrorsTotalsTiles
         totals={totals}
-        status={facets.status}
+        status={facetsStatus}
         isStale={facets.isStale}
         onRetry={() => (gated ? void rowEdit.retryRefresh() : void facets.reload())}
       />
@@ -539,7 +569,7 @@ export default function ErrorsExplorer() {
         showValue={resolveShowValue(filters)}
         onShowChange={value => setFilters(previous => applyShowValue(previous, value))}
         totals={totals}
-        totalsLoading={facets.status === 'loading'}
+        totalsLoading={facetsStatus === 'loading'}
         quickSearch={filters.quickSearch}
         onQuickSearchChange={quickSearch => setFilters(previous => ({ ...previous, quickSearch }))}
         groupMode={groupMode}
@@ -560,7 +590,13 @@ export default function ErrorsExplorer() {
         </Stack>
       )}
 
-      {groupMode === 'byType' && !showsGroupEmptyState && facets.data && (
+      {groupsUnavailable && (
+        <Typography level="body-sm" role="status">
+          {VIEW_ERRORS_TEXT.groupsUnavailable}
+        </Typography>
+      )}
+
+      {effectiveGroupMode === 'byType' && !showsGroupEmptyState && facets.data && (
         <ErrorTypeGroupList
           errorTypes={errorTypes}
           exactMessages={filters.exactMessages}
@@ -585,6 +621,8 @@ export default function ErrorsExplorer() {
                 }
                 collapseDisabledReason={rowEdit.reasons.owningGrid(gridKey)}
                 activeMeasurements={totals?.activeMeasurements ?? null}
+                onExport={() => void exportCsv(identityKey, toErrorTypeIdentity(facet))}
+                exporting={exportingKey === identityKey}
                 gridProps={{
                   ...gridProps,
                   models: view.groupModels[identityKey] ?? defaultGroupModelsFor(facet),
@@ -596,9 +634,11 @@ export default function ErrorsExplorer() {
         />
       )}
 
-      {groupMode === 'none' && <FilteredToChip exactMessages={filters.exactMessages} onClear={clearExactMessages} clearDisabledReason={pageLockReason} />}
+      {effectiveGroupMode === 'none' && (
+        <FilteredToChip exactMessages={filters.exactMessages} onClear={clearExactMessages} clearDisabledReason={pageLockReason} />
+      )}
 
-      {groupMode === 'none' && (
+      {effectiveGroupMode === 'none' && filtersRestored && (
         <ErrorsExplorerGrid
           key={`${readScopeKey}::${FLAT_GRID_KEY}`}
           {...gridProps}

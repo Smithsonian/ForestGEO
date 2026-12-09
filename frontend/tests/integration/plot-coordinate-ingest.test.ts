@@ -127,15 +127,10 @@ vi.mock('@/ailogger', () => ({
 }));
 
 import ConnectionManager from '@/lib/db/connectionmanager';
-import {
-  replaceCensusForCleanReupload,
-  stageMeasurementChunk,
-  type CensusReplacementParams,
-  type StageMeasurementChunkParams
-} from '@/lib/uploads/stage-measurements';
+import type { StageChunkInput } from '@/lib/uploads/stage-measurements';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
-import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { startFreshUploadSession, stageThenReplaceCensus } from '../setup/upload-session-fixtures';
 import { ingestBatch, type IngestBatchResult } from '@/lib/uploads/ingest-batch';
 
 // ---------------------------------------------------------------------------
@@ -147,6 +142,7 @@ const CSV_DELIMITER = ',';
 const CHANGED_BY = 'plot-coordinate-ingest-test@forestgeo.test';
 const QUADRAT_NAME = 'Q01';
 const SPECIES_CODE = 'ACERRU';
+const DEFAULT_HOM = '1.3';
 
 describe('plot-coordinate-ingest — integration', () => {
   let connection: Connection;
@@ -203,6 +199,7 @@ describe('plot-coordinate-ingest — integration', () => {
     px?: string;
     py?: string;
     dbh: string;
+    hom?: string;
     date: string;
   }): Record<string, string> {
     // Every key in CSV_HEADERS must be present on every row (even as an empty
@@ -219,7 +216,7 @@ describe('plot-coordinate-ingest — integration', () => {
       px: opts.px ?? '',
       py: opts.py ?? '',
       dbh: opts.dbh,
-      hom: '1.3',
+      hom: opts.hom ?? DEFAULT_HOM,
       date: opts.date,
       codes: 'A'
     };
@@ -228,7 +225,7 @@ describe('plot-coordinate-ingest — integration', () => {
 
   async function stageRows(rows: Record<string, string>[], fileName: string, batchID: string, uploadMode: UploadMode): Promise<void> {
     const uploadSessionID = `${batchID}-session`;
-    const replacementParams: CensusReplacementParams = {
+    const replacementParams: StageChunkInput = {
       schema,
       fileName,
       batchID,
@@ -244,12 +241,8 @@ describe('plot-coordinate-ingest — integration', () => {
       changedBy: CHANGED_BY
     };
     await startFreshUploadSession(connection, { schema, sessionID: uploadSessionID, plotID, censusID });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    const { stageResult: result, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
     console.log(`[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = { ...replacementParams, transactionID };
-    const result = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
     console.log(`[stage] fileName=${fileName} batchID=${batchID} insertedCount=${result.insertedCount} invalidRows=${result.invalidRows.length}`);
     expect(result.invalidRows, `staging must not reject any fixture row: ${JSON.stringify(result.invalidRows)}`).toHaveLength(0);
     expect(result.insertedCount).toBe(rows.length);
@@ -610,5 +603,58 @@ describe('plot-coordinate-ingest — integration', () => {
     expect(cmRows[0].StemGUID, 'invalid species code should still hard-fail').toBeNull();
     expect(Number(cmRows[0].RawPlotXText)).toBe(-0.271);
     expect(Number(cmRows[0].RawPlotYText)).toBe(267.5);
+  }, 60000);
+
+  // -------------------------------------------------------------------------
+  // #612 / regression contract 7: an uploaded DBH or HOM keeps the six decimals
+  // the DECIMAL(12,6) columns hold, from the CSV text through staging and
+  // bulkingestionprocess into coremeasurements, on an ingested row and on a row
+  // that fails at ingestion (StemGUID NULL). Every expected string is what
+  // MySQL gives for CAST('<csv text>' AS DECIMAL(12,6)).
+  // -------------------------------------------------------------------------
+
+  it('stores an over-precise CSV DBH/HOM at the six-decimal column scale on ingested and failed rows (#612)', async () => {
+    const FILE_NAME = 'dbh-hom-precision.csv';
+    const BATCH_ID = 'dbh-hom-precision-batch';
+    const MEASUREMENT_DATE = '2024-01-05';
+    const UNKNOWN_SPECIES_CODE = 'NOSUCH';
+    const OVER_PRECISE = { dbh: '12.3456789', hom: '1.3456789' };
+    const SEVENTH_DECIMAL_TIE = { dbh: '1.0000025', hom: '1.3000005' };
+    const OVER_PRECISE_STORED = { dbh: '12.345679', hom: '1.345679' };
+    const SEVENTH_DECIMAL_TIE_STORED = { dbh: '1.000003', hom: '1.300001' };
+    const EXPECTED_STORED_ROW_COUNT = 4;
+
+    await stageRows(
+      [
+        buildRow({ tag: 'P612-INGESTED', stemtag: '1', lx: '1.5', ly: '2.5', ...OVER_PRECISE, date: MEASUREMENT_DATE }),
+        buildRow({ tag: 'P612-FAILED', stemtag: '1', spcode: UNKNOWN_SPECIES_CODE, lx: '3.5', ly: '4.5', ...OVER_PRECISE, date: MEASUREMENT_DATE }),
+        buildRow({ tag: 'P612-TIE-INGESTED', stemtag: '1', lx: '5.5', ly: '6.5', ...SEVENTH_DECIMAL_TIE, date: MEASUREMENT_DATE }),
+        buildRow({ tag: 'P612-TIE-FAILED', stemtag: '1', spcode: UNKNOWN_SPECIES_CODE, lx: '7.5', ly: '8.5', ...SEVENTH_DECIMAL_TIE, date: MEASUREMENT_DATE })
+      ],
+      FILE_NAME,
+      BATCH_ID,
+      UploadMode.CLEAN_REUPLOAD
+    );
+
+    // The two unknown-species rows are expected to fail at ingestion.
+    await runIngest(FILE_NAME, BATCH_ID, true);
+
+    const [storedRows] = await connection.query<RowDataPacket[]>(
+      `SELECT RawTreeTag, StemGUID IS NULL AS IsFailedRow,
+              CAST(MeasuredDBH AS CHAR) AS MeasuredDBHText, CAST(MeasuredHOM AS CHAR) AS MeasuredHOMText
+       FROM coremeasurements WHERE CensusID = ? AND UploadFileID = ? AND UploadBatchID = ? ORDER BY SourceRowIndex`,
+      [censusID, FILE_NAME, BATCH_ID]
+    );
+    expect(storedRows, JSON.stringify(storedRows)).toHaveLength(EXPECTED_STORED_ROW_COUNT);
+
+    const storedByTag = Object.fromEntries(
+      storedRows.map(row => [row.RawTreeTag, { failedRow: Number(row.IsFailedRow) === 1, dbh: row.MeasuredDBHText, hom: row.MeasuredHOMText }])
+    );
+    expect(storedByTag).toEqual({
+      'P612-INGESTED': { failedRow: false, ...OVER_PRECISE_STORED },
+      'P612-FAILED': { failedRow: true, ...OVER_PRECISE_STORED },
+      'P612-TIE-INGESTED': { failedRow: false, ...SEVENTH_DECIMAL_TIE_STORED },
+      'P612-TIE-FAILED': { failedRow: true, ...SEVENTH_DECIMAL_TIE_STORED }
+    });
   }, 60000);
 });

@@ -131,15 +131,10 @@ vi.mock('@/ailogger', () => ({
 }));
 
 import ConnectionManager from '@/lib/db/connectionmanager';
-import {
-  replaceCensusForCleanReupload,
-  stageMeasurementChunk,
-  type CensusReplacementParams,
-  type StageMeasurementChunkParams
-} from '@/lib/uploads/stage-measurements';
+import type { StageChunkInput } from '@/lib/uploads/stage-measurements';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
-import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { startFreshUploadSession, stageThenReplaceCensus } from '../setup/upload-session-fixtures';
 import { ingestBatch } from '@/lib/uploads/ingest-batch';
 import {
   COORDINATE_DRIFT_PROCEDURE,
@@ -244,7 +239,7 @@ describe('runCensusValidations — integration', () => {
   // -------------------------------------------------------------------------
 
   async function stageAndIngestRows(rows: Record<string, string>[], expectedInserted: number): Promise<void> {
-    const replacementParams: CensusReplacementParams = {
+    const replacementParams: StageChunkInput = {
       schema,
       fileName: FILE_NAME,
       batchID: BATCH_ID,
@@ -260,12 +255,8 @@ describe('runCensusValidations — integration', () => {
       changedBy: CHANGED_BY
     };
     await startFreshUploadSession(connection, { schema, sessionID: UPLOAD_SESSION_ID, plotID, censusID });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    const { stageResult: stageResult, replacement } = await stageThenReplaceCensus(connectionManager, connection, replacementParams);
     console.log(`[replace] outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
-    const transactionID = await connectionManager.beginTransaction();
-    const params: StageMeasurementChunkParams = { ...replacementParams, transactionID };
-    const stageResult = await stageMeasurementChunk(connectionManager, params);
-    await connectionManager.commitTransaction(transactionID);
     console.log(`[stage] insertedCount=${stageResult.insertedCount} invalidRows=${stageResult.invalidRows.length}`);
     expect(stageResult.insertedCount).toBe(expectedInserted);
     expect(stageResult.invalidRows).toHaveLength(0);

@@ -238,12 +238,14 @@ describe('POST /api/revisionupload', () => {
       newRows: [],
       invalidRows: [],
       collapsedRows: [],
+      unchangedFailedRows: [],
       counts: {
         matched: 1,
         matchedWithChanges: 1,
         new: 0,
         invalid: 0,
         collapsed: 0,
+        unchangedFailed: 0,
         total: 1
       },
       bulkPlan: EMPTY_BULK_PLAN,
@@ -570,6 +572,95 @@ describe('POST /api/revisionupload', () => {
     expect(body.collapsedRows).toHaveLength(1);
     expect(body.collapsedRows[0]).toMatchObject({ csvIndex: 1, collapsedIntoCsvIndex: 0 });
     expect(body.counts).toMatchObject({ new: 1, invalid: 0, collapsed: 1, total: 2 });
+  });
+
+  const sameStemRow = { stemid: '410', tag: 't5', stemtag: 's', spcode: 'quas', quadrat: 'q', lx: '1', ly: '1', hom: '1.3', date: '2026-04-01' };
+
+  it('collapses a later row into the earlier one when its DBH is the same number written differently (11.50 and 11.5)', async () => {
+    mocks.executeQuery.mockResolvedValue([]);
+
+    const response = await POST(
+      buildRequest({
+        files: [
+          {
+            fileName: 'same-number.csv',
+            rows: [
+              { ...sameStemRow, dbh: '11.50' },
+              { ...sameStemRow, dbh: '11.5' }
+            ]
+          }
+        ],
+        plotID: 1,
+        censusID: 2,
+        schema: 'forestgeo_testing'
+      })
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+
+    expect(body.invalidRows).toHaveLength(0);
+    expect(body.newRows).toHaveLength(1);
+    expect(body.newRows[0].csvIndex).toBe(0);
+    expect(body.collapsedRows).toHaveLength(1);
+    expect(body.collapsedRows[0]).toMatchObject({ csvIndex: 1, collapsedIntoCsvIndex: 0 });
+    expect(body.counts).toMatchObject({ new: 1, invalid: 0, collapsed: 1, total: 2 });
+  });
+
+  it('still invalidates the later row when the two DBH values are a real conflict (40.0 and 41.0)', async () => {
+    mocks.executeQuery.mockResolvedValue([]);
+
+    const response = await POST(
+      buildRequest({
+        files: [
+          {
+            fileName: 'real-conflict.csv',
+            rows: [
+              { ...sameStemRow, dbh: '40.0' },
+              { ...sameStemRow, dbh: '41.0' }
+            ]
+          }
+        ],
+        plotID: 1,
+        censusID: 2,
+        schema: 'forestgeo_testing'
+      })
+    );
+
+    const body = await response.json();
+
+    expect(body.collapsedRows).toHaveLength(0);
+    expect(body.invalidRows).toHaveLength(1);
+    expect(body.invalidRows[0]).toMatchObject({ csvIndex: 1 });
+    expect(body.invalidRows[0].reason).toMatch(/duplicate stemid 410/);
+    expect(body.counts).toMatchObject({ new: 1, invalid: 1, collapsed: 0, total: 2 });
+  });
+
+  it('still invalidates the later row when an equal-number DBH difference is paired with a real comments difference', async () => {
+    mocks.executeQuery.mockResolvedValue([]);
+
+    const response = await POST(
+      buildRequest({
+        files: [
+          {
+            fileName: 'mixed-difference.csv',
+            rows: [
+              { ...sameStemRow, dbh: '11.50', comments: 'first note' },
+              { ...sameStemRow, dbh: '11.5', comments: 'second note' }
+            ]
+          }
+        ],
+        plotID: 1,
+        censusID: 2,
+        schema: 'forestgeo_testing'
+      })
+    );
+
+    const body = await response.json();
+
+    expect(body.collapsedRows).toHaveLength(0);
+    expect(body.invalidRows).toHaveLength(1);
+    expect(body.invalidRows[0]).toMatchObject({ csvIndex: 1 });
   });
 
   it('routes unmatched stemid rows to newRows with a stemid-not-found reason', async () => {

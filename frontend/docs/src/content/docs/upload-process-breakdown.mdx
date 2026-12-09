@@ -54,8 +54,10 @@ Mode** screen. You cannot skip it, and the choice determines whether existing da
 
 Marked **Destructive** in the application, and shown with a red warning for good reason.
 
-The uploaded file becomes the new source of truth for whatever you are uploading. Before
-inserting your rows, the system **deletes the data already there**:
+The uploaded file becomes the new source of truth for whatever you are uploading. For
+measurements, the system first stores and checks every file of the upload; an upload that stops
+before that keeps the old census exactly as it was. Once every file is stored it **deletes the
+data already there**, then loads your rows:
 
 - For **measurements**, every prior measurement in the selected census is removed — both
   successfully ingested rows and unresolved failed rows — along with their recorded errors and
@@ -63,8 +65,11 @@ inserting your rows, the system **deletes the data already there**:
 - For **fixed data** such as species or stem codes, all currently active records of that type
   are removed.
 
-If a measurements Clean Re-Upload is interrupted, part of the old census may already have been
-removed. Running the same upload again finishes the replacement.
+**Recent Changes** records a measurements Clean Re-Upload's deletions as one entry per upload,
+naming the file and how many measurements it removed, not as one entry per removed measurement.
+
+If a measurements Clean Re-Upload is interrupted after the replacement has started, part of the
+old census may already have been removed. Running the same upload again finishes the replacement.
 
 Use this when you are loading a census for the first time, or when you genuinely intend to
 replace a census wholesale and have confirmed nothing else depends on the current rows.
@@ -174,7 +179,9 @@ After upload completes, you'll see the completion view:
 ![upload complete view](../../assets/upload-complete-view.png)
 
 The completion screen reports the outcome and refreshes the application's data; it does not list
-individual problem rows. Reviewing those is a separate step.
+individual problem rows. Reviewing those is a separate step. If the validation of this upload is
+waiting for another validation, or could not start, the screen says so and offers **Run validation**
+(see [Following the validation pass](/ForestGEO/validations-statistics/#following-the-validation-pass)).
 
 ### What "could not be resolved" means
 
@@ -325,7 +332,9 @@ The measurements grid has a separate **Import ArcGIS** button that accepts the w
 
 Like a CSV upload, an ArcGIS import asks you to choose a mode first — and Clean Re-Upload here
 means the same thing it means everywhere else: the census's existing measurements are deleted
-before the workbook is inserted.
+before the workbook is inserted. If a Clean Re-Upload through ArcGIS is interrupted, part or all of
+the old census may already have been removed; re-running the import (or the background job's
+automatic retry) finishes it.
 
 ---
 

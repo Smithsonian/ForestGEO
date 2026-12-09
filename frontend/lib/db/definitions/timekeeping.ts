@@ -23,6 +23,27 @@ export type CensusRDS =
   | undefined;
 export type CensusResult = ResultType<CensusRDS>;
 
+// HTTPResponses lives in config/macros, which imports this module; using it here would add an import cycle.
+const CENSUS_REFUSED_STATUS = 400;
+
+/** The server refused the census as submitted (HTTP 400); `message` is the sentence to show the user. */
+export class CensusRequestRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CensusRequestRefusedError';
+  }
+}
+
+function refusalSentenceFrom(responseBody: string): string | undefined {
+  try {
+    const parsed: unknown = JSON.parse(responseBody);
+    const message = parsed !== null && typeof parsed === 'object' ? (parsed as { message?: unknown }).message : undefined;
+    return typeof message === 'string' && message.trim() ? message.trim() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export interface CensusDateRange {
   censusID: number;
   /** Legacy: measurement span when the census has data, census window otherwise. */
@@ -118,6 +139,8 @@ export class OrgCensusToCensusResultMapper {
 
     if (!response.ok) {
       const errorBody = await response.text();
+      const refusalSentence = response.status === CENSUS_REFUSED_STATUS ? refusalSentenceFrom(errorBody) : undefined;
+      if (refusalSentence) throw new CensusRequestRefusedError(refusalSentence);
       throw new Error(`Census creation failed (HTTP ${response.status}): ${errorBody}`);
     }
 

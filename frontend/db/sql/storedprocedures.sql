@@ -424,6 +424,19 @@ BEGIN
     declare vCountCensus int;
     declare vPrevForeignKeyChecks int;
     declare vPrevDisableTriggers int default null;
+    declare vCallerOwnsTransaction boolean default false;
+    declare vDeletedMeasurements int default 0;
+    declare vDeletedAttributes int default 0;
+    declare vDeletedPersonnel int default 0;
+    declare vDeletedRoles int default 0;
+    declare vDeletedQuadrats int default 0;
+    declare vDeletedSpecies int default 0;
+    declare vDeletedSpecieslimits int default 0;
+    declare vDeletedGenus int default 0;
+    declare vDeletedFamily int default 0;
+    declare vDeletedReference int default 0;
+    declare vDeletedCensusActivePersonnel int default 0;
+    declare vDeletedCensusSpecieslimits int default 0;
 
     -- Issue #509: restore the caller's EXACT prior foreign_key_checks /
     -- @disable_triggers on every exit path (a caller may invoke this from
@@ -432,17 +445,28 @@ BEGIN
     -- can't leave the pooled connection poisoned for the next caller.
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
-        ROLLBACK;
+        -- A caller-owned transaction is rolled back by the caller (issue #507).
+        IF NOT vCallerOwnsTransaction THEN
+            ROLLBACK;
+        END IF;
         SET foreign_key_checks = vPrevForeignKeyChecks;
         SET @disable_triggers = vPrevDisableTriggers;
         RESIGNAL;
     END;
 
+    -- Issue #507: with @clearcensus_caller_owns_transaction = 1 the caller holds the
+    -- transaction (and writes the Recent Changes audit in it), so this procedure must
+    -- neither start nor commit one. The flag is read once and cleared at once so it
+    -- can never leak into the next CALL on a pooled connection.
+    SET vCallerOwnsTransaction = COALESCE(@clearcensus_caller_owns_transaction, 0) = 1;
+    SET @clearcensus_caller_owns_transaction = NULL;
     SET vPrevForeignKeyChecks = @@foreign_key_checks;
     SET vPrevDisableTriggers = @disable_triggers;
     set @disable_triggers = 1;
     set foreign_key_checks = 0;
-    START TRANSACTION;
+    IF NOT vCallerOwnsTransaction THEN
+        START TRANSACTION;
+    END IF;
     DELETE
     FROM temporarymeasurements
     WHERE CensusID = targetCensusID;
@@ -469,9 +493,14 @@ BEGIN
     WHERE CensusID = targetCensusID;
 
     delete from coremeasurements where CensusID = targetCensusID;
+    SET vDeletedMeasurements = ROW_COUNT();
     delete from stems where CensusID = targetCensusID;
 
     delete from trees where CensusID = targetCensusID;
+
+    -- foreign_key_checks is off, so the census row's ON DELETE CASCADE never reaches these.
+    delete from censusactivepersonnel where CensusID = targetCensusID;
+    SET vDeletedCensusActivePersonnel = ROW_COUNT();
 
     select count(*) into vCountCensus from census;
 
@@ -480,16 +509,30 @@ BEGIN
         -- Issue #509: DELETE (not TRUNCATE) keeps this inside the transaction
         -- above so the EXIT HANDLER's ROLLBACK actually reverts it.
         delete from attributes;
+        SET vDeletedAttributes = ROW_COUNT();
         delete from personnel;
+        SET vDeletedPersonnel = ROW_COUNT();
         delete from roles;
+        SET vDeletedRoles = ROW_COUNT();
         delete from quadrats;
+        SET vDeletedQuadrats = ROW_COUNT();
         delete from species;
+        SET vDeletedSpecies = ROW_COUNT();
         delete from specieslimits;
+        SET vDeletedSpecieslimits = ROW_COUNT();
         delete from genus;
+        SET vDeletedGenus = ROW_COUNT();
         delete from family;
+        SET vDeletedFamily = ROW_COUNT();
         delete from reference;
+        SET vDeletedReference = ROW_COUNT();
         -- Issue #509: unifiedchangelog is audit history, not census data —
         -- intentionally NOT cleared here (previously destroyed by TRUNCATE).
+    else
+        -- Kept out of the branch above so DeletedSpecieslimits keeps the meaning the deployed
+        -- app audits: 0 while other censuses remain, the whole table on the last census.
+        delete from specieslimits where CensusID = targetCensusID;
+        SET vDeletedCensusSpecieslimits = ROW_COUNT();
     end if;
 
     DELETE
@@ -497,9 +540,27 @@ BEGIN
     WHERE CensusID = targetCensusID;
 
     -- Historical (viewfulltable) and source deletes above are complete; commit now.
-    COMMIT;
+    IF NOT vCallerOwnsTransaction THEN
+        COMMIT;
+    END IF;
     SET foreign_key_checks = vPrevForeignKeyChecks;
     SET @disable_triggers = vPrevDisableTriggers;
+    -- Issue #507: a caller-owned clear reports what it deleted so the caller can
+    -- refuse to commit unless every deleted row was audited.
+    IF vCallerOwnsTransaction THEN
+        SELECT vDeletedMeasurements AS DeletedMeasurements,
+               vDeletedAttributes AS DeletedAttributes,
+               vDeletedPersonnel AS DeletedPersonnel,
+               vDeletedRoles AS DeletedRoles,
+               vDeletedQuadrats AS DeletedQuadrats,
+               vDeletedSpecies AS DeletedSpecies,
+               vDeletedSpecieslimits AS DeletedSpecieslimits,
+               vDeletedGenus AS DeletedGenus,
+               vDeletedFamily AS DeletedFamily,
+               vDeletedReference AS DeletedReference,
+               vDeletedCensusActivePersonnel AS DeletedCensusActivePersonnel,
+               vDeletedCensusSpecieslimits AS DeletedCensusSpecieslimits;
+    END IF;
 END $$
 
 create procedure clearcensusmsmts(IN targetCensusID int)
@@ -507,6 +568,10 @@ SQL SECURITY DEFINER
 BEGIN
     declare vPrevForeignKeyChecks int;
     declare vPrevDisableTriggers int default null;
+    declare vCallerOwnsTransaction boolean default false;
+    declare vDeletedMeasurements int default 0;
+    declare vDeletedCensusActivePersonnel int default 0;
+    declare vDeletedCensusSpecieslimits int default 0;
 
     -- Issue #509: restore the caller's EXACT prior foreign_key_checks /
     -- @disable_triggers on every exit path (a caller may invoke this from
@@ -515,17 +580,24 @@ BEGIN
     -- can't leave the pooled connection poisoned for the next caller.
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
-        ROLLBACK;
+        IF NOT vCallerOwnsTransaction THEN
+            ROLLBACK;
+        END IF;
         SET foreign_key_checks = vPrevForeignKeyChecks;
         SET @disable_triggers = vPrevDisableTriggers;
         RESIGNAL;
     END;
 
+    -- Issue #507: caller-owned mode, as in clearcensusfull above.
+    SET vCallerOwnsTransaction = COALESCE(@clearcensus_caller_owns_transaction, 0) = 1;
+    SET @clearcensus_caller_owns_transaction = NULL;
     SET vPrevForeignKeyChecks = @@foreign_key_checks;
     SET vPrevDisableTriggers = @disable_triggers;
     set @disable_triggers = 1;
     set foreign_key_checks = 0;
-    START TRANSACTION;
+    IF NOT vCallerOwnsTransaction THEN
+        START TRANSACTION;
+    END IF;
 
     DELETE
     FROM temporarymeasurements
@@ -555,17 +627,31 @@ BEGIN
 
     -- Delete core measurements, stems, and trees for this census
     delete from coremeasurements where CensusID = targetCensusID;
+    SET vDeletedMeasurements = ROW_COUNT();
     delete from stems where CensusID = targetCensusID;
     delete from trees where CensusID = targetCensusID;
+
+    -- foreign_key_checks is off, so the census row's ON DELETE CASCADE never reaches these.
+    delete from censusactivepersonnel where CensusID = targetCensusID;
+    SET vDeletedCensusActivePersonnel = ROW_COUNT();
+    delete from specieslimits where CensusID = targetCensusID;
+    SET vDeletedCensusSpecieslimits = ROW_COUNT();
 
     DELETE
     FROM census
     WHERE CensusID = targetCensusID;
 
     -- Historical (viewfulltable) and source deletes above are complete; commit now.
-    COMMIT;
+    IF NOT vCallerOwnsTransaction THEN
+        COMMIT;
+    END IF;
     SET foreign_key_checks = vPrevForeignKeyChecks;
     SET @disable_triggers = vPrevDisableTriggers;
+    IF vCallerOwnsTransaction THEN
+        SELECT vDeletedMeasurements AS DeletedMeasurements,
+               vDeletedCensusActivePersonnel AS DeletedCensusActivePersonnel,
+               vDeletedCensusSpecieslimits AS DeletedCensusSpecieslimits;
+    END IF;
 END $$
 
 -- reingestfailedrows removed: operated on legacy failedmeasurements table.
@@ -691,78 +777,100 @@ where cm.IsActive is true
             'Determining whether all trees accounted for in the last census have new measurements in the "next" measurement',
             true),
            ('Number of new stems, grouped by quadrat, and then by census',
-            'WITH current_census AS (SELECT PlotID, PlotCensusNumber
+            'WITH current_census AS (SELECT CensusID, PlotID, PlotCensusNumber
                             FROM ${schema}.census
                             WHERE CensusID = ${currentCensusID}
+                              AND PlotID = ${currentPlotID}
                               AND IsActive = 1),
-         previous_census AS (SELECT c2.CensusID
-                             FROM ${schema}.census AS c2
-                                      JOIN current_census AS cc
-                                           ON c2.PlotID = cc.PlotID
-                                               AND c2.PlotCensusNumber = cc.PlotCensusNumber - 1
-                                               AND c2.IsActive = 1)
+         previous_stems AS (SELECT s.StemCrossID, t.TreeTag, COALESCE(s.StemTag, '''') AS StemTag
+                            FROM current_census AS cc
+                                     JOIN ${schema}.census AS c_previous
+                                          ON c_previous.PlotID = cc.PlotID
+                                              AND c_previous.PlotCensusNumber = cc.PlotCensusNumber - 1
+                                              AND c_previous.IsActive = 1
+                                     JOIN ${schema}.stems AS s
+                                          ON s.CensusID = c_previous.CensusID
+                                              AND s.IsActive = 1
+                                     JOIN ${schema}.trees AS t
+                                          ON t.TreeID = s.TreeID
+                                              AND t.CensusID = s.CensusID
+                            WHERE EXISTS (SELECT 1
+                                          FROM ${schema}.coremeasurements AS cm
+                                          WHERE cm.StemGUID = s.StemGUID
+                                            AND cm.CensusID = s.CensusID
+                                            AND cm.IsActive = 1))
     SELECT q.QuadratName,
            s_current.StemTag,
            t.TreeTag,
            s_current.LocalX,
            s_current.LocalY
-    FROM ${schema}.census c_current
-             JOIN current_census AS cc
-                  ON cc.PlotID = c_current.PlotID
+    FROM current_census AS cc
              JOIN ${schema}.stems AS s_current
-                  ON s_current.CensusID = c_current.CensusID
+                  ON s_current.CensusID = cc.CensusID
                       AND s_current.IsActive = 1
              JOIN ${schema}.quadrats q
                   ON q.QuadratID = s_current.QuadratID
              JOIN ${schema}.trees t
-                  ON t.TreeID = s_current.TreeID and t.CensusID = c_current.CensusID
-             JOIN ${schema}.coremeasurements cm_current
-                  ON cm_current.StemGUID = s_current.StemGUID
-                      AND cm_current.CensusID = s_current.CensusID
-                      AND cm_current.IsActive = 1
-    WHERE c_current.IsActive = 1
-      AND c_current.PlotID = ${currentPlotID}
+                  ON t.TreeID = s_current.TreeID
+                      AND t.CensusID = s_current.CensusID
+    WHERE EXISTS (SELECT 1
+                  FROM ${schema}.coremeasurements AS cm_current
+                  WHERE cm_current.StemGUID = s_current.StemGUID
+                    AND cm_current.CensusID = s_current.CensusID
+                    AND cm_current.IsActive = 1)
+      AND NOT EXISTS (SELECT 1 FROM previous_stems AS ps WHERE ps.StemCrossID = s_current.StemCrossID)
       AND NOT EXISTS (SELECT 1
-                      FROM ${schema}.coremeasurements AS cm_last
-                      WHERE cm_last.StemGUID = s_current.StemGUID
-                        AND cm_last.CensusID = (SELECT CensusID FROM previous_census)
-                        AND cm_last.IsActive = 1)
-    ORDER BY q.QuadratName, s_current.StemTag;',
+                      FROM previous_stems AS ps
+                      WHERE ps.TreeTag = t.TreeTag
+                        AND ps.StemTag = COALESCE(s_current.StemTag, ''''))
+    ORDER BY q.QuadratName, t.TreeTag, s_current.StemTag;',
             'Finds new stems by quadrat for the current census', true),
            ('Determining which quadrats have the most and least number of new stems for the current census',
-            'WITH current_census AS (SELECT CensusID AS currentID,
-                                   PlotID,
-                                   PlotCensusNumber
+            'WITH current_census AS (SELECT CensusID, PlotID, PlotCensusNumber
                             FROM ${schema}.census
                             WHERE CensusID = ${currentCensusID}
                               AND PlotID = ${currentPlotID}
                               AND IsActive = 1),
-         previous_census AS (SELECT c2.CensusID AS previousID
-                             FROM ${schema}.census AS c2
-                                      JOIN current_census AS cc
-                                           ON c2.PlotID = cc.PlotID
-                                               AND c2.PlotCensusNumber = cc.PlotCensusNumber - 1
-                                               AND c2.IsActive = 1),
-         NewStems AS (SELECT s_current.QuadratID,
-                             s_current.StemGUID
-                      FROM ${schema}.stems AS s_current
-                               JOIN ${schema}.coremeasurements AS cm_current
-                                    ON cm_current.StemGUID = s_current.StemGUID
-                                        AND cm_current.CensusID = (SELECT currentID FROM current_census)
-                                        AND cm_current.IsActive = 1
-                      WHERE s_current.IsActive = 1
+         previous_stems AS (SELECT s.StemCrossID, t.TreeTag, COALESCE(s.StemTag, '''') AS StemTag
+                            FROM current_census AS cc
+                                     JOIN ${schema}.census AS c_previous
+                                          ON c_previous.PlotID = cc.PlotID
+                                              AND c_previous.PlotCensusNumber = cc.PlotCensusNumber - 1
+                                              AND c_previous.IsActive = 1
+                                     JOIN ${schema}.stems AS s
+                                          ON s.CensusID = c_previous.CensusID
+                                              AND s.IsActive = 1
+                                     JOIN ${schema}.trees AS t
+                                          ON t.TreeID = s.TreeID
+                                              AND t.CensusID = s.CensusID
+                            WHERE EXISTS (SELECT 1
+                                          FROM ${schema}.coremeasurements AS cm
+                                          WHERE cm.StemGUID = s.StemGUID
+                                            AND cm.CensusID = s.CensusID
+                                            AND cm.IsActive = 1)),
+         NewStems AS (SELECT s_current.StemGUID,
+                             s_current.QuadratID
+                      FROM current_census AS cc
+                               JOIN ${schema}.stems AS s_current
+                                    ON s_current.CensusID = cc.CensusID
+                                        AND s_current.IsActive = 1
+                               JOIN ${schema}.trees AS t
+                                    ON t.TreeID = s_current.TreeID
+                                        AND t.CensusID = s_current.CensusID
+                      WHERE EXISTS (SELECT 1
+                                    FROM ${schema}.coremeasurements AS cm_current
+                                    WHERE cm_current.StemGUID = s_current.StemGUID
+                                      AND cm_current.CensusID = s_current.CensusID
+                                      AND cm_current.IsActive = 1)
+                        AND NOT EXISTS (SELECT 1 FROM previous_stems AS ps WHERE ps.StemCrossID = s_current.StemCrossID)
                         AND NOT EXISTS (SELECT 1
-                                        FROM ${schema}.coremeasurements AS cm_last
-                                        WHERE cm_last.StemGUID = s_current.StemGUID
-                                          AND cm_last.CensusID = (SELECT previousID FROM previous_census)
-                                          AND cm_last.IsActive = 1)),
+                                        FROM previous_stems AS ps
+                                        WHERE ps.TreeTag = t.TreeTag
+                                          AND ps.StemTag = COALESCE(s_current.StemTag, ''''))),
          NewStemCounts AS (SELECT q.QuadratName,
-                                  COUNT(ns.StemGUID) AS NewStemCount
-                           FROM ${schema}.stems s
-                                    JOIN NewStems AS ns
-                                         ON ns.QuadratID = s.QuadratID
-                                             AND s.CensusID = (SELECT currentID FROM current_census)
-                                    JOIN ${schema}.quadrats q on q.QuadratID = s.QuadratID
+                                  COUNT(*) AS NewStemCount
+                           FROM NewStems AS ns
+                                    JOIN ${schema}.quadrats AS q ON q.QuadratID = ns.QuadratID
                            GROUP BY q.QuadratID, q.QuadratName),
          LeastNewStems AS (SELECT ''Least New Stems'' AS StemType,
                                   QuadratName,
@@ -1434,12 +1542,11 @@ and e.MeasurementID is null
 and cm.IsActive is true
 and (@p_CensusID is null or cm.CensusID = @p_CensusID)
 and (@p_PlotID is null or c.PlotID = @p_PlotID)
--- Skip rows where plot/quadrat metadata is invalid (NULL or negative) - cannot validate stem positions
+-- Skip rows whose plot/quadrat metadata is NULL or unusable for a bounds test (a negative global origin is fine)
 and q.StartX is not null and q.StartY is not null
 and p.GlobalX is not null and p.GlobalY is not null
 and p.DimensionX is not null and p.DimensionY is not null
 and q.StartX >= 0 and q.StartY >= 0
-and p.GlobalX >= 0 and p.GlobalY >= 0
 and p.DimensionX > 0 and p.DimensionY > 0
 -- Flag if stem coordinates are NULL, negative, or outside boundaries (inclusive boundaries - stems can be on edge)
 and (

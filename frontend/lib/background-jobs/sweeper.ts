@@ -152,12 +152,19 @@ export async function sweepOnce(catalogPool: Pool, deps: SweepDeps = defaultSwee
     try {
       // finalizeJobAsSystem increments RetryCount itself, so the budget check
       // uses the CURRENT row values: the prospective count is retryCount + 1.
-      // Read-then-act is safe here — the Status='running' guard makes the
-      // finalize atomic, and a lost race is a harmless no-op (moved=false).
+      // Read-then-act is safe here: finalize rechecks Status and the heartbeat
+      // under the row lock, and a lost race is a harmless no-op (moved=false).
       const retryBudgetRemains = stale.retryCount + 1 < stale.maxRetries;
       const moved = retryBudgetRemains
-        ? await finalizeJobAsSystem(catalogPool, stale.jobID, 'waiting_retry', RECLAIM_RETRY_REASON, new Date(Date.now() - RECLAIM_IMMEDIATE_RETRY_SKEW_MS))
-        : await finalizeJobAsSystem(catalogPool, stale.jobID, 'failed', RECLAIM_FAILED_REASON);
+        ? await finalizeJobAsSystem(
+            catalogPool,
+            stale.jobID,
+            'waiting_retry',
+            RECLAIM_RETRY_REASON,
+            new Date(Date.now() - RECLAIM_IMMEDIATE_RETRY_SKEW_MS),
+            STALE_LEASE_THRESHOLD_SECONDS
+          )
+        : await finalizeJobAsSystem(catalogPool, stale.jobID, 'failed', RECLAIM_FAILED_REASON, undefined, STALE_LEASE_THRESHOLD_SECONDS);
       if (moved) reclaimed.push(stale.jobID);
     } catch (error) {
       ailogger.warn('upload.sweeper.reclaim_failed', {

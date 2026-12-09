@@ -20,10 +20,21 @@
  * server-side so stale UI cannot bypass it. Until that exists, the blocking kinds are a
  * hard stop — do NOT reclassify any of them to a warning to work around a stuck publish,
  * because a warning-only export of those kinds ships broken data to the on-prem CTFS MySQL.
+ *
+ * #545 (2026-11-29) moved insufficient-exportable-rows to the warnings on purpose: a partial
+ * census loads cleanly, and whether it is worth publishing is the researchers' call. That is
+ * a policy change, not a workaround, and the note above still holds for every blocking kind.
  */
 
 import type { Connection, RowDataPacket } from 'mysql2/promise';
-import { exportableMeasurementIdSelect, joinMeasurementLinks, type MeasurementLinkAlias } from './exportable-measurement';
+import {
+  ALL_MEASUREMENT_LINK_ALIASES,
+  EXPORTABLE_IN_MEASUREMENT_GRAPH,
+  exportableMeasurementIdSelect,
+  joinMeasurementLinks,
+  measurementLinksMatched,
+  type MeasurementLinkAlias
+} from './exportable-measurement';
 import { TREE_TAG_MAX_WIDTH } from '../csv-to-sql-v2';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 
@@ -34,12 +45,10 @@ import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 export const MAX_DISPLAY_FAILURES = 50;
 
 /**
- * Minimum fraction of a census's active measurements that must be exportable for a
- * real publish to proceed. Below this, the publish blocks with
- * `insufficient-exportable-rows` instead of silently shipping a sliver of the census
- * as an apparent success (e.g. a census that is 99.7% unvalidated would otherwise
- * publish 0.3% of its rows and report success). Quality warnings still cover smaller
- * shortfalls — this gate only catches the "most of the census is missing" case.
+ * Below this fraction of a census's active measurements being exportable, the gate
+ * reports `insufficient-exportable-rows` (e.g. a census that is 99.7% unvalidated would
+ * publish 0.3% of its rows). Since #545 that is a warning, not a block: the export route
+ * makes a real publish confirm the shortfall explicitly instead, so it can never be silent.
  */
 export const MIN_EXPORTABLE_FRACTION = 0.5;
 
@@ -70,15 +79,25 @@ const CTFS_LIMITS = {
 export type PreconditionFailureKind =
   | 'not-validated'
   | 'unresolved-error'
+  | 'exported-with-unresolved-error'
   | 'no-stem-guid'
   | 'inactive-join'
+  | 'missing-link'
   | 'unknown-attribute-code'
   | 'missing-taxonomy-fields'
   | 'string-too-long'
   | 'zero-exportable-rows'
   | 'insufficient-exportable-rows';
 
-const WARNING_PRECONDITION_KIND_LIST = ['not-validated', 'unresolved-error', 'no-stem-guid', 'inactive-join'] as const;
+const WARNING_PRECONDITION_KIND_LIST = [
+  'not-validated',
+  'unresolved-error',
+  'exported-with-unresolved-error',
+  'no-stem-guid',
+  'inactive-join',
+  'missing-link',
+  'insufficient-exportable-rows'
+] as const;
 
 export type WarningPreconditionKind = (typeof WARNING_PRECONDITION_KIND_LIST)[number];
 export type BlockingPreconditionKind = Exclude<PreconditionFailureKind, WarningPreconditionKind>;
@@ -92,6 +111,12 @@ export const NOT_VALIDATED_CONDITION = 'cm.IsValidated IS NULL OR cm.IsValidated
 
 /** Check 3's predicate, never NULL; the export preview's no-stem-guid and missing-link skip reasons reuse it. */
 export const NO_STEM_GUID_CONDITION = 'cm.StemGUID IS NULL';
+
+/**
+ * A measurement with a stem whose tree, quadrat, species, genus or family link is missing, which the
+ * export's inner joins drop. Never NULL once every link is LEFT JOINed; the overview's missing-link skip reason reuses it.
+ */
+export const MISSING_LINK_CONDITION = `NOT (${NO_STEM_GUID_CONDITION}) AND NOT (${measurementLinksMatched(ALL_MEASUREMENT_LINK_ALIASES)})`;
 
 export interface PreconditionFailure {
   kind: PreconditionFailureKind;
@@ -118,8 +143,8 @@ export type PreconditionResult =
 
 /**
  * Classifier injected into countPublishPreconditions (export-preview.ts). It also
- * narrows the kind, so a caller can swap the policy (e.g. #545's, where the 50%
- * rule only warns) without casts. Production passes isBlockingPreconditionKind.
+ * narrows the kind, so a caller can swap the policy without casts. Production
+ * passes isBlockingPreconditionKind.
  */
 export type BlockingKindClassifier = (kind: PreconditionFailureKind) => kind is BlockingPreconditionKind;
 
@@ -131,22 +156,27 @@ export interface PublishBlockerCount {
 
 /**
  * Publish-gate policy (Task 10C, ratified 2026-07-20: "warn on quality, keep structural
- * blocking"). Two kinds of precondition failure:
+ * blocking"; #545 and #546, 2026-11-29). Two kinds of precondition failure:
  *
- *  - WARNING kinds are data-quality notices about rows the export ALREADY excludes via
- *    exportableMeasurementBaseWhere (IsValidated=TRUE, StemGUID NOT NULL, active joins).
- *    Surfacing them and letting the publish proceed drops nothing the artifact would have
- *    carried — the operator is simply told which rows won't be exported.
+ *  - WARNING kinds are data-quality notices. Surfacing them and letting the publish
+ *    proceed ships nothing the artifact would not have carried anyway:
+ *      • not-validated, unresolved-error, no-stem-guid, inactive-join, missing-link — rows the export
+ *        excludes (exportableMeasurementBaseWhere plus the inner-joined links), so the
+ *        operator is told which rows won't be exported. Each condition is true only of
+ *        rows the export really drops (#546). missing-link states its exact count in the
+ *        message, because the ID list is capped;
+ *      • exported-with-unresolved-error — the opposite case: rows the export DOES ship
+ *        although they still carry an open measurement_error_log entry;
+ *      • insufficient-exportable-rows — less than MIN_EXPORTABLE_FRACTION of the census's
+ *        active rows is exportable. The artifact still loads; the export route makes a
+ *        real publish acknowledge the shortfall instead of blocking it (#545).
  *  - BLOCKING kinds are destination-integrity constraints. An artifact that violates them
  *    fails to load into, or silently truncates data in, the on-prem CTFS MySQL:
  *      • unknown-attribute-code — the row IS exported (base WHERE does not filter on
  *        attributes) carrying a code the destination's TSMAttributes cannot resolve;
  *      • missing-taxonomy-fields — the destination mnemonic lookup cannot run;
  *      • string-too-long — a value overflows a narrower CTFS column;
- *      • zero-exportable-rows — an empty/meaningless artifact;
- *      • insufficient-exportable-rows — quality exclusions leave less than
- *        MIN_EXPORTABLE_FRACTION of the census's active rows, so a "successful" publish
- *        would silently omit most of the census.
+ *      • zero-exportable-rows — an empty/meaningless artifact.
  *    These stay blocking so the "warn, don't block" relaxation can never ship broken data
  *    to CTFS.
  */
@@ -197,7 +227,8 @@ async function gatherIds(conn: Connection, sql: string, params: unknown[]): Prom
 
 interface RowCheckDeclaration {
   kind: PreconditionFailureKind;
-  message: string;
+  /** A function words the message with the exact number of flagged measurements, which the capped ID list cannot give. */
+  message: string | ((flaggedCount: number) => string);
   /** Every column alias-qualified: the overview's single pass joins every link, where a bare name can be ambiguous. */
   condition: string;
 }
@@ -217,13 +248,22 @@ export interface RelatedRowsRowCheck extends RowCheckDeclaration {
 
 export type PreconditionRowCheck = MeasurementGraphRowCheck | RelatedRowsRowCheck;
 
+/** Checks 2 and 2b: the error log, then every link LEFT JOINed so the condition can tell exported rows from skipped ones. */
+const UNRESOLVED_ERROR_LOG_JOIN = `JOIN ??.measurement_error_log mel ON mel.MeasurementID = cm.CoreMeasurementID
+       ${joinMeasurementLinks(ALL_MEASUREMENT_LINK_ALIASES, 'LEFT JOIN')}`;
+
+function missingLinkMessage(flaggedCount: number): string {
+  const [noun, possessive] = flaggedCount === 1 ? ['measurement is', 'its'] : ['measurements are', 'their'];
+  return `${flaggedCount} ${noun} left out because ${possessive} tree, quadrat, species, genus or family link is missing`;
+}
+
 /** The census's measurements every row check starts from; the WHERE is bound [plotId, censusId]. */
 export const MEASUREMENT_SCOPE_FROM = `FROM ??.coremeasurements cm
        JOIN ??.census c ON c.CensusID = cm.CensusID`;
 export const MEASUREMENT_SCOPE_WHERE = 'c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1';
 
 /**
- * Row-level precondition checks 1-7, one declaration each. checkFinishedCensus
+ * Row-level precondition checks 1-7b, one declaration each. checkFinishedCensus
  * renders each through rowCheckFromWhere as a capped ID query. The overview
  * (countPublishPreconditions, export-preview.ts) counts the measurement-graph
  * checks in one LEFT JOIN pass and each related-rows check through
@@ -241,13 +281,21 @@ export const PRECONDITION_ROW_CHECKS: readonly PreconditionRowCheck[] = [
     links: [],
     condition: NOT_VALIDATED_CONDITION
   },
-  // Check 2: Unresolved measurement_error_log row.
+  // Check 2: Unresolved measurement_error_log row on a measurement the export leaves out.
   {
     kind: 'unresolved-error',
-    message: 'Unresolved measurement_error_log rows exist',
+    message: 'Measurements left out of the export have unresolved measurement_error_log rows',
     joinShape: 'related-rows',
-    relatedRowsJoin: 'JOIN ??.measurement_error_log mel ON mel.MeasurementID = cm.CoreMeasurementID',
-    condition: UNRESOLVED_ERROR_LOG_CONDITION
+    relatedRowsJoin: UNRESOLVED_ERROR_LOG_JOIN,
+    condition: `${UNRESOLVED_ERROR_LOG_CONDITION} AND (${EXPORTABLE_IN_MEASUREMENT_GRAPH}) IS NOT TRUE`
+  },
+  // Check 2b: Unresolved measurement_error_log row on a measurement the export still ships.
+  {
+    kind: 'exported-with-unresolved-error',
+    message: 'Exported measurements still have unresolved measurement_error_log rows',
+    joinShape: 'related-rows',
+    relatedRowsJoin: UNRESOLVED_ERROR_LOG_JOIN,
+    condition: `${UNRESOLVED_ERROR_LOG_CONDITION} AND (${EXPORTABLE_IN_MEASUREMENT_GRAPH})`
   },
   // Check 3: StemGUID IS NULL (app-side failure marker).
   {
@@ -257,14 +305,14 @@ export const PRECONDITION_ROW_CHECKS: readonly PreconditionRowCheck[] = [
     links: [],
     condition: NO_STEM_GUID_CONDITION
   },
-  // Check 4: Joined stems or trees is inactive or soft-deleted.
+  // Check 4: Joined stem or tree is inactive. DeletedAt is not checked because the export
+  // does not check it (#546).
   {
     kind: 'inactive-join',
-    message: 'Joined stems or trees are inactive or soft-deleted',
+    message: 'Joined stems or trees are inactive',
     joinShape: 'measurement-graph',
     links: ['s', 't'],
-    condition: `s.IsActive = 0 OR s.DeletedAt IS NOT NULL
-          OR t.IsActive = 0 OR t.DeletedAt IS NOT NULL`
+    condition: 's.IsActive = 0 OR t.IsActive = 0'
   },
   // Check 5: cmattributes.Code does not resolve to an active app attributes row.
   // The app has no FK from cmattributes.Code to attributes.Code (by design, to allow
@@ -319,6 +367,14 @@ export const PRECONDITION_ROW_CHECKS: readonly PreconditionRowCheck[] = [
              WHERE cma.CoreMeasurementID = cm.CoreMeasurementID
                AND CHAR_LENGTH(COALESCE(cma.Code, '')) > ${CTFS_LIMITS.tsmCode}
           )`
+  },
+  // Check 7b: a stem link the export inner-joins is missing. Every link is LEFT JOINed so the condition can see the gap.
+  {
+    kind: 'missing-link',
+    message: missingLinkMessage,
+    joinShape: 'related-rows',
+    relatedRowsJoin: joinMeasurementLinks(ALL_MEASUREMENT_LINK_ALIASES, 'LEFT JOIN'),
+    condition: MISSING_LINK_CONDITION
   }
 ];
 
@@ -332,6 +388,15 @@ export function rowCheckFromWhere(check: PreconditionRowCheck): string {
        ${joins}
       WHERE ${MEASUREMENT_SCOPE_WHERE}
         AND (${check.condition})`;
+}
+
+/** Distinct measurements a check flags, uncapped. Bound [plotId, censusId]; the overview and the gate's count-bearing messages use it. */
+export async function countFlaggedMeasurements(conn: Connection, input: PreconditionInput, check: PreconditionRowCheck): Promise<number> {
+  const [rows] = await conn.query<RowDataPacket[]>(
+    safeFormatQuery(input.schema, `SELECT COUNT(DISTINCT cm.CoreMeasurementID) AS n ${rowCheckFromWhere(check)}`),
+    [input.plotId, input.censusId]
+  );
+  return Number(rows[0].n);
 }
 
 /**
@@ -365,6 +430,15 @@ export function exportableShortfallKind(count: number, totalActiveCount: number)
   if (count === 0) return 'zero-exportable-rows';
   if (count < totalActiveCount * MIN_EXPORTABLE_FRACTION) return 'insufficient-exportable-rows';
   return null;
+}
+
+function insufficientExportableRowsMessage(count: number, totalActiveCount: number): string {
+  const omitted = totalActiveCount - count;
+  const percent = ((count / totalActiveCount) * 100).toFixed(1);
+  return (
+    `Only ${count} of ${totalActiveCount} active measurements are exportable (${percent}%); ` +
+    `publishing will omit ${omitted} rows, which is more than ${(1 - MIN_EXPORTABLE_FRACTION) * 100}% of the census.`
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -403,7 +477,8 @@ export async function checkFinishedCensus(conn: Connection, input: PreconditionI
       [input.plotId, input.censusId, fetchLimit]
     );
     if (ids.length > 0) {
-      reasons.push({ kind: check.kind, message: check.message, coreMeasurementIds: ids });
+      const message = typeof check.message === 'string' ? check.message : check.message(await countFlaggedMeasurements(conn, input, check));
+      reasons.push({ kind: check.kind, message, coreMeasurementIds: ids });
     }
   }
 
@@ -427,23 +502,12 @@ export async function checkFinishedCensus(conn: Connection, input: PreconditionI
     return { ok: false, reasons, count, totalActiveCount };
   }
 
-  // A census where quality exclusions eat the majority of the rows must not publish
-  // as an apparent success — the WARNING kinds above only describe what the export
-  // excludes, and on a real publish they surface in a dismissible header. Blocking
-  // here forces the operator to resolve the exclusions (or consciously dry-run)
-  // instead of shipping a fraction of the census.
   if (shortfallKind === 'insufficient-exportable-rows') {
-    const excluded = totalActiveCount - count;
-    const percent = ((count / totalActiveCount) * 100).toFixed(1);
     reasons.push({
       kind: 'insufficient-exportable-rows',
-      message:
-        `Only ${count} of ${totalActiveCount} active measurements are exportable (${percent}%); ` +
-        `publishing would silently omit ${excluded} rows. A real publish requires at least ` +
-        `${MIN_EXPORTABLE_FRACTION * 100}% of the census to be exportable.`,
+      message: insufficientExportableRowsMessage(count, totalActiveCount),
       coreMeasurementIds: []
     });
-    return { ok: false, reasons, count, totalActiveCount };
   }
 
   // Rows exist. If only WARNING reasons accumulated, the census is not perfectly

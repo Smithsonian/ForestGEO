@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   fetch: vi.fn(),
   stage: vi.fn(),
   replace: vi.fn(),
+  completeReplacement: vi.fn(),
   countStaged: vi.fn(),
   ingest: vi.fn(),
   collapse: vi.fn(),
@@ -59,7 +60,7 @@ vi.mock('@/lib/background-jobs/repository', () => ({
   markBackgroundJobCompleted: mocks.complete,
   markBackgroundJobFailed: mocks.fail,
   markBackgroundJobWaitingRetryAsWorker: mocks.retry,
-  heartbeatBackgroundJob: vi.fn().mockResolvedValue(true),
+  heartbeatBackgroundJob: async () => true,
   recordSetupDiagnostic: mocks.recordDiagnostic
 }));
 vi.mock('@/config/uploadsessiontracker', () => ({
@@ -82,6 +83,7 @@ vi.mock('@/config/uploadsessiontracker', () => ({
 vi.mock('@/lib/uploads/stage-measurements', () => ({
   stageMeasurementChunk: mocks.stage,
   replaceCensusForCleanReupload: mocks.replace,
+  completeCensusReplacement: mocks.completeReplacement,
   countStagedRows: mocks.countStaged,
   MeasurementChunkResolutionError: mocks.MeasurementChunkResolutionError
 }));
@@ -96,7 +98,7 @@ vi.mock('@/lib/uploads/record-invalid-rows', () => ({ recordInvalidRows: vi.fn()
 vi.mock('@/lib/uploads/collapse-census', () => ({ collapseCensus: mocks.collapse }));
 vi.mock('@/lib/uploads/validation-orchestrator', () => ({ runCensusValidations: mocks.validations }));
 
-import { runJobIfClaimable } from './worker';
+import { runJobIfClaimable, SESSION_CONFLICT_RETRY_DELAY_SECONDS } from './worker';
 import { NonRetryableJobError } from './errors';
 import { OversizedSubBatchError } from '@/lib/uploads/ingest-batch';
 import { SETUP_FAILURE_CODES, setupFailureSummary } from '@/lib/uploads/setup-failure';
@@ -141,12 +143,14 @@ beforeEach(() => {
   mocks.commit.mockResolvedValue(undefined);
   mocks.rollback.mockResolvedValue(undefined);
   mocks.execute.mockImplementation(async (sql: string) => {
+    if (sql.includes('SELECT 1 FROM') && sql.includes('uploadmetrics')) return [];
     if (sql.includes('uploadmetrics')) return [{ completedCount: 0, unfinishedCount: 0, failedTotal: 0 }];
     if (sql.includes('temporarymeasurements')) return [];
     return [];
   });
   mocks.assignBatch.mockResolvedValue('batch-8');
-  mocks.replace.mockResolvedValue({ outcome: 'not_applicable', deletedRows: 0, windowCount: 0 });
+  mocks.replace.mockResolvedValue({ outcome: 'replaced', deletedRows: 0, windowCount: 0 });
+  mocks.completeReplacement.mockResolvedValue(undefined);
   mocks.stage.mockResolvedValue({ insertedCount: 1, expectedCount: 1, droppedCount: 0, invalidRows: [] });
   mocks.countStaged.mockResolvedValue(1);
   mocks.ingest.mockImplementation(async (_cm: unknown, params: { onSetupProgress: (d: typeof diagnostic) => void }) => {
@@ -252,28 +256,85 @@ describe('optional setup diagnostic persistence', () => {
 });
 
 describe('a header-plan misalignment fails the job without spending the retry budget', () => {
-  const failFromReplacement = () => mocks.replace.mockRejectedValue(misalignment());
-  const failFromStaging = () => mocks.stage.mockRejectedValue(misalignment());
   const misalignment = () => new mocks.MeasurementChunkResolutionError(file.fileName, 'batch-8');
 
-  it.each([
-    ['the census replacement', failFromReplacement, 0],
-    ['staging', failFromStaging, 1]
-  ])('%s raising MeasurementChunkResolutionError fails the job and is not retried', async (stageName, injectFailure, expectedStageCalls) => {
-    injectFailure();
+  it('staging raising MeasurementChunkResolutionError fails the job, replaces nothing and is not retried', async () => {
+    mocks.stage.mockRejectedValue(misalignment());
 
     await runJobIfClaimable(72, { fetchFileText: mocks.fetch });
 
     const failureCause = mocks.fail.mock.calls[0]?.[3];
     console.log(
-      `[chunk-resolution:${stageName}] retry calls=${mocks.retry.mock.calls.length} fail calls=${mocks.fail.mock.calls.length} ` +
-        `failed with=${String(failureCause)} replace calls=${mocks.replace.mock.calls.length} stage calls=${mocks.stage.mock.calls.length}`
+      `[chunk-resolution] retry calls=${mocks.retry.mock.calls.length} fail calls=${mocks.fail.mock.calls.length} failed with=${String(failureCause)} ` +
+        `replace calls=${mocks.replace.mock.calls.length} stage calls=${mocks.stage.mock.calls.length}`
     );
     expect(mocks.retry, 'a deterministic misalignment must not be retried').not.toHaveBeenCalled();
     expect(mocks.fail).toHaveBeenCalledOnce();
     expect(failureCause).toBeInstanceOf(NonRetryableJobError);
     expect(failureCause.cause).toBeInstanceOf(mocks.MeasurementChunkResolutionError);
-    expect(mocks.stage, 'staging runs only if the census replacement did not refuse').toHaveBeenCalledTimes(expectedStageCalls);
+    expect(mocks.stage).toHaveBeenCalledTimes(1);
+    expect(mocks.replace, 'the old census is kept when a file cannot be stored').not.toHaveBeenCalled();
+    expect(mocks.ingest).not.toHaveBeenCalled();
     expect(mocks.complete).not.toHaveBeenCalled();
+  });
+});
+
+describe('a validation run that cannot proceed parks the job without spending the retry budget', () => {
+  const RUN_IN_PROGRESS_WORDING = 'already in progress';
+  const RUN_LOST_WORDING = 'no longer active';
+  const SCOPE_CONFLICT_ERROR_NAME = 'UploadScopeConflictError';
+
+  async function runJobWhoseValidationReturns(summary: { conflict: boolean; runLost?: boolean }) {
+    mocks.validations.mockResolvedValue({ totalSteps: 3, failedSteps: 0, errors: [], ...summary });
+    await runJobIfClaimable(72, { fetchFileText: mocks.fetch });
+    expect(mocks.retry, 'the job was parked once').toHaveBeenCalledOnce();
+    const [, , , parkedWith, delaySeconds, options] = mocks.retry.mock.calls[0];
+    console.log(`[validation-park] ${JSON.stringify(summary)} -> ${parkedWith.name}: ${parkedWith.message}`);
+    expect(parkedWith.name).toBe(SCOPE_CONFLICT_ERROR_NAME);
+    expect(delaySeconds).toBe(SESSION_CONFLICT_RETRY_DELAY_SECONDS);
+    expect(options.incrementRetry, 'no retry budget is spent').toBe(false);
+    expect(mocks.fail).not.toHaveBeenCalled();
+    expect(mocks.complete).not.toHaveBeenCalled();
+    return parkedWith.message as string;
+  }
+
+  it('a run another driver owns is reported as already in progress for the plot and census', async () => {
+    const message = await runJobWhoseValidationReturns({ conflict: true });
+
+    expect(message).toContain(RUN_IN_PROGRESS_WORDING);
+    expect(message).toContain(`plot ${job('running').plotID}, census ${job('running').censusID}`);
+  });
+
+  it('a run this worker lost is reported as no longer active, not as another run in progress', async () => {
+    const message = await runJobWhoseValidationReturns({ conflict: true, runLost: true });
+
+    expect(message).toContain(RUN_LOST_WORDING);
+    expect(message).not.toContain(RUN_IN_PROGRESS_WORDING);
+    expect(message).toContain(`plot ${job('running').plotID}, census ${job('running').censusID}`);
+  });
+});
+
+describe('a tab-separated (.tsv) measurements file', () => {
+  const TSV_FILE_NAME = 'sample.tsv';
+  const COMMENT_WITH_OTHER_DELIMITERS = 'dead, standing; maybe | check';
+  const TSV_TEXT =
+    'tag\tstemtag\tspcode\tquadrat\tlx\tly\tdbh\thom\tdate\tcodes\tcomments\n' +
+    `A\t1\tACERRU\tQ01\t1\t2\t12\t1\t2024-01-01\tA\t${COMMENT_WITH_OTHER_DELIMITERS}`;
+
+  it('is read with tabs, so commas, semicolons and pipes inside a cell stay in that cell', async () => {
+    mocks.claim.mockImplementation(async (_pool: unknown, _jobID: number, workerID: string) => ({
+      ...job('running'),
+      workerID,
+      files: [{ ...file, fileName: TSV_FILE_NAME }]
+    }));
+    mocks.fetch.mockResolvedValue(TSV_TEXT);
+
+    await runJobIfClaimable(72, { fetchFileText: mocks.fetch });
+
+    expect(mocks.stage, `job outcome: complete=${mocks.complete.mock.calls.length} fail=${JSON.stringify(mocks.fail.mock.calls)}`).toHaveBeenCalledOnce();
+    const stagedChunk = mocks.stage.mock.calls[0][1];
+    expect(stagedChunk.delimiter).toBe('\t');
+    expect(stagedChunk.csvHeaders).toEqual(['tag', 'stemtag', 'spcode', 'quadrat', 'lx', 'ly', 'dbh', 'hom', 'date', 'codes', 'comments']);
+    expect(stagedChunk.rawRows).toEqual([expect.objectContaining({ tag: 'A', spcode: 'ACERRU', codes: 'A', comments: COMMENT_WITH_OTHER_DELIMITERS })]);
   });
 });

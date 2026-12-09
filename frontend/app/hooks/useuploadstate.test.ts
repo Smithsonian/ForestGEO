@@ -9,6 +9,7 @@ import { renderHook, act } from '@testing-library/react';
 import { useUploadState } from './useuploadstate';
 import { ReviewStates, type UploadOutcome } from '@/config/macros/uploadsystemmacros';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
+import { UploadMode } from '@/config/uploadmodes';
 
 // Mock the AttributeStatusOptions export from core
 vi.mock('@/lib/db/definitions/core', () => ({
@@ -28,6 +29,7 @@ describe('useUploadState', () => {
         reviewState: ReviewStates.START,
         personnelRecording: '',
         isDataUnsaved: false,
+        validationRequested: false,
         dataViewActive: 1
       });
     });
@@ -281,6 +283,26 @@ describe('useUploadState', () => {
     });
   });
 
+  describe('Validation Requested (#611)', () => {
+    it('starts false, so an upload that asked for no validation shows no validation notice', () => {
+      const { result } = renderHook(() => useUploadState());
+      expect(result.current.state.validationRequested).toBe(false);
+    });
+
+    it('stores true once the upload that finished has asked for validation', () => {
+      const { result } = renderHook(() => useUploadState());
+      act(() => result.current.setValidationRequested(true));
+      expect(result.current.state.validationRequested).toBe(true);
+    });
+
+    it("resetToStart clears it, so the next upload does not inherit the last upload's request", () => {
+      const { result } = renderHook(() => useUploadState());
+      act(() => result.current.setValidationRequested(true));
+      act(() => result.current.resetToStart());
+      expect(result.current.state.validationRequested).toBe(false);
+    });
+  });
+
   describe('Data View Pagination', () => {
     it('should manage data view active page', () => {
       const { result } = renderHook(() => useUploadState());
@@ -302,6 +324,39 @@ describe('useUploadState', () => {
   });
 
   describe('Reset to Start', () => {
+    it("returns to the file step with the caller's form, mode and source format, because START cannot choose them (#515)", () => {
+      const { result } = renderHook(() => useUploadState(FormType.measurements, false, UploadMode.REVISIONS, SourceFormat.arcgis_xlsx));
+
+      act(() => {
+        result.current.setReviewState(ReviewStates.ERRORS);
+        result.current.setPersonnelRecording('John Doe');
+        result.current.setIsDataUnsaved(true);
+      });
+      act(() => result.current.resetToStart());
+
+      console.log('[reset with overrides]', JSON.stringify(result.current.state));
+      expect(result.current.state).toEqual({
+        uploadForm: FormType.measurements,
+        uploadMode: UploadMode.REVISIONS,
+        sourceFormat: SourceFormat.arcgis_xlsx,
+        reviewState: ReviewStates.UPLOAD_FILES,
+        personnelRecording: '',
+        isDataUnsaved: false,
+        validationRequested: false,
+        dataViewActive: 1
+      });
+    });
+
+    it('returns a reingestion (skipToProcessing) upload to the file step, not back into processing', () => {
+      const { result } = renderHook(() => useUploadState(FormType.measurements, true));
+      expect(result.current.state.reviewState).toBe(ReviewStates.UPLOAD_SQL);
+
+      act(() => result.current.resetToStart());
+
+      expect(result.current.state.reviewState).toBe(ReviewStates.UPLOAD_FILES);
+      expect(result.current.state.uploadForm).toBe(FormType.measurements);
+    });
+
     it('should reset all state to initial values', () => {
       const { result } = renderHook(() => useUploadState());
 
@@ -334,6 +389,7 @@ describe('useUploadState', () => {
         reviewState: ReviewStates.START,
         personnelRecording: '',
         isDataUnsaved: false,
+        validationRequested: false,
         dataViewActive: 1
       });
     });

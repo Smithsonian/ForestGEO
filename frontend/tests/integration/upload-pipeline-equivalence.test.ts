@@ -22,15 +22,15 @@
  * by logical row content, never by auto-increment IDs. Any divergence prints
  * full row diffs via toEqual.
  *
- * KNOWN DIVERGENCE (pinned, not hidden): on the FIRST-ever upload of a census,
- * the interactive ordering records parse rejects BEFORE ingestion, and
- * ingestBatch's failed-initial-census recovery preflight
- * (lib/failedinitialcensusrecovery.ts) treats those pre-ingest
- * StemGUID-IS-NULL rows as residue from a crashed load and wipes them. The
- * worker was explicitly built to record rejects AFTER ingest to survive this
- * (lib/background-jobs/worker.ts, "ORDER IS LOAD-BEARING"). This test pins the
- * actual behavior of both pipelines so any change — fixing the sync loss or
- * regressing the worker's ordering — fails loudly here.
+ * Both pipelines record a file's parse rejects only AFTER that file has been ingested (#610);
+ * rejects recorded before ingestion are deleted by ingestBatch's failed-initial-census recovery
+ * on a first upload and by its same-file cleanup otherwise. The worker records a file that has
+ * valid rows right after that file's ingestion and defers only a file with no valid rows
+ * (lib/background-jobs/worker.ts, "ORDER IS LOAD-BEARING" and "DEFERRED RECORDING"); the wizard
+ * additionally holds every file's rejects until all files are ingested. This test uses one
+ * file, so it proves the two pipelines persist the same rejects when the sync calls run in
+ * that order; components/uploadsystem/segments/uploadfiresql.test.tsx pins that the wizard
+ * holds its rejects until every file is ingested.
  *
  * Prerequisites: docker compose up -d mysql
  *
@@ -39,7 +39,6 @@
  */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import mysql, { type Connection, type Pool, type RowDataPacket } from 'mysql2/promise';
-import moment from 'moment';
 import Papa from 'papaparse';
 import { setupTestDatabase, teardownTestDatabase, type TestData } from '../setup/local-db-setup';
 
@@ -163,19 +162,21 @@ import { UploadMode } from '@/config/uploadmodes';
 import { generateShortBatchID } from '@/config/utils';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { detectDelimiter } from '@/lib/uploads/detect-delimiter';
-import { replaceCensusForCleanReupload, stageMeasurementChunk, type CensusReplacementParams } from '@/lib/uploads/stage-measurements';
+import type { StageChunkInput } from '@/lib/uploads/stage-measurements';
 import { ingestBatch } from '@/lib/uploads/ingest-batch';
 import { collapseCensus } from '@/lib/uploads/collapse-census';
 import { recordFailedMeasurementRows } from '@/lib/uploads/record-invalid-rows';
 import type { FailedMeasurementsRDS } from '@/lib/db/definitions/core';
+import { toFailedMeasurementRequestRows } from '@/components/uploadsystemhelpers/failedmeasurementrequestrows';
 import { testDbServerOptions } from '../setup/test-db-connection';
-import { startFreshUploadSession } from '../setup/upload-session-fixtures';
+import { stageThenReplaceCensus, startFreshUploadSession } from '../setup/upload-session-fixtures';
 
 // ---------------------------------------------------------------------------
 // Fixture — ONE CSV through both pipelines.
 //   - alias headers: treetag (alias of tag), SpeciesCode (alias of spcode)
 //   - row E1006 is invalid (missing required quadrat) → parse reject
-//   - rows E1001/E1003 exercise decimal precision (3+ decimal DBH/coords)
+//   - rows E1001/E1003 exercise decimal precision (3+ decimal DBH/coords);
+//     E1001 and the E1006 reject carry 7-decimal DBH and HOM (contract 7, #612)
 // ---------------------------------------------------------------------------
 
 const FILE_NAME = 'equivalence-fixture.csv';
@@ -187,15 +188,55 @@ const MEASUREMENT_DATE = '2024-03-15';
 const VALID_ROW_COUNT = 5;
 const REJECT_ROW_COUNT = 1;
 
+// What MySQL gives for CAST('<fixture text>' AS DECIMAL(12,6)): E1001 uploads DBH 10.4567891 and
+// HOM 1.3456789, the E1006 reject uploads DBH 11.1234567 and HOM 1.3456789.
+const INGESTED_ROW_STORED_PRECISION = { dbh: 10.456789, hom: 1.345679 };
+const REJECT_ROW_STORED_PRECISION = { dbh: 11.123457, hom: 1.345679 };
+
+interface UploadFixture {
+  csv: string;
+  validRowCount: number;
+  rejectRowCount: number;
+}
+
 const FIXTURE_CSV = [
   'treetag,stemtag,SpeciesCode,quadrat,lx,ly,px,py,dbh,hom,date,codes',
-  `E1001,1,ACERRU,Q01,1.4567,2.5,0,-0.271,10.4567,1.3,${MEASUREMENT_DATE},A`,
+  `E1001,1,ACERRU,Q01,1.4567,2.5,0,-0.271,10.4567891,1.3456789,${MEASUREMENT_DATE},A`,
   `E1002,1,QUERCO,Q01,3.25,4.75,3.25,,20.4,1.3,${MEASUREMENT_DATE},A`,
   `E1003,1,PINUST,Q02,5.5,6.5,,267.5,30.125,1.35,${MEASUREMENT_DATE},A`,
   `E1004,1,FAGUGR,Q02,7.5,8.5,-10,0,15.2,1.3,${MEASUREMENT_DATE},A`,
   `E1005,1,BETUAL,Q03,9.5,0.5,123.123456,456.654321,25.8,1.3,${MEASUREMENT_DATE},A`,
-  `E1006,1,ACERRU,,2.5,3.5,abc,0,11.1,1.3,${MEASUREMENT_DATE},A`
+  `E1006,1,ACERRU,,2.5,3.5,abc,0,11.1234567,1.3456789,${MEASUREMENT_DATE},A`
 ].join('\n');
+
+const STANDARD_FIXTURE: UploadFixture = { csv: FIXTURE_CSV, validRowCount: VALID_ROW_COUNT, rejectRowCount: REJECT_ROW_COUNT };
+
+const EXCEL_SERIAL_DATE = '45366';
+const HEXADECIMAL_DBH = '0x1A';
+const TOO_LONG_TREE_TAG = 'L'.repeat(25);
+const LONGEST_STORABLE_TREE_TAG = 'M'.repeat(20);
+const LONGEST_STORABLE_STEM_TAG = 'S'.repeat(10);
+const REJECTED_VALUES_SYNC_SESSION_ID = 'equivalence-rejected-values-sync-upload-session';
+const REJECTED_VALUES_FIXTURE: UploadFixture = {
+  csv: [
+    'treetag,stemtag,SpeciesCode,quadrat,lx,ly,px,py,dbh,hom,date,codes',
+    `V1001,1,ACERRU,Q01,1.5,2.5,,,10.5,1.3,${MEASUREMENT_DATE},A`,
+    `V1002,1,QUERCO,Q01,3.5,4.5,,,20.5,1.3,${EXCEL_SERIAL_DATE},A`,
+    `V1003,1,PINUST,Q02,5.5,6.5,,,30.5,1.3,${MEASUREMENT_DATE},A`,
+    `V1004,1,FAGUGR,Q02,7.5,8.5,,,${HEXADECIMAL_DBH},1.3,${MEASUREMENT_DATE},A`,
+    `${TOO_LONG_TREE_TAG},1,BETUAL,Q03,9.5,0.5,,,40.5,1.3,${MEASUREMENT_DATE},A`,
+    `${LONGEST_STORABLE_TREE_TAG},${LONGEST_STORABLE_STEM_TAG},ACERRU,Q03,9.5,1.5,,,50.5,1.3,${MEASUREMENT_DATE},A`
+  ].join('\n'),
+  validRowCount: 3,
+  rejectRowCount: 3
+};
+
+const PADDED_IDENTIFIERS_SYNC_SESSION_ID = 'equivalence-padded-identifiers-sync-upload-session';
+const PADDED_IDENTIFIERS_FIXTURE: UploadFixture = {
+  csv: ['treetag,stemtag,SpeciesCode,quadrat,lx,ly,dbh,hom,date,codes', `W1001 , 1,ACERRU , Q01,1.5,2.5,10.5,1.3,${MEASUREMENT_DATE},A`].join('\n'),
+  validRowCount: 1,
+  rejectRowCount: 0
+};
 
 // ---------------------------------------------------------------------------
 // Normalized row shapes — every scope-dependent field (auto-increment IDs,
@@ -235,6 +276,7 @@ interface RejectRowSnapshot {
   measurementDate: string | null;
   rawCodes: string | null;
   rawComments: string | null;
+  description: string | null;
   sourceRowIndexMagnitude: number | null;
 }
 
@@ -380,7 +422,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       `SELECT RawTreeTag, RawStemTag, RawSpCode, RawQuadrat, RawX, RawY, RawPlotX, RawPlotY,
               MeasuredDBH, MeasuredHOM,
               DATE_FORMAT(MeasurementDate, '%Y-%m-%d') AS MeasurementDate,
-              RawCodes, RawComments, SourceRowIndex
+              RawCodes, RawComments, Description, SourceRowIndex
        FROM coremeasurements
        WHERE CensusID = ? AND StemGUID IS NULL
        ORDER BY RawTreeTag, RawStemTag, RawSpCode, RawQuadrat, MeasuredDBH`,
@@ -400,6 +442,7 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       measurementDate: toStringOrNull(row.MeasurementDate),
       rawCodes: toStringOrNull(row.RawCodes),
       rawComments: toStringOrNull(row.RawComments),
+      description: toStringOrNull(row.Description),
       // The worker records parse rejects with NEGATIVE indices (collision-free
       // namespace under UNIQUE (UploadBatchID, SourceRowIndex)); the sync
       // batchedupload route records them positive. Compare by magnitude.
@@ -411,24 +454,24 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
   // SYNC pipeline (scope A) — the interactive pipeline's exact calls.
   // -------------------------------------------------------------------------
 
-  async function runSyncPipeline(): Promise<{ stagedCount: number; invalidRows: FileRow[]; rejectsBeforeIngest: RejectRowSnapshot[] }> {
+  async function runSyncPipeline(fixture: UploadFixture, uploadSessionID: string): Promise<{ stagedCount: number; invalidRows: FileRow[] }> {
     const connectionManager = ConnectionManager.getInstance();
     const batchID = generateShortBatchID();
 
     // Parse exactly like the worker does (and like the client's raw-rows path):
     // raw Papa parse with header row, no transforms.
-    const delimiter = detectDelimiter(FIXTURE_CSV, FILE_NAME, undefined);
-    const parsed = Papa.parse<Record<string, string>>(FIXTURE_CSV, { delimiter, header: true, skipEmptyLines: true });
+    const delimiter = detectDelimiter(fixture.csv, FILE_NAME, undefined);
+    const parsed = Papa.parse<Record<string, string>>(fixture.csv, { delimiter, header: true, skipEmptyLines: true });
     const csvHeaders = (parsed.meta.fields ?? []).map(String);
     const rawRows = parsed.data;
-    expect(rawRows).toHaveLength(VALID_ROW_COUNT + REJECT_ROW_COUNT);
+    expect(rawRows).toHaveLength(fixture.validRowCount + fixture.rejectRowCount);
 
     // stageMeasurementChunk invoked the way app/api/sqlpacketload/route.ts
     // invokes it on the server-resolution path: rawRows + csvHeaders +
     // delimiter, storedMapping undefined (no client mapping), preKeyedRows
     // undefined, caller-owned transaction.
     let invalidRows: FileRow[] = [];
-    const replacementParams: CensusReplacementParams = {
+    const chunk: StageChunkInput = {
       schema,
       fileName: FILE_NAME,
       batchID,
@@ -440,53 +483,32 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       csvHeaders,
       delimiter,
       storedMapping: undefined,
-      uploadSessionID: SYNC_UPLOAD_SESSION_ID,
+      uploadSessionID,
       firstRowOrdinal: null,
       changedBy: TEST_USER,
       onInvalidRows: rows => {
         invalidRows = rows;
       }
     };
-    await startFreshUploadSession(connection, { schema, sessionID: SYNC_UPLOAD_SESSION_ID, plotID: plotA, censusID: censusA });
-    const replacement = await replaceCensusForCleanReupload(connectionManager, replacementParams);
+    await startFreshUploadSession(connection, { schema, sessionID: uploadSessionID, plotID: plotA, censusID: censusA });
+    const { stageResult, replacement } = await stageThenReplaceCensus(connectionManager, connection, chunk);
     console.log(`[sync] replacement outcome=${replacement.outcome} deletedRows=${replacement.deletedRows} windowCount=${replacement.windowCount}`);
-    const stagingTxn = await connectionManager.beginTransaction();
-    let stageResult;
-    try {
-      stageResult = await stageMeasurementChunk(connectionManager, { ...replacementParams, transactionID: stagingTxn });
-      await connectionManager.commitTransaction(stagingTxn);
-    } catch (error) {
-      await connectionManager.rollbackTransaction(stagingTxn);
-      throw error;
-    }
     console.log(
       `[sync] staged=${stageResult.insertedCount} expected=${stageResult.expectedCount} dropped=${stageResult.droppedCount} invalid=${invalidRows.length}`
     );
 
-    // The interactive client pushes the server's failingRows to the
-    // batchedupload route IMMEDIATELY after the chunk POST — i.e. BEFORE
-    // ingestion. Mirror uploadfiresql.pushErrorRowsToFailedMeasurements's
-    // mapping and the route's recordFailedMeasurementRows call (fresh batch ID,
+    // The interactive pipeline's processing phase comes first: ingest.
+    const ingestResult = await ingestBatch(connectionManager, { schema, fileID: FILE_NAME, batchID, expectedScope: { plotID: plotA, censusID: censusA } });
+    console.log(
+      `[sync] ingest: subBatches=${ingestResult.processedSubBatches} totalRows=${ingestResult.totalRows} recovered=${ingestResult.recovered} ` +
+        `failedSubBatches=${ingestResult.subBatchResults.filter(r => r.batchFailedButHandled).length}`
+    );
+
+    // Only then does the client push the server's failingRows to the batchedupload route, with the
+    // client's own row mapping, recorded by the route's recordFailedMeasurementRows call (fresh batch ID,
     // fileID from the query param).
     if (invalidRows.length > 0) {
-      const clientMappedRows = invalidRows.map(row => ({
-        plotID: plotA,
-        censusID: censusA,
-        tag: row.tag || null,
-        stemTag: row.stemtag || null,
-        spCode: row.spcode || null,
-        quadrat: row.quadrat || null,
-        x: row.lx || null,
-        y: row.ly || null,
-        plotX: row.px ?? null,
-        plotY: row.py ?? null,
-        dbh: row.dbh || null,
-        hom: row.hom || null,
-        date: row.date ? moment(row.date).format('YYYY-MM-DD') : null,
-        codes: row.codes || null,
-        comments: row.comments || null,
-        failureReasons: row.failureReason || 'Unknown error'
-      })) as unknown as FailedMeasurementsRDS[];
+      const clientMappedRows = toFailedMeasurementRequestRows(invalidRows, plotA, censusA) as unknown as FailedMeasurementsRDS[];
 
       const rejectBatchID = generateShortBatchID();
       const rejectTxn = await connectionManager.beginTransaction();
@@ -498,25 +520,17 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
         throw error;
       }
     }
-    const rejectsBeforeIngest = await fetchRejectRows(censusA);
-    console.log(`[sync] rejects recorded before ingest: ${JSON.stringify(rejectsBeforeIngest)}`);
 
-    // Then the interactive pipeline's processing phase: ingest + collapse.
-    const ingestResult = await ingestBatch(connectionManager, { schema, fileID: FILE_NAME, batchID, expectedScope: { plotID: plotA, censusID: censusA } });
-    console.log(
-      `[sync] ingest: subBatches=${ingestResult.processedSubBatches} totalRows=${ingestResult.totalRows} recovered=${ingestResult.recovered} ` +
-        `failedSubBatches=${ingestResult.subBatchResults.filter(r => r.batchFailedButHandled).length}`
-    );
     await collapseCensus(connectionManager, { schema, censusID: censusA });
 
-    return { stagedCount: stageResult.insertedCount, invalidRows, rejectsBeforeIngest };
+    return { stagedCount: stageResult.insertedCount, invalidRows };
   }
 
   // -------------------------------------------------------------------------
   // WORKER pipeline (scope B) — full runJobIfClaimable with injected blob text.
   // -------------------------------------------------------------------------
 
-  async function runWorkerPipeline(): Promise<void> {
+  async function runWorkerPipeline(fixture: UploadFixture): Promise<void> {
     const job = await createUploadBackgroundJob(
       catalogPool,
       {
@@ -532,14 +546,14 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
             fileName: FILE_NAME,
             blobContainer: BLOB_CONTAINER,
             blobName: `uploads/${FILE_NAME}`,
-            expectedRows: VALID_ROW_COUNT + REJECT_ROW_COUNT
+            expectedRows: fixture.validRowCount + fixture.rejectRowCount
           }
         ]
       },
       TEST_USER
     );
 
-    const deps: WorkerDeps = { fetchFileText: async () => FIXTURE_CSV };
+    const deps: WorkerDeps = { fetchFileText: async () => fixture.csv };
     await runJobIfClaimable(job.jobID, deps);
 
     const finished = await getBackgroundJob(catalogPool, job.jobID);
@@ -547,8 +561,8 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       `[worker] job ${job.jobID}: status=${finished?.status} phase=${finished?.phase} processed=${finished?.processedRows} failed=${finished?.failedRows} lastError=${finished?.lastError}`
     );
     expect(finished!.status).toBe('completed');
-    expect(finished!.processedRows).toBe(VALID_ROW_COUNT);
-    expect(finished!.failedRows).toBe(REJECT_ROW_COUNT);
+    expect(finished!.processedRows).toBe(fixture.validRowCount);
+    expect(finished!.failedRows).toBe(fixture.rejectRowCount);
   }
 
   // -------------------------------------------------------------------------
@@ -556,8 +570,8 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
   // -------------------------------------------------------------------------
 
   it('produces field-identical resolved measurements through the sync route calls and the background worker', async () => {
-    const syncRun = await runSyncPipeline();
-    await runWorkerPipeline();
+    const syncRun = await runSyncPipeline(STANDARD_FIXTURE, SYNC_UPLOAD_SESSION_ID);
+    await runWorkerPipeline(STANDARD_FIXTURE);
 
     // --- Resolved (ingested) rows: strict field-level equality. ---
     const syncResolved = await fetchResolvedRows(censusA);
@@ -571,13 +585,13 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
     // full row diff.
     expect(syncResolved).toEqual(workerResolved);
 
-    // Pin the shared rounding behavior so a divergence can't hide behind both
-    // sides changing together unnoticed: the ingestion mechanism rounds DBH to
-    // 2 decimal places (10.4567 → 10.46) while stem coordinates keep their
-    // full precision (1.4567 survives into stems.LocalX).
+    // Pin the stored precision so a divergence can't hide behind both sides
+    // changing together unnoticed: a 7-decimal DBH and HOM are stored at the
+    // six decimals the DECIMAL(12,6) columns hold (contract 7, #612), and stem
+    // coordinates keep their full precision (1.4567 survives into stems.LocalX).
     const precisionRow = workerResolved.find(row => row.treeTag === 'E1001');
     expect(precisionRow).toBeDefined();
-    expect(precisionRow!.dbh).toBe(10.46);
+    expect(precisionRow, 'E1001 MeasuredDBH/MeasuredHOM in coremeasurements').toMatchObject(INGESTED_ROW_STORED_PRECISION);
     expect(precisionRow!.localX).toBeCloseTo(1.4567, 4);
     expect(precisionRow).toMatchObject({ stemPlotX: 0, rawPlotX: 0, stemPlotY: -0.271, rawPlotY: -0.271 });
     expect(workerResolved.find(row => row.treeTag === 'E1002')).toMatchObject({ stemPlotX: 3.25, rawPlotX: 3.25, stemPlotY: null, rawPlotY: null });
@@ -588,9 +602,8 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
     expect(syncRun.invalidRows[0].tag).toBe('E1006');
 
     const workerRejects = await fetchRejectRows(censusB);
-    const syncRejectsAfterIngest = await fetchRejectRows(censusA);
-    console.log(`[compare] sync rejects BEFORE ingest:\n${JSON.stringify(syncRun.rejectsBeforeIngest, null, 2)}`);
-    console.log(`[compare] sync rejects AFTER ingest:\n${JSON.stringify(syncRejectsAfterIngest, null, 2)}`);
+    const syncRejects = await fetchRejectRows(censusA);
+    console.log(`[compare] sync rejects:\n${JSON.stringify(syncRejects, null, 2)}`);
     console.log(`[compare] worker rejects:\n${JSON.stringify(workerRejects, null, 2)}`);
 
     // Worker rejects persist with full Raw* content.
@@ -601,22 +614,76 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
       rawQuadrat: null,
       rawPlotX: null,
       rawPlotY: 0,
+      ...REJECT_ROW_STORED_PRECISION,
       rawCodes: 'A',
+      measurementDate: MEASUREMENT_DATE,
       sourceRowIndexMagnitude: 1
     });
 
-    // The reject CONTENT both pipelines produced is identical at recording
-    // time (same Raw* fields from the same shared resolution)...
-    expect(syncRun.rejectsBeforeIngest).toEqual(workerRejects);
+    // Both pipelines persist the same rejects with the same Raw* content.
+    expect(syncRejects).toEqual(workerRejects);
+  }, 240000);
 
-    // ...but reject PERSISTENCE diverges. KNOWN DIVERGENCE — pinned, not
-    // normalized away: the interactive ordering records rejects BEFORE the
-    // file's ingest, and on a first-ever census upload ingestBatch's
-    // failed-initial-census recovery preflight wipes every StemGUID-IS-NULL
-    // row for the census (lib/failedinitialcensusrecovery.ts). The worker
-    // records rejects AFTER ingest specifically to survive this. If the sync
-    // ordering is ever fixed, this assertion fails — flip it to strict
-    // equality with workerRejects at that point.
-    expect(syncRejectsAfterIngest).toEqual([]);
+  it('trims the spaces around tag, stem tag, species code and quadrat through both pipelines', async () => {
+    await runSyncPipeline(PADDED_IDENTIFIERS_FIXTURE, PADDED_IDENTIFIERS_SYNC_SESSION_ID);
+    await runWorkerPipeline(PADDED_IDENTIFIERS_FIXTURE);
+
+    for (const [pipeline, censusID] of [
+      ['sync', censusA],
+      ['worker', censusB]
+    ] as const) {
+      const resolved = await fetchResolvedRows(censusID);
+      console.log(`[${pipeline}] resolved=${JSON.stringify(resolved)}`);
+      expect(
+        resolved.map(row => [row.treeTag, row.stemTag, row.speciesCode, row.quadratName]),
+        pipeline
+      ).toEqual([['W1001', '1', 'ACERRU', 'Q01']]);
+    }
+  }, 240000);
+
+  it('records rejected rows without the date, number or tag that failed, and ingests the rest, through both pipelines', async () => {
+    const syncRun = await runSyncPipeline(REJECTED_VALUES_FIXTURE, REJECTED_VALUES_SYNC_SESSION_ID);
+    await runWorkerPipeline(REJECTED_VALUES_FIXTURE);
+
+    const tooLongTreeTagReason = `TreeTag exceeds maximum length of 20 characters: "${TOO_LONG_TREE_TAG}"`;
+    expect(syncRun.invalidRows.map(row => [row.tag, row.failureReason])).toEqual([
+      ['V1002', `Unparseable date value: ${EXCEL_SERIAL_DATE}`],
+      ['V1004', `Non-numeric value for dbh: ${HEXADECIMAL_DBH}`],
+      [TOO_LONG_TREE_TAG, tooLongTreeTagReason]
+    ]);
+
+    for (const [pipeline, censusID] of [
+      ['sync', censusA],
+      ['worker', censusB]
+    ] as const) {
+      const resolved = await fetchResolvedRows(censusID);
+      const rejects = await fetchRejectRows(censusID);
+      console.log(`[${pipeline}] resolved=${JSON.stringify(resolved.map(row => [row.treeTag, row.stemTag]))} rejects=${JSON.stringify(rejects)}`);
+      expect(
+        resolved.map(row => [row.treeTag, row.stemTag]),
+        `${pipeline}: the good rows are ingested, the longest tag and stem tag the columns hold whole`
+      ).toEqual([
+        [LONGEST_STORABLE_TREE_TAG, LONGEST_STORABLE_STEM_TAG],
+        ['V1001', '1'],
+        ['V1003', '1']
+      ]);
+
+      const rejectBySpeciesCode = (spCode: string) => rejects.find(row => row.rawSpCode === spCode);
+      expect(rejects, `${pipeline}: exactly the three bad rows are rejected`).toHaveLength(3);
+      expect(rejectBySpeciesCode('QUERCO'), `${pipeline}: the Excel serial date row`).toMatchObject({ rawTreeTag: 'V1002', measurementDate: null, dbh: 20.5 });
+      expect(rejectBySpeciesCode('FAGUGR'), `${pipeline}: the hexadecimal dbh row`).toMatchObject({
+        rawTreeTag: 'V1004',
+        measurementDate: MEASUREMENT_DATE,
+        dbh: null
+      });
+      const tooLongTagRow = rejectBySpeciesCode('BETUAL');
+      expect(tooLongTagRow?.rawTreeTag, `${pipeline}: RawTreeTag of the 25-character tag, never cut to 20`).toBeNull();
+      expect(tooLongTagRow?.description, `${pipeline}: the reason keeps the full tag`).toBe(tooLongTreeTagReason);
+    }
+
+    const withoutRowIndex = ({ sourceRowIndexMagnitude, ...stored }: RejectRowSnapshot) => stored;
+    expect((await fetchRejectRows(censusA)).map(withoutRowIndex), 'sync and worker store the same rejected rows').toEqual(
+      (await fetchRejectRows(censusB)).map(withoutRowIndex)
+    );
   }, 240000);
 });

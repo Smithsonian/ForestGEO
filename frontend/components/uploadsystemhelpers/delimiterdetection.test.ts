@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { clearAllCaches, DelimiterIssueCode, validateDelimiter } from './delimiterdetection';
+import { clearAllCaches, DelimiterIssueCode, detectDelimiter, validateDelimiter } from './delimiterdetection';
 
 const SPECIES_REQUIRED_HEADERS = ['spcode', 'species'];
 
@@ -34,6 +34,22 @@ describe('validateDelimiter (quoted headers from R write.table)', () => {
 
     expect(result.isValid).toBe(true);
     expect(result.issues.some(i => i.code === DelimiterIssueCode.MISSING_REQUIRED_COLUMNS)).toBe(false);
+  });
+
+  it.each([
+    { label: 'tab', delimiter: '\t', name: 'quoted-tab.tsv' },
+    { label: 'comma', delimiter: ',', name: 'quoted-comma.csv' }
+  ])('previews double-quoted header and data cells without their quotes, $label-delimited', async ({ delimiter, name }) => {
+    const quotedHeaderCells = ['"Spcode"', '"Latin"', '"Species"', '"syn"'];
+    const quotedDataCells = ['"acerru"', '"Acer rubrum"', '"rubrum"', 'NA'];
+    const file = fileOf([quotedHeaderCells.join(delimiter), quotedDataCells.join(delimiter)].join('\n') + '\n', name);
+
+    const result = await validateDelimiter(file, delimiter, SPECIES_REQUIRED_HEADERS);
+
+    expect(result.preview, `preview rows as parsed: ${JSON.stringify(result.preview)}`).toEqual([
+      ['Spcode', 'Latin', 'Species', 'syn'],
+      ['acerru', 'Acer rubrum', 'rubrum', 'NA']
+    ]);
   });
 
   it('still accepts unquoted headers, including case/separator normalization (no regression)', async () => {
@@ -233,5 +249,44 @@ describe('validateDelimiter (empty-data detection — issue #504)', () => {
     const file = fileOf('spcode,species\r\n\r\n\r\n', 'crlf-header-only.csv');
     const result = await validateDelimiter(file, ',', SPECIES_REQUIRED_HEADERS);
     expectNoDataRows(result);
+  });
+});
+
+describe('caches do not mix up two files that share name, size and modification time', () => {
+  const SHARED_NAME = 'census.csv';
+  const SHARED_MODIFIED_TIME = 1_700_000_000_000;
+  const SEMICOLON_CONTENT = 'spcode;species;family\nACAL;diversifolia;Euph\n';
+  const COMMA_CONTENT = 'spcode,species,family\nACAL,diversifolia,Euph\n';
+
+  function twinFile(content: string): File {
+    return new File([content], SHARED_NAME, { type: 'text/csv', lastModified: SHARED_MODIFIED_TIME });
+  }
+
+  beforeEach(() => {
+    clearAllCaches();
+  });
+
+  it('detects the delimiter of the file it is given, not of an earlier look-alike', async () => {
+    const semicolonFile = twinFile(SEMICOLON_CONTENT);
+    const commaFile = twinFile(COMMA_CONTENT);
+    expect(commaFile.size).toBe(semicolonFile.size);
+
+    const semicolonDetection = await detectDelimiter(semicolonFile);
+    const commaDetection = await detectDelimiter(commaFile);
+
+    expect({ semicolon: semicolonDetection.delimiter, comma: commaDetection.delimiter }).toEqual({ semicolon: ';', comma: ',' });
+  });
+
+  it('validates the file it is given, not an earlier look-alike checked with the same delimiter', async () => {
+    const semicolonFile = twinFile(SEMICOLON_CONTENT);
+    const commaFile = twinFile(COMMA_CONTENT);
+
+    const semicolonFileAsComma = await validateDelimiter(semicolonFile, ',', SPECIES_REQUIRED_HEADERS);
+    const commaFileAsComma = await validateDelimiter(commaFile, ',', SPECIES_REQUIRED_HEADERS);
+
+    expect({ semicolonFileValid: semicolonFileAsComma.isValid, commaFileValid: commaFileAsComma.isValid }).toEqual({
+      semicolonFileValid: false,
+      commaFileValid: true
+    });
   });
 });

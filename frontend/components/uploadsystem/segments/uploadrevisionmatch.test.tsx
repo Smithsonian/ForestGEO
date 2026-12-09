@@ -3,7 +3,13 @@ import { describe, it, expect, vi } from 'vitest';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import UploadRevisionMatch, { NEW_ROWS_TAB_EXPLANATION, REVIEW_AND_APPLY_LABEL } from './uploadrevisionmatch';
-import { EMPTY_REVISION_MATCH_COUNTS, RevisionCollapsedRow, RevisionMatchedRow, RevisionNewRowCandidate } from '@/config/revisionuploadtypes';
+import {
+  EMPTY_REVISION_MATCH_COUNTS,
+  RevisionCollapsedRow,
+  RevisionMatchedRow,
+  RevisionNewRowCandidate,
+  RevisionUnchangedFailedRow
+} from '@/config/revisionuploadtypes';
 import { ReviewStates } from '@/config/macros/uploadsystemmacros';
 import type { BulkEditPlan, Effect } from '@/config/editplan/types';
 
@@ -508,7 +514,7 @@ describe('UploadRevisionMatch', () => {
       />
     );
 
-    expect(screen.getByTestId('revision-collapsed-chip')).toHaveTextContent('1 row collapsed (precision-only duplicate)');
+    expect(screen.getByTestId('revision-collapsed-chip')).toHaveTextContent('1 row collapsed (same values as an earlier row)');
 
     const user = userEvent.setup();
     await user.click(screen.getByRole('tab', { name: 'Collapsed (1)' }));
@@ -516,6 +522,46 @@ describe('UploadRevisionMatch', () => {
     expect(screen.getByText('5283365')).toBeInTheDocument();
     expect(screen.getByText('2')).toBeInTheDocument(); // collapsedIntoCsvIndex 1 -> displayed as Row # 2
     expect(screen.getByText('5')).toBeInTheDocument(); // csvIndex 4 -> displayed as Row # 5
+  });
+});
+
+describe('unchanged failed rows', () => {
+  const UNCHANGED_FAILED_ROWS: RevisionUnchangedFailedRow[] = [
+    { csvRow: { stemid: null, tag: 'F1' }, csvIndex: 0, coreMeasurementID: 71 },
+    { csvRow: { stemid: null, tag: 'F2' }, csvIndex: 1, coreMeasurementID: 72 }
+  ];
+
+  function renderUnchangedFailed(overrides: Partial<React.ComponentProps<typeof UploadRevisionMatch>> = {}) {
+    render(
+      <UploadRevisionMatch
+        matchedRows={[]}
+        newRows={[]}
+        invalidRows={[]}
+        unchangedFailedRows={UNCHANGED_FAILED_ROWS}
+        counts={{ ...EMPTY_REVISION_MATCH_COUNTS, unchangedFailed: 2, total: 2 }}
+        schema="forestgeo_testing"
+        plotID={1}
+        censusID={2}
+        setReviewState={vi.fn<(state: ReviewStates) => void>()}
+        onApply={vi.fn()}
+        handleReturnToStart={vi.fn(async () => undefined)}
+        {...overrides}
+      />
+    );
+  }
+
+  it('shows a neutral chip with the count and leaves Apply disabled when nothing else is actionable', () => {
+    renderUnchangedFailed();
+
+    expect(screen.getByTestId('revision-unchanged-failed-chip')).toHaveTextContent('2 failed rows unchanged');
+    expect(screen.getByTestId('revision-match-apply')).toBeDisabled();
+  });
+
+  it('keeps Apply disabled for a single unchanged failed row and uses the singular chip text', () => {
+    renderUnchangedFailed({ unchangedFailedRows: UNCHANGED_FAILED_ROWS.slice(0, 1), counts: { ...EMPTY_REVISION_MATCH_COUNTS, unchangedFailed: 1, total: 1 } });
+
+    expect(screen.getByTestId('revision-unchanged-failed-chip')).toHaveTextContent('1 failed row unchanged');
+    expect(screen.getByTestId('revision-match-apply')).toBeDisabled();
   });
 });
 

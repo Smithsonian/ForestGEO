@@ -601,4 +601,70 @@ describe('/api/files/[operation]', () => {
       expect(body.error.endsWith(advice), body.error).toBe(true);
     });
   });
+
+  describe('which files the storage route accepts', () => {
+    const XLSX_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    const TSV_TYPE = 'text/tab-separated-values';
+    const EXCEL_ON_WINDOWS_CSV_TYPE = 'application/vnd.ms-excel';
+    const UNKNOWN_TYPE = 'application/octet-stream';
+    const NO_TYPE = '';
+
+    async function uploadNamed(fileName: string, contentType: string) {
+      const formData = new FormData();
+      formData.append(fileName, new File(['a\tb\n1\t2\n'], fileName, { type: contentType }));
+      const request = makeUploadRequest(
+        `http://localhost/api/files/upload?schema=forestgeo_testing&plotID=1&census=2&fileName=${encodeURIComponent(fileName)}&formType=measurements`,
+        formData
+      );
+      const response = await POST(request, props('upload'));
+      return { status: response.status, body: await response.json() };
+    }
+
+    it.each([
+      ['a .tsv file with the tab-separated type', 'measurements.tsv', TSV_TYPE],
+      ['a .tsv file on a machine with no .tsv association (empty type)', 'measurements.tsv', NO_TYPE],
+      ['a .tsv file reported as an unknown binary type', 'measurements.tsv', UNKNOWN_TYPE],
+      ['a .tsv file reported as plain text', 'measurements.tsv', 'text/plain'],
+      ['a .csv file that Windows with Excel reports as an Excel type', 'measurements.csv', EXCEL_ON_WINDOWS_CSV_TYPE],
+      ['a .csv file with an empty type', 'measurements.csv', NO_TYPE],
+      ['a .txt file reported as an unknown binary type', 'measurements.txt', UNKNOWN_TYPE],
+      ['a .csv file with its own type', 'measurements.csv', 'text/csv'],
+      ['an upper-case .TSV extension', 'MEASUREMENTS.TSV', TSV_TYPE],
+      ['an .xlsx workbook with its own type', 'workbook.xlsx', XLSX_TYPE]
+    ])('stores %s', async (_label, fileName, contentType) => {
+      const { status, body } = await uploadNamed(fileName, contentType);
+
+      expect(status, JSON.stringify(body)).toBe(HTTPResponses.OK);
+      expect(mocks.uploadValidFileAsBufferWithMetadata).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['a .csv file reported as HTML', 'measurements.csv', 'text/html'],
+      ['a .tsv file reported as HTML', 'measurements.tsv', 'text/html'],
+      ['a .txt file reported as SVG', 'measurements.txt', 'image/svg+xml'],
+      ['a .csv file reported as a PDF', 'measurements.csv', 'application/pdf'],
+      ['an .xlsx file reported as CSV', 'workbook.xlsx', 'text/csv'],
+      ['an .xlsx file reported as an unknown binary type', 'workbook.xlsx', UNKNOWN_TYPE],
+      ['an .xlsx file with an empty type', 'workbook.xlsx', NO_TYPE],
+      ['an .html file reported as CSV', 'page.html', 'text/csv'],
+      ['a .pdf file reported as plain text', 'scan.pdf', 'text/plain']
+    ])('refuses %s', async (_label, fileName, contentType) => {
+      const { status, body } = await uploadNamed(fileName, contentType);
+
+      expect(status, JSON.stringify(body)).toBe(HTTPResponses.INVALID_REQUEST);
+      expect(mocks.uploadValidFileAsBufferWithMetadata).not.toHaveBeenCalled();
+    });
+
+    it('names every accepted extension, .tsv included, when it refuses an extension', async () => {
+      const { body } = await uploadNamed('scan.pdf', 'application/pdf');
+
+      expect(body.error).toBe('Invalid file type. Only .csv, .txt, .tsv, and .xlsx files are allowed');
+    });
+
+    it('names the received type and every accepted format when it refuses a type', async () => {
+      const { body } = await uploadNamed('measurements.csv', 'text/html');
+
+      expect(body).toEqual({ error: 'Invalid file type. Only CSV, TXT, TSV, and XLSX files are allowed', details: 'Received MIME type: text/html' });
+    });
+  });
 });

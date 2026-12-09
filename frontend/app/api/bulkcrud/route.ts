@@ -14,13 +14,21 @@ import { assertSchemaAccess } from '@/lib/authz';
 import { callBulkIngestionInCallerTransaction, transactionExecutorFor } from '@/lib/ingestion/bulk-ingestion-call';
 import { recordCommittedCoreMeasurementsAudit } from '@/lib/changelog/ingestion-audit';
 import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
-import { BULKCRUD_REJECTION_MESSAGES, findMissingBulkcrudContext } from '@/lib/bulkcrud/required-context';
+import { BULK_CRUD_FILE_ID } from '@/lib/uploads/file-names';
+import { BULKCRUD_REJECTION_MESSAGES, findMissingBulkcrudContext, isMeasurementGridType } from '@/lib/bulkcrud/required-context';
+import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
+import { FORM_DIMENSION_LABELS, fractionalQuadratDimensionError } from '@/lib/ingestion/quadrat-dimension-validation';
+import { dataTooLongMessage } from '@/lib/db/datatoolong';
+import { UploadRefusedError } from '@/lib/uploads/upload-refused-error';
+
+/** Measurement uploads store these identifiers trimmed, and stored ones are compared with spaces counted. */
+function withoutOuterSpaces(identifier: string | null): string | null {
+  return typeof identifier === 'string' ? identifier.trim() : identifier;
+}
 
 // Force Node.js runtime for database and Azure SDK compatibility
 // mysql2 and @azure/storage-* are not compatible with Edge Runtime
 export const runtime = 'nodejs';
-
-const BULK_CRUD_FILE_ID = 'sample_bulk_insert.csv';
 
 export async function POST(request: NextRequest) {
   const body = await request.json();
@@ -40,10 +48,10 @@ export async function POST(request: NextRequest) {
   // Scope required by recordCommittedCoreMeasurementsAudit (#507) — validated here, BEFORE
   // beginTransaction, so a missing plotID/censusID returns 400 without ever opening a
   // transaction that this early return would then leave uncommitted and un-rolled-back.
-  const isMeasurementSummaryUpload = ['measurementssummary', 'measurementssummaryview'].includes(dataType);
+  const isMeasurementUpload = isMeasurementGridType(dataType);
   const measurementPlotID = plot?.plotID;
   const measurementCensusID = census?.dateRanges?.[0]?.censusID;
-  if (isMeasurementSummaryUpload && (measurementPlotID === undefined || measurementCensusID === undefined)) {
+  if (isMeasurementUpload && (measurementPlotID === undefined || measurementCensusID === undefined)) {
     return NextResponse.json(
       { error: 'plot.plotID and census.dateRanges[0].censusID are required for measurement bulk inserts', code: 'MEASUREMENT_SCOPE_REQUIRED' },
       { status: HTTPResponses.INVALID_REQUEST }
@@ -83,14 +91,21 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: error.message }, { status: HTTPResponses.BAD_REQUEST });
   }
 
+  if (dataType === 'quadrats') {
+    for (const row of Object.values(rows)) {
+      const fractionalSizeError = fractionalQuadratDimensionError(String(row.quadrat ?? ''), { dimx: row.dimx, dimy: row.dimy }, FORM_DIMENSION_LABELS);
+      if (fractionalSizeError) return NextResponse.json({ error: fractionalSizeError }, { status: HTTPResponses.INVALID_REQUEST });
+    }
+  }
+
   const connectionManager = ConnectionManager.getInstance();
   let transactionID: string | undefined = undefined;
   try {
     const activeTransactionID = await connectionManager.beginTransaction();
     transactionID = activeTransactionID;
-    if (isMeasurementSummaryUpload) {
+    if (isMeasurementUpload) {
       const batchID = generateShortBatchID();
-      // Narrowed by the isMeasurementSummaryUpload guard above, which ran before beginTransaction.
+      // Narrowed by the isMeasurementUpload guard above, which ran before beginTransaction.
       const plotID = measurementPlotID as number;
       const censusID = measurementCensusID as number;
       const values = Object.values(rows).map(row => [
@@ -98,10 +113,10 @@ export async function POST(request: NextRequest) {
         batchID,
         plotID,
         censusID,
-        row.tag,
-        row.stemtag,
-        row.spcode,
-        row.quadrat,
+        withoutOuterSpaces(row.tag),
+        withoutOuterSpaces(row.stemtag),
+        withoutOuterSpaces(row.spcode),
+        withoutOuterSpaces(row.quadrat),
         row.lx,
         row.ly,
         row.dbh,
@@ -146,12 +161,14 @@ export async function POST(request: NextRequest) {
     }
     await connectionManager.commitTransaction(transactionID ?? '');
     return new NextResponse(JSON.stringify({ message: 'Insert to SQL successful' }), { status: HTTPResponses.OK });
-  } catch (e: any) {
+  } catch (e: unknown) {
+    ailogger.error(`bulkcrud ${dataType} write failed:`, toError(e));
     await connectionManager.rollbackTransaction(transactionID ?? '');
+    const tooLongMessage = isMeasurementUpload ? undefined : dataTooLongMessage(e);
+    if (tooLongMessage) return NextResponse.json({ error: tooLongMessage }, { status: HTTPResponses.INVALID_REQUEST });
     return new NextResponse(
       JSON.stringify({
-        responseMessage: `Failure in connecting to SQL with ${e.message}`,
-        error: e.message
+        error: e instanceof UploadRefusedError ? e.message : INTERNAL_SERVER_ERROR_MESSAGE
       }),
       { status: HTTPResponses.INTERNAL_SERVER_ERROR }
     );

@@ -15,8 +15,6 @@ import { ValidationRunner, type ValidationRunParams } from '@/config/validation-
 
 export function useBackgroundValidation() {
   return {
-    startValidation: (params: ValidationRunParams) => ValidationRunner.start(params),
-    resumeValidation: (params: ValidationRunParams) => ValidationRunner.resume(params),
-    isRunning: () => ValidationRunner.isRunning()
+    startValidation: (params: ValidationRunParams) => ValidationRunner.start(params)
   };
 }

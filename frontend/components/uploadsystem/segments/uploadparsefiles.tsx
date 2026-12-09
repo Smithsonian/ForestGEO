@@ -43,6 +43,7 @@ import { ColumnMapping, CsvSourceMetadata } from '@/lib/column-mapping/types';
 import { DelimiterIssue, DelimiterIssueCode } from '@/components/uploadsystemhelpers/delimiterdetection';
 import Papa from 'papaparse';
 import { usePlotContext } from '@/app/contexts/compat-hooks';
+import { toFiniteNumberOrNull } from '@/config/errorsexplorer';
 import { makeLegacyCsvHeaderKey } from '@/lib/column-mapping/fields';
 import { transformMeasurementValue } from '@/lib/column-mapping/measurement-rows';
 import { validateQuadratsRow } from '@/lib/db/definitions/zones';
@@ -184,8 +185,8 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
 
   const isQuadratsForm = uploadForm === FormType.quadrats;
   const currentPlot = usePlotContext();
-  const plotDimensionX = currentPlot?.dimensionX;
-  const plotDimensionY = currentPlot?.dimensionY;
+  const plotDimensionX = toFiniteNumberOrNull(currentPlot?.dimensionX);
+  const plotDimensionY = toFiniteNumberOrNull(currentPlot?.dimensionY);
 
   const [quadratPreflightIssuesByFile, setQuadratPreflightIssuesByFile] = useState<Record<string, QuadratPreflightIssue[]>>({});
   // Overlap findings are kept separate from blocking issues: overlapping footprints can be
@@ -280,7 +281,7 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
         }
       }
 
-      const plotBoundsUsable = typeof plotDimensionX === 'number' && plotDimensionX > 0 && typeof plotDimensionY === 'number' && plotDimensionY > 0;
+      const plotBoundsUsable = plotDimensionX !== null && plotDimensionX > 0 && plotDimensionY !== null && plotDimensionY > 0;
       if (parsedGeometry && !plotBoundsUsable) {
         dimensionsUnvalidated = true;
       }
@@ -373,6 +374,9 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
 
   const handleDelimiterChange = useCallback(
     (fileName: string, delimiter: string) => {
+      // The file preview re-reports the selected delimiter every time it mounts, including when
+      // the server's overlap refusal returns the uploader to this step (#512).
+      if (selectedDelimiters[fileName] === delimiter) return;
       setQuadratOverlapAcknowledgment(null);
       clearServerQuadratOverlapSummaries();
       setSelectedDelimiters(prev => ({
@@ -380,7 +384,7 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
         [fileName]: delimiter
       }));
     },
-    [clearServerQuadratOverlapSummaries, setQuadratOverlapAcknowledgment, setSelectedDelimiters]
+    [clearServerQuadratOverlapSummaries, selectedDelimiters, setQuadratOverlapAcknowledgment, setSelectedDelimiters]
   );
 
   const handleValidationStatusChange = useCallback((fileName: string, isValid: boolean, issues: DelimiterIssue[], detectedHeaders: string[]) => {
@@ -639,10 +643,12 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
           <Box
             sx={{
               flex: { xs: '1', md: '0 0 40%' },
-              minWidth: { xs: 'auto', md: '300px' }
+              minWidth: { xs: 'auto', md: '300px' },
+              minHeight: 0,
+              overflowY: 'auto'
             }}
           >
-            <Stack spacing={3} sx={{ height: '100%' }}>
+            <Stack spacing={3} sx={{ minHeight: '100%' }}>
               {uploadForm && uploadsWholeFileInOneRequest(uploadForm) && (
                 <Typography level="body-sm">
                   Each file is saved together. Maximum {MAX_SINGLE_REQUEST_FILE_SIZE_MB} MB and {MAX_REFERENCE_UPLOAD_ROWS.toLocaleString('en-US')} rows per
@@ -776,6 +782,12 @@ export default function UploadParseFiles(props: Readonly<UploadParseFilesProps>)
                               </Box>
                             );
                           })}
+                          {serverQuadratOverlapSummaries.length > 0 && (
+                            <Typography level="body-xs" sx={{ mt: 1 }}>
+                              The server checked this file against the quadrats already recorded for this plot, so the pairs below can name quadrats that are
+                              not in your file.
+                            </Typography>
+                          )}
                           {serverQuadratOverlapSummaries.map(summary => (
                             <Box key={summary.layoutSignature} sx={{ mt: 1 }}>
                               <Typography level="body-sm" sx={{ fontWeight: 'bold' }}>

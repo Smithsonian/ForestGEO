@@ -175,6 +175,21 @@ vi.mock('@/lib/schema-quarantine', async origImport => {
   };
 });
 
+// -------------------------------------------------------------------
+// Site-scoped route wrappers also ask whether the schema exists on the
+// server (lib/schema-existence.ts). Route suites queue responses on the
+// in-memory connection, so a real lookup would consume one. Default to
+// "schema exists"; entry-point suites override findUnknownSchemaResponse and
+// lib/schema-existence.test.ts un-mocks this to test the real module.
+// -------------------------------------------------------------------
+vi.mock('@/lib/schema-existence', async origImport => {
+  const actual = await origImport<typeof import('@/lib/schema-existence')>();
+  return {
+    ...actual,
+    findUnknownSchemaResponse: vi.fn(async () => null)
+  };
+});
+
 // ----------------------------------------
 // Optional: mock mysql2/promise createPool
 // (not strictly needed since PoolMonitor is mocked,

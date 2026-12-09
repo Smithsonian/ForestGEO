@@ -23,7 +23,13 @@ vi.mock('@/app/contexts/compat-hooks', () => ({
 }));
 
 function renderSpeciesLimitsModal(
-  overrides: { setRefresh?: ReturnType<typeof vi.fn>; handleClose?: ReturnType<typeof vi.fn>; onSaveOutcome?: ReturnType<typeof vi.fn> } = {}
+  overrides: {
+    setRefresh?: ReturnType<typeof vi.fn>;
+    handleClose?: ReturnType<typeof vi.fn>;
+    onSaveOutcome?: ReturnType<typeof vi.fn>;
+    incomingSpecies?: SpeciesRDS;
+    allSpeciesLimits?: SpeciesLimitsRDS[];
+  } = {}
 ) {
   const setRefresh = overrides.setRefresh ?? vi.fn();
   const handleCloseSpeciesLimitsModal = overrides.handleClose ?? vi.fn();
@@ -32,8 +38,8 @@ function renderSpeciesLimitsModal(
     <SpeciesLimitsModal
       openSpeciesLimitsModal
       handleCloseSpeciesLimitsModal={handleCloseSpeciesLimitsModal}
-      incomingSpecies={TEST_SPECIES}
-      allSpeciesLimits={TEST_LIMITS}
+      incomingSpecies={overrides.incomingSpecies ?? TEST_SPECIES}
+      allSpeciesLimits={overrides.allSpeciesLimits ?? TEST_LIMITS}
       setRefresh={setRefresh}
       onSaveOutcome={onSaveOutcome}
     />
@@ -63,7 +69,7 @@ describe('SpeciesLimitsModal - limit inputs (#524 item 4)', () => {
 });
 
 const EDITED_LOWER_BOUND = 8;
-const EDITED_UPPER_BOUND = 70; // inside the initial slider range (-5..110), so the range-reset effect never fires
+const EDITED_UPPER_BOUND = 70;
 const SERVER_REJECTION_MESSAGE = 'Species limit rejected by the server';
 const HTML_ERROR_PAGE = '<!DOCTYPE html><html><body>Internal Server Error</body></html>';
 
@@ -209,5 +215,154 @@ describe('SpeciesLimitsModal - save outcome (#524 item 10)', () => {
     await waitFor(() => expect(onSaveOutcome).toHaveBeenCalledTimes(2));
     console.log(`[species limits double click] fetch calls after retry=${fetchMock.mock.calls.length}`);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+const SPECIES_WITHOUT_LIMIT: SpeciesRDS = { speciesID: 305, speciesName: 'limitless', speciesCode: 'NOLIM1' };
+const NEW_LIMIT_PLACEHOLDER_ID = 0;
+const TEST_LIMIT_ID = TEST_LIMITS[0].speciesLimitID;
+const UPPER_LIMIT_ABOVE_INITIAL_RANGE = 150; // initial slider range is -5..110 for TEST_LIMITS
+const SPECIES_LIMITS_ENDPOINT = `/api/fixeddata/specieslimits/${TEST_CONTEXTS.site.schemaName}/speciesLimitID/${TEST_CONTEXTS.plot.plotID}/${TEST_CONTEXTS.census.plotCensusNumber}`;
+
+type SentRequest = { url: string; method: string; body: { oldRow?: SpeciesLimitsRDS; newRow?: SpeciesLimitsRDS } };
+
+function readSentRequests(fetchMock: ReturnType<typeof vi.fn>): SentRequest[] {
+  return fetchMock.mock.calls.map(([url, init]) => {
+    const request = init as RequestInit;
+    return { url: String(url), method: String(request.method), body: JSON.parse(String(request.body)) };
+  });
+}
+
+function toggleLimitSwitchAndConfirm() {
+  fireEvent.click(screen.getByRole('switch'));
+  fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+}
+
+describe('SpeciesLimitsModal - request identity', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('editing an existing limit sends that limit ID as both the old and the new row key', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(HTTPResponses.OK, {}));
+    vi.stubGlobal('fetch', fetchMock);
+    const { onSaveOutcome } = renderSpeciesLimitsModal();
+
+    editBothLimits();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaveOutcome).toHaveBeenCalledTimes(1));
+
+    const [sent] = readSentRequests(fetchMock);
+    console.log(`[species limits edit] sent=${JSON.stringify(sent)}`);
+    expect(sent.method).toBe('PATCH');
+    expect(sent.url).toBe(SPECIES_LIMITS_ENDPOINT);
+    expect(sent.body.oldRow?.speciesLimitID).toBe(TEST_LIMIT_ID);
+    expect(sent.body.newRow?.speciesLimitID, 'the server looks the edited row up again by the new row key').toBe(TEST_LIMIT_ID);
+    expect(sent.body.newRow).toMatchObject({ lowerBound: EDITED_LOWER_BOUND, upperBound: EDITED_UPPER_BOUND, speciesID: TEST_SPECIES.speciesID });
+  });
+
+  it('a limit created for a species that has none is posted with the new-row placeholder ID', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(HTTPResponses.OK, {}));
+    vi.stubGlobal('fetch', fetchMock);
+    const { onSaveOutcome } = renderSpeciesLimitsModal({ incomingSpecies: SPECIES_WITHOUT_LIMIT });
+
+    toggleLimitSwitchAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaveOutcome).toHaveBeenCalledTimes(1));
+
+    const [sent] = readSentRequests(fetchMock);
+    console.log(`[species limits create] sent=${JSON.stringify(sent)}`);
+    expect(sent.method).toBe('POST');
+    expect(sent.body.newRow).toMatchObject({ speciesID: SPECIES_WITHOUT_LIMIT.speciesID, speciesLimitID: NEW_LIMIT_PLACEHOLDER_ID });
+  });
+
+  it('switching an existing limit off deletes it by its own ID', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse(HTTPResponses.OK, {}));
+    vi.stubGlobal('fetch', fetchMock);
+    const { onSaveOutcome } = renderSpeciesLimitsModal();
+
+    toggleLimitSwitchAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaveOutcome).toHaveBeenCalledTimes(1));
+
+    const [sent] = readSentRequests(fetchMock);
+    console.log(`[species limits switch off] sent=${JSON.stringify(sent)}`);
+    expect(sent.method).toBe('DELETE');
+    expect(sent.body.newRow?.speciesLimitID).toBe(TEST_LIMIT_ID);
+  });
+});
+
+describe('SpeciesLimitsModal - limits from another scope', () => {
+  const LIMIT_FROM_OTHER_CENSUS: SpeciesLimitsRDS = { ...TEST_LIMITS[0], speciesLimitID: 77, censusID: 4 };
+  const LIMIT_FROM_OTHER_PLOT: SpeciesLimitsRDS = { ...TEST_LIMITS[0], speciesLimitID: 78, plotID: 2 };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ['another census', LIMIT_FROM_OTHER_CENSUS],
+    ['another plot', LIMIT_FROM_OTHER_PLOT]
+  ])('a limit saved for %s is never the original: enabling and saving creates a new limit', async (_scope, staleLimit) => {
+    const fetchMock = vi.fn(async () => jsonResponse(HTTPResponses.OK, {}));
+    vi.stubGlobal('fetch', fetchMock);
+    const { onSaveOutcome } = renderSpeciesLimitsModal({ allSpeciesLimits: [staleLimit] });
+
+    expect(screen.getByRole('switch'), 'the species has no limit in the current plot and census').not.toBeChecked();
+    toggleLimitSwitchAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(onSaveOutcome).toHaveBeenCalledTimes(1));
+
+    const [sent] = readSentRequests(fetchMock);
+    console.log(`[species limits other scope] stale=${JSON.stringify(staleLimit)} sent=${JSON.stringify(sent)}`);
+    expect(sent.method).toBe('POST');
+    expect(sent.body.oldRow).toBeUndefined();
+    expect(sent.body.newRow?.speciesLimitID).toBe(NEW_LIMIT_PLACEHOLDER_ID);
+  });
+});
+
+describe('SpeciesLimitsModal - nothing saved to delete', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('switching limits on and off again for a species that never had one sends no request and just closes', () => {
+    const fetchMock = vi.fn(async () => jsonResponse(HTTPResponses.OK, {}));
+    vi.stubGlobal('fetch', fetchMock);
+    const { handleCloseSpeciesLimitsModal, onSaveOutcome } = renderSpeciesLimitsModal({ incomingSpecies: SPECIES_WITHOUT_LIMIT });
+
+    toggleLimitSwitchAndConfirm();
+    toggleLimitSwitchAndConfirm();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    console.log(
+      `[species limits nothing to delete] requests=${JSON.stringify(readSentRequests(fetchMock))} outcomes=${JSON.stringify(onSaveOutcome.mock.calls)}`
+    );
+    expect(fetchMock, 'there is no saved limit, so there is nothing to delete').not.toHaveBeenCalled();
+    expect(onSaveOutcome).not.toHaveBeenCalled();
+    expect(handleCloseSpeciesLimitsModal).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SpeciesLimitsModal - typed limits survive slider range growth', () => {
+  it('keeps an upper limit typed above the initial slider maximum', () => {
+    renderSpeciesLimitsModal();
+
+    fireEvent.change(screen.getByRole('spinbutton', { name: UPPER_LIMIT_LABEL }), { target: { value: String(UPPER_LIMIT_ABOVE_INITIAL_RANGE) } });
+
+    const shownUpper = (screen.getByRole('spinbutton', { name: UPPER_LIMIT_LABEL }) as HTMLInputElement).value;
+    console.log(`[species limits typed upper] typed=${UPPER_LIMIT_ABOVE_INITIAL_RANGE} shown=${shownUpper}`);
+    expect(screen.getByRole('spinbutton', { name: UPPER_LIMIT_LABEL })).toHaveValue(UPPER_LIMIT_ABOVE_INITIAL_RANGE);
+  });
+
+  it('keeps a lower limit typed below the initial slider minimum', () => {
+    renderSpeciesLimitsModal();
+    const lowerBelowInitialRange = -20;
+
+    fireEvent.change(screen.getByRole('spinbutton', { name: LOWER_LIMIT_LABEL }), { target: { value: String(lowerBelowInitialRange) } });
+
+    const shownLower = (screen.getByRole('spinbutton', { name: LOWER_LIMIT_LABEL }) as HTMLInputElement).value;
+    console.log(`[species limits typed lower] typed=${lowerBelowInitialRange} shown=${shownLower}`);
+    expect(screen.getByRole('spinbutton', { name: LOWER_LIMIT_LABEL })).toHaveValue(lowerBelowInitialRange);
   });
 });

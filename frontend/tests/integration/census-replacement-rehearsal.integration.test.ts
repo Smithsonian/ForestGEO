@@ -5,7 +5,7 @@
  * BEFORE the staging transaction opens (replaceCensusForCleanReupload: measurement
  * windows of CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE ids, legacy failedmeasurements passes,
  * uploadmetrics windows, then the session marker). For Mpala census 3 that is 412,427
- * parked rows with their error links and DELETE-audit rows. ConnectionManager.cleanupStaleTransactions
+ * parked rows with their error links, counted in one Recent Changes summary row. ConnectionManager.cleanupStaleTransactions
  * rolls back ANY transaction in the process older than 240 s, and any user can trigger it through
  * "reingest all" on any site, so no single transaction may get near that. This rehearsal drives the
  * production sequence on the real ConnectionManager singleton, on a seeded Mpala shape:
@@ -18,8 +18,8 @@
  *   1 replacementRun      replacement + first chunk; every transaction within LOCAL_TRANSACTION_BUDGET_MS,
  *                         exact replaced state, controls untouched, the window statements EXPLAIN as range on PRIMARY
  *   2 interruptedRun      fresh seed; failure injected at the coremeasurements DELETE of the middle window;
- *                         the committed windows stay deleted and audited, the marker stays unset, nothing is staged
- *   3 resumedRun          retry of run 2 with the same batch and session; finishes the replacement, no double audit
+ *                         the committed windows stay deleted and counted, the marker stays unset, nothing is staged
+ *   3 resumedRun          retry of run 2 with the same batch and session; finishes the replacement, no double count
  *   4 stagingRollbackRun  fresh seed; failure injected at the staging insert after the replacement; staging rolls back,
  *                         the marker stays set, the census stays replaced; the retry runs no replacement transaction
  *   5 recoveryRun         ingestBatch on a failed-first census (the #562 recovery, 412,427 rows at the full profile): bounded
@@ -29,6 +29,12 @@
  *                         the committed windows' lowest ids are gone and audited, setup never starts; the retry meets run 5's bar
  *   7 residualRecoveryRun run 5 plus the supported legacy residue (residual trees and stems, stale staged rows); the final
  *                         transaction stays within budget and the residue is gone
+ *   8 arcgisCommitRun     (#561) fresh seed plus an ArcGIS import session of the profile's replacement row count; commitArcgisImport
+ *                         CLEAN; every transaction within budget, exact kind counts, census replaced, import `committed`
+ *   9 arcgisInterruptedRun fresh seed; failure injected at the finalize transaction's file_upload changelog INSERT; census replaced and
+ *                         audited, all rows staged, import still `committing`
+ *  10 arcgisResumedRun    retry of run 9 under a new upload session; clears the staged rows window by window, restages, deletes nothing
+ *                         more, finalizes; every transaction within budget, no double audit
  *
  * Profiles (env CENSUS_REPLACEMENT_REHEARSAL):
  *   full  — the measured Mpala counts. ONLY a full SUMMARY with "passed":true satisfies acceptance criterion 9
@@ -40,8 +46,8 @@
  *   caffeinate -dimsu env CENSUS_REPLACEMENT_REHEARSAL=full npx vitest run --config vitest.integration.config.mts tests/integration/census-replacement-rehearsal.integration.test.ts
  *   CENSUS_REPLACEMENT_REHEARSAL=smoke npx vitest run --config vitest.integration.config.mts tests/integration/census-replacement-rehearsal.integration.test.ts
  *
- * Pass rule: every count, fingerprint and kind-count check holds in all four runs, every transaction of runs 1 and 3
- * finishes begin-to-end within LOCAL_TRANSACTION_BUDGET_MS, and the SUMMARY line reads "passed":true. Any failure
+ * Pass rule: every count, fingerprint and kind-count check holds in every run, every transaction of the budgeted runs
+ * (1, 3, 8 and 10) finishes begin-to-end within LOCAL_TRANSACTION_BUDGET_MS, and the SUMMARY line reads "passed":true. Any failure
  * triggers the stop rule: escalate before anyone asks for the Mpala re-upload. A local pass is not an Azure guarantee.
  */
 
@@ -63,11 +69,12 @@ import {
   replaceCensusForCleanReupload,
   stageMeasurementChunk,
   type CensusReplacementOutcome,
-  type CensusReplacementParams,
+  type StageChunkInput,
   type CensusReplacementResult
 } from '@/lib/uploads/stage-measurements';
 import { CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE } from '@/lib/ingestion/temporary-measurements';
 import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
+import { CENSUS_REPLACEMENT_TABLE_NAME } from '@/lib/changelog/deletion-summary';
 import { captureCensusReplacementWindowStatements } from '../setup/census-replacement-statement-capture';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { CENSUS_REPLACEMENT_MARKER_COLUMN, resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
@@ -76,6 +83,10 @@ import { ingestBatch, type IngestBatchResult, type SetupDiagnostic } from '@/lib
 import { generateShortBatchID } from '@/config/utils';
 import { SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
+import { ARCGIS_STAGING_WINDOW_ROWS, commitArcgisImport, type CommitArcgisImportResult } from '@/lib/uploads/arcgis-commit';
+import { ARCGIS_IMPORT_SESSION_STATE, ensureArcgisImportTables } from '@/lib/arcgis/import-session';
+import { ARCGIS_COMMIT_STATEMENT } from '../setup/arcgis-commit-statement-patterns';
+import { seedArcgisImport, type ArcgisImportScope, type SeededArcgisImport } from '../setup/arcgis-commit-fixtures';
 
 // ---------------------------------------------------------------------------
 // Profile selection
@@ -183,6 +194,17 @@ const SESSION_ID = {
   STAGING_ROLLBACK_RUN: 'rehearsal-staging-rollback-session'
 } as const;
 
+const ARCGIS_IMPORT_FILE = 'mpala_census3_arcgis.xlsx';
+const ARCGIS_IMPORT_TAG_PREFIX = 'A3T';
+const ARCGIS_SESSION_ID = {
+  COMMIT_RUN: 'rehearsal-arcgis-commit-session',
+  INTERRUPTED_RUN: 'rehearsal-arcgis-interrupted-session',
+  RESUMED_RUN: 'rehearsal-arcgis-resumed-session'
+} as const;
+const UPLOAD_SESSION_STATE_FAILED = 'failed';
+const SESSION_STATE_UPLOADED = 'uploaded';
+const FIRST_STATEMENT_OCCURRENCE = 1;
+
 const SPECIES_CODE = 'ACERRU';
 const QUADRAT_NAME = 'Q01';
 const STEM_TAG = '1';
@@ -221,10 +243,19 @@ const STATEMENT_PHASE = {
   COREMEASUREMENT_SELECT_FOR_UPDATE: 'coreMeasurementSelectForUpdate',
   COREMEASUREMENT_DELETE_AUDIT: 'coreMeasurementDeleteAudit',
   COREMEASUREMENT_DELETE: 'coreMeasurementDelete',
+  REPLACEMENT_SUMMARY_WRITE: 'replacementSummaryWrite',
   LEGACY_DELETE: 'legacyDelete',
   UPLOADMETRICS_DELETE: 'uploadMetricsDelete',
   MARKER_UPDATE: 'markerUpdate',
   STAGING_INSERT: 'stagingInsert',
+  STAGED_ROW_COUNT: 'stagedRowCount',
+  ARCGIS_CLAIM_UPDATE: 'arcgisClaimUpdate',
+  STAGED_CLEAR_DELETE: 'stagedClearDelete',
+  FAMILY_ID_SELECT: 'familyIdSelect',
+  CURSOR_CAS: 'cursorCas',
+  IMPORT_MARKER_UPDATE: 'importMarkerUpdate',
+  FINALIZE_UPDATE: 'finalizeUpdate',
+  FILE_UPLOAD_CHANGELOG_INSERT: 'fileUploadChangelogInsert',
   RECOVERY_SCOPE_READ: 'recoveryScopeRead',
   CENSUS_LOCK: 'censusLock',
   RECOVERY_GUARD: 'recoveryGuard',
@@ -237,18 +268,27 @@ const STATEMENT_PHASE = {
 } as const;
 type StatementPhase = (typeof STATEMENT_PHASE)[keyof typeof STATEMENT_PHASE];
 
+const DELETE_RECORDING = { SUMMARY: 'summary', PER_ROW: 'perRow' } as const;
+type DeleteRecording = (typeof DELETE_RECORDING)[keyof typeof DELETE_RECORDING];
+
 /** Runs 1-4: every one of these must match at least one statement in a run that finishes the replacement and commits its staging. */
 const REPLACEMENT_RUN_PHASES: readonly StatementPhase[] = [
   STATEMENT_PHASE.SESSION_LOCK,
   STATEMENT_PHASE.ERROR_LINK_DELETE,
   STATEMENT_PHASE.COREMEASUREMENT_SELECT_FOR_UPDATE,
-  STATEMENT_PHASE.COREMEASUREMENT_DELETE_AUDIT,
   STATEMENT_PHASE.COREMEASUREMENT_DELETE,
+  STATEMENT_PHASE.REPLACEMENT_SUMMARY_WRITE,
   STATEMENT_PHASE.LEGACY_DELETE,
   STATEMENT_PHASE.UPLOADMETRICS_DELETE,
   STATEMENT_PHASE.MARKER_UPDATE,
   STATEMENT_PHASE.STAGING_INSERT
 ];
+
+/** Runs 1-3 also check the declaration against the staged rows, which an ArcGIS commit does not. */
+const CLEAN_REUPLOAD_RUN_PHASES: readonly StatementPhase[] = [...REPLACEMENT_RUN_PHASES, STATEMENT_PHASE.STAGED_ROW_COUNT];
+
+/** The retry of an interrupted replacement stages nothing: its chunk is already stored. */
+const REPLACEMENT_ONLY_RUN_PHASES = CLEAN_REUPLOAD_RUN_PHASES.filter(phase => phase !== STATEMENT_PHASE.STAGING_INSERT);
 
 /** Runs 5-7: the recovery's own statements plus the setup and sub-batch work that follows it. */
 const RECOVERY_RUN_PHASES: readonly StatementPhase[] = [
@@ -263,6 +303,32 @@ const RECOVERY_RUN_PHASES: readonly StatementPhase[] = [
   STATEMENT_PHASE.SETUP_DISCOVERY,
   STATEMENT_PHASE.SUB_BATCH_CALL
 ];
+
+/** Statements only an ArcGIS commit (#561) issues; the CSV runs never match them. */
+const ARCGIS_STATEMENT_PHASES: readonly StatementPhase[] = [
+  STATEMENT_PHASE.ARCGIS_CLAIM_UPDATE,
+  STATEMENT_PHASE.STAGED_CLEAR_DELETE,
+  STATEMENT_PHASE.FAMILY_ID_SELECT,
+  STATEMENT_PHASE.CURSOR_CAS,
+  STATEMENT_PHASE.IMPORT_MARKER_UPDATE,
+  STATEMENT_PHASE.FINALIZE_UPDATE
+];
+
+/** An ArcGIS commit that deletes a prior census: the CSV replacement phases, minus the upload-session marker (the import row carries it), plus its own. */
+const ARCGIS_COMMIT_REQUIRED_PHASES: readonly StatementPhase[] = [
+  ...REPLACEMENT_RUN_PHASES.filter(phase => phase !== STATEMENT_PHASE.MARKER_UPDATE),
+  ...ARCGIS_STATEMENT_PHASES,
+  STATEMENT_PHASE.FILE_UPLOAD_CHANGELOG_INSERT
+];
+
+/** A retry after the census was already emptied: the windows run but find nothing to delete, so no delete, audit, error-link or summary statement. */
+const PHASES_AN_EMPTY_WINDOW_SKIPS: ReadonlySet<StatementPhase> = new Set([
+  STATEMENT_PHASE.ERROR_LINK_DELETE,
+  STATEMENT_PHASE.COREMEASUREMENT_DELETE_AUDIT,
+  STATEMENT_PHASE.COREMEASUREMENT_DELETE,
+  STATEMENT_PHASE.REPLACEMENT_SUMMARY_WRITE
+]);
+const ARCGIS_RESUME_REQUIRED_PHASES: readonly StatementPhase[] = ARCGIS_COMMIT_REQUIRED_PHASES.filter(phase => !PHASES_AN_EMPTY_WINDOW_SKIPS.has(phase));
 
 /** The window's cursor SELECT, with or without the optimizer hint production puts in front of the select list. */
 const COREMEASUREMENT_SELECT_FOR_UPDATE_PATTERN =
@@ -282,7 +348,14 @@ const RECOVERY_FINAL_PATTERN =
 const SETUP_DISCOVERY_PATTERN = /GROUP BY BatchID\s+ORDER BY BatchID FOR UPDATE\s*$/;
 const SUB_BATCH_CALL_PATTERN = /CALL\s+\S*bulkingestionprocess/i;
 
+/** The ArcGIS statements go before the CSV ones: the family-id select would otherwise be taken for a window cursor SELECT. */
 const STATEMENT_PHASE_PATTERNS: ReadonlyArray<{ phase: StatementPhase; pattern: RegExp }> = [
+  { phase: STATEMENT_PHASE.ARCGIS_CLAIM_UPDATE, pattern: ARCGIS_COMMIT_STATEMENT.CLAIM_UPDATE },
+  { phase: STATEMENT_PHASE.STAGED_CLEAR_DELETE, pattern: ARCGIS_COMMIT_STATEMENT.STAGED_CLEAR_DELETE },
+  { phase: STATEMENT_PHASE.FAMILY_ID_SELECT, pattern: ARCGIS_COMMIT_STATEMENT.FAMILY_ID_SELECT },
+  { phase: STATEMENT_PHASE.CURSOR_CAS, pattern: ARCGIS_COMMIT_STATEMENT.CURSOR_CAS },
+  { phase: STATEMENT_PHASE.IMPORT_MARKER_UPDATE, pattern: ARCGIS_COMMIT_STATEMENT.IMPORT_MARKER_UPDATE },
+  { phase: STATEMENT_PHASE.FINALIZE_UPDATE, pattern: ARCGIS_COMMIT_STATEMENT.FINALIZE_UPDATE },
   { phase: STATEMENT_PHASE.RECOVERY_SCOPE_READ, pattern: RECOVERY_SCOPE_READ_PATTERN },
   { phase: STATEMENT_PHASE.CENSUS_LOCK, pattern: CENSUS_LOCK_PATTERN },
   { phase: STATEMENT_PHASE.RECOVERY_GUARD, pattern: RECOVERY_GUARD_PATTERN },
@@ -296,10 +369,13 @@ const STATEMENT_PHASE_PATTERNS: ReadonlyArray<{ phase: StatementPhase; pattern: 
   { phase: STATEMENT_PHASE.COREMEASUREMENT_SELECT_FOR_UPDATE, pattern: COREMEASUREMENT_SELECT_FOR_UPDATE_PATTERN },
   { phase: STATEMENT_PHASE.COREMEASUREMENT_DELETE_AUDIT, pattern: CENSUS_REPLACEMENT_STATEMENT.DELETE_AUDIT },
   { phase: STATEMENT_PHASE.COREMEASUREMENT_DELETE, pattern: CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE },
+  { phase: STATEMENT_PHASE.REPLACEMENT_SUMMARY_WRITE, pattern: CENSUS_REPLACEMENT_STATEMENT.REPLACEMENT_SUMMARY_WRITE },
   { phase: STATEMENT_PHASE.LEGACY_DELETE, pattern: CENSUS_REPLACEMENT_STATEMENT.LEGACY_DELETE },
   { phase: STATEMENT_PHASE.UPLOADMETRICS_DELETE, pattern: CENSUS_REPLACEMENT_STATEMENT.METRICS_DELETE },
   { phase: STATEMENT_PHASE.MARKER_UPDATE, pattern: CENSUS_REPLACEMENT_STATEMENT.MARKER_UPDATE },
-  { phase: STATEMENT_PHASE.STAGING_INSERT, pattern: STAGING_INSERT_PATTERN }
+  { phase: STATEMENT_PHASE.STAGING_INSERT, pattern: STAGING_INSERT_PATTERN },
+  { phase: STATEMENT_PHASE.STAGED_ROW_COUNT, pattern: CENSUS_REPLACEMENT_STATEMENT.STAGED_ROW_COUNT },
+  { phase: STATEMENT_PHASE.FILE_UPLOAD_CHANGELOG_INSERT, pattern: ARCGIS_COMMIT_STATEMENT.FILE_UPLOAD_CHANGELOG_INSERT }
 ];
 
 function classifyStatement(sql: string): StatementPhase {
@@ -382,6 +458,12 @@ const TRANSACTION_KIND = {
   METRICS_WINDOW: 'metrics_window',
   COMPLETION: 'completion',
   STAGING: 'staging',
+  VERIFICATION: 'verification',
+  ARCGIS_CLAIM: 'arcgis_claim',
+  CLEAR_STAGED_WINDOW: 'clear_staged_window',
+  CLEAR_FAMILY_WINDOW: 'clear_family_window',
+  STAGING_WINDOW: 'staging_window',
+  ARCGIS_FINALIZE: 'arcgis_finalize',
   RECOVERY_WINDOW: 'recovery_window',
   RECOVERY_FINAL: 'recovery_final',
   SETUP: 'setup',
@@ -390,18 +472,30 @@ const TRANSACTION_KIND = {
 } as const;
 type TransactionKind = (typeof TRANSACTION_KIND)[keyof typeof TRANSACTION_KIND];
 
-/** What the transaction's statements say it was; the first match wins. */
+/**
+ * What the transaction's statements say it was; the first match wins. The ArcGIS units come first because an ArcGIS staging window also
+ * inserts into temporarymeasurements and a clear-family window also selects coremeasurements ids. The finalize transaction is also
+ * recognised by its file_upload changelog INSERT, last, so a finalize that fails before its closing UPDATE is still a finalize.
+ */
 const TRANSACTION_KIND_BY_PHASE: ReadonlyArray<{ phase: StatementPhase; kind: TransactionKind }> = [
+  { phase: STATEMENT_PHASE.ARCGIS_CLAIM_UPDATE, kind: TRANSACTION_KIND.ARCGIS_CLAIM },
+  { phase: STATEMENT_PHASE.FINALIZE_UPDATE, kind: TRANSACTION_KIND.ARCGIS_FINALIZE },
+  { phase: STATEMENT_PHASE.STAGED_CLEAR_DELETE, kind: TRANSACTION_KIND.CLEAR_STAGED_WINDOW },
+  { phase: STATEMENT_PHASE.FAMILY_ID_SELECT, kind: TRANSACTION_KIND.CLEAR_FAMILY_WINDOW },
+  { phase: STATEMENT_PHASE.CURSOR_CAS, kind: TRANSACTION_KIND.STAGING_WINDOW },
   { phase: STATEMENT_PHASE.RECOVERY_FINAL_READ, kind: TRANSACTION_KIND.RECOVERY_FINAL },
   // On the base code the recovery runs inside setup, so its window locks then count toward 'setup'.
   { phase: STATEMENT_PHASE.SETUP_DISCOVERY, kind: TRANSACTION_KIND.SETUP },
   { phase: STATEMENT_PHASE.CENSUS_LOCK, kind: TRANSACTION_KIND.RECOVERY_WINDOW },
   { phase: STATEMENT_PHASE.SUB_BATCH_CALL, kind: TRANSACTION_KIND.SUB_BATCH },
   { phase: STATEMENT_PHASE.STAGING_INSERT, kind: TRANSACTION_KIND.STAGING },
+  { phase: STATEMENT_PHASE.STAGED_ROW_COUNT, kind: TRANSACTION_KIND.VERIFICATION },
   { phase: STATEMENT_PHASE.COREMEASUREMENT_SELECT_FOR_UPDATE, kind: TRANSACTION_KIND.MEASUREMENT_WINDOW },
   { phase: STATEMENT_PHASE.LEGACY_DELETE, kind: TRANSACTION_KIND.LEGACY_PASS },
   { phase: STATEMENT_PHASE.UPLOADMETRICS_DELETE, kind: TRANSACTION_KIND.METRICS_WINDOW },
-  { phase: STATEMENT_PHASE.MARKER_UPDATE, kind: TRANSACTION_KIND.COMPLETION }
+  { phase: STATEMENT_PHASE.MARKER_UPDATE, kind: TRANSACTION_KIND.COMPLETION },
+  { phase: STATEMENT_PHASE.IMPORT_MARKER_UPDATE, kind: TRANSACTION_KIND.COMPLETION },
+  { phase: STATEMENT_PHASE.FILE_UPLOAD_CHANGELOG_INSERT, kind: TRANSACTION_KIND.ARCGIS_FINALIZE }
 ];
 
 function classifyTransaction(statements: TimedStatement[]): TransactionKind {
@@ -540,6 +634,30 @@ function summarizeTransactionDurations(transactions: TransactionRecord[]): Trans
   };
 }
 
+interface KindDurationSummary {
+  transactionCount: number;
+  p50: number;
+  p95: number;
+  max: number;
+}
+
+function summarizeTransactionDurationsByKind(transactions: TransactionRecord[]): Partial<Record<TransactionKind, KindDurationSummary>> {
+  const summaries: Partial<Record<TransactionKind, KindDurationSummary>> = {};
+  for (const kind of Object.values(TRANSACTION_KIND)) {
+    const ofKind = transactions.filter(transaction => transaction.kind === kind);
+    if (ofKind.length === 0) continue;
+    const { transactionCount, transactionMs } = summarizeTransactionDurations(ofKind);
+    summaries[kind] = { transactionCount, ...transactionMs };
+  }
+  return summaries;
+}
+
+/** The slowest finalize transaction (there is one per attempt), or null when the run had none. */
+function finalizeTransactionDurationMs(transactions: TransactionRecord[]): number | null {
+  const durations = transactions.filter(transaction => transaction.kind === TRANSACTION_KIND.ARCGIS_FINALIZE).map(transaction => transaction.durationMs);
+  return durations.length === 0 ? null : Math.round(Math.max(...durations));
+}
+
 // ---------------------------------------------------------------------------
 // Expected shapes of the window sequence
 // ---------------------------------------------------------------------------
@@ -556,6 +674,22 @@ function expectedMeasurementWindowCount(rows: number, windowSize: number): numbe
   const lastDeletingWindowWasFull = rows % windowSize === 0;
   return deletingWindows + (lastDeletingWindowWasFull ? 2 : 1);
 }
+
+/** ArcGIS staging (#561): one transaction per window of `windowSize` import rows. */
+function expectedArcgisStagingWindowCount(importRows: number, windowSize: number): number {
+  return Math.ceil(importRows / windowSize);
+}
+
+/**
+ * A retry's clear-staged loop stops on the first window that deletes fewer than `windowSize` rows, so it runs one window more than the
+ * full ones: the short remainder, or an empty window when the staged rows divide evenly.
+ */
+function expectedArcgisRetryClearStagedWindowCount(stagedRows: number, windowSize: number): number {
+  return Math.floor(stagedRows / windowSize) + SINGLE_TRANSACTION;
+}
+
+/** Unit A against a census with nothing left: the one window that finds no row after the cursor. */
+const EMPTY_CENSUS_MEASUREMENT_WINDOW_COUNT = 1;
 
 /** The middle deleting window (1-based): the one whose DELETE run 2 fails. */
 function interruptedWindowIndex(rows: number, windowSize: number): number {
@@ -626,11 +760,19 @@ interface CensusThreeState {
   censusThreeMeasurementRows: number;
   deleteAuditRows: number;
   distinctDeleteAuditRecords: number;
+  /** Measurements the census_replacement summary rows count; a replacement writes no per-row DELETE audit. */
+  summarizedDeleteRows: number;
   insertAuditRows: number;
   uploadMetricsRows: number;
   failedUploadMetricsRows: number;
   stagedReplacementRows: number;
   sessionMarkerSet: boolean;
+}
+
+/** Census 3 as an ArcGIS commit leaves it: the import session's marker and state replace the upload session's marker, and the staged rows are the import's. */
+interface ArcgisRunState extends CensusThreeState {
+  importSessionState: string;
+  importCommittedRowCount: number;
 }
 
 interface ControlCensusFingerprint {
@@ -654,6 +796,7 @@ function expectedSeedState(profile: RehearsalProfile): CensusThreeState {
     censusThreeMeasurementRows: total,
     deleteAuditRows: 0,
     distinctDeleteAuditRecords: 0,
+    summarizedDeleteRows: 0,
     insertAuditRows: total,
     uploadMetricsRows: MPALA_FAILED_SUB_BATCH_COUNT,
     failedUploadMetricsRows: MPALA_FAILED_SUB_BATCH_COUNT,
@@ -668,8 +811,9 @@ function expectedReplacedState(profile: RehearsalProfile): CensusThreeState {
     failedFamilyRows: 0,
     failedFamilyErrorLinks: { MISSING_FIELD_SPECIESCODE: 0, SQL_EXCEPTION: 0 },
     censusThreeMeasurementRows: 0,
-    deleteAuditRows: total,
-    distinctDeleteAuditRecords: total,
+    deleteAuditRows: 0,
+    distinctDeleteAuditRecords: 0,
+    summarizedDeleteRows: total,
     insertAuditRows: total,
     uploadMetricsRows: 0,
     failedUploadMetricsRows: 0,
@@ -688,9 +832,11 @@ function describeMismatches<T extends object>(expected: T, actual: T): string[] 
 // Summary (printed once, in afterAll)
 // ---------------------------------------------------------------------------
 
-type RunOutcome = 'committed' | 'replacement_interrupted' | 'staging_rolled_back' | 'failed';
-type RunKey = 'replacementRun' | 'interruptedRun' | 'resumedRun' | 'stagingRollbackRun';
-const RUN_KEYS: readonly RunKey[] = ['replacementRun', 'interruptedRun', 'resumedRun', 'stagingRollbackRun'];
+type RunOutcome = 'committed' | 'replacement_interrupted' | 'staging_rolled_back' | 'finalize_interrupted' | 'failed';
+type ArcgisRunKey = 'arcgisCommitRun' | 'arcgisInterruptedRun' | 'arcgisResumedRun';
+const ARCGIS_RUN_KEYS: readonly ArcgisRunKey[] = ['arcgisCommitRun', 'arcgisInterruptedRun', 'arcgisResumedRun'];
+type RunKey = 'replacementRun' | 'interruptedRun' | 'resumedRun' | 'stagingRollbackRun' | ArcgisRunKey;
+const RUN_KEYS: readonly RunKey[] = ['replacementRun', 'interruptedRun', 'resumedRun', 'stagingRollbackRun', ...ARCGIS_RUN_KEYS];
 
 /** Filled in after the run's state checks complete; null means verification never finished. */
 interface RunVerification {
@@ -717,8 +863,19 @@ interface RetryAfterRollbackSummary {
   stateMismatches: string[];
 }
 
+/** What only an ArcGIS run knows: the import it committed and what seeding that import cost (reported, not gated). */
+interface ArcgisRunDetails {
+  importRowCount: number;
+  importSessionSeedMs: number;
+  derivedBatchID: string;
+}
+
 interface RunSummary extends TransactionDurationSummary {
   outcome: RunOutcome;
+  perKindTransactionMs: Partial<Record<TransactionKind, KindDurationSummary>>;
+  /** Duration of the ArcGIS finalize transaction, which holds the two aggregate counts that grow with the import. */
+  finalizeTransactionMs: number | null;
+  arcgis: ArcgisRunDetails | null;
   endToEndMs: number;
   replacementOutcome: CensusReplacementOutcome | null;
   /** Unit A's transactions: the windows that deleted plus the confirming window. */
@@ -778,20 +935,33 @@ interface RunExpectation {
   budgeted: boolean;
   transactionKindCounts: Record<TransactionKind, number>;
   rolledBackTransactions: number;
-  expectsRetryAfterRollback: boolean;
+  /** What the retry after a staging rollback must do; null when the run has no retry. */
+  retryAfterRollback: RetryAfterRollbackExpectation | null;
+}
+
+interface RetryAfterRollbackExpectation {
+  outcome: RunOutcome;
+  replacementOutcome: CensusReplacementOutcome;
+  transactionKindCounts: Record<TransactionKind, number>;
 }
 
 function kindCounts(counts: Partial<Record<TransactionKind, number>>): Record<TransactionKind, number> {
   return { ...emptyKindCounts(), ...counts };
 }
 
+/** Staging the first chunk, then the replacement: the declaration check, the windows, the legacy pass, the metrics window and the completion. */
 function fullSequenceKindCounts(priorRows: number): Record<TransactionKind, number> {
+  return kindCounts({ ...replacementOnlyKindCounts(priorRows), [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION });
+}
+
+/** The replacement of rows that are already staged, as a retry of an interrupted replacement runs it. */
+function replacementOnlyKindCounts(priorRows: number): Record<TransactionKind, number> {
   return kindCounts({
+    [TRANSACTION_KIND.VERIFICATION]: SINGLE_TRANSACTION,
     [TRANSACTION_KIND.MEASUREMENT_WINDOW]: expectedMeasurementWindowCount(priorRows, CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE),
     [TRANSACTION_KIND.LEGACY_PASS]: SINGLE_TRANSACTION,
     [TRANSACTION_KIND.METRICS_WINDOW]: SINGLE_TRANSACTION,
-    [TRANSACTION_KIND.COMPLETION]: SINGLE_TRANSACTION,
-    [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION
+    [TRANSACTION_KIND.COMPLETION]: SINGLE_TRANSACTION
   });
 }
 
@@ -809,43 +979,112 @@ function buildRunExpectations(profile: RehearsalProfile): Record<RunKey, RunExpe
       budgeted: true,
       transactionKindCounts: fullSequenceKindCounts(priorRows),
       rolledBackTransactions: 0,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     },
     interruptedRun: {
       outcome: 'replacement_interrupted',
       replacementOutcome: null,
       injection: interruptedRunInjection,
       budgeted: false,
-      transactionKindCounts: kindCounts({ [TRANSACTION_KIND.MEASUREMENT_WINDOW]: interruptedWindow }),
+      transactionKindCounts: kindCounts({
+        [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION,
+        [TRANSACTION_KIND.VERIFICATION]: SINGLE_TRANSACTION,
+        [TRANSACTION_KIND.MEASUREMENT_WINDOW]: interruptedWindow
+      }),
       rolledBackTransactions: SINGLE_TRANSACTION,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     },
     resumedRun: {
       outcome: 'committed',
       replacementOutcome: 'replaced',
       injection: null,
       budgeted: true,
-      transactionKindCounts: fullSequenceKindCounts(rowsLeftAfterInterruption),
+      transactionKindCounts: replacementOnlyKindCounts(rowsLeftAfterInterruption),
       rolledBackTransactions: 0,
-      expectsRetryAfterRollback: false
+      retryAfterRollback: null
     },
     stagingRollbackRun: {
       outcome: 'staging_rolled_back',
-      replacementOutcome: 'replaced',
+      replacementOutcome: null,
       injection: { phase: STATEMENT_PHASE.STAGING_INSERT, occurrence: SINGLE_TRANSACTION },
       budgeted: false,
-      transactionKindCounts: fullSequenceKindCounts(priorRows),
+      transactionKindCounts: kindCounts({ [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION }),
       rolledBackTransactions: SINGLE_TRANSACTION,
-      expectsRetryAfterRollback: true
-    }
+      retryAfterRollback: { outcome: 'committed', replacementOutcome: 'replaced', transactionKindCounts: fullSequenceKindCounts(priorRows) }
+    },
+    ...buildArcgisRunExpectations(profile)
   };
 }
 
-const RETRY_AFTER_ROLLBACK_EXPECTATION = {
-  outcome: 'committed',
-  replacementOutcome: 'already_completed',
-  transactionKindCounts: kindCounts({ [TRANSACTION_KIND.STAGING]: SINGLE_TRANSACTION })
-} as const;
+/** Rows in the ArcGIS import: the profile's replacement row count (412,427 at the full profile), equal to the prior census-3 rows it replaces. */
+function arcgisImportRowCount(profile: RehearsalProfile): number {
+  return failedRowTotal(profile);
+}
+
+/** The transactions of an ArcGIS commit that claims fresh and replaces `priorRows` census rows; run 9 issues the same ones before its finalize fails. */
+function arcgisFreshCommitKindCounts(importRows: number, priorRows: number): Record<TransactionKind, number> {
+  return kindCounts({
+    [TRANSACTION_KIND.ARCGIS_CLAIM]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.CLEAR_STAGED_WINDOW]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.CLEAR_FAMILY_WINDOW]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.STAGING_WINDOW]: expectedArcgisStagingWindowCount(importRows, ARCGIS_STAGING_WINDOW_ROWS),
+    [TRANSACTION_KIND.MEASUREMENT_WINDOW]: expectedMeasurementWindowCount(priorRows, CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE),
+    [TRANSACTION_KIND.LEGACY_PASS]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.METRICS_WINDOW]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.COMPLETION]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.ARCGIS_FINALIZE]: SINGLE_TRANSACTION
+  });
+}
+
+/** The retry of run 9: every staged row is cleared window by window and restaged, and the replacement finds the census already empty. */
+function arcgisResumedKindCounts(importRows: number): Record<TransactionKind, number> {
+  return kindCounts({
+    [TRANSACTION_KIND.ARCGIS_CLAIM]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.CLEAR_STAGED_WINDOW]: expectedArcgisRetryClearStagedWindowCount(importRows, ARCGIS_STAGING_WINDOW_ROWS),
+    [TRANSACTION_KIND.CLEAR_FAMILY_WINDOW]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.STAGING_WINDOW]: expectedArcgisStagingWindowCount(importRows, ARCGIS_STAGING_WINDOW_ROWS),
+    [TRANSACTION_KIND.MEASUREMENT_WINDOW]: EMPTY_CENSUS_MEASUREMENT_WINDOW_COUNT,
+    [TRANSACTION_KIND.LEGACY_PASS]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.METRICS_WINDOW]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.COMPLETION]: SINGLE_TRANSACTION,
+    [TRANSACTION_KIND.ARCGIS_FINALIZE]: SINGLE_TRANSACTION
+  });
+}
+
+/** Runs 8-10 (#561). The replacement is the ArcGIS owner's, so no run reports a CensusReplacementResult outcome. */
+function buildArcgisRunExpectations(profile: RehearsalProfile): Record<ArcgisRunKey, RunExpectation> {
+  const importRows = arcgisImportRowCount(profile);
+  const priorRows = failedRowTotal(profile);
+  return {
+    arcgisCommitRun: {
+      outcome: 'committed',
+      replacementOutcome: null,
+      injection: null,
+      budgeted: true,
+      transactionKindCounts: arcgisFreshCommitKindCounts(importRows, priorRows),
+      rolledBackTransactions: 0,
+      retryAfterRollback: null
+    },
+    arcgisInterruptedRun: {
+      outcome: 'finalize_interrupted',
+      replacementOutcome: null,
+      injection: { phase: STATEMENT_PHASE.FILE_UPLOAD_CHANGELOG_INSERT, occurrence: FIRST_STATEMENT_OCCURRENCE },
+      budgeted: false,
+      transactionKindCounts: arcgisFreshCommitKindCounts(importRows, priorRows),
+      rolledBackTransactions: SINGLE_TRANSACTION,
+      retryAfterRollback: null
+    },
+    arcgisResumedRun: {
+      outcome: 'committed',
+      replacementOutcome: null,
+      injection: null,
+      budgeted: true,
+      transactionKindCounts: arcgisResumedKindCounts(importRows),
+      rolledBackTransactions: 0,
+      retryAfterRollback: null
+    }
+  };
+}
 
 function sameInjection(first: FailureInjection | null, second: FailureInjection | null): boolean {
   return first?.phase === second?.phase && first?.occurrence === second?.occurrence;
@@ -883,24 +1122,19 @@ function runFailedChecks(key: RunKey, run: RunSummary | undefined, expectation: 
       if (mismatches.length > 0) failed.push(`${key}: ${label}: ${mismatches.join('; ')}`);
     }
   }
-  failed.push(...retryAfterRollbackFailedChecks(key, run.retryAfterRollback, expectation.expectsRetryAfterRollback));
+  failed.push(...retryAfterRollbackFailedChecks(key, run.retryAfterRollback, expectation.retryAfterRollback));
   return failed;
 }
 
-function retryAfterRollbackFailedChecks(key: RunKey, retry: RetryAfterRollbackSummary | null, expected: boolean): string[] {
-  if (!expected) return retry === null ? [] : [`${key}: unexpected retry record`];
+function retryAfterRollbackFailedChecks(key: RunKey, retry: RetryAfterRollbackSummary | null, expected: RetryAfterRollbackExpectation | null): string[] {
+  if (expected === null) return retry === null ? [] : [`${key}: unexpected retry record`];
   if (retry === null) return [`${key}: the retry after the staging rollback never ran`];
   const failed: string[] = [];
-  if (retry.outcome !== RETRY_AFTER_ROLLBACK_EXPECTATION.outcome)
-    failed.push(`${key} retry: outcome ${retry.outcome}, expected ${RETRY_AFTER_ROLLBACK_EXPECTATION.outcome}`);
+  if (retry.outcome !== expected.outcome) failed.push(`${key} retry: outcome ${retry.outcome}, expected ${expected.outcome}`);
   if (retry.error !== null) failed.push(`${key} retry: unexpected error ${retry.error}`);
-  if (retry.replacementOutcome !== RETRY_AFTER_ROLLBACK_EXPECTATION.replacementOutcome)
-    failed.push(`${key} retry: replacement outcome ${retry.replacementOutcome}, expected ${RETRY_AFTER_ROLLBACK_EXPECTATION.replacementOutcome}`);
-  failed.push(
-    ...describeMismatches(RETRY_AFTER_ROLLBACK_EXPECTATION.transactionKindCounts, retry.transactionKindCounts).map(
-      mismatch => `${key} retry: transaction kind ${mismatch}`
-    )
-  );
+  if (retry.replacementOutcome !== expected.replacementOutcome)
+    failed.push(`${key} retry: replacement outcome ${retry.replacementOutcome}, expected ${expected.replacementOutcome}`);
+  failed.push(...describeMismatches(expected.transactionKindCounts, retry.transactionKindCounts).map(mismatch => `${key} retry: transaction kind ${mismatch}`));
   failed.push(...retry.stateMismatches.map(mismatch => `${key} retry: ${mismatch}`));
   return failed;
 }
@@ -1103,6 +1337,7 @@ function expectedRecoveredState(profile: RehearsalProfile): CensusThreeState {
     censusThreeMeasurementRows: RECOVERY_INCOMING_ROWS,
     deleteAuditRows: total,
     distinctDeleteAuditRecords: total,
+    summarizedDeleteRows: 0,
     insertAuditRows: total + RECOVERY_INCOMING_ROWS,
     uploadMetricsRows: SINGLE_TRANSACTION,
     failedUploadMetricsRows: 0,
@@ -1143,6 +1378,8 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
   let recoveryShape: RecoveryShape;
   const interruptedRunBatchID = generateShortBatchID();
   const stagingRollbackRunBatchID = generateShortBatchID();
+  /** Run 9's import, which run 10 retries. */
+  let arcgisInterruptedImport: ArcgisSeededImport | null = null;
 
   async function query(sql: string, params: unknown[] = []): Promise<RowDataPacket[]> {
     const [rows] = await setupConnection!.query<RowDataPacket[]>(sql, params);
@@ -1304,6 +1541,11 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
        FROM unifiedchangelog WHERE TableName = ? AND CensusID = ?`,
       [CHANGELOG_OPERATION.DELETE, CHANGELOG_OPERATION.DELETE, CHANGELOG_OPERATION.INSERT, CHANGELOG_TABLE_COREMEASUREMENTS, census]
     );
+    const summarizedDeleteRows = await countOf(
+      `SELECT COALESCE(SUM(JSON_EXTRACT(OldRowState, '$.deletedRowCounts.coremeasurements')), 0) AS total
+       FROM unifiedchangelog WHERE TableName = ? AND Operation = ? AND CensusID = ?`,
+      [CENSUS_REPLACEMENT_TABLE_NAME, CHANGELOG_OPERATION.DELETE, census]
+    );
     const metricsRows = await query(`SELECT COUNT(*) AS total, SUM(status = ?) AS failedTotal FROM uploadmetrics WHERE plotID = ? AND censusID = ?`, [
       UPLOAD_STATUS_FAILED,
       plotID,
@@ -1321,6 +1563,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       censusThreeMeasurementRows: await countOf(`SELECT COUNT(*) AS total FROM coremeasurements WHERE CensusID = ?`, [census]),
       deleteAuditRows: Number(auditRows[0].deleteAuditRows ?? 0),
       distinctDeleteAuditRecords: Number(auditRows[0].distinctDeleteAuditRecords ?? 0),
+      summarizedDeleteRows,
       insertAuditRows: Number(auditRows[0].insertAuditRows ?? 0),
       uploadMetricsRows: Number(metricsRows[0].total),
       failedUploadMetricsRows: Number(metricsRows[0].failedTotal ?? 0),
@@ -1511,7 +1754,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     };
   }
 
-  function buildReplacementParams(batchID: string, sessionID: string): CensusReplacementParams {
+  function buildReplacementParams(batchID: string, sessionID: string): StageChunkInput {
     return {
       schema,
       fileName: REPLACEMENT_FILE,
@@ -1527,7 +1770,6 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       uploadSessionID: sessionID,
       firstRowOrdinal: FIRST_CHUNK_ROW_ORDINAL,
       changedBy: REHEARSAL_CHANGED_BY,
-      suppressCensusReplacementCleanup: false,
       chunkIdentity: `${batchID}:chunk${FIRST_CHUNK_INDEX}`
     };
   }
@@ -1544,20 +1786,26 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     transactions: TransactionRecord[];
   }
 
-  function outcomeOf(failure: unknown, stagingBegan: boolean): RunOutcome {
+  function outcomeOf(failure: unknown, replacementBegan: boolean): RunOutcome {
     if (failure === null) return 'committed';
     if (!(failure instanceof InjectedRehearsalFailureError)) return 'failed';
-    return stagingBegan ? 'staging_rolled_back' : 'replacement_interrupted';
+    return replacementBegan ? 'replacement_interrupted' : 'staging_rolled_back';
   }
 
   /**
-   * The worker's sequence for a job's first chunk (worker.ts): the census replacement in its own
-   * transactions, then one staging transaction with begin / stage / commit and a rollback on error.
+   * The worker's sequence for a job's first chunk (worker.ts): one staging transaction with begin / stage / commit and a
+   * rollback on error, then the census replacement in its own transactions. `stageFirst` false is a retry of an
+   * interrupted replacement: the chunk is already stored and the session already finished uploading.
    * It always returns a result, including on an unexpected error (outcome 'failed', with the message in
    * `error`), so the caller records the timings and the rollback status before any assertion runs. That is
    * recorded, not swallowed: runFailedChecks fails the test on any non-null `error`.
    */
-  async function runReplacementAndFirstChunk(batchID: string, sessionID: string, injection: FailureInjection | null): Promise<ReplacementAndFirstChunkResult> {
+  async function runReplacementAndFirstChunk(
+    batchID: string,
+    sessionID: string,
+    injection: FailureInjection | null,
+    stageFirst: boolean = true
+  ): Promise<ReplacementAndFirstChunkResult> {
     resetUploadSessionReplacementMarkerCacheForTests();
     const params = buildReplacementParams(batchID, sessionID);
     const statementTimer = installStatementTimer(connectionManager, injection);
@@ -1566,14 +1814,28 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     let replacement: CensusReplacementResult | null = null;
     let stagingTransactionID: string | null = null;
     let stagingCommitted = false;
+    let replacementBegan = false;
     let failure: unknown = null;
     let rollbackError: string | null = null;
     try {
-      replacement = await replaceCensusForCleanReupload(connectionManager, params);
-      stagingTransactionID = await connectionManager.beginTransaction();
-      await stageMeasurementChunk(connectionManager, { ...params, transactionID: stagingTransactionID });
-      await connectionManager.commitTransaction(stagingTransactionID);
-      stagingCommitted = true;
+      let stagedRows = WORKER_FIRST_CHUNK_ROWS;
+      if (stageFirst) {
+        stagingTransactionID = await connectionManager.beginTransaction();
+        const staged = await stageMeasurementChunk(connectionManager, { ...params, transactionID: stagingTransactionID });
+        await connectionManager.commitTransaction(stagingTransactionID);
+        stagingCommitted = true;
+        stagedRows = staged.insertedCount;
+        await query(`UPDATE upload_sessions SET state = ? WHERE session_id = ?`, [SESSION_STATE_UPLOADED, sessionID]);
+      }
+      replacementBegan = true;
+      replacement = await replaceCensusForCleanReupload(connectionManager, {
+        schema,
+        plotID,
+        censusID: censusIDs.three,
+        uploadSessionID: sessionID,
+        incomingBatches: [{ fileName: REPLACEMENT_FILE, batchID, expectedRows: stagedRows }],
+        changedBy: REHEARSAL_CHANGED_BY
+      });
     } catch (error) {
       failure = error;
       if (!(error instanceof InjectedRehearsalFailureError))
@@ -1591,7 +1853,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       transactionTimer.restore();
     }
     const endToEndMs = performance.now() - startedAt;
-    const outcome = outcomeOf(failure, stagingTransactionID !== null);
+    const outcome = outcomeOf(failure, replacementBegan);
     return {
       outcome,
       replacement,
@@ -1606,7 +1868,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
   }
 
   /** Records a run's timings in the summary immediately, before any verification query can fail. */
-  function recordRun(key: RunKey, result: ReplacementAndFirstChunkResult): RunSummary {
+  function recordRun(key: RunKey, result: ReplacementAndFirstChunkResult, requiredPhases: readonly StatementPhase[] = CLEAN_REUPLOAD_RUN_PHASES): RunSummary {
     const phases = summarizePhases(result.statements);
     const transactionKindCounts = countKinds(result.transactions);
     const run: RunSummary = {
@@ -1615,6 +1877,9 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       replacementOutcome: result.replacement?.outcome ?? null,
       measurementWindowCount: transactionKindCounts[TRANSACTION_KIND.MEASUREMENT_WINDOW],
       ...summarizeTransactionDurations(result.transactions),
+      perKindTransactionMs: summarizeTransactionDurationsByKind(result.transactions),
+      finalizeTransactionMs: finalizeTransactionDurationMs(result.transactions),
+      arcgis: null,
       transactionKindCounts,
       rolledBackTransactions: result.transactions.filter(transaction => transaction.end === 'rolled_back').length,
       overBudgetTransactions: result.transactions
@@ -1626,7 +1891,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       rollbackError: result.rollbackError,
       phases,
       slowestStatement: slowestStatement(result.statements),
-      unmatchedPhases: REPLACEMENT_RUN_PHASES.filter(phase => phases[phase].statements === 0),
+      unmatchedPhases: requiredPhases.filter(phase => phases[phase].statements === 0),
       verification: null,
       retryAfterRollback: null
     };
@@ -1768,10 +2033,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       windowIDs
     );
     const mismatches: string[] = [];
-    for (const [label, statement] of [
-      ['window DELETE', statements.coreMeasurementDelete],
-      ['window audit INSERT', statements.deleteAudit]
-    ] as const) {
+    for (const [label, statement] of [['window DELETE', statements.coreMeasurementDelete]] as const) {
       const planRows = await query(`EXPLAIN ${statement.sql}`, statement.params);
       const warningCodes = (await query('SHOW WARNINGS')).map(warning => Number(warning.Code));
       console.log(
@@ -1821,23 +2083,27 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     };
   }
 
-  function expectedInterruptedState(prefix: InterruptionPrefix): CensusThreeState {
+  /** A replacement counts its deletes in a summary row; the failed-census recovery audits each one. */
+  function expectedInterruptedState(prefix: InterruptionPrefix, deletesRecordedAs: DeleteRecording): CensusThreeState {
     const seed = expectedSeedState(profile);
+    const perRowAudits = deletesRecordedAs === DELETE_RECORDING.PER_ROW ? prefix.deletedRows : 0;
     return {
       ...seed,
+      stagedReplacementRows: WORKER_FIRST_CHUNK_ROWS,
       failedFamilyRows: seed.failedFamilyRows - prefix.deletedRows,
       failedFamilyErrorLinks: {
         MISSING_FIELD_SPECIESCODE: seed.failedFamilyErrorLinks.MISSING_FIELD_SPECIESCODE - prefix.deletedErrorLinks.MISSING_FIELD_SPECIESCODE,
         SQL_EXCEPTION: seed.failedFamilyErrorLinks.SQL_EXCEPTION - prefix.deletedErrorLinks.SQL_EXCEPTION
       },
       censusThreeMeasurementRows: seed.censusThreeMeasurementRows - prefix.deletedRows,
-      deleteAuditRows: prefix.deletedRows,
-      distinctDeleteAuditRecords: prefix.deletedRows
+      deleteAuditRows: perRowAudits,
+      distinctDeleteAuditRecords: perRowAudits,
+      summarizedDeleteRows: deletesRecordedAs === DELETE_RECORDING.SUMMARY ? prefix.deletedRows : 0
     };
   }
 
-  /** The deleted rows must be the first ones by id, not merely as many: nothing at or below the cursor survives, and each is audited. */
-  async function describePrefixMismatches(prefix: InterruptionPrefix): Promise<string[]> {
+  /** The deleted rows must be the first ones by id, not merely as many: nothing at or below the cursor survives, and each per-row audit names one of them. */
+  async function describePrefixMismatches(prefix: InterruptionPrefix, deletesRecordedAs: DeleteRecording): Promise<string[]> {
     const survivorsInPrefix = await countOf(`SELECT COUNT(*) AS total FROM coremeasurements WHERE CensusID = ? AND CoreMeasurementID <= ?`, [
       censusIDs.three,
       prefix.lastDeletedID
@@ -1848,7 +2114,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     );
     const mismatches: string[] = [];
     if (survivorsInPrefix !== 0) mismatches.push(`${survivorsInPrefix} rows at or below id ${prefix.lastDeletedID} survived the interrupted replacement`);
-    if (auditedInPrefix !== prefix.deletedRows)
+    if (deletesRecordedAs === DELETE_RECORDING.PER_ROW && auditedInPrefix !== prefix.deletedRows)
       mismatches.push(`${auditedInPrefix} audited ids at or below ${prefix.lastDeletedID}, expected ${prefix.deletedRows}`);
     return mismatches;
   }
@@ -1860,6 +2126,139 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     const preRunMismatches = describeMismatches(expectedSeedState(profile), reseededState);
     await seedUploadSession(sessionID);
     return preRunMismatches;
+  }
+
+  interface ArcgisCommitRunResult extends ReplacementAndFirstChunkResult {
+    commitResult: CommitArcgisImportResult | null;
+  }
+
+  /** The import session the ArcGIS runs commit, plus what creating it cost. */
+  interface ArcgisSeededImport {
+    imported: SeededArcgisImport;
+    importSessionSeedMs: number;
+  }
+
+  /** Empties census 3 and the ArcGIS import tables, then restores the Mpala-shaped census-3 seed under an active upload session. */
+  async function reseedCensusThreeForArcgis(uploadSessionID: string): Promise<string[]> {
+    await ensureArcgisImportTables(schema);
+    await query(`DELETE FROM arcgis_import_sessions`);
+    return reseedCensusThree(generateShortBatchID(), uploadSessionID);
+  }
+
+  /** Creates the import session through the product function, on the real pool; its duration is reported, not gated. */
+  async function seedTimedArcgisImport(): Promise<ArcgisSeededImport> {
+    const importScope: ArcgisImportScope = { schema, plotID, censusID: censusIDs.three, speciesCode: SPECIES_CODE, quadratName: QUADRAT_NAME };
+    const seedStartedAt = performance.now();
+    const imported = await seedArcgisImport(importScope, ARCGIS_IMPORT_FILE, arcgisImportRowCount(profile), ARCGIS_IMPORT_TAG_PREFIX, SESSION_USER);
+    const importSessionSeedMs = Math.round(performance.now() - seedStartedAt);
+    console.log(`[census-replacement-rehearsal] seeded ArcGIS import ${JSON.stringify({ ...imported, importSessionSeedMs })}`);
+    return { imported, importSessionSeedMs };
+  }
+
+  function arcgisOutcomeOf(failure: unknown): RunOutcome {
+    if (failure === null) return 'committed';
+    return failure instanceof InjectedRehearsalFailureError ? 'finalize_interrupted' : 'failed';
+  }
+
+  /**
+   * One commitArcgisImport attempt on the real ConnectionManager, timed transaction by transaction. Like
+   * runReplacementAndFirstChunk it always returns, recording an unexpected error in `error` for runFailedChecks.
+   */
+  async function runArcgisCommit(imported: SeededArcgisImport, uploadSessionID: string, injection: FailureInjection | null): Promise<ArcgisCommitRunResult> {
+    const statementTimer = installStatementTimer(connectionManager, injection);
+    const transactionTimer = installTransactionTimer(connectionManager);
+    const startedAt = performance.now();
+    let commitResult: CommitArcgisImportResult | null = null;
+    let failure: unknown = null;
+    try {
+      commitResult = await commitArcgisImport(connectionManager, {
+        schema,
+        plotID,
+        censusID: censusIDs.three,
+        importSessionId: imported.importSessionId,
+        fileName: imported.fileName,
+        uploadMode: UploadMode.CLEAN_REUPLOAD,
+        userId: SESSION_USER,
+        uploadSessionID
+      });
+    } catch (error) {
+      failure = error;
+      if (!(error instanceof InjectedRehearsalFailureError)) console.error(`[census-replacement-rehearsal] unexpected error in the ArcGIS commit run`, error);
+    } finally {
+      statementTimer.restore();
+      transactionTimer.restore();
+    }
+    const endToEndMs = performance.now() - startedAt;
+    const outcome = arcgisOutcomeOf(failure);
+    return {
+      outcome,
+      replacement: null,
+      endToEndMs,
+      injection,
+      injectionFired: statementTimer.injectionFired(),
+      error: outcome === 'failed' ? errorMessageOf(failure) : null,
+      rollbackError: null,
+      statements: statementTimer.statements,
+      transactions: transactionTimer.records(statementTimer.statements),
+      commitResult
+    };
+  }
+
+  async function readArcgisRunState(imported: SeededArcgisImport, uploadSessionID: string): Promise<ArcgisRunState> {
+    const censusState = await readCensusThreeState(imported.batchID, uploadSessionID);
+    const importRows = await query(
+      `SELECT state, committed_row_count AS committedRowCount, census_replacement_completed_at IS NOT NULL AS markerSet
+       FROM arcgis_import_sessions WHERE import_session_id = ?`,
+      [imported.importSessionId]
+    );
+    if (importRows.length !== 1) throw new Error(`expected one arcgis_import_sessions row for ${imported.importSessionId}, found ${importRows.length}`);
+    return {
+      ...censusState,
+      stagedReplacementRows: await countOf(
+        `SELECT COUNT(*) AS total FROM temporarymeasurements WHERE FileID = ? AND CensusID = ? AND (BatchID = ? OR BatchID LIKE ? ${LIKE_ESCAPE_CLAUSE})`,
+        [imported.fileName, censusIDs.three, imported.batchID, buildSubBatchPattern(imported.batchID)]
+      ),
+      sessionMarkerSet: Number(importRows[0].markerSet) === 1,
+      importSessionState: String(importRows[0].state),
+      importCommittedRowCount: Number(importRows[0].committedRowCount)
+    };
+  }
+
+  /** What census 3, the import session and the staging table hold after an ArcGIS attempt that replaced the census, staged every row and ended in `importSessionState`. */
+  function expectedArcgisRunState(importSessionState: string): ArcgisRunState {
+    const importRows = arcgisImportRowCount(profile);
+    return {
+      ...expectedReplacedState(profile),
+      stagedReplacementRows: importRows,
+      sessionMarkerSet: true,
+      importSessionState,
+      importCommittedRowCount: importRows
+    };
+  }
+
+  function attachArcgisDetails(run: RunSummary, seeded: ArcgisSeededImport): void {
+    run.arcgis = { importRowCount: seeded.imported.rowCount, importSessionSeedMs: seeded.importSessionSeedMs, derivedBatchID: seeded.imported.batchID };
+  }
+
+  /** The ArcGIS twin of verifyRun: reads the import session's state and marker instead of the upload session's. */
+  async function verifyArcgisRun(
+    key: ArcgisRunKey,
+    run: RunSummary,
+    expectedState: ArcgisRunState,
+    imported: SeededArcgisImport,
+    uploadSessionID: string,
+    preRunMismatches: string[]
+  ): Promise<{ state: ArcgisRunState; controls: ControlCensusFingerprint[] }> {
+    const state = await readArcgisRunState(imported, uploadSessionID);
+    const controls = await readControlFingerprints();
+    run.verification = {
+      preRunMismatches,
+      statementPlanMismatches: [],
+      countMismatches: describeMismatches(expectedState, state),
+      controlCensusMismatches: describeMismatches(controlBaseline, controls)
+    };
+    console.log(`[census-replacement-rehearsal] ${key} verification ${JSON.stringify(run.verification)} state=${JSON.stringify(state)}`);
+    return { state, controls };
   }
 
   async function verifyRecoveredRun(batchID: string, preRunMismatches: string[], extraStateMismatches: string[]): Promise<RecoveryRunVerification> {
@@ -1907,7 +2306,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
   );
 
   it(
-    '(2) interrupted run: a failure at the middle window leaves exactly the committed windows deleted and audited, the marker unset (catches: a replacement that rolls back or over-deletes)',
+    '(2) interrupted run: a failure at the middle window leaves exactly the committed windows deleted and counted, the marker unset (catches: a replacement that rolls back or over-deletes)',
     async () => {
       const expectation = runExpectations.interruptedRun;
       const preRunMismatches = await reseedCensusThree(interruptedRunBatchID, SESSION_ID.INTERRUPTED_RUN);
@@ -1920,15 +2319,15 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       const { state, controls } = await verifyRun(
         'interruptedRun',
         run,
-        expectedInterruptedState(prefix),
+        expectedInterruptedState(prefix, DELETE_RECORDING.SUMMARY),
         interruptedRunBatchID,
         SESSION_ID.INTERRUPTED_RUN,
         preRunMismatches
       );
-      run.verification!.countMismatches.push(...(await describePrefixMismatches(prefix)));
+      run.verification!.countMismatches.push(...(await describePrefixMismatches(prefix, DELETE_RECORDING.SUMMARY)));
 
       expect(runFailedChecks('interruptedRun', run, expectation), 'every interrupted-run check (the same list feeds SUMMARY.passed)').toEqual([]);
-      expect(state).toEqual(expectedInterruptedState(prefix));
+      expect(state).toEqual(expectedInterruptedState(prefix, DELETE_RECORDING.SUMMARY));
       expect(controls).toEqual(controlBaseline);
     },
     RUN_TIMEOUT_MS
@@ -1939,12 +2338,12 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     async () => {
       const expectation = runExpectations.resumedRun;
 
-      const result = await runReplacementAndFirstChunk(interruptedRunBatchID, SESSION_ID.INTERRUPTED_RUN, expectation.injection);
-      const run = recordRun('resumedRun', result);
+      const result = await runReplacementAndFirstChunk(interruptedRunBatchID, SESSION_ID.INTERRUPTED_RUN, expectation.injection, false);
+      const run = recordRun('resumedRun', result, REPLACEMENT_ONLY_RUN_PHASES);
       const { state, controls } = await verifyRun('resumedRun', run, expectedReplacedState(profile), interruptedRunBatchID, SESSION_ID.INTERRUPTED_RUN, []);
 
       expect(runFailedChecks('resumedRun', run, expectation), 'every resumed-run check (the same list feeds SUMMARY.passed)').toEqual([]);
-      expect(state, 'DELETE-audit rows equal the failed-row total and are all distinct').toEqual(expectedReplacedState(profile));
+      expect(state, 'the summary counts the failed-row total once, with no per-row DELETE audit').toEqual(expectedReplacedState(profile));
       expect(controls).toEqual(controlBaseline);
     },
     RUN_TIMEOUT_MS
@@ -1955,14 +2354,14 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
     async () => {
       const expectation = runExpectations.stagingRollbackRun;
       const preRunMismatches = await reseedCensusThree(stagingRollbackRunBatchID, SESSION_ID.STAGING_ROLLBACK_RUN);
-      const replacedAndUnstaged: CensusThreeState = { ...expectedReplacedState(profile), stagedReplacementRows: 0 };
+      const untouchedBySecondFailure = expectedSeedState(profile);
 
       const result = await runReplacementAndFirstChunk(stagingRollbackRunBatchID, SESSION_ID.STAGING_ROLLBACK_RUN, expectation.injection);
       const run = recordRun('stagingRollbackRun', result);
       const { state, controls } = await verifyRun(
         'stagingRollbackRun',
         run,
-        replacedAndUnstaged,
+        untouchedBySecondFailure,
         stagingRollbackRunBatchID,
         SESSION_ID.STAGING_ROLLBACK_RUN,
         preRunMismatches
@@ -1981,7 +2380,7 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       console.log(`[census-replacement-rehearsal] stagingRollbackRun retry ${JSON.stringify(run.retryAfterRollback)} state=${JSON.stringify(retryState)}`);
 
       expect(runFailedChecks('stagingRollbackRun', run, expectation), 'every staging-rollback-run check (the same list feeds SUMMARY.passed)').toEqual([]);
-      expect(state).toEqual(replacedAndUnstaged);
+      expect(state, 'a staging failure leaves the old census whole and nothing staged').toEqual(untouchedBySecondFailure);
       expect(controls).toEqual(controlBaseline);
       expect(retryState).toEqual(expectedReplacedState(profile));
     },
@@ -2018,8 +2417,11 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       run.verification = {
         preRunMismatches,
         stateMismatches: [
-          ...describeMismatches({ ...expectedInterruptedState(prefix), stagedReplacementRows: RECOVERY_INCOMING_ROWS }, interruptedState),
-          ...(await describePrefixMismatches(prefix))
+          ...describeMismatches(
+            { ...expectedInterruptedState(prefix, DELETE_RECORDING.PER_ROW), stagedReplacementRows: RECOVERY_INCOMING_ROWS },
+            interruptedState
+          ),
+          ...(await describePrefixMismatches(prefix, DELETE_RECORDING.PER_ROW))
         ],
         controlCensusMismatches: describeMismatches(controlBaseline, await readControlFingerprints())
       };
@@ -2052,6 +2454,98 @@ describe.skipIf(rehearsalProfile === null)('census replacement rehearsal at Mpal
       expect(recoveryRunFailedChecks('residualRecoveryRun', run, recoveryShape), 'every residual-recovery check (the same list feeds SUMMARY.passed)').toEqual(
         []
       );
+    },
+    RUN_TIMEOUT_MS
+  );
+
+  it(
+    '(8) ArcGIS commit run: every transaction commits within budget with exact kind counts and the census replaced (catches: an ArcGIS unit that grows with the import)',
+    async () => {
+      const expectation = runExpectations.arcgisCommitRun;
+      const preRunMismatches = await reseedCensusThreeForArcgis(ARCGIS_SESSION_ID.COMMIT_RUN);
+      const seeded = await seedTimedArcgisImport();
+
+      const result = await runArcgisCommit(seeded.imported, ARCGIS_SESSION_ID.COMMIT_RUN, expectation.injection);
+      const run = recordRun('arcgisCommitRun', result, ARCGIS_COMMIT_REQUIRED_PHASES);
+      attachArcgisDetails(run, seeded);
+      const { state, controls } = await verifyArcgisRun(
+        'arcgisCommitRun',
+        run,
+        expectedArcgisRunState(ARCGIS_IMPORT_SESSION_STATE.COMMITTED),
+        seeded.imported,
+        ARCGIS_SESSION_ID.COMMIT_RUN,
+        preRunMismatches
+      );
+
+      expect(runFailedChecks('arcgisCommitRun', run, expectation), 'every ArcGIS-commit-run check (the same list feeds SUMMARY.passed)').toEqual([]);
+      expect(result.commitResult).toEqual({
+        rowCount: seeded.imported.rowCount,
+        fileName: ARCGIS_IMPORT_FILE,
+        alreadyCommitted: false,
+        batchID: seeded.imported.batchID
+      });
+      expect(state).toEqual(expectedArcgisRunState(ARCGIS_IMPORT_SESSION_STATE.COMMITTED));
+      expect(controls).toEqual(controlBaseline);
+    },
+    RUN_TIMEOUT_MS
+  );
+
+  it(
+    '(9) ArcGIS interrupted run: a failure at the finalize changelog INSERT leaves the census replaced and audited, every row staged, the import still committing (catches: a finalize that commits partially or a replacement that rolls back)',
+    async () => {
+      const expectation = runExpectations.arcgisInterruptedRun;
+      const preRunMismatches = await reseedCensusThreeForArcgis(ARCGIS_SESSION_ID.INTERRUPTED_RUN);
+      arcgisInterruptedImport = await seedTimedArcgisImport();
+
+      const result = await runArcgisCommit(arcgisInterruptedImport.imported, ARCGIS_SESSION_ID.INTERRUPTED_RUN, expectation.injection);
+      const run = recordRun('arcgisInterruptedRun', result, ARCGIS_COMMIT_REQUIRED_PHASES);
+      attachArcgisDetails(run, arcgisInterruptedImport);
+      const { state, controls } = await verifyArcgisRun(
+        'arcgisInterruptedRun',
+        run,
+        expectedArcgisRunState(ARCGIS_IMPORT_SESSION_STATE.COMMITTING),
+        arcgisInterruptedImport.imported,
+        ARCGIS_SESSION_ID.INTERRUPTED_RUN,
+        preRunMismatches
+      );
+
+      expect(runFailedChecks('arcgisInterruptedRun', run, expectation), 'every ArcGIS-interrupted-run check (the same list feeds SUMMARY.passed)').toEqual([]);
+      expect(result.commitResult, 'the interrupted commit returns no result').toBeNull();
+      expect(state).toEqual(expectedArcgisRunState(ARCGIS_IMPORT_SESSION_STATE.COMMITTING));
+      expect(controls).toEqual(controlBaseline);
+    },
+    RUN_TIMEOUT_MS
+  );
+
+  it(
+    '(10) ArcGIS resumed run: the retry under a new upload session clears and restages every row, deletes nothing more and finalizes within budget (catches: a retry that double-audits, keeps stale staged rows or skips a window)',
+    async () => {
+      const expectation = runExpectations.arcgisResumedRun;
+      const interrupted = arcgisInterruptedImport!;
+      await query(`UPDATE upload_sessions SET state = ? WHERE session_id = ?`, [UPLOAD_SESSION_STATE_FAILED, ARCGIS_SESSION_ID.INTERRUPTED_RUN]);
+      await seedUploadSession(ARCGIS_SESSION_ID.RESUMED_RUN);
+
+      const result = await runArcgisCommit(interrupted.imported, ARCGIS_SESSION_ID.RESUMED_RUN, expectation.injection);
+      const run = recordRun('arcgisResumedRun', result, ARCGIS_RESUME_REQUIRED_PHASES);
+      attachArcgisDetails(run, interrupted);
+      const { state, controls } = await verifyArcgisRun(
+        'arcgisResumedRun',
+        run,
+        expectedArcgisRunState(ARCGIS_IMPORT_SESSION_STATE.COMMITTED),
+        interrupted.imported,
+        ARCGIS_SESSION_ID.RESUMED_RUN,
+        []
+      );
+
+      expect(runFailedChecks('arcgisResumedRun', run, expectation), 'every ArcGIS-resumed-run check (the same list feeds SUMMARY.passed)').toEqual([]);
+      expect(result.commitResult).toEqual({
+        rowCount: interrupted.imported.rowCount,
+        fileName: ARCGIS_IMPORT_FILE,
+        alreadyCommitted: false,
+        batchID: interrupted.imported.batchID
+      });
+      expect(state, 'DELETE-audit rows equal the prior row count and are all distinct').toEqual(expectedArcgisRunState(ARCGIS_IMPORT_SESSION_STATE.COMMITTED));
+      expect(controls).toEqual(controlBaseline);
     },
     RUN_TIMEOUT_MS
   );

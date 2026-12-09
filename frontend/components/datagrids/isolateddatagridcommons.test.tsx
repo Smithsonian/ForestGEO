@@ -5,6 +5,7 @@ import { SWRConfig } from 'swr';
 import userEvent from '@testing-library/user-event';
 import IsolatedDataGridCommons, {
   FILTER_APPLY_DEBOUNCE_MS,
+  type IsolatedDataGridCommonsHandle,
   gridLayoutStorageKey,
   readPersistedGridLayout,
   writePersistedGridLayout,
@@ -62,7 +63,7 @@ vi.mock('@/lib/db/definitions/taxonomies', () => ({
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => ({ plotID: 1, plotName: 'Test Plot' }),
-  useOrgCensusContext: () => ({ plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] }),
+  useOrgCensusContext: () => ({ plotCensusNumber: 1, dateRanges: [{ censusID: 7 }] }),
   useQuadratContext: () => ({ quadratID: undefined }),
   // Vitest hoists vi.mock() factories above module-scope const declarations, so this
   // literal cannot reference the TEST_SCHEMA constant used later in the file.
@@ -681,7 +682,14 @@ describe('IsolatedDataGridCommons', () => {
 
   it('keeps an administrative row editable after creation by using the identifier the admin route returns', async () => {
     const originalRow = { id: 1, userID: 7, firstName: 'Original', lastName: 'Admin' };
+    const insertedRow = { id: 2, userID: 99, firstName: 'Original', lastName: 'Admin' };
     let postCount = 0;
+    let releaseRereadAfterInsert: () => void = () => undefined;
+    const listResponse = (output: unknown[]) =>
+      new Response(JSON.stringify({ output, totalCount: output.length, finishedQuery: 'SELECT 1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
     mockFetch.mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === 'POST') {
         postCount += 1;
@@ -690,9 +698,10 @@ describe('IsolatedDataGridCommons', () => {
           headers: { 'Content-Type': 'application/json' }
         });
       }
-      return new Response(JSON.stringify({ output: [originalRow], totalCount: 1, finishedQuery: 'SELECT 1' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' }
+      if (postCount === 0) return listResponse([originalRow]);
+      // Hold the reread that follows the insert, so the row state below is the local commit.
+      return new Promise<Response>(resolve => {
+        releaseRereadAfterInsert = () => resolve(listResponse([originalRow, insertedRow]));
       });
     });
 
@@ -728,6 +737,9 @@ describe('IsolatedDataGridCommons', () => {
     await expect(capturedProcessPromises[0]).resolves.toMatchObject({ userID: 99 });
     const savedRows = JSON.parse(screen.getByTestId('row-state').textContent ?? '[]');
     expect(savedRows.some((row: any) => row.userID === 99 && row.creationNeedsRefresh === undefined)).toBe(true);
+
+    await act(async () => releaseRereadAfterInsert());
+    await waitFor(() => expect(JSON.parse(screen.getByTestId('row-state').textContent ?? '[]')).toEqual([originalRow, insertedRow]));
   });
 
   it('blocks editing a created row until refresh supplies its missing server ID', async () => {
@@ -1308,6 +1320,131 @@ describe('IsolatedDataGridCommons', () => {
       expect(patchURL, 'the attributes grid must PATCH the real fixeddata endpoint keyed on its gridID (code)').toContain(
         `/api/fixeddata/attributes/${TEST_SCHEMA}/code`
       );
+    });
+
+    describe('scope sent with a personnel save', () => {
+      const SHOWN_PLOT_ID = 1;
+      const SHOWN_CENSUS_ID = 7;
+      const inactivePersonRow = { id: 1, personnelID: 5, firstName: 'Ada', lastName: 'Lovelace' };
+      const PERSONNEL_GRID_COLUMNS = [
+        { field: 'id', editable: false },
+        { field: 'lastName', editable: true }
+      ];
+
+      const savePersonnelEdit = async (editedRow: Record<string, unknown>) => {
+        let patchURL: string | undefined;
+        let patchBody: { oldRow: Record<string, unknown>; newRow: Record<string, unknown> } | undefined;
+        mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === 'PATCH') {
+            patchURL = String(input);
+            patchBody = JSON.parse(String(init.body));
+            return new Response(JSON.stringify({ message: 'Update successful', changed: true }), {
+              status: HTTPResponses.OK,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          }
+          return { ok: true, json: async () => ({ output: [inactivePersonRow], totalCount: 1, finishedQuery: 'SELECT 1' }) } as Response;
+        });
+        mockGetRowWithUpdatedValues.mockReturnValue(editedRow);
+        render(
+          <SWRConfig value={{ provider: () => new Map(), revalidateOnFocus: false, dedupingInterval: 0 }}>
+            <IsolatedDataGridCommons
+              gridType="personnel"
+              gridColumns={PERSONNEL_GRID_COLUMNS}
+              refresh={false}
+              setRefresh={vi.fn()}
+              dynamicButtons={[]}
+              initialRow={inactivePersonRow}
+              onDataUpdate={vi.fn().mockResolvedValue(undefined)}
+            />
+          </SWRConfig>
+        );
+        await driveEditSaveConfirm(inactivePersonRow.lastName);
+        await waitFor(() => expect(patchURL).toBeDefined());
+        return { patchURL: patchURL!, patchBody: patchBody! };
+      };
+
+      it('names the plot and census shown on screen in the PATCH URL, so the server never has to read the shared cookie', async () => {
+        const { patchURL, patchBody } = await savePersonnelEdit({ ...inactivePersonRow, censusActive: true });
+
+        expect(patchURL, 'plot then census, the same positions the POST handler reads').toBe(
+          `/api/fixeddata/personnel/${TEST_SCHEMA}/personnelID/${SHOWN_PLOT_ID}/${SHOWN_CENSUS_ID}`
+        );
+        expect(patchBody.newRow.censusActive, 'the toggle value still travels in the body').toBe(true);
+      });
+
+      it('sends the same scope when the Census Active checkbox saves through the grid handle', async () => {
+        const activePersonRow = { ...inactivePersonRow, censusActive: 1 };
+        const toggledOffRow = { ...activePersonRow, censusActive: false };
+        const patchURLs: string[] = [];
+        mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === 'PATCH') {
+            patchURLs.push(String(input));
+            return new Response(JSON.stringify({ message: 'Update successful', changed: true }), {
+              status: HTTPResponses.OK,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          }
+          return { ok: true, json: async () => ({ output: [activePersonRow], totalCount: 1, finishedQuery: 'SELECT 1' }) } as Response;
+        });
+        const gridHandle = React.createRef<IsolatedDataGridCommonsHandle>();
+        render(
+          <SWRConfig value={{ provider: () => new Map(), revalidateOnFocus: false, dedupingInterval: 0 }}>
+            <IsolatedDataGridCommons
+              ref={gridHandle}
+              gridType="personnel"
+              gridColumns={PERSONNEL_GRID_COLUMNS}
+              refresh={false}
+              setRefresh={vi.fn()}
+              dynamicButtons={[]}
+              initialRow={activePersonRow}
+            />
+          </SWRConfig>
+        );
+        await waitFor(() => expect(gridHandle.current).not.toBeNull());
+
+        await act(async () => {
+          await gridHandle.current!.updateRow(toggledOffRow, activePersonRow);
+        });
+
+        expect(patchURLs).toEqual([`/api/fixeddata/personnel/${TEST_SCHEMA}/personnelID/${SHOWN_PLOT_ID}/${SHOWN_CENSUS_ID}`]);
+      });
+
+      it('leaves the scope out when adding a person, because that POST would only link PersonnelID 0 to the census', async () => {
+        const newPersonRow = { id: 2, personnelID: 0, firstName: 'New', lastName: 'Person', isNew: true };
+        const postURLs: string[] = [];
+        mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === 'POST' && String(input).startsWith('/api/fixeddata/personnel/')) {
+            postURLs.push(String(input));
+            return new Response(JSON.stringify({ message: 'Insert successful' }), {
+              status: HTTPResponses.OK,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          }
+          return { ok: true, json: async () => ({ output: [inactivePersonRow], totalCount: 1, finishedQuery: 'SELECT 1' }) } as Response;
+        });
+        const gridHandle = React.createRef<IsolatedDataGridCommonsHandle>();
+        render(
+          <SWRConfig value={{ provider: () => new Map(), revalidateOnFocus: false, dedupingInterval: 0 }}>
+            <IsolatedDataGridCommons
+              ref={gridHandle}
+              gridType="personnel"
+              gridColumns={PERSONNEL_GRID_COLUMNS}
+              refresh={false}
+              setRefresh={vi.fn()}
+              dynamicButtons={[]}
+              initialRow={inactivePersonRow}
+            />
+          </SWRConfig>
+        );
+        await waitFor(() => expect(gridHandle.current).not.toBeNull());
+
+        await act(async () => {
+          await gridHandle.current!.updateRow(newPersonRow, newPersonRow);
+        });
+
+        expect(postURLs).toEqual([`/api/fixeddata/personnel/${TEST_SCHEMA}/personnelID`]);
+      });
     });
 
     it('leads with the no-changes fact, and never claims a save happened, when a changed:false save also fails to refresh', async () => {
@@ -1975,7 +2112,7 @@ describe('IsolatedDataGridCommons', () => {
   describe('refresh after a background upload job finishes (#525 item 6)', () => {
     const JOB_REFRESH_GRID_TYPE = 'failedmeasurements';
     const JOB_REFRESH_BADGE_PLOT_ID = 1;
-    const JOB_REFRESH_BADGE_CENSUS_ID = 1;
+    const JOB_REFRESH_BADGE_CENSUS_ID = 7;
     const FINISHED_JOB_ID = 9001;
     const ROW_BEFORE_JOB = { id: 1, failedMeasurementID: 1, spCode: 'ROW_BEFORE_UPLOAD_JOB' };
     const ROW_ADDED_BY_JOB = { id: 2, failedMeasurementID: 2, spCode: 'ROW_ADDED_BY_UPLOAD_JOB' };
