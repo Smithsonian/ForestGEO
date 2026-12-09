@@ -8,6 +8,7 @@ import {
   UPLOAD_SESSION_RETENTION_DAYS,
   UploadSessionState
 } from '@/config/uploadsessiontracker';
+import { UploadMode } from '@/config/uploadmodes';
 import { BACKGROUND_JOB_FILE_ID_PREFIX } from '@/lib/background-jobs/worker';
 import { CENSUS_REPLACEMENT_TABLE_NAME } from '@/lib/changelog/deletion-summary';
 import { INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
@@ -18,6 +19,8 @@ const LIKE_ANY_SUFFIX = '%';
 
 interface CandidateSession {
   sessionID: string;
+  fileID: string;
+  mode: string | null;
   state: UploadSessionState;
   isBackgroundJob: boolean;
   heartbeatIsFresh: boolean;
@@ -40,7 +43,7 @@ async function readCandidateSessions(connectionManager: ConnectionManager, schem
   const rows = await connectionManager.executeQuery(
     safeFormatQuery(
       schema,
-      `SELECT session_id, state, idempotency_key IS NULL AS is_background_job,
+      `SELECT session_id, file_id, mode, state, idempotency_key IS NULL AS is_background_job,
               last_heartbeat >= DATE_SUB(NOW(), INTERVAL ? SECOND) AS heartbeat_is_fresh,
               census_replacement_completed_at IS NOT NULL AS replacement_marker_set
        FROM ??.${UPLOAD_SESSIONS_TABLE}
@@ -63,6 +66,8 @@ async function readCandidateSessions(connectionManager: ConnectionManager, schem
   );
   return (rows as Array<Record<string, unknown>>).map(row => ({
     sessionID: String(row.session_id),
+    fileID: String(row.file_id),
+    mode: row.mode === null || row.mode === undefined ? null : String(row.mode),
     state: row.state as UploadSessionState,
     isBackgroundJob: Boolean(row.is_background_job),
     heartbeatIsFresh: Boolean(row.heartbeat_is_fresh),
@@ -132,8 +137,19 @@ async function anyReplacementStarted(
 }
 
 /**
+ * A background Clean Re-Upload attempt that finished its job without replacing the census: the job's data was loaded by an
+ * earlier attempt and this one only consolidated and validated. It settles nothing that was interrupted after that load.
+ */
+function finishedJobWithoutReplacing(session: CandidateSession): boolean {
+  return (
+    session.state === UploadSessionState.COMPLETED && session.isBackgroundJob && session.mode === UploadMode.CLEAN_REUPLOAD && !session.replacementMarkerSet
+  );
+}
+
+/**
  * Whether the latest browser measurement upload on this plot/census did not finish. Sessions are read newest first and the walk
- * stops at the first completed one, because everything older was settled by it. Read only.
+ * stops at the first completed one, because everything older was settled by it. A background job that finished without
+ * replacing settles from the newest session of the same job that carries the replacement marker. Read only.
  */
 export async function findInterruptedUpload(
   connectionManager: ConnectionManager,
@@ -150,9 +166,15 @@ export async function findInterruptedUpload(
   }
 
   const interruptedSessions: CandidateSession[] = [];
+  const jobsFinishedWithoutReplacing = new Set<string>();
   for (const session of candidates) {
+    if (finishedJobWithoutReplacing(session)) {
+      jobsFinishedWithoutReplacing.add(session.fileID);
+      continue;
+    }
     if (session.state === UploadSessionState.COMPLETED) break;
     if (isActive(session.state) && session.heartbeatIsFresh) return { status: INTERRUPTED_UPLOAD_STATUS.inProgress };
+    if (session.isBackgroundJob && session.replacementMarkerSet && jobsFinishedWithoutReplacing.has(session.fileID)) break;
     if (session.isBackgroundJob) continue;
     if (INTERRUPTED_SESSION_STATES.includes(session.state) || isActive(session.state)) interruptedSessions.push(session);
   }

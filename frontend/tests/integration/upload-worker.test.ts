@@ -266,9 +266,12 @@ import {
   ACTIVE_UPLOAD_SESSION_STATES,
   createUploadSession,
   ensureUploadSessionsTable,
+  MEASUREMENT_UPLOAD_IDEMPOTENCY_KEY_PREFIX,
   updateSessionState,
   UploadSessionState
 } from '@/config/uploadsessiontracker';
+import { findInterruptedUpload } from '@/lib/uploads/interrupted-upload';
+import { INTERRUPTED_UPLOAD_STATUS } from '@/lib/uploads/interrupted-upload-result';
 import { FormType, SourceFormat, type FileRow } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
 import ConnectionManager from '@/lib/db/connectionmanager';
@@ -3501,6 +3504,77 @@ describe('runJobIfClaimable — integration', () => {
         expect(await stagedRowCountOfJobFiles([FILE1_NAME, FILE2_NAME]), 'no staged row of A is left behind').toBe(0);
         expect(await countTempRows()).toBe(0);
         expect(await censusTags(), 'the old code had begun loading A again, so A is loaded over B as it was before the resume rule').toEqual(OLDER_JOB_TAGS);
+      }, 300000);
+    });
+
+    describe('the interrupted-upload warning', () => {
+      const BROWSER_FILE_ID = 'browser-upload.csv';
+
+      /** A browser Clean Re-Upload that died after it began replacing the census, created `minutesAgo`. */
+      async function seedInterruptedBrowserUpload(label: string, minutesAgo: number): Promise<string> {
+        const browserSession = await createUploadSession(
+          schema,
+          plotID,
+          censusID,
+          INTERACTIVE_USER,
+          BROWSER_FILE_ID,
+          3,
+          `${MEASUREMENT_UPLOAD_IDEMPOTENCY_KEY_PREFIX}${label}`,
+          UploadMode.CLEAN_REUPLOAD
+        );
+        await updateSessionState(schema, browserSession.sessionId, UploadSessionState.ABANDONED, 'the browser upload died');
+        await connection.query(
+          `UPDATE upload_sessions SET created_at = DATE_SUB(NOW(), INTERVAL ? MINUTE), census_replacement_completed_at = NOW() WHERE session_id = ?`,
+          [minutesAgo, browserSession.sessionId]
+        );
+        return browserSession.sessionId;
+      }
+
+      async function sessionsOldestFirst(): Promise<string[]> {
+        const [rows] = await connection.query<RowDataPacket[]>(
+          `SELECT file_id, state, mode, census_replacement_completed_at IS NOT NULL AS markerSet FROM upload_sessions ORDER BY created_at, session_id`
+        );
+        return rows.map(row => `${row.file_id}:${row.state}:${row.mode}:marker=${row.markerSet}`);
+      }
+
+      it('a browser upload interrupted while A waits is still reported after A finishes without loading', async () => {
+        const olderJobID = await createTwoFileJob();
+        await loadThenPark(olderJobID, healthyDeps());
+        await connection.query(`UPDATE upload_sessions SET created_at = DATE_SUB(NOW(), INTERVAL 10 MINUTE) WHERE file_id = ?`, [`async-job-${olderJobID}`]);
+        const browserSessionID = await seedInterruptedBrowserUpload('interrupted-while-waiting', 5);
+        const connectionManager = ConnectionManager.getInstance();
+        const before = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+
+        const retry = await retryAndObserve(olderJobID, twoFileDeps);
+        const after = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+        console.log(
+          `[interrupted while waiting] before=${JSON.stringify(before)} after=${JSON.stringify(after)} sessions=${JSON.stringify(await sessionsOldestFirst())}`
+        );
+        expect(before).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: browserSessionID, censusMayBeIncomplete: true });
+        expect(retry.status).toBe('completed');
+        expect(retry.load, 'A replaced nothing on this attempt').toEqual(NO_LOAD_ACTIVITY);
+        expect(after, 'the interrupted browser upload is still reported').toEqual(before);
+      }, 300000);
+
+      it('a browser upload interrupted before A loaded is settled by A, also when A finishes on a later attempt', async () => {
+        const browserSessionID = await seedInterruptedBrowserUpload('interrupted-before-the-job', 20);
+        const connectionManager = ConnectionManager.getInstance();
+        const beforeTheJob = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+        const olderJobID = await createTwoFileJob();
+        await loadThenPark(olderJobID, healthyDeps());
+        const whileWaiting = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+
+        const retry = await retryAndObserve(olderJobID, twoFileDeps);
+        const after = await findInterruptedUpload(connectionManager, schema, plotID, censusID);
+        console.log(
+          `[interrupted before the job] before=${JSON.stringify(beforeTheJob)} while A waits=${JSON.stringify(whileWaiting)} after=${JSON.stringify(after)} sessions=${JSON.stringify(await sessionsOldestFirst())}`
+        );
+        expect(beforeTheJob).toMatchObject({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: browserSessionID });
+        expect(retry.status).toBe('completed');
+        expect(retry.load).toEqual(NO_LOAD_ACTIVITY);
+        expect(after, "A's first attempt replaced the census after that upload, so nothing is left to report").toEqual({
+          status: INTERRUPTED_UPLOAD_STATUS.none
+        });
       }, 300000);
     });
 
