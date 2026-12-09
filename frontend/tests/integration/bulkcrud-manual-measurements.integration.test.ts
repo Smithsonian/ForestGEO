@@ -50,7 +50,8 @@ const sharedState = vi.hoisted(() => ({
   connection: null as Connection | null,
   activeTransactionID: null as string | null,
   batchCounter: 0,
-  lastBatchID: null as string | null
+  lastBatchID: null as string | null,
+  logError: vi.fn()
 }));
 
 vi.mock('@/auth', () => ({
@@ -67,7 +68,7 @@ vi.mock('@/ailogger', () => ({
   default: {
     info: () => undefined,
     warn: () => undefined,
-    error: () => undefined
+    error: sharedState.logError
   }
 }));
 
@@ -124,6 +125,9 @@ vi.mock('@/lib/db/connectionmanager', () => {
 });
 
 import { POST } from '@/app/api/bulkcrud/route';
+import { recordCommittedCoreMeasurementsAudit } from '@/lib/changelog/ingestion-audit';
+
+const UNRELATED_MEASUREMENT_ID = 999_999;
 
 describe('POST /api/bulkcrud from the View Data manual measurement entry form', () => {
   let connection: Connection;
@@ -198,7 +202,7 @@ describe('POST /api/bulkcrud from the View Data manual measurement entry form', 
 
   async function auditChangedByFor(coreMeasurementID: number): Promise<string[]> {
     const [rows] = await connection.query<RowDataPacket[]>(`SELECT ChangedBy FROM unifiedchangelog WHERE TableName = 'coremeasurements' AND RecordID = ?`, [
-      coreMeasurementID
+      String(coreMeasurementID)
     ]);
     return rows.map(row => String(row.ChangedBy));
   }
@@ -251,4 +255,55 @@ describe('POST /api/bulkcrud from the View Data manual measurement entry form', 
     expect(manualEntryRows.find(row => row.ChangedColumn === 'MeasuredDBH')?.New).toBe(MANUAL_ENTRY_DBH);
     expect(manualEntryRows.find(row => row.ChangedColumn === 'UploadFileID')?.New).toBe(BULK_CRUD_FILE_ID);
   });
+
+  // Both are utf8mb4, the case where MySQL refuses to pick a collation for two columns that disagree (error 1267).
+  it.each(['utf8mb4_0900_ai_ci', 'utf8mb4_general_ci'])(
+    'audits each measurement once beside hand-edit records when RecordID is %s (#636)',
+    async recordIDCollation => {
+      const scope = { plotID: testData.plots[0].plotID, censusID: testData.census[0].censusID };
+      const handEditRecordIDs: string[] = [];
+      const insertHandEdit = (measurementID: number) => {
+        const recordID = `${measurementID}::edit-op-1`;
+        handEditRecordIDs.push(recordID);
+        return connection.query(
+          `INSERT INTO unifiedchangelog (TableName, RecordID, Operation, ChangedBy, PlotID, CensusID) VALUES ('coremeasurements', ?, 'UPDATE', ?, ?, ?)`,
+          [recordID, AUTH_USER_EMAIL, scope.plotID, scope.censusID]
+        );
+      };
+      const setRecordIDCollation = (collation: string) =>
+        connection.query(`ALTER TABLE unifiedchangelog MODIFY RecordID varchar(255) CHARACTER SET utf8mb4 COLLATE ${collation} NOT NULL`);
+
+      await setRecordIDCollation(recordIDCollation);
+      try {
+        await insertHandEdit(UNRELATED_MEASUREMENT_ID);
+        const response = await POST(buildManualEntryRequest());
+        const loggedErrors = sharedState.logError.mock.calls.map(([message, error]) => `${message} ${error?.message}`).join('; ');
+        expect(response.status, `submit beside a hand-edit record: ${await response.text()} logged: ${loggedErrors}`).toBe(HTTPResponses.OK);
+        const batchID = sharedState.lastBatchID!;
+        const [{ CoreMeasurementID: measurementID }] = await coreMeasurementsForBatch(batchID);
+        expect(await auditChangedByFor(measurementID), 'the submitted row is audited once').toEqual([AUTH_USER_EMAIL]);
+
+        const auditAgain = () =>
+          recordCommittedCoreMeasurementsAudit({
+            tx: { query: async <T>(sql: string, params?: unknown[]) => (await connection.query(sql, params))[0] as T },
+            schema: config.database,
+            fileID: BULK_CRUD_FILE_ID,
+            batchID,
+            changedBy: AUTH_USER_EMAIL,
+            ...scope
+          });
+        expect(await auditAgain(), 'a row audited under its plain ID is not audited again').toBe(0);
+
+        await connection.query(`DELETE FROM unifiedchangelog WHERE TableName = 'coremeasurements' AND RecordID = ?`, [String(measurementID)]);
+        await insertHandEdit(measurementID);
+        expect(await auditAgain(), 'a hand-edit record does not stand in for the INSERT record').toBe(1);
+      } finally {
+        try {
+          await connection.query(`DELETE FROM unifiedchangelog WHERE TableName = 'coremeasurements' AND RecordID IN (?)`, [handEditRecordIDs]);
+        } finally {
+          await setRecordIDCollation('utf8mb4_0900_ai_ci');
+        }
+      }
+    }
+  );
 });
