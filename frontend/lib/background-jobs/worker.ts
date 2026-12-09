@@ -113,6 +113,10 @@ const MAX_PENDING_SETUP_DIAGNOSTIC_WRITES = 8;
  */
 export const SESSION_CONFLICT_RETRY_DELAY_SECONDS = 120;
 
+/** Total tries, and the pause between them, for the catalog write that records a returned pipeline (recordPipelineReturned). */
+const PIPELINE_RETURNED_WRITE_ATTEMPTS = 3;
+const PIPELINE_RETURNED_WRITE_RETRY_DELAY_MS = 500;
+
 /**
  * Job EVENT rows are only written for every Nth staged chunk; percent and
  * processedRows still update on every chunk. Without sampling, a million-row
@@ -1392,11 +1396,34 @@ async function runArcgisPipeline(ctx: WorkerRunContext): Promise<void> {
 // Shared post-ingestion phases: collapse → validations → view refresh
 // ---------------------------------------------------------------------------
 
+/**
+ * Writes the event a later attempt reads to learn that this job's data is in (hasBackgroundJobLoadedItsData). The data is
+ * already committed in the site schema, so a failed catalog write is tried again before the attempt gives up: without the
+ * event a retry loads every file again, over whatever was uploaded in the meantime. Never after a lost lease, and once
+ * for a job that never reads the event.
+ */
+async function recordPipelineReturned(ctx: WorkerRunContext): Promise<void> {
+  const writeAttempts = resumesOnceLoaded(ctx.job) ? PIPELINE_RETURNED_WRITE_ATTEMPTS : 1;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await setProgress(ctx, PIPELINE_RETURNED_EVENT_TYPE, UPLOAD_JOB_PHASE_PROGRESS.collapsing, 'Consolidating ingested measurements');
+      return;
+    } catch (error) {
+      if (error instanceof WorkerLeaseLostError || ctx.leaseLost || attempt >= writeAttempts) throw error;
+      ailogger.warn(
+        `[UploadWorker] Recording the returned pipeline of job ${ctx.job.jobID} failed (try ${attempt}/${writeAttempts}): ` +
+          `${error instanceof Error ? error.message : String(error)}`
+      );
+      await new Promise(resolve => setTimeout(resolve, PIPELINE_RETURNED_WRITE_RETRY_DELAY_MS));
+    }
+  }
+}
+
 async function runPostIngestionPhases(ctx: WorkerRunContext): Promise<void> {
   const { job, connectionManager } = ctx;
 
   await assertStillOwned(ctx);
-  await setProgress(ctx, PIPELINE_RETURNED_EVENT_TYPE, UPLOAD_JOB_PHASE_PROGRESS.collapsing, 'Consolidating ingested measurements');
+  await recordPipelineReturned(ctx);
   await transitionSessionState(ctx, UploadSessionState.COLLAPSING);
   await collapseCensus(connectionManager, { schema: job.schemaName, censusID: job.censusID });
 

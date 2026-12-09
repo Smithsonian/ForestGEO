@@ -261,6 +261,7 @@ import {
 } from '@/lib/background-jobs/repository';
 import { cleanupCancelledUnclaimedJobArtifacts, runJobIfClaimable, SESSION_CONFLICT_RETRY_DELAY_SECONDS, type WorkerDeps } from '@/lib/background-jobs/worker';
 import { UPLOAD_JOB_MAX_RETRIES, type BackgroundJobFileRecord } from '@/lib/background-jobs/types';
+import { WorkerLeaseLostError } from '@/lib/background-jobs/errors';
 import {
   ACTIVE_UPLOAD_SESSION_STATES,
   createUploadSession,
@@ -2681,6 +2682,7 @@ describe('runJobIfClaimable — integration', () => {
   const JOB_EVENT_VALIDATION = 'validation';
   const JOB_EVENT_COMPLETED = 'completed';
   const JOB_EVENT_CANCELLED = 'cancelled';
+  const SIMULATED_CATALOG_FAILURE_MESSAGE = 'simulated catalog failure while recording the returned pipeline';
   /** The requirement: a retry of a loaded job goes straight to collapse, validation and view refresh. */
   const RESUMED_ATTEMPT_EVENT_TYPES = [JOB_EVENT_CLAIMED, JOB_EVENT_COLLAPSING, JOB_EVENT_VALIDATION, 'refreshing_views', JOB_EVENT_COMPLETED];
   const RESUMED_ATTEMPT_PARKED_ON_VALIDATION_EVENT_TYPES = [JOB_EVENT_CLAIMED, JOB_EVENT_COLLAPSING, JOB_EVENT_VALIDATION, 'waiting_retry'];
@@ -3261,6 +3263,86 @@ describe('runJobIfClaimable — integration', () => {
         ingestedAtCrash
       );
       expect(retry.load.ingestCalls).toBe(0);
+    }, 240000);
+
+    it('a failed catalog write of the collapsing event is tried again, so the attempt still records that its data is in', async () => {
+      const jobID = await createTwoFileJob();
+      let failures = 0;
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventType !== JOB_EVENT_COLLAPSING || failures > 0) return;
+        failures += 1;
+        throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+      };
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      const eventTypes = await jobEventTypes(jobID);
+      const job = await getBackgroundJob(catalogPool, jobID);
+      console.log(`[marker retry] failures=${failures} status=${job?.status} retryCount=${job?.retryCount} events=${JSON.stringify(eventTypes)}`);
+      expect(failures).toBe(1);
+      expect(job!.status, 'the same attempt goes on and finishes').toBe('completed');
+      expect(job!.retryCount).toBe(0);
+      expect(eventTypes.filter(type => type === JOB_EVENT_CLAIMED)).toHaveLength(1);
+      expect(eventTypes.filter(type => type === JOB_EVENT_COLLAPSING)).toHaveLength(1);
+    }, 240000);
+
+    it('when every try of the collapsing write fails, the job parks on the last error after exactly the allowed tries', async () => {
+      const jobID = await createTwoFileJob();
+      let writeTries = 0;
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventType !== JOB_EVENT_COLLAPSING) return;
+        writeTries += 1;
+        throw new Error(`${SIMULATED_CATALOG_FAILURE_MESSAGE} (try ${writeTries})`);
+      };
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      const job = await getBackgroundJob(catalogPool, jobID);
+      const eventTypes = await jobEventTypes(jobID);
+      console.log(
+        `[marker retry] tries=${writeTries} status=${job?.status} retryCount=${job?.retryCount} lastError=${job?.lastError} events=${JSON.stringify(eventTypes)}`
+      );
+      expect(writeTries, 'the write is tried three times and no more').toBe(3);
+      expect(job!.status, 'the job parks as it would have before').toBe('waiting_retry');
+      expect(job!.retryCount).toBe(1);
+      expect(job!.lastError, 'the last error is the one that is reported').toContain(`${SIMULATED_CATALOG_FAILURE_MESSAGE} (try 3)`);
+      expect(eventTypes, 'no event says that the data is in').not.toContain(JOB_EVENT_COLLAPSING);
+    }, 240000);
+
+    it('a lost lease during the collapsing write ends the attempt at once: the write is not tried again', async () => {
+      const jobID = await createTwoFileJob();
+      let writeTries = 0;
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventType !== JOB_EVENT_COLLAPSING) return;
+        writeTries += 1;
+        throw new WorkerLeaseLostError(jobID, 'the worker whose lease was lost');
+      };
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      const job = await getBackgroundJob(catalogPool, jobID);
+      console.log(
+        `[marker retry] tries=${writeTries} status=${job?.status} retryCount=${job?.retryCount} events=${JSON.stringify(await jobEventTypes(jobID))}`
+      );
+      expect(writeTries).toBe(1);
+      expect(job!.status, 'the abandoned job is left to its new owner').not.toBe('completed');
+      expect(job!.retryCount, 'no retry was spent').toBe(0);
+    }, 240000);
+
+    it('a cancel requested while the collapsing write waits to be tried again still ends the job as cancelled', async () => {
+      const jobID = await createTwoFileJob();
+      let writeTries = 0;
+      sharedState.onJobStatusWrite = async update => {
+        if (update.eventType !== JOB_EVENT_COLLAPSING) return;
+        writeTries += 1;
+        if (writeTries > 1) return;
+        await requestCancel(jobID);
+        throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+      };
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      const job = await getBackgroundJob(catalogPool, jobID);
+      const eventTypes = await jobEventTypes(jobID);
+      console.log(`[marker retry] tries=${writeTries} status=${job?.status} phase=${job?.phase} events=${JSON.stringify(eventTypes)}`);
+      expect(job!.status, 'the cancel is not lost to the retried write').toBe('cancelled');
+      expect(eventTypes[eventTypes.length - 1]).toBe(JOB_EVENT_CANCELLED);
     }, 240000);
 
     it('cancelling a loaded job that waits to retry keeps its ingested rows and never runs it again', async () => {
@@ -3921,6 +4003,28 @@ describe('runJobIfClaimable — integration', () => {
         ]);
         expect(retry.status, `the ArcGIS job finishes: ${retry.lastError}`).toBe(JOB_STATUS_COMPLETED);
         expect(retry.processedRows).toBe(ARCGIS_IMPORT_ROW_COUNT);
+      },
+      TEST_TIMEOUT_MS
+    );
+
+    it(
+      'an ArcGIS job writes the collapsing event once: a failed write is not tried again',
+      async () => {
+        const seeded = await seedArcgisImport(arcgisScope, ARCGIS_FILE_NAME, ARCGIS_IMPORT_ROW_COUNT, ARCGIS_TAG_PREFIX, TEST_USER);
+        const arcgisJobID = await createArcgisJob(seeded, UploadMode.CLEAN_REUPLOAD);
+        let writeTries = 0;
+        sharedState.onJobStatusWrite = update => {
+          if (update.eventType !== JOB_EVENT_COLLAPSING) return;
+          writeTries += 1;
+          throw new Error(SIMULATED_CATALOG_FAILURE_MESSAGE);
+        };
+        await startWorker(arcgisJobID);
+        sharedState.onJobStatusWrite = null;
+        const job = await getBackgroundJob(catalogPool, arcgisJobID);
+        console.log(`[marker retry] ArcGIS tries=${writeTries} status=${job?.status} lastError=${job?.lastError}`);
+        expect(writeTries, 'no ArcGIS attempt reads the event, so its write is tried once').toBe(1);
+        expect(job!.status).toBe(JOB_STATUS_WAITING_RETRY);
+        expect(job!.lastError).toContain(SIMULATED_CATALOG_FAILURE_MESSAGE);
       },
       TEST_TIMEOUT_MS
     );
