@@ -11,7 +11,7 @@
  * - cmattributes entries may be required for certain validations
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import {
   setupTestDatabase,
   teardownTestDatabase,
@@ -29,6 +29,8 @@ import {
   type CensusInfo
 } from '../setup/local-db-setup';
 import type { Connection, RowDataPacket } from 'mysql2/promise';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const VALIDATION_IDS = {
   DBH_GROWTH_EXCEEDS_MAX: 1,
@@ -1124,6 +1126,136 @@ describe('Post-Ingestion Validation Tests', () => {
       });
 
       expect(errors.length).toBe(0);
+    });
+
+    describe('the plot origin does not decide whether a stem is inside the plot', () => {
+      const STEMS_OUTSIDE_PLOTS_ANCHOR = "VALUES (8, 'ValidateFindStemsOutsidePlots'";
+      const DESCRIPTION_CRITERIA_DEFINITION_LITERAL_COUNT = 3;
+      const PLOT_ORIGINS = [
+        { name: 'origin 0,0', globalX: 0, globalY: 0 },
+        { name: 'negative GlobalX', globalX: -120.5, globalY: 0 },
+        { name: 'negative GlobalY', globalX: 0, globalY: -80.25 },
+        { name: 'negative GlobalX and GlobalY', globalX: -120.5, globalY: -80.25 }
+      ];
+      const OUT_OF_BOUNDS_TREE_TAGS = ['NEGATIVE_X', 'BEYOND_PLOT'];
+      const NEGATIVE_COORDINATE = -50;
+      const BEYOND_PLOT_COORDINATE = 600;
+      const IN_BOUNDS_COORDINATE = 5;
+      const DEAD_STEM_CODE = 'D';
+
+      async function seedStemsAroundTheBoundary(): Promise<void> {
+        const speciesCode = testData.species[0].SpeciesCode ?? testData.species[0].Mnemonic!;
+        const quadratName = testData.quadrats[0].QuadratName;
+        const stem = (treeTag: string, x: number, codes: string) => ({
+          treeTag,
+          stemTag: 'S001',
+          speciesCode,
+          quadratName,
+          x,
+          y: IN_BOUNDS_COORDINATE,
+          dbh: 100,
+          hom: 1.3,
+          date: '2024-06-15',
+          codes
+        });
+        await insertDirectMeasurements(connection, testData, census1.censusID, [
+          stem('INSIDE', IN_BOUNDS_COORDINATE, 'A'),
+          stem('NEGATIVE_X', NEGATIVE_COORDINATE, 'A'),
+          stem('BEYOND_PLOT', BEYOND_PLOT_COORDINATE, 'A'),
+          stem('DEAD_NEGATIVE_X', NEGATIVE_COORDINATE, DEAD_STEM_CODE)
+        ]);
+        await connection.query('UPDATE coremeasurements SET IsValidated = NULL');
+      }
+
+      async function flaggedTreeTags(): Promise<string[]> {
+        const ran = await runValidationForTest(connection, VALIDATION_IDS.STEMS_OUTSIDE_PLOTS, { censusID: census1.censusID, plotID });
+        expect(ran, 'validation 8 ran without a SQL error').toBe(true);
+        const [rows] = await connection.query<RowDataPacket[]>(
+          `SELECT t.TreeTag FROM measurement_error_log mel
+           JOIN measurement_errors me ON me.ErrorID = mel.ErrorID AND me.ErrorSource = 'validation' AND me.ErrorCode = CAST(? AS CHAR)
+           JOIN coremeasurements cm ON cm.CoreMeasurementID = mel.MeasurementID
+           JOIN stems s ON s.StemGUID = cm.StemGUID
+           JOIN trees t ON t.TreeID = s.TreeID
+           ORDER BY t.TreeTag`,
+          [VALIDATION_IDS.STEMS_OUTSIDE_PLOTS]
+        );
+        return rows.map(row => row.TreeTag);
+      }
+
+      async function setPlotOrigin(globalX: number | null, globalY: number | null): Promise<void> {
+        await connection.query('UPDATE plots SET GlobalX = ?, GlobalY = ? WHERE PlotID = ?', [globalX, globalY, plotID]);
+      }
+
+      afterEach(async () => {
+        await setPlotOrigin(0, 0);
+      });
+
+      it.each(PLOT_ORIGINS)('flags the same stems at $name, and still exempts the dead stem', async ({ globalX, globalY }) => {
+        await setPlotOrigin(globalX, globalY);
+        await seedStemsAroundTheBoundary();
+
+        const flagged = await flaggedTreeTags();
+
+        console.log(`[validation 8] plot origin (${globalX}, ${globalY}) flagged: ${JSON.stringify(flagged)}`);
+        expect(flagged, 'out-of-bounds stems are flagged whatever the plot origin; INSIDE and the dead stem are not').toEqual(
+          [...OUT_OF_BOUNDS_TREE_TAGS].sort()
+        );
+      });
+
+      it.each([
+        { name: 'GlobalX', globalX: null, globalY: 0 },
+        { name: 'GlobalY', globalX: 0, globalY: null }
+      ])('still skips a plot whose $name is NULL', async ({ globalX, globalY }) => {
+        await setPlotOrigin(globalX, globalY);
+        await seedStemsAroundTheBoundary();
+
+        expect(await flaggedTreeTags()).toEqual([]);
+      });
+
+      it('selects the same rows in corequeries.sql (as deployed) and in reinsertdefaultvalidations', async () => {
+        const [rows] = await connection.query<RowDataPacket[]>('SELECT Definition FROM sitespecificvalidations WHERE ValidationID = ?', [
+          VALIDATION_IDS.STEMS_OUTSIDE_PLOTS
+        ]);
+        const deployedDefinition = String(rows[0].Definition);
+        const procedureDefinition = readDefinitionLiteralFromProcedureFile();
+
+        expect(deployedDefinition, 'the seeded definition is the one corequeries.sql carries').not.toMatch(/GlobalX\s*>=\s*0/);
+        expect(collapseWhitespace(procedureDefinition)).toBe(collapseWhitespace(deployedDefinition));
+      });
+
+      /** Whitespace, SQL comments and the trailing ON DUPLICATE KEY UPDATE clause (only corequeries.sql carries it) do not change which rows are selected. */
+      function collapseWhitespace(sql: string): string {
+        return sql
+          .replace(/--[^\n]*/g, '')
+          .replace(/\s+on duplicate key update[^;]*/i, '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .join(' ');
+      }
+
+      /** Reads the third quoted literal after the anchor (description, criteria, definition), honouring '' escapes. */
+      function readDefinitionLiteralFromProcedureFile(): string {
+        const sql = readFileSync(join(process.cwd(), 'db/sql', 'storedprocedures.sql'), 'utf-8');
+        let cursor = sql.indexOf(STEMS_OUTSIDE_PLOTS_ANCHOR);
+        expect(cursor, 'validation 8 must be inserted by reinsertdefaultvalidations').toBeGreaterThan(-1);
+        cursor += STEMS_OUTSIDE_PLOTS_ANCHOR.length;
+        let literal = '';
+        for (let index = 0; index < DESCRIPTION_CRITERIA_DEFINITION_LITERAL_COUNT; index++) {
+          literal = '';
+          cursor = sql.indexOf("'", cursor) + 1;
+          for (;;) {
+            const quote = sql.indexOf("'", cursor);
+            literal += sql.slice(cursor, quote);
+            if (sql[quote + 1] !== "'") {
+              cursor = quote + 1;
+              break;
+            }
+            literal += "'";
+            cursor = quote + 2;
+          }
+        }
+        return literal;
+      }
     });
   });
 
