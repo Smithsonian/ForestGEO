@@ -3041,10 +3041,10 @@ describe('runJobIfClaimable — integration', () => {
 
       await finishForeignValidationRun(foreignRunID);
       const newer = await completeNewerUpload();
-      console.log(`[acceptance 1] A's uploadmetrics after B replaced the census: ${JSON.stringify(await fetchUploadMetricsStatus(olderBatch1))}`);
+      console.log(`[newer upload kept] A's uploadmetrics after B replaced the census: ${JSON.stringify(await fetchUploadMetricsStatus(olderBatch1))}`);
 
       const retry = await retryAndObserve(olderJobID, twoFileDeps);
-      console.log(`[acceptance 1] census tags now: ${JSON.stringify(await censusTags())}\n  expected (B's): ${JSON.stringify(NEWER_TAGS)}`);
+      console.log(`[newer upload kept] census tags now: ${JSON.stringify(await censusTags())}\n  expected (B's): ${JSON.stringify(NEWER_TAGS)}`);
 
       expect(await censusTags(), "the census still holds B's rows, not A's").toEqual(NEWER_TAGS);
       expect(await censusRowIdentities(), 'every row of B is unchanged').toEqual(newer.rowIdentities);
@@ -3055,7 +3055,9 @@ describe('runJobIfClaimable — integration', () => {
       expect(retry.postIngestion, "A's retry consolidates the census once and refreshes both views once").toEqual(ONE_POST_INGESTION_PASS);
       const newerMeasurementIDs = newer.rowIdentities.map(row => Number(row.CoreMeasurementID));
       const viewsAfterRetry = await measurementViewRows();
-      console.log(`[acceptance 1] views after A's retry: ${JSON.stringify(viewsAfterRetry)}\n  B's measurement rows: ${JSON.stringify(newerMeasurementIDs)}`);
+      console.log(
+        `[newer upload kept] views after A's retry: ${JSON.stringify(viewsAfterRetry)}\n  B's measurement rows: ${JSON.stringify(newerMeasurementIDs)}`
+      );
       expect(newerMeasurementIDs, "B's upload holds one measurement per tag").toHaveLength(NEWER_TAGS.length);
       for (const viewTable of MEASUREMENT_VIEW_TABLES) {
         expect(viewsAfterRetry[viewTable].measurementIDs, `${viewTable} is refilled by A's retry with exactly B's measurement rows`).toEqual(
@@ -3173,7 +3175,7 @@ describe('runJobIfClaimable — integration', () => {
         tags: await censusTags(),
         rejects: await censusRejectTags()
       };
-      console.log(`[acceptance 2] control=${JSON.stringify(control)}`);
+      console.log(`[retry vs never parked] control=${JSON.stringify(control)}`);
       expect(control, 'the run that never parked reports what the fixture holds').toEqual({
         status: 'completed',
         processedRows: THREE_FILE_PROCESSED_ROWS,
@@ -3205,7 +3207,7 @@ describe('runJobIfClaimable — integration', () => {
       );
       const rowsAfterRetry = await censusRowIdentities();
       console.log(
-        `[acceptance 2] retried=${JSON.stringify(retried)}\n  control=${JSON.stringify(control)}\n` +
+        `[retry vs never parked] retried=${JSON.stringify(retried)}\n  control=${JSON.stringify(control)}\n` +
           `  row ids when parked=${JSON.stringify(rowsWhenParked.map(row => row.CoreMeasurementID))}\n  row ids after retry=${JSON.stringify(rowsAfterRetry.map(row => row.CoreMeasurementID))}\n` +
           `  coremeasurements audit rows when parked=${JSON.stringify(auditsWhenParked)} after retry=${JSON.stringify(auditsAfterRetry)}`
       );
@@ -3283,7 +3285,7 @@ describe('runJobIfClaimable — integration', () => {
       const details = await getBackgroundJobWithDetails(catalogPool, jobID);
       const collapsingEventsAtCrash = (await jobEventTypes(jobID)).filter(type => type === JOB_EVENT_COLLAPSING).length;
       console.log(
-        `[acceptance 3] at crash: file statuses=${JSON.stringify(details!.files.map(file => `${file.fileName}:${file.status}`))} ` +
+        `[crash before rejects recorded] at crash: file statuses=${JSON.stringify(details!.files.map(file => `${file.fileName}:${file.status}`))} ` +
           `collapsing events=${collapsingEventsAtCrash} file 3 rejects recorded=${JSON.stringify(await censusRejectTags(FILE3_NAME))}`
       );
       expect(death.died()).toBe(true);
@@ -3378,6 +3380,7 @@ describe('runJobIfClaimable — integration', () => {
       const job = await getBackgroundJob(catalogPool, jobID);
       const eventTypes = await jobEventTypes(jobID);
       console.log(`[marker retry] tries=${writeTries} status=${job?.status} phase=${job?.phase} events=${JSON.stringify(eventTypes)}`);
+      expect(writeTries, 'the write is tried again while the cancel is pending').toBe(2);
       expect(job!.status, 'the cancel is not lost to the retried write').toBe('cancelled');
       expect(eventTypes[eventTypes.length - 1]).toBe(JOB_EVENT_CANCELLED);
     }, 240000);
@@ -3394,7 +3397,7 @@ describe('runJobIfClaimable — integration', () => {
       const cancelled = await getBackgroundJob(catalogPool, jobID);
       const eventsAfterCancel = await jobEventTypes(jobID);
       console.log(
-        `[acceptance 5] status=${cancelled?.status} phase=${cancelled?.phase} tags before=${JSON.stringify(tagsWhenParked)} after=${JSON.stringify(await censusTags())} ` +
+        `[cancel while waiting] status=${cancelled?.status} phase=${cancelled?.phase} tags before=${JSON.stringify(tagsWhenParked)} after=${JSON.stringify(await censusTags())} ` +
           `rejects before=${JSON.stringify(rejectsWhenParked)} after=${JSON.stringify(await censusRejectTags())} events=${JSON.stringify(eventsAfterCancel)}`
       );
       expect(cancelled!.status).toBe('cancelled');
@@ -4108,7 +4111,7 @@ describe('runJobIfClaimable — integration', () => {
           .slice(logIndexBeforeRetry)
           .filter(entry => entry.message === ARCGIS_COMMIT_COMPLETED_EVENT)
           .map(entry => entry.details[0]);
-        console.log(`[acceptance 6] commit outcomes of the retry=${JSON.stringify(commitOutcomesOfRetry)}`);
+        console.log(`[arcgis retry] commit outcomes of the retry=${JSON.stringify(commitOutcomesOfRetry)}`);
         expect(await censusTags(), "the census still holds the newer upload's rows").toEqual(NEWER_TAGS);
         expect(await censusRowIdentities(), 'every row of the newer upload is unchanged').toEqual(newer.rowIdentities);
         expect(retry.load, 'the retry stages, replaces and ingests nothing').toEqual(NO_LOAD_ACTIVITY);
