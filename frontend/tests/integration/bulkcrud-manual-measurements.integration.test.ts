@@ -38,11 +38,12 @@ const BULK_CRUD_FILE_ID = 'sample_bulk_insert.csv';
 const MANUAL_ENTRY_GRID_TYPE = 'measurements';
 const MANUAL_ENTRY_TREE_TAG = 'MANUAL_ENTRY_01';
 const MANUAL_ENTRY_STEM_TAG = '1';
-const MANUAL_ENTRY_DBH = 12.5;
+const MANUAL_ENTRY_DBH = 12.123456;
 const MANUAL_ENTRY_HOM = 1.3;
 const MANUAL_ENTRY_LOCAL_X = 5;
 const MANUAL_ENTRY_LOCAL_Y = 7;
 const MANUAL_ENTRY_DATE = '2024-06-15';
+const MANUAL_ENTRY_DESCRIPTION = 'Field note: stem leaning, measured above the swelling';
 const TRANSACTION_ID = 'bulkcrud-manual-measurements-tx';
 const NO_EARLIER_CHANGE = 0;
 
@@ -169,7 +170,7 @@ describe('POST /api/bulkcrud from the View Data manual measurement entry form', 
       hom: String(MANUAL_ENTRY_HOM),
       date: MANUAL_ENTRY_DATE,
       codes: '',
-      description: '',
+      description: MANUAL_ENTRY_DESCRIPTION,
       isNew: 'false',
       _error: 'false'
     };
@@ -190,7 +191,7 @@ describe('POST /api/bulkcrud from the View Data manual measurement entry form', 
 
   async function coreMeasurementsForBatch(batchID: string): Promise<RowDataPacket[]> {
     const [rows] = await connection.query<RowDataPacket[]>(
-      `SELECT cm.CoreMeasurementID, cm.StemGUID, cm.CensusID, cm.MeasuredDBH, cm.MeasuredHOM, cm.MeasurementDate, t.TreeTag, s.StemTag, s.LocalX, s.LocalY
+      `SELECT cm.CoreMeasurementID, cm.StemGUID, cm.CensusID, cm.MeasuredDBH, cm.MeasuredHOM, cm.Description, cm.MeasurementDate, t.TreeTag, s.StemTag, s.LocalX, s.LocalY
        FROM coremeasurements cm
        LEFT JOIN stems s ON s.StemGUID = cm.StemGUID
        LEFT JOIN trees t ON t.TreeID = s.TreeID
@@ -224,8 +225,9 @@ describe('POST /api/bulkcrud from the View Data manual measurement entry form', 
     expect(ingested.CensusID).toBe(testData.census[0].censusID);
     expect(ingested.TreeTag).toBe(MANUAL_ENTRY_TREE_TAG);
     expect(ingested.StemTag).toBe(MANUAL_ENTRY_STEM_TAG);
-    expect(Number(ingested.MeasuredDBH)).toBe(MANUAL_ENTRY_DBH);
+    expect(String(ingested.MeasuredDBH), 'DBH keeps all six decimals the column stores').toBe(MANUAL_ENTRY_DBH.toFixed(6));
     expect(Number(ingested.MeasuredHOM)).toBe(MANUAL_ENTRY_HOM);
+    expect(ingested.Description, 'the typed Description is stored on the measurement').toBe(MANUAL_ENTRY_DESCRIPTION);
     expect(Number(ingested.LocalX)).toBe(MANUAL_ENTRY_LOCAL_X);
     expect(Number(ingested.LocalY)).toBe(MANUAL_ENTRY_LOCAL_Y);
 
