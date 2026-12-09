@@ -66,10 +66,12 @@ import {
   assignFileBatchID,
   claimBackgroundJobForWorker,
   getBackgroundJob,
+  hasBackgroundJobLoadedItsData,
   heartbeatBackgroundJob,
   markBackgroundJobCompleted,
   markBackgroundJobFailed,
   markBackgroundJobWaitingRetryAsWorker,
+  PIPELINE_RETURNED_EVENT_TYPE,
   setBackgroundJobStatus,
   updateBackgroundJobFileStatus,
   updateBackgroundJobFileExpectedRows,
@@ -177,13 +179,23 @@ export async function runJobIfClaimable(jobID: number, deps?: WorkerDeps): Promi
   startHeartbeat(ctx);
   let completed = false;
   try {
-    await setProgress(ctx, 'staging', UPLOAD_JOB_PHASE_PROGRESS.claimed, `Worker ${workerID} started processing`);
+    // Decided before the first progress write: an attempt that resumes writes no staging or ingestion event, so every
+    // later attempt of the job resumes too.
+    const dataAlreadyLoaded = resumesOnceLoaded(job) && (await hasBackgroundJobLoadedItsData(catalogPool, jobID));
+    if (dataAlreadyLoaded) {
+      ailogger.info(`[UploadWorker] Job ${jobID} loaded its data on an earlier attempt; resuming at consolidation`);
+      restoreCountsOfLoadedFiles(ctx);
+      // Stands in for the fenced start write below: a worker that lost its lease must not reach session registration.
+      if (!(await heartbeatBackgroundJob(catalogPool, jobID, workerID))) throw new WorkerLeaseLostError(jobID, workerID);
+    } else {
+      await setProgress(ctx, 'staging', UPLOAD_JOB_PHASE_PROGRESS.claimed, `Worker ${workerID} started processing`);
+    }
     ctx.sessionID = await registerUploadSession(ctx);
 
-    const pipeline = resolveJobPipeline(job);
+    const pipeline = dataAlreadyLoaded ? null : resolveJobPipeline(job);
     if (pipeline === 'arcgis_xlsx') {
       await runArcgisPipeline(ctx);
-    } else {
+    } else if (pipeline === 'measurements_csv') {
       await runMeasurementsPipeline(ctx);
     }
     await runPostIngestionPhases(ctx);
@@ -469,6 +481,21 @@ async function finalizeCancelledJob(ctx: WorkerRunContext): Promise<void> {
     attemptID: ctx.workerID,
     eventMessage: 'Upload job cancelled while running; non-completed batches cleaned'
   });
+}
+
+/**
+ * An ArcGIS job never resumes: its retry replays the committed import without staging or replacing (commitArcgisImport),
+ * so it cannot overwrite a newer upload, and it must keep failing when its import session is gone.
+ */
+function resumesOnceLoaded(job: BackgroundJobWithDetails): boolean {
+  return job.sourceFormat !== SourceFormat.arcgis_xlsx;
+}
+
+function restoreCountsOfLoadedFiles(ctx: WorkerRunContext): void {
+  for (const file of ctx.job.files) {
+    ctx.processedRows += file.processedRows;
+    ctx.failedRows += file.failedRows;
+  }
 }
 
 async function handleRunFailure(ctx: WorkerRunContext, error: unknown): Promise<void> {
@@ -1351,7 +1378,7 @@ async function runPostIngestionPhases(ctx: WorkerRunContext): Promise<void> {
   const { job, connectionManager } = ctx;
 
   await assertStillOwned(ctx);
-  await setProgress(ctx, 'collapsing', UPLOAD_JOB_PHASE_PROGRESS.collapsing, 'Consolidating ingested measurements');
+  await setProgress(ctx, PIPELINE_RETURNED_EVENT_TYPE, UPLOAD_JOB_PHASE_PROGRESS.collapsing, 'Consolidating ingested measurements');
   await transitionSessionState(ctx, UploadSessionState.COLLAPSING);
   await collapseCensus(connectionManager, { schema: job.schemaName, censusID: job.censusID });
 

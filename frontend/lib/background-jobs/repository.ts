@@ -257,6 +257,31 @@ async function addJobEvent(conn: Pool | PoolConnection, jobID: number, eventType
   ]);
 }
 
+export const PIPELINE_RETURNED_EVENT_TYPE: UploadJobPhase = 'collapsing';
+const PIPELINE_RUNNING_EVENT_TYPES: readonly UploadJobPhase[] = ['staging', 'ingestion'];
+
+/**
+ * True when a pipeline of this job returned and no attempt has run a pipeline since: every attempt that runs one writes a
+ * staging event before anything else. A newer upload deletes the job's uploadmetrics rows and never its events, so only the
+ * catalog can answer this. Queried directly because getBackgroundJobWithDetails returns only the newest 100 events.
+ */
+export async function hasBackgroundJobLoadedItsData(catalogPool: Pool, jobID: number): Promise<boolean> {
+  await ensureBackgroundJobCatalogTables(catalogPool);
+  const [rows] = await catalogPool.query<RowDataPacket[]>(
+    `SELECT 1 FROM catalog.background_job_events pipelineReturned
+     WHERE pipelineReturned.JobID = ? AND pipelineReturned.EventType = ?
+       AND NOT EXISTS (
+         SELECT 1 FROM catalog.background_job_events pipelineRunning
+         WHERE pipelineRunning.JobID = pipelineReturned.JobID
+           AND pipelineRunning.EventID > pipelineReturned.EventID
+           AND pipelineRunning.EventType IN (${buildInPlaceholders(PIPELINE_RUNNING_EVENT_TYPES.length)})
+       )
+     LIMIT 1`,
+    [jobID, PIPELINE_RETURNED_EVENT_TYPE, ...PIPELINE_RUNNING_EVENT_TYPES]
+  );
+  return rows.length > 0;
+}
+
 export async function recordSetupDiagnostic(
   catalogPool: Pool,
   jobID: number,
