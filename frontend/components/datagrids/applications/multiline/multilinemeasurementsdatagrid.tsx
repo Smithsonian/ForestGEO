@@ -98,7 +98,18 @@ export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
   return Object.keys(selectableOpts)
     .filter(i => !['treeTag', 'stemTag'].includes(i))
     .every(key => selectableOpts[key].length > 0) ? (
-    <Box>
+    <Box
+      sx={{
+        '& .MuiDataGrid-columnHeaderTitle': { whiteSpace: 'normal', lineHeight: 1.25 },
+        '& .MuiDataGrid-editInputCell input': { px: '6px' },
+        '& .MuiDataGrid-columnHeader--sorted, & .MuiDataGrid-columnHeader--filtered': {
+          '& .MuiDataGrid-iconButtonContainer': { position: 'absolute', bottom: 1, right: 0, width: 'auto' },
+          '& .MuiDataGrid-iconButtonContainer:has(.MuiDataGrid-filterIcon)': { right: 'auto', left: 0 },
+          '& .MuiDataGrid-iconButtonContainer button': { minWidth: 0, minHeight: 0, width: 14, height: 14, p: 0 },
+          '& .MuiDataGrid-iconButtonContainer svg': { fontSize: 14 }
+        }
+      }}
+    >
       {RenderFormExplanations(FormType.measurements)}
       <IsolatedMultilineDataGridCommons
         gridType="measurements"
