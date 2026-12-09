@@ -281,6 +281,48 @@ describe('Recent Changes audit for admin mutation routes (#507)', () => {
       expect(flagRow, 'the caller flag and foreign_key_checks must not leak onto the pooled connection').toEqual({ flag: null, fkChecks: 1 });
     });
 
+    // The deployed procedure contract: DeletedSpecieslimits must stay 0 here, or the route's lock comparison refuses the clear.
+    for (const clearType of ['msmts', 'full']) {
+      it(`${clearType}: clears a non-last census that has species limits and personnel links, and counts them in its summary row`, async () => {
+        const censusID = await createLatestCensus();
+        await seedMeasurementsInCensus(censusID, 2, `LNK${clearType}`);
+        const [[{ SpeciesID: speciesID }]] = await connection.query<RowDataPacket[]>('SELECT SpeciesID FROM species LIMIT 1');
+        const [role] = await connection.query<mysql.ResultSetHeader>("INSERT INTO roles (RoleName) VALUES ('Audit links role')");
+        const [personnel] = await connection.query<mysql.ResultSetHeader>("INSERT INTO personnel (FirstName, LastName, RoleID) VALUES ('Lin', 'Ker', ?)", [
+          role.insertId
+        ]);
+        const otherCensusID = testData.census.find(entry => entry.plotCensusNumber === 1)!.censusID;
+        for (const linkedCensusID of [censusID, otherCensusID]) {
+          await connection.query('INSERT INTO censusactivepersonnel (PersonnelID, CensusID) VALUES (?, ?)', [personnel.insertId, linkedCensusID]);
+          await connection.query("INSERT INTO specieslimits (SpeciesID, PlotID, CensusID, LimitType, UpperBound, LowerBound) VALUES (?, ?, ?, 'DBH', 500, 1)", [
+            speciesID,
+            testData.plots[0].plotID,
+            linkedCensusID
+          ]);
+        }
+
+        const response = await clearCensusPost(clearCensusRequest(censusID, clearType));
+        const countLimitsAndLinks = async (linkedCensusID: number) => [
+          await countRows('SELECT COUNT(*) AS total FROM specieslimits WHERE CensusID = ?', [linkedCensusID]),
+          await countRows('SELECT COUNT(*) AS total FROM censusactivepersonnel WHERE CensusID = ?', [linkedCensusID])
+        ];
+        const limitsAndLinksOfClearedCensus = await countLimitsAndLinks(censusID);
+        const limitsAndLinksOfOtherCensus = await countLimitsAndLinks(otherCensusID);
+        await connection.query('DELETE FROM censusactivepersonnel WHERE PersonnelID = ?', [personnel.insertId]);
+        await connection.query('DELETE FROM specieslimits WHERE CensusID = ?', [otherCensusID]);
+        await connection.query('DELETE FROM personnel WHERE PersonnelID = ?', [personnel.insertId]);
+        await connection.query('DELETE FROM roles WHERE RoleID = ?', [role.insertId]);
+
+        expect(response.status, await response.clone().text()).toBe(HTTPResponses.OK);
+        expect(await countRows('SELECT COUNT(*) AS total FROM census WHERE CensusID = ?', [censusID])).toBe(0);
+        expect(limitsAndLinksOfClearedCensus, 'the cleared census loses its species limit and personnel link').toEqual([0, 0]);
+        expect(limitsAndLinksOfOtherCensus, 'the other census keeps its species limit and personnel link').toEqual([1, 1]);
+        const [summary] = await loadAuditRows('census');
+        console.log(`[clearcensus ${clearType} with links] summary row:`, JSON.stringify(summary));
+        expect(summary.OldRowState).toMatchObject({ clearType, deletedRowCounts: { coremeasurements: 2, specieslimits: 1, censusactivepersonnel: 1 } });
+      });
+    }
+
     it('exports the census delete as one summary row with the census number and the measurement count (#592)', async () => {
       const censusID = await createLatestCensus();
       await seedMeasurementsInCensus(censusID, 3, 'CLX');
@@ -583,7 +625,8 @@ describe('Recent Changes audit for admin mutation routes (#507)', () => {
     it('records one summary row with every count it emptied, and holds a species insert naming an existing genus until it fails', async () => {
       const censusID = await prepareLastCensusWithEveryReferenceTable();
       const measurementIDs = await seedMeasurementsInCensus(censusID, 2, 'FULL');
-      const expectedCounts: Record<string, number> = { coremeasurements: measurementIDs.length };
+      await connection.query('INSERT INTO censusactivepersonnel (PersonnelID, CensusID) SELECT PersonnelID, ? FROM personnel LIMIT 1', [censusID]);
+      const expectedCounts: Record<string, number> = { coremeasurements: measurementIDs.length, censusactivepersonnel: 1 };
       for (const table of FULL_CLEAR_REFERENCE_TABLES) expectedCounts[table] = await countRows(`SELECT COUNT(*) AS total FROM ${table}`);
       const [[{ GenusID: genusID }]] = await connection.query<RowDataPacket[]>('SELECT GenusID FROM genus LIMIT 1');
       // The procedure deletes species before genus with foreign_key_checks off. Without the genus row

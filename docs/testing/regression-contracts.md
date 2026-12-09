@@ -131,13 +131,10 @@ Two consequences of rounding at the 6-decimal boundary:
   values and collapse to one measurement. This is intended (sub-6-decimal difference is
   below meaningful resolution), but it means such near-duplicates are silently deduped
   rather than both stored.
-- **Downstream `viewfulltable` is narrower.** `coremeasurements.MeasuredDBH/MeasuredHOM`
-  are `DECIMAL(12,6)`, but `viewfulltable.MeasuredDBH/MeasuredHOM` are `DECIMAL(10,6)`
-  (max `9999.999999`). The max-in-range case this contract blesses (`999999.999999`) is
-  storable in `coremeasurements` but exceeds the view column, so a `viewfulltable` rebuild
-  carrying it would error under strict `sql_mode` or truncate otherwise. The precision
-  contract stops at `coremeasurements`; reconciling the two column widths is a separate,
-  untracked follow-up.
+- **`viewfulltable` matches the source widths.** `viewfulltable.MeasuredDBH/MeasuredHOM` (and the other
+  copied measurement, coordinate and area columns) are `DECIMAL(12,6)` like `coremeasurements`, since
+  migration `2026-12-08-01`; before it a `viewfulltable` rebuild clipped values of 10000 and above to
+  `9999.999999`.
 
 Enforced by: `lib/column-mapping/measurement-rows.test.ts`,
 `tests/integration/plot-coordinate-ingest.test.ts`,
