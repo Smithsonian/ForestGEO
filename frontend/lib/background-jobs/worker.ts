@@ -1409,7 +1409,7 @@ async function recordPipelineReturned(ctx: WorkerRunContext): Promise<void> {
       await setProgress(ctx, PIPELINE_RETURNED_EVENT_TYPE, UPLOAD_JOB_PHASE_PROGRESS.collapsing, 'Consolidating ingested measurements');
       return;
     } catch (error) {
-      if (error instanceof WorkerLeaseLostError || ctx.leaseLost || attempt >= writeAttempts) throw error;
+      if (error instanceof WorkerLeaseLostError || attempt >= writeAttempts) throw error;
       ailogger.warn(
         `[UploadWorker] Recording the returned pipeline of job ${ctx.job.jobID} failed (try ${attempt}/${writeAttempts}): ` +
           `${error instanceof Error ? error.message : String(error)}`
