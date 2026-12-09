@@ -1760,6 +1760,25 @@ describe('runJobIfClaimable — integration', () => {
       );
     }
 
+    /**
+     * Runs the job until its pipeline has returned and kills the worker there. Every sub-batch is ingested,
+     * no post-ingestion phase has run and the catalog does not yet say the data is in, which is the latest point a
+     * recycled worker can leave a job that still has to go through the pipeline's own recovery.
+     */
+    async function loadUntilThePipelineReturnsThenDie(jobID: number): Promise<void> {
+      const death = killWorkerAtProgressWrite(jobID, JOB_EVENT_COLLAPSING);
+      await runJobIfClaimable(jobID, healthyDeps());
+      sharedState.onJobStatusWrite = null;
+      expect(death.died(), 'the worker died as its pipeline returned').toBe(true);
+      expect(await jobEventTypes(jobID), 'nothing in the catalog says the data is in').not.toContain(JOB_EVENT_COLLAPSING);
+    }
+
+    /** An attempt that died while ingesting leaves its file in 'staged'. */
+    async function requeueJobThatDiedWhileIngesting(jobID: number): Promise<void> {
+      await catalogPool.query(`UPDATE catalog.background_job_files SET Status = 'staged' WHERE JobID = ?`, [jobID]);
+      await requeueJob(jobID);
+    }
+
     async function fetchIngestedTags(): Promise<string[]> {
       const [rows] = await connection.query<RowDataPacket[]>(
         `SELECT t.TreeTag FROM coremeasurements cm
@@ -1792,7 +1811,7 @@ describe('runJobIfClaimable — integration', () => {
 
     it('recycled mid-family: resumes the staged sub-batches without duplicating the completed one', async () => {
       const jobID = await createSingleFileJob();
-      await runJobIfClaimable(jobID, healthyDeps());
+      await loadUntilThePipelineReturnsThenDie(jobID);
       const batchID = await batchIDForFile(jobID, FILE1_NAME);
 
       const subBatchIDs = Object.keys(await fetchFamilyMetrics(batchID)).sort();
@@ -1821,7 +1840,7 @@ describe('runJobIfClaimable — integration', () => {
       await insertStagedTempRow(FILE1_NAME, remainingSubBatches[0], STRANDED_TAGS[0], 'Q02', 30.1);
       await insertStagedTempRow(FILE1_NAME, remainingSubBatches[0], STRANDED_TAGS[1], 'Q02', 15.2);
       await insertStagedTempRow(FILE1_NAME, remainingSubBatches[1] ?? remainingSubBatches[0], STRANDED_TAGS[2], 'Q03', 25.8);
-      await requeueJob(jobID);
+      await requeueJobThatDiedWhileIngesting(jobID);
       console.log(
         `[split-recycle] simulated death after ${firstSubBatch}; ${remainingSubBatches.length} sub-batch(es) left staged ` +
           `(${await countFamilyTempRows(batchID)} temp rows), ingestedBefore=${JSON.stringify(ingestedBefore)}`
@@ -1857,7 +1876,7 @@ describe('runJobIfClaimable — integration', () => {
 
     it('recycled after every sub-batch completed: recognizes family completion and does not re-ingest', async () => {
       const jobID = await createSingleFileJob();
-      await runJobIfClaimable(jobID, healthyDeps());
+      await loadUntilThePipelineReturnsThenDie(jobID);
       const batchID = await batchIDForFile(jobID, FILE1_NAME);
 
       const ingestedIDsBefore = await fetchIngestedIDs(FILE1_NAME);
@@ -1870,17 +1889,24 @@ describe('runJobIfClaimable — integration', () => {
       // family already complete.
       await requeueJob(jobID);
 
+      const eventIDBeforeRetry = await newestEventID(jobID);
+      sharedState.statementLog = [];
       const fetchedFiles: string[] = [];
       await runJobIfClaimable(jobID, healthyDeps(fetchedFiles));
 
       const job = await getBackgroundJob(catalogPool, jobID);
       const ingestedIDsAfter = await fetchIngestedIDs(FILE1_NAME);
+      const retryEventTypes = await jobEventTypes(jobID, eventIDBeforeRetry);
       console.log(
-        `[split-complete-recycle] status=${job?.status} refetchedFiles=${JSON.stringify(fetchedFiles)} ` +
+        `[split-complete-recycle] status=${job?.status} refetchedFiles=${JSON.stringify(fetchedFiles)} retryEvents=${JSON.stringify(retryEventTypes)} ` +
           `idsBefore=${JSON.stringify(ingestedIDsBefore)} idsAfter=${JSON.stringify(ingestedIDsAfter)}`
       );
 
       expect(job!.status).toBe('completed');
+      // The retry went through the pipeline and recognised the completed family there: it neither fetched nor ingested.
+      expect(retryEventTypes, 'the retry ran the pipeline').toContain('staging');
+      expect(fetchedFiles).toEqual([]);
+      expect(loadActivity().ingestCalls).toBe(0);
       // Identical CoreMeasurementIDs prove the rows were never deleted and
       // re-inserted — the completed family was skipped, not redone.
       expect(ingestedIDsAfter).toEqual(ingestedIDsBefore);
@@ -1911,7 +1937,7 @@ describe('runJobIfClaimable — integration', () => {
       const PRESERVED_FAILURE_REASON = 'Planted proc-recorded failure: must survive family retry cleanup';
 
       const jobID = await createSingleFileJob();
-      await runJobIfClaimable(jobID, healthyDeps());
+      await loadUntilThePipelineReturnsThenDie(jobID);
       const batchID = await batchIDForFile(jobID, FILE1_NAME);
 
       const subBatchIDs = Object.keys(await fetchFamilyMetrics(batchID)).sort();
@@ -1938,7 +1964,7 @@ describe('runJobIfClaimable — integration', () => {
         [FILE1_NAME, censusID]
       );
       await insertStagedTempRow(FILE1_NAME, remainingSubBatches[0], 'W1003', 'Q02', 30.1);
-      await requeueJob(jobID);
+      await requeueJobThatDiedWhileIngesting(jobID);
 
       await runJobIfClaimable(jobID, healthyDeps());
 
