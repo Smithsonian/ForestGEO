@@ -7,6 +7,9 @@ import { mountInAppTheme } from './support';
 
 const DESKTOP = { width: 1280, height: 1000 };
 const NARROW = { width: 900, height: 1000 };
+const SHORT_DESKTOP = { width: 1280, height: 600 };
+const CLASSIC_SCROLLBAR_PX = 15;
+const ROWS_THAT_NEED_A_VERTICAL_SCROLLBAR = 14;
 const HEADERS = ['Actions', 'Tree Tag', 'Stem Tag', 'Species Code', 'Quadrat Name', 'X', 'Y', 'DBH', 'HOM', 'Date', 'Codes', 'Description'];
 const TYPED_VALUES = { tag: 'WE0001', spcode: 'ACERRU' };
 const SORTED_FIELDS = ['stemtag', 'quadrat', 'hom', 'description'];
@@ -14,6 +17,17 @@ const FILTERED_FIELDS = ['stemtag', 'quadrat', 'description'];
 const SUBPIXEL_TOLERANCE_PX = 0.5;
 const DIALOG = '[role="alertdialog"]';
 const HEADER_TITLE = `${DIALOG} .MuiDataGrid-columnHeaderTitle`;
+const FILTER_BUTTON = 'button[aria-label="Show filters"]';
+const SORT_BUTTON = 'button[aria-label="Sort"]';
+const FILTER_PANEL = '.MuiDataGrid-filterForm';
+
+function forceClassicScrollbars() {
+  cy.document().then(document => {
+    const style = document.createElement('style');
+    style.textContent = `::-webkit-scrollbar { width: ${CLASSIC_SCROLLBAR_PX}px; height: ${CLASSIC_SCROLLBAR_PX}px; }`;
+    document.head.appendChild(style);
+  });
+}
 
 function openMeasurementsForm({ width, height }: { width: number; height: number }) {
   cy.viewport(width, height);
@@ -90,6 +104,26 @@ function expectReadableHeaders($titles: JQuery<HTMLElement>) {
 }
 
 describe('Manual measurement entry layout (#639)', () => {
+  it('keeps the last column inside the grid with two classic scrollbars and many rows at 1280px', () => {
+    forceClassicScrollbars();
+    openMeasurementsForm(SHORT_DESKTOP);
+    for (let rowCount = 1; rowCount < ROWS_THAT_NEED_A_VERTICAL_SCROLLBAR; rowCount += 1) {
+      cy.get(`${DIALOG} [role="row"][data-id]`).should('have.length', rowCount);
+      cy.contains('button', 'New Row').click();
+    }
+    cy.get(`${DIALOG} [role="row"][data-id]`).should('have.length', ROWS_THAT_NEED_A_VERTICAL_SCROLLBAR);
+    cy.get(DIALOG).should($dialog => {
+      const dialogScrollbar = $dialog[0].offsetWidth - $dialog[0].clientWidth;
+      expect(dialogScrollbar, 'the dialog shows a classic vertical scrollbar').to.equal(CLASSIC_SCROLLBAR_PX);
+    });
+    cy.get(`${DIALOG} .MuiDataGrid-virtualScroller`).should($scroller => {
+      const visibleRight = $scroller[0].getBoundingClientRect().left + $scroller[0].clientWidth;
+      const lastColumnRight = $scroller[0].querySelector('[role="columnheader"][data-field="description"]')!.getBoundingClientRect().right;
+      expect(lastColumnRight, `Description ends at ${lastColumnRight}px of ${visibleRight}px visible`).to.be.at.most(visibleRight + SUBPIXEL_TOLERANCE_PX);
+    });
+    cy.get(`${DIALOG} .MuiDataGrid-scrollbar--horizontal`).should('not.exist');
+  });
+
   it('shows every header in full, side by side, at 1280px', () => {
     openMeasurementsForm(DESKTOP);
     cy.get(HEADER_TITLE).should($titles => {
@@ -120,6 +154,14 @@ describe('Manual measurement entry layout (#639)', () => {
       cy.get(header).should('have.class', 'MuiDataGrid-columnHeader--filtered');
       cy.get(HEADER_TITLE).should(expectReadableHeaders);
       cy.get(header).click(3, 3).should('have.attr', 'aria-sort', 'ascending');
+      cy.get(`${header} ${FILTER_BUTTON}`).click();
+      cy.get(FILTER_PANEL).should('exist');
+      cy.get(header).should('have.attr', 'aria-sort', 'ascending');
+      cy.get('body').type('{esc}');
+      cy.get(FILTER_PANEL).should('not.exist');
+      cy.get(`${header} ${SORT_BUTTON}`).click();
+      cy.get(header).should('have.attr', 'aria-sort', 'descending');
+      cy.get(FILTER_PANEL).should('not.exist');
       cy.get(`[role="row"][data-id] [data-field="${field}"]`).dblclick();
       cy.get(`[role="row"][data-id] [data-field="${field}"] input`).should('exist');
       cy.get(HEADER_TITLE).should(expectReadableHeaders);
