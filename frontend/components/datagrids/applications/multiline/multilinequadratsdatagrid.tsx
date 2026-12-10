@@ -16,7 +16,7 @@ export default function MultilineQuadratsDataGrid(props: DataGridSignals) {
     starty: 0,
     dimx: 0,
     dimy: 0,
-    area: 0,
+    area: null,
     quadratshape: ''
   };
   const [refresh, setRefresh] = useState(false);
