@@ -173,9 +173,9 @@ describe('bulkcrud POST route', () => {
     expect(await res.json()).toEqual({ error: BULKCRUD_REJECTION_MESSAGES.missingRows });
   });
 
-  it('quadrats form: refuses a fractional Dimension X or Y before opening a transaction, and the form shows the sentence', async () => {
-    const instance = (ConnectionManager as any).getInstance();
-    const beginSpy = vi.spyOn(instance, 'beginTransaction');
+  it('quadrats form: refuses a fractional Dimension X or Y, names the row, keeps the explanation, and writes nothing', async () => {
+    const transaction = spyOnTransaction('tx-fractional');
+    vi.mocked(lockPlotForManualQuadratEntry).mockResolvedValue(TEST_PLOT_BOUNDS);
     const wholeRow = { quadrat: 'Q1', startx: 0, starty: 0, dimx: 20, dimy: 20, area: 400, quadratshape: 'square' };
 
     const res = await POST(
@@ -191,9 +191,12 @@ describe('bulkcrud POST route', () => {
     const shown = await describeBulkcrudSubmitFailure(res.clone());
     console.log(`[bulkcrud fractional quadrat] ${res.status} ${shown}`);
     expect(res.status).toBe(HTTPResponses.INVALID_REQUEST);
+    expect((await res.json()).code).toBe(INVALID_QUADRAT_GEOMETRY_CODE);
     expect(shown).toContain('"Q2"');
     expect(shown).toContain('Dimension Y=7.25');
-    expect(beginSpy, 'nothing may be written before the whole batch is checked').not.toHaveBeenCalled();
+    expect(transaction.rollback, 'the refusal is decided inside the transaction, which must be rolled back').toHaveBeenCalledTimes(1);
+    expect(transaction.rollback).toHaveBeenCalledWith('tx-fractional');
+    expect(transaction.commit, 'nothing may be committed when a row is refused').not.toHaveBeenCalled();
     expect(insertOrUpdate).not.toHaveBeenCalled();
   });
 
@@ -476,12 +479,14 @@ describe('bulkcrud POST route', () => {
     const commitSpy = vi.spyOn(instance, 'commitTransaction').mockResolvedValue(undefined);
     const rollbackSpy = vi.spyOn(instance, 'rollbackTransaction').mockResolvedValue(undefined);
     const closeSpy = vi.spyOn(instance, 'closeConnection');
+    vi.mocked(lockPlotForManualQuadratEntry).mockResolvedValue(TEST_PLOT_BOUNDS);
+    vi.mocked(summarizeOverlapsIntroducedByQuadrats).mockResolvedValue(null);
 
     beginSpy.mockResolvedValueOnce('tx-2');
 
     const rows = {
-      r1: { foo: 1 },
-      r2: { foo: 2 }
+      r1: quadratRow('G1'),
+      r2: quadratRow('G2', { startx: '40' })
     };
 
     const req = makeRequest({
@@ -497,6 +502,7 @@ describe('bulkcrud POST route', () => {
     expect(res.status).toBe(HTTPResponses.OK);
     const body = await res.json();
     expect(body.message).toMatch(/Insert to SQL successful/i);
+    expect(body.savedRowCount).toBe(2);
 
     // For generic path, executeQuery may not be used here
     expect(insertOrUpdate).toHaveBeenCalledTimes(2);
@@ -509,7 +515,7 @@ describe('bulkcrud POST route', () => {
     expect(firstProps).toMatchObject({
       schema: 'forestgeo_testing',
       formType: 'quadrats',
-      rowData: { foo: 1 },
+      rowData: { quadrat: 'G1', startx: '0', starty: '0', dimx: '20', dimy: '20', area: '400', quadratshape: 'square' },
       plot: { plotID: 99 },
       census: { dateRanges: [{ censusID: 5 }] },
       quadratID: undefined,
