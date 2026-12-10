@@ -255,6 +255,8 @@ const ROLES_ENDPOINT = '/api/fetchall/roles';
 const BULKCRUD_SUCCESS_MESSAGE = 'Insert to SQL successful';
 const EDIT_EXISTING_ENTRIES_SENTENCE = 'Existing entries are changed by editing them in the grid.';
 const READY_TO_FINALIZE_MESSAGE = 'Rows saved and ready to finalize.';
+const MISSING_REQUIRED_VALUES_MESSAGE = 'Some rows are missing required values. Complete the red rows before finalizing.';
+const QUADRAT_SIZE = '20';
 const SAVE_UNCONFIRMED_MESSAGE = 'The save could not be confirmed. Check the grid before finalizing again.';
 const ALL_ROWS_ALREADY_EXIST_CODE = 'ALL_ROWS_ALREADY_EXIST';
 const SUBMIT_REPORT_TEST_ID = 'manual-entry-submit-report';
@@ -626,5 +628,20 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
 
     console.log(`[C8] ${describeFormState()}`);
     expect(handleCloseManualEntryForm, describeFormState()).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not let a quadrat row whose Area was never entered be finalized', async () => {
+    const user = userEvent.setup();
+    renderManualForm('quadrats');
+    await enterRows(user, QUADRATS_NAME_FIELD, [OVERLAPPING_QUADRAT]);
+    await editCell(user, 0, 'dimx', QUADRAT_SIZE, { commit: true });
+    await editCell(user, 0, 'dimy', QUADRAT_SIZE, { commit: true });
+
+    await user.click(screen.getByRole('button', { name: /^Save$/ }));
+
+    console.log(`[C9] ${describeFormState()}`);
+    expect(screen.getByText(MISSING_REQUIRED_VALUES_MESSAGE), 'the Area was never entered, so the row is missing a required value').toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Finalize Changes/ }), 'a quadrat with no Area must not be finalizable').toBeDisabled();
+    expect(bulkcrudCallCount(), 'nothing may be sent for a quadrat with no Area').toBe(0);
   });
 });
