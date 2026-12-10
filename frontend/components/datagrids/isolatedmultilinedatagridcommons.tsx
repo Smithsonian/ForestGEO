@@ -326,6 +326,7 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
 
     const fileRowSet: FileRowSet = convertRowsToFileRowSet(rows);
     setSubmitReport(null);
+    setFormMessage('');
     markSubmitting(true);
     try {
       const response = await fetch(`/api/bulkcrud`, {
@@ -372,6 +373,7 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
         );
       };
       setSubmitReport({ outcome, submittedRowCount: submittedRowIDs.length });
+      setFormMessage('');
       setRows(currentRows => currentRows.filter(row => !isSavedAndUntouched(row)));
       onRowsSavedFormStaysOpen?.();
     } finally {
