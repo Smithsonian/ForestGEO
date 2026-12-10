@@ -339,7 +339,7 @@ describe('manual entry never overwrites reference data (F1) and quadrats can be 
     expect(pairMessages).toEqual([OVERLAP_PAIR_MESSAGE]);
 
     const entries = await changelog();
-    expect(entries.map(entry => entry.TableName).sort()).toEqual(['quadrats', OVERLAP_WARNING_CHANGELOG_TABLE]);
+    expect(entries.map(entry => entry.TableName).sort()).toEqual(['quadrats', OVERLAP_WARNING_CHANGELOG_TABLE].sort());
     const warningRows = await changelogRows(OVERLAP_WARNING_CHANGELOG_TABLE);
     expect(warningRows).toHaveLength(1);
     expect(warningRows[0].RecordID).toBe(body.overlapSummary?.layoutSignature);
