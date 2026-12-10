@@ -612,6 +612,43 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
     expect(validityHarness.triggerRefresh, 'the save may have been written, so the validity refresh runs').toHaveBeenCalledTimes(1);
   });
 
+  it('stays open with its rows and says the save could not be confirmed when the Finalize request fails to send', async () => {
+    const unhandledRejections: unknown[] = [];
+    const recordUnhandledRejection = (reason: unknown) => unhandledRejections.push(reason);
+    process.on('unhandledRejection', recordUnhandledRejection);
+    try {
+      const user = userEvent.setup();
+      let failBulkcrudRequest: (error: Error) => void = () => {};
+      renderManualForm('attributes');
+      fetchSpy.mockImplementation((input: RequestInfo | URL) => {
+        if (String(input).includes(BULKCRUD_ENDPOINT)) {
+          return new Promise<Response>((_, reject) => {
+            failBulkcrudRequest = reject;
+          });
+        }
+        return Promise.resolve(jsonResponse(HTTP_STATUS_OK, {}));
+      });
+      await enterRows(user, ATTRIBUTES_NAME_FIELD, [EXISTING_CODE, SAVED_CODE]);
+      await saveAndFinalize(user);
+
+      await act(async () => failBulkcrudRequest(new TypeError('Failed to fetch')));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'close' }), describeFormState()).toBeEnabled());
+      await new Promise(resolve => setTimeout(resolve, 0));
+
+      console.log(`[C10] ${describeFormState()} unhandledRejections=${unhandledRejections.length}`);
+      expect(
+        screen.getByText(SAVE_UNCONFIRMED_MESSAGE),
+        'the request may have reached the server, so the form must say the save is unconfirmed'
+      ).toBeInTheDocument();
+      expectFormStaysOpen();
+      expect(rowTexts(), 'every row stays so the researcher can check the grid').toEqual([EXISTING_CODE, SAVED_CODE]);
+      expect(validityHarness.triggerRefresh, 'the save may have been written, so the validity refresh runs').toHaveBeenCalledTimes(1);
+      expect(unhandledRejections, 'a failed request must be handled, not left as an unhandled rejection').toEqual([]);
+    } finally {
+      process.off('unhandledRejection', recordUnhandledRejection);
+    }
+  });
+
   it('a personnel form still closes on any 200', async () => {
     const user = userEvent.setup();
     renderManualForm('personnel');
