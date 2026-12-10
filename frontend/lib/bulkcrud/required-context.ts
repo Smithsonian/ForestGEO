@@ -24,8 +24,8 @@ export const BULKCRUD_REJECTION_MESSAGES = {
   plotNotFound: 'The selected plot was not found. Reload the page and select the plot again.'
 } as const;
 
-export function findMissingBulkcrudContext(gridType: string | undefined, plot: unknown, census: unknown): string | null {
-  if (!gridType) return BULKCRUD_REJECTION_MESSAGES.missingGridType;
+export function findMissingBulkcrudContext(gridType: unknown, plot: unknown, census: unknown): string | null {
+  if (typeof gridType !== 'string' || !gridType) return BULKCRUD_REJECTION_MESSAGES.missingGridType;
   if (!Object.hasOwn(BULKCRUD_REQUIRED_CONTEXT, gridType)) return `Unsupported grid type: ${gridType}`;
   const requiredContext = BULKCRUD_REQUIRED_CONTEXT[gridType];
   if (requiredContext.includes('plot') && !plot) return BULKCRUD_REJECTION_MESSAGES.missingPlot;
