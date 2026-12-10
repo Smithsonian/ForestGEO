@@ -693,6 +693,12 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
     const user = userEvent.setup();
     renderManualForm('quadrats');
     await enterRows(user, QUADRATS_NAME_FIELD, [OVERLAPPING_QUADRAT]);
+    for (const startField of ['startx', 'starty']) {
+      expect(
+        getDataRows()[0].querySelector(`[data-field="${startField}"]`)?.textContent,
+        `${startField} of a new quadrat row must start empty, not pre-filled with a position the researcher never typed`
+      ).toBe('');
+    }
     await editCell(user, 0, 'dimx', QUADRAT_SIZE, { commit: true });
     await editCell(user, 0, 'dimy', QUADRAT_SIZE, { commit: true });
     await editCell(user, 0, 'area', QUADRAT_AREA, { commit: true });
