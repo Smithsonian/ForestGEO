@@ -254,6 +254,7 @@ const HTTP_STATUS_CONFLICT = 409;
 const ROLES_ENDPOINT = '/api/fetchall/roles';
 const BULKCRUD_SUCCESS_MESSAGE = 'Insert to SQL successful';
 const EDIT_EXISTING_ENTRIES_SENTENCE = 'Existing entries are changed by editing them in the grid.';
+const READY_TO_FINALIZE_MESSAGE = 'Rows saved and ready to finalize.';
 const SAVE_UNCONFIRMED_MESSAGE = 'The save could not be confirmed. Check the grid before finalizing again.';
 const ALL_ROWS_ALREADY_EXIST_CODE = 'ALL_ROWS_ALREADY_EXIST';
 const SUBMIT_REPORT_TEST_ID = 'manual-entry-submit-report';
@@ -448,6 +449,10 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
     expect(report).toContain(EXISTING_CODE);
     expect(report).toContain('Saved 1 of 2 rows.');
     expect(report).toContain(EDIT_EXISTING_ENTRIES_SENTENCE);
+    expect(
+      screen.queryByText(READY_TO_FINALIZE_MESSAGE),
+      'the report says some rows were not saved, so "ready to finalize" must be gone'
+    ).not.toBeInTheDocument();
     expect(rowTexts(), 'only the skipped row stays in the form').toEqual([EXISTING_CODE]);
     expect(validityHarness.triggerRefresh, 'the saved row changed the data, so the validity refresh runs').toHaveBeenCalledTimes(1);
   });
