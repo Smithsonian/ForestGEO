@@ -20,7 +20,8 @@ export const BULKCRUD_REJECTION_MESSAGES = {
   missingGridType: 'No grid type provided',
   missingPlot: 'Select a plot before submitting these rows.',
   missingCensus: 'Select a census before submitting these rows.',
-  missingRows: 'No rows provided'
+  missingRows: 'No rows provided',
+  plotNotFound: 'The selected plot was not found. Reload the page and select the plot again.'
 } as const;
 
 export function findMissingBulkcrudContext(gridType: string | undefined, plot: unknown, census: unknown): string | null {
