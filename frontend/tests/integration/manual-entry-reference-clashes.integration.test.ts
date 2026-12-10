@@ -137,7 +137,7 @@ describe('manual entry never overwrites reference data (F1) and quadrats can be 
     sharedState.loggedErrors = [];
     await connection.query('DELETE FROM unifiedchangelog');
     await connection.query("DELETE FROM attributes WHERE Code LIKE 'S1%'");
-    await connection.query("DELETE FROM quadrats WHERE QuadratName LIKE 'S1%'");
+    await connection.query("DELETE FROM quadrats WHERE TRIM(QuadratName) LIKE 'S1%'");
     await connection.query('DELETE FROM plots WHERE PlotName = ?', [SECOND_PLOT_NAME]);
     await connection.query("UPDATE attributes SET Code = 'A', Description = 'Alive', Status = 'alive' WHERE Code = 'A' AND IsActive = 1");
     await connection.query("UPDATE attributes SET Code = 'D', Description = 'Dead', Status = 'dead' WHERE Code = 'D' AND IsActive = 1");
@@ -412,6 +412,22 @@ describe('manual entry never overwrites reference data (F1) and quadrats can be 
     const second = await submit('quadrats', [{ quadrat: 's1pad', startx: '300', starty: '300', dimx: '20', dimy: '20', area: '400', quadratshape: null }]);
     expect(second.status, JSON.stringify(second.body)).toBe(HTTPResponses.CONFLICT);
     expect(second.body.skippedRows).toEqual([{ rowID: 'row-1', name: 's1pad' }]);
+  });
+
+  it('quadrats: a stored name that differs only by outer spaces is not credited as inserted, so no overlap is reported for a quadrat that overlaps nothing', async () => {
+    await connection.query(
+      "INSERT INTO quadrats (QuadratName, PlotID, StartX, StartY, DimensionX, DimensionY, Area, QuadratShape) VALUES (' S1Q1', ?, 5, 5, 20, 20, 400, 'square')",
+      [testPlotID()]
+    );
+
+    const { status, body } = await submit('quadrats', [
+      { quadrat: 'S1Q1', startx: '300', starty: '300', dimx: '20', dimy: '20', area: '400', quadratshape: 'square' }
+    ]);
+
+    expect(status, JSON.stringify(body)).toBe(HTTPResponses.OK);
+    expect(await quadrat('S1Q1'), 'the new quadrat is stored beside the padded legacy row').toHaveLength(1);
+    expect(body.overlapSummary, 'S1Q1 at 300,300 overlaps nothing; the padded legacy row was not written by this Finalize').toBeNull();
+    expect(await changelogRows(OVERLAP_WARNING_CHANGELOG_TABLE), 'no overlap warning may be recorded').toEqual([]);
   });
 
   it('quadrats: the same name in another plot is not a clash', async () => {

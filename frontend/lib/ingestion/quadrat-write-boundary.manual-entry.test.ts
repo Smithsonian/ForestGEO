@@ -393,6 +393,19 @@ describe('summarizeOverlapsIntroducedByQuadrats', () => {
     expect(summary!.minimumPairCount).toBe(1);
   });
 
+  it('credits only the inserted row, by its id, when a stored row has the same name with outer spaces', async () => {
+    const { manager } = connectionManagerReturning([
+      storedQuadrat(' Q1', { QuadratID: 1 }),
+      storedQuadrat('Q2', { QuadratID: 2, StartX: '10.000000' }),
+      storedQuadrat('Q1', { QuadratID: 3, StartX: '300.000000', StartY: '300.000000' })
+    ]);
+    const insertedQuadratIDs = [3];
+
+    const summary = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, insertedQuadratIDs as never, TRANSACTION_ID);
+
+    expect(summary, 'the inserted Q1 (id 3) overlaps nothing; the stored " Q1" (id 1) was not inserted by this Finalize').toBeNull();
+  });
+
   it('matches an inserted name to the stored name whatever its case', async () => {
     const { manager } = connectionManagerReturning([storedQuadrat('Q02', { QuadratID: 1 }), storedQuadrat('S1OVER', { QuadratID: 2, StartX: '10.000000' })]);
 
