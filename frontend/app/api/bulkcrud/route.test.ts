@@ -164,6 +164,29 @@ describe('bulkcrud POST route', () => {
   });
 
   it.each([
+    { label: 'an array', gridType: ['quadrats'] },
+    { label: 'a number', gridType: 7 },
+    { label: 'an object', gridType: { toString: 'quadrats' } }
+  ])('refuses a grid type that is $label before any DB work, so no quadrat check can be skipped', async ({ gridType }) => {
+    const instance = (ConnectionManager as any).getInstance();
+    const beginSpy = vi.spyOn(instance, 'beginTransaction');
+
+    const res = await POST(
+      makeRequest({
+        gridType,
+        schema: 'forestgeo_testing',
+        plot: { plotID: 1 },
+        census: { dateRanges: [{ censusID: 2 }] },
+        fileRowSet: { r1: { quadrat: 'ZERO1', startx: '0', starty: '0', dimx: '0', dimy: '20', area: '0', quadratshape: 'square' } }
+      })
+    );
+
+    expect(res.status, 'a grid type that is not text must be a 400').toBe(HTTPResponses.BAD_REQUEST);
+    expect(beginSpy, 'the refusal must come before any transaction').not.toHaveBeenCalled();
+    expect(insertOrUpdate, 'a zero-size quadrat must not reach the writer').not.toHaveBeenCalled();
+  });
+
+  it.each([
     { label: 'missing', fileRowSet: undefined },
     { label: 'empty', fileRowSet: {} }
   ])('rejects $label rows with a JSON error', async ({ fileRowSet }) => {
