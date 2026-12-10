@@ -54,7 +54,8 @@ describe('readBulkcrudSubmitOutcome treats anything that is not a complete, cons
     { label: 'overlapSummary as a number', payload: reply({ overlapSummary: 5 }) },
     { label: 'overlapSummary without pairs', payload: reply({ overlapSummary: {} }) },
     { label: 'an overlap pair without a message', payload: reply({ overlapSummary: { pairs: [{}] } }) },
-    { label: 'more rows saved and skipped than were submitted', payload: reply({ savedRowCount: 2 }) }
+    { label: 'more rows saved and skipped than were submitted', payload: reply({ savedRowCount: 2 }) },
+    { label: 'fewer rows saved and skipped than were submitted', payload: reply({ savedRowCount: 0 }) }
   ])('returns null for $label', ({ payload }) => {
     const outcome = readBulkcrudSubmitOutcome(payload, SUBMITTED_ROW_IDS);
     expect(outcome, `payload ${JSON.stringify(payload)} must not be read as a confirmed save`).toBeNull();
