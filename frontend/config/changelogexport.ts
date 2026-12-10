@@ -4,6 +4,7 @@ import {
   decodeChangelogRow,
   FILE_UPLOAD_CHANGELOG_TABLE,
   QUADRAT_OVERLAP_ACKNOWLEDGMENT_CHANGELOG_TABLE,
+  QUADRAT_OVERLAP_WARNING_CHANGELOG_TABLE,
   splitEditOperationRecordID,
   type ChangelogRecord,
   type ChangelogRowImage
@@ -134,6 +135,7 @@ export type ChangeDescriptor =
   | { kind: 'bulk-revision'; summary: ChangelogRowImage; editOperationID: string | null }
   | { kind: 'file-upload'; recordID: string; state: ChangelogRowImage | null }
   | { kind: 'quadrat-overlap-acknowledgment'; recordID: string; state: ChangelogRowImage | null }
+  | { kind: 'quadrat-overlap-warning'; recordID: string; state: ChangelogRowImage | null }
   | { kind: 'deletion-summary'; summaryKind: DeletionSummaryKind; recordID: string; state: ChangelogRowImage }
   | { kind: 'upload-rollup'; operation: ChangeOperationName; fileID: string | null; baseBatchID: string | null; memberCount: number };
 
@@ -245,6 +247,17 @@ function deletedRowCountsPhrase(state: ChangelogRowImage): string {
   return removed.length === 0 ? 'no rows removed' : `removed ${removed.map(([tableName, count]) => `${count} ${tableName}`).join(', ')}`;
 }
 
+const MANUAL_QUADRAT_OVERLAP_WARNING_DESCRIPTION = 'Saved overlapping quadrats entered by hand';
+
+function describeManualQuadratOverlapWarning(state: ChangelogRowImage | null): string {
+  const summaries = state?.[STATE_KEYS.summaries];
+  const summary = Array.isArray(summaries) ? summaries[0] : undefined;
+  const pairCount = Number(summary?.minimumPairCount);
+  if (!Number.isInteger(pairCount) || pairCount <= 0) return MANUAL_QUADRAT_OVERLAP_WARNING_DESCRIPTION;
+  const pairs = `${pairCount} overlapping ${pairCount === 1 ? 'pair' : 'pairs'}`;
+  return `${MANUAL_QUADRAT_OVERLAP_WARNING_DESCRIPTION} (${summary.truncated === true ? `at least ${pairs}` : pairs})`;
+}
+
 function describeDeletionSummary(change: Extract<ChangeDescriptor, { kind: 'deletion-summary' }>): string {
   const counts = deletedRowCountsPhrase(change.state);
   if (change.summaryKind === DELETION_SUMMARY_KIND.censusReplacement) {
@@ -305,6 +318,8 @@ export function describeChange(change: ChangeDescriptor, context: DescribeChange
       const layouts = Array.isArray(summaries) ? ` (${summaries.length} layout(s))` : '';
       return `Acknowledged overlapping quadrats in upload ${fileName}${layouts}`;
     }
+    case 'quadrat-overlap-warning':
+      return describeManualQuadratOverlapWarning(change.state);
     case 'upload-rollup':
       return describeUploadRollup(change, context.countsAreFiltered);
     case 'deletion-summary':
@@ -381,6 +396,9 @@ export function expandChange(change: ExportSourceChange): ChangeExportDraft[] {
   }
   if (change.tableName === QUADRAT_OVERLAP_ACKNOWLEDGMENT_CHANGELOG_TABLE) {
     return [summaryDraft(scope, change.recordID, { kind: 'quadrat-overlap-acknowledgment', recordID: change.recordID, state: soleNewState })];
+  }
+  if (change.tableName === QUADRAT_OVERLAP_WARNING_CHANGELOG_TABLE) {
+    return [summaryDraft(scope, change.recordID, { kind: 'quadrat-overlap-warning', recordID: change.recordID, state: soleNewState })];
   }
   if (change.operation === 'DELETE' && soleOldState !== null && DELETION_SUMMARY_KINDS.has(soleOldState[STATE_KEYS.summaryKind])) {
     const summaryKind = soleOldState[STATE_KEYS.summaryKind] as DeletionSummaryKind;
