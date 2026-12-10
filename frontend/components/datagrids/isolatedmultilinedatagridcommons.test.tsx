@@ -258,6 +258,7 @@ const READY_TO_FINALIZE_MESSAGE = 'Rows saved and ready to finalize.';
 const MISSING_REQUIRED_VALUES_MESSAGE = 'Some rows are missing required values. Complete the red rows before finalizing.';
 const QUADRAT_SIZE = '20';
 const QUADRAT_AREA = '400';
+const QUADRAT_START = '0';
 const SAVE_UNCONFIRMED_MESSAGE = 'The save could not be confirmed. Check the grid before finalizing again.';
 const ALL_ROWS_ALREADY_EXIST_CODE = 'ALL_ROWS_ALREADY_EXIST';
 const SUBMIT_REPORT_TEST_ID = 'manual-entry-submit-report';
@@ -365,6 +366,8 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
   async function finalizeOneQuadrat(user: ReturnType<typeof userEvent.setup>) {
     renderManualForm('quadrats');
     await enterRows(user, QUADRATS_NAME_FIELD, [OVERLAPPING_QUADRAT]);
+    await editCell(user, 0, 'startx', QUADRAT_START, { commit: true });
+    await editCell(user, 0, 'starty', QUADRAT_START, { commit: true });
     await editCell(user, 0, 'area', QUADRAT_AREA, { commit: true });
     await saveAndFinalize(user);
   }
@@ -675,6 +678,8 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
     await enterRows(user, QUADRATS_NAME_FIELD, [OVERLAPPING_QUADRAT]);
     await editCell(user, 0, 'dimx', QUADRAT_SIZE, { commit: true });
     await editCell(user, 0, 'dimy', QUADRAT_SIZE, { commit: true });
+    await editCell(user, 0, 'startx', QUADRAT_START, { commit: true });
+    await editCell(user, 0, 'starty', QUADRAT_START, { commit: true });
 
     await user.click(screen.getByRole('button', { name: /^Save$/ }));
 

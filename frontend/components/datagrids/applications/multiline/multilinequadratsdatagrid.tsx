@@ -12,8 +12,8 @@ export default function MultilineQuadratsDataGrid(props: DataGridSignals) {
   const initialQuadratsRow = {
     id: 0,
     quadrat: '',
-    startx: 0,
-    starty: 0,
+    startx: null,
+    starty: null,
     dimx: 0,
     dimy: 0,
     area: null,
