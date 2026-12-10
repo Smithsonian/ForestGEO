@@ -9,7 +9,7 @@ import { Box } from '@mui/joy';
 import RenderFormExplanations from '@/components/client/renderformexplanations';
 
 export default function MultilineAttributesDataGrid(props: DataGridSignals) {
-  const { setChangesSubmitted, setIsSubmittingChanges } = props;
+  const { setChangesSubmitted, setIsSubmittingChanges, onRowsSavedFormStaysOpen } = props;
   const initialAttributesRDSRow = {
     id: 0,
     code: '',
@@ -29,6 +29,7 @@ export default function MultilineAttributesDataGrid(props: DataGridSignals) {
         initialRow={initialAttributesRDSRow}
         setChangesSubmitted={setChangesSubmitted}
         setIsSubmittingChanges={setIsSubmittingChanges}
+        onRowsSavedFormStaysOpen={onRowsSavedFormStaysOpen}
       />
     </Box>
   );

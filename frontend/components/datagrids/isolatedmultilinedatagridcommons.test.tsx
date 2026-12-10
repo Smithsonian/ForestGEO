@@ -226,7 +226,11 @@ describe('Manual Input Form while Finalize Changes is in flight (#511)', () => {
     expect(screen.getByRole('button', { name: /Finalize Changes/ }), describeSubmitState()).toBeDisabled();
     expect(handleCloseManualEntryForm, describeSubmitState()).not.toHaveBeenCalled();
 
-    await act(async () => deferredBulkcrud.resolveResponse(jsonResponse(HTTP_STATUS_OK, { success: true })));
+    await act(async () =>
+      deferredBulkcrud.resolveResponse(
+        jsonResponse(HTTP_STATUS_OK, { message: BULKCRUD_SUCCESS_MESSAGE, savedRowCount: 1, skippedRows: [], overlapSummary: null })
+      )
+    );
 
     await waitFor(() => expect(handleCloseManualEntryForm, describeSubmitState()).toHaveBeenCalledTimes(1));
     expect(screen.getByRole('button', { name: 'close' }), describeSubmitState()).toBeEnabled();

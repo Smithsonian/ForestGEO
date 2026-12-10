@@ -8,7 +8,7 @@ import { Box } from '@mui/joy';
 import RenderFormExplanations from '@/components/client/renderformexplanations';
 
 export default function MultilineQuadratsDataGrid(props: DataGridSignals) {
-  const { setChangesSubmitted, setIsSubmittingChanges } = props;
+  const { setChangesSubmitted, setIsSubmittingChanges, onRowsSavedFormStaysOpen } = props;
   const initialQuadratsRow = {
     id: 0,
     quadrat: '',
@@ -32,6 +32,7 @@ export default function MultilineQuadratsDataGrid(props: DataGridSignals) {
         initialRow={initialQuadratsRow}
         setChangesSubmitted={setChangesSubmitted}
         setIsSubmittingChanges={setIsSubmittingChanges}
+        onRowsSavedFormStaysOpen={onRowsSavedFormStaysOpen}
       />
     </Box>
   );
