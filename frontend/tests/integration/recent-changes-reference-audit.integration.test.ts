@@ -35,7 +35,7 @@ import type { FileRow } from '@/config/macros/formdetails';
 import { upsertAttributeRows, upsertPersonnelRows, upsertSpeciesRows } from '@/lib/uploads/reference-data-writers';
 import { processSpecies } from '@/components/processors/processspecies';
 import { processPersonnel } from '@/components/processors/processpersonnel';
-import { insertOrUpdate } from '@/components/processors/processorhelperfunctions';
+import { insertOrUpdate, ReferenceRowWriteOutcome } from '@/components/processors/processorhelperfunctions';
 import { CHANGED_BY_MAX_LENGTH } from '@/lib/changelog/identity';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { resetUploadSessionReplacementMarkerCacheForTests } from '@/lib/uploads/upload-session-replacement-marker';
@@ -711,95 +711,111 @@ describe('a species code from the manual form', () => {
   });
 });
 
-describe('generic reference upserts racing a first insert (#507)', () => {
-  it('audits a first insert and a changed update, but skips an identical retry', async () => {
+describe('generic reference inserts leave an existing entry as it is (#507)', () => {
+  it('audits the first insert of a code and skips every later write of it, changed or identical', async () => {
+    const outcomes: ReferenceRowWriteOutcome[] = [];
     for (const description of ['first', 'updated', 'updated']) {
-      await inTransaction(transactionID =>
-        insertOrUpdate({
+      outcomes.push(
+        await inTransaction(transactionID =>
+          insertOrUpdate({
+            connectionManager,
+            schema,
+            transactionID,
+            formType: 'attributes',
+            rowData: attributeRow('DIRECT01', { description }),
+            fullName: TEST_CHANGED_BY
+          })
+        )
+      );
+    }
+    const rows = await readChangelog('attributes');
+    expect(
+      rows.map(row => row.Operation),
+      'an existing code is never updated, so no UPDATE is audited'
+    ).toEqual(['INSERT']);
+    const [stored] = await setupConnection!.query<RowDataPacket[]>(`SELECT Description FROM \`${schema}\`.attributes WHERE Code = 'DIRECT01'`);
+    expect(stored, 'the first description is kept').toEqual([{ Description: 'first' }]);
+    expect(outcomes, 'only the first write may store anything').toEqual([
+      ReferenceRowWriteOutcome.WRITTEN,
+      ReferenceRowWriteOutcome.SKIPPED_EXISTING,
+      ReferenceRowWriteOutcome.SKIPPED_EXISTING
+    ]);
+  });
+
+  const SKIPPED_EXISTING_OUTCOME = 'skipped-existing';
+
+  it.each(['changed description', 'peer description'])(
+    'skips and leaves the committed peer row as it is when a peer inserts the same code first (%s)',
+    async description => {
+      const execute = connectionManager.executeQuery.bind(connectionManager);
+      let releaseCapture!: () => void;
+      let signalCapture!: () => void;
+      const captured = new Promise<void>(resolve => {
+        signalCapture = resolve;
+      });
+      const released = new Promise<void>(resolve => {
+        releaseCapture = resolve;
+      });
+      let firstTransaction: string | undefined;
+      let paused = false;
+      connectionManager.executeQuery = async (sql, params, tx) => {
+        const result = await execute(sql, params, tx);
+        if (!paused && tx === firstTransaction && /^\s*SELECT/i.test(sql) && sql.includes('`attributes`') && sql.includes('LOWER(')) {
+          paused = true;
+          expect(result).toEqual([]);
+          signalCapture();
+          await released;
+        }
+        return result;
+      };
+      const first = inTransaction(async transactionID => {
+        firstTransaction = transactionID;
+        return insertOrUpdate({
           connectionManager,
           schema,
           transactionID,
           formType: 'attributes',
-          rowData: attributeRow('DIRECT01', { description }),
-          fullName: TEST_CHANGED_BY
-        })
-      );
-    }
-    const rows = await readChangelog('attributes');
-    expect(rows.map(row => row.Operation)).toEqual(['INSERT', 'UPDATE']);
-    expect(rowState(rows[1].OldRowState)?.Description).toBe('first');
-    expect(rowState(rows[1].NewRowState)?.Description).toBe('updated');
-  });
-
-  it.each(['changed description', 'peer description'])('captures the committed peer row before applying %s', async description => {
-    const execute = connectionManager.executeQuery.bind(connectionManager);
-    let releaseCapture!: () => void;
-    let signalCapture!: () => void;
-    const captured = new Promise<void>(resolve => {
-      signalCapture = resolve;
-    });
-    const released = new Promise<void>(resolve => {
-      releaseCapture = resolve;
-    });
-    let firstTransaction: string | undefined;
-    let paused = false;
-    connectionManager.executeQuery = async (sql, params, tx) => {
-      const result = await execute(sql, params, tx);
-      if (!paused && tx === firstTransaction && /^\s*SELECT/i.test(sql) && sql.includes('`attributes`') && sql.includes('FOR UPDATE')) {
-        paused = true;
-        expect(result).toEqual([]);
-        signalCapture();
-        await released;
-      }
-      return result;
-    };
-    const first = inTransaction(async transactionID => {
-      firstTransaction = transactionID;
-      await insertOrUpdate({
-        connectionManager,
-        schema,
-        transactionID,
-        formType: 'attributes',
-        rowData: attributeRow('RACE01', { description }),
-        fullName: 'waiting@example.com'
+          rowData: attributeRow('RACE01', { description }),
+          fullName: 'waiting@example.com'
+        });
       });
-    });
-    // Attach a rejection handler before waiting on the captured-query gate.
-    const settled = first.then(
-      () => ({ error: null }),
-      error => ({ error })
-    );
-    try {
-      await Promise.race([
-        captured,
-        settled.then(result => {
-          throw result.error ?? new Error('Capture was never reached');
-        })
-      ]);
-      await inTransaction(tx =>
-        upsertAttributeRows(
-          connectionManager,
-          schema,
-          [attributeRow('RACE01', { description: 'peer description' })],
-          UploadMode.REVISIONS,
-          null,
-          tx,
-          'peer@example.com'
-        )
+      // Attach a rejection handler before waiting on the captured-query gate.
+      const settled = first.then(
+        outcome => ({ outcome, error: null }),
+        error => ({ outcome: null, error })
       );
-      releaseCapture();
-      expect((await settled).error).toBeNull();
-      const rows = await readChangelog('attributes');
-      expect(rows.map(row => row.Operation)).toEqual(description === 'peer description' ? ['INSERT'] : ['INSERT', 'UPDATE']);
-      if (description !== 'peer description') {
-        expect(rowState(rows[1].OldRowState)?.Description).toBe('peer description');
-        expect(rowState(rows[1].NewRowState)?.Description).toBe(description);
-        expect(rows[1].ChangedBy).toBe('waiting@example.com');
+      try {
+        await Promise.race([
+          captured,
+          settled.then(result => {
+            throw result.error ?? new Error('Capture was never reached');
+          })
+        ]);
+        await inTransaction(tx =>
+          upsertAttributeRows(
+            connectionManager,
+            schema,
+            [attributeRow('RACE01', { description: 'peer description' })],
+            UploadMode.REVISIONS,
+            null,
+            tx,
+            'peer@example.com'
+          )
+        );
+        releaseCapture();
+        const firstWriter = await settled;
+        expect(firstWriter.error).toBeNull();
+        const rows = await readChangelog('attributes');
+        expect(rows.map(row => row.Operation)).toEqual(['INSERT']);
+        expect(rows[0].ChangedBy).toBe('peer@example.com');
+        const [stored] = await setupConnection!.query<RowDataPacket[]>(`SELECT Description FROM \`${schema}\`.attributes WHERE Code = 'RACE01'`);
+        expect(stored, 'the peer row keeps its own description').toEqual([{ Description: 'peer description' }]);
+        expect(firstWriter.outcome, 'the peer inserted the code first, so this write is a skip').toBe(SKIPPED_EXISTING_OUTCOME);
+      } finally {
+        releaseCapture();
+        await settled;
+        connectionManager.executeQuery = execute;
       }
-    } finally {
-      releaseCapture();
-      await settled;
-      connectionManager.executeQuery = execute;
     }
-  });
+  );
 });

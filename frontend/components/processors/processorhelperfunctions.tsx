@@ -15,32 +15,47 @@ import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
 
 // need to try integrating this into validation system:
 
-interface GenericUpsertIdentity {
-  /** The table actually mutated. Lowercase, matching db/sql/tablestructures.sql — never `mapping.tableName`'s casing, which is cosmetic. */
+export enum ReferenceRowWriteOutcome {
+  WRITTEN = 'written',
+  SKIPPED_EXISTING = 'skipped-existing'
+}
+
+interface GenericInsertIdentity {
+  /** The table actually written. Lowercase, matching db/sql/tablestructures.sql — never `mapping.tableName`'s casing, which is cosmetic. */
   realTableName: string;
   recordIDColumn: string;
-  /** Mirrors the table's real UNIQUE constraint so an UPDATE is matched by the same key MySQL itself uses, not by guessing from whichever columns happen to be non-null. */
+  /** The table's natural key. An active row that matches it is an existing entry, and is left as it is. */
   matchColumns: string[];
+  /** Key columns compared without regard to letter case, as the CSV writers compare them. */
+  caseInsensitiveMatchColumns: string[];
   fixedMatch?: Record<string, number>;
 }
 
 /**
- * Natural-key lookup for the generic (no specialProcessing) upsert path (#507).
- * `attributes` has no auto-increment column, so `handleUpsert`'s insertId trick
- * can't classify INSERT vs UPDATE here; a pre-upsert SELECT on each table's real
- * unique key does, and also captures the honest prior row for the changelog —
- * no oldRowState:null is needed on this path.
+ * Natural-key lookup for the generic (no specialProcessing) path: manual entry of stem codes and quadrats.
+ * An entry that already exists is skipped, never updated; existing entries are changed in the grid.
  *
- * Add an entry here before giving a new fileMapping entry a generic (no
- * specialProcessing) upsert: insertOrUpdate refuses to run rather than silently
- * writing a row with no audit coverage.
+ * Add an entry here before giving a new fileMapping entry a generic (no specialProcessing) path:
+ * insertOrUpdate refuses to run rather than silently writing a row with no audit coverage.
  */
-const GENERIC_UPSERT_IDENTITY: Record<string, GenericUpsertIdentity> = {
-  attributes: { realTableName: 'attributes', recordIDColumn: 'Code', matchColumns: ['Code'], fixedMatch: { IsActive: 1 } },
-  quadrats: { realTableName: 'quadrats', recordIDColumn: 'QuadratID', matchColumns: ['PlotID', 'QuadratName'], fixedMatch: { IsActive: 1 } }
+const GENERIC_INSERT_IDENTITY: Record<string, GenericInsertIdentity> = {
+  attributes: {
+    realTableName: 'attributes',
+    recordIDColumn: 'Code',
+    matchColumns: ['Code'],
+    caseInsensitiveMatchColumns: ['Code'],
+    fixedMatch: { IsActive: 1 }
+  },
+  quadrats: {
+    realTableName: 'quadrats',
+    recordIDColumn: 'QuadratID',
+    matchColumns: ['PlotID', 'QuadratName'],
+    caseInsensitiveMatchColumns: ['QuadratName'],
+    fixedMatch: { IsActive: 1 }
+  }
 };
 
-export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promise<void> {
+export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promise<ReferenceRowWriteOutcome> {
   const { formType, schema, ...subProps } = props;
   const { connectionManager, rowData, transactionID } = subProps;
   const mapping = fileMappings[formType];
@@ -55,14 +70,14 @@ export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promis
     // specialProcessing implementations (processPersonnel, processSpecies) read
     // subProps.transactionID themselves; passed through untouched here.
     await mapping.specialProcessing({ ...subProps, schema });
-    return;
+    return ReferenceRowWriteOutcome.WRITTEN;
   }
 
-  const identity = GENERIC_UPSERT_IDENTITY[formType];
+  const identity = GENERIC_INSERT_IDENTITY[formType];
   if (!identity) {
     throw new Error(
-      `insertOrUpdate has no audit identity for file type "${formType}". Add an entry to GENERIC_UPSERT_IDENTITY ` +
-        `in components/processors/processorhelperfunctions.tsx describing its real unique key before routing it through the generic upsert path.`
+      `insertOrUpdate has no audit identity for file type "${formType}". Add an entry to GENERIC_INSERT_IDENTITY ` +
+        `in components/processors/processorhelperfunctions.tsx describing its real unique key before routing it through the generic insert path.`
     );
   }
   if (!transactionID) {
@@ -94,41 +109,30 @@ export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promis
   const tx = toTxExecutor(connectionManager, transactionID);
   const fixedMatchColumns = Object.keys(identity.fixedMatch ?? {});
   const matchColumns = [...identity.matchColumns, ...fixedMatchColumns];
-  const matchWhere = matchColumns.map(column => `${safeEscapeId(column)} = ?`).join(' AND ');
+  const matchWhere = matchColumns
+    .map(column => (identity.caseInsensitiveMatchColumns.includes(column) ? `LOWER(${safeEscapeId(column)}) = LOWER(?)` : `${safeEscapeId(column)} = ?`))
+    .join(' AND ');
   const matchParams = [...identity.matchColumns.map(column => valueByColumn[column]), ...fixedMatchColumns.map(column => identity.fixedMatch![column])];
-  // FOR UPDATE: holds a row lock on the matched natural key from the moment the
-  // prior state is captured until this transaction commits, so a concurrent
-  // writer cannot change or delete the same row between this SELECT and the
-  // INSERT ... ON DUPLICATE KEY UPDATE below (#507 — a TOCTOU gap here would let
-  // the captured oldRowState silently stop matching what was actually
-  // overwritten).
-  const selectSQL = safeFormatQuery(schema, `SELECT * FROM ??.${safeEscapeId(identity.realTableName)} WHERE ${matchWhere} FOR UPDATE`);
+  // A plain read: nothing found here is updated, and the table's unique key settles a concurrent first insert below.
+  const selectSQL = safeFormatQuery(schema, `SELECT * FROM ??.${safeEscapeId(identity.realTableName)} WHERE ${matchWhere}`);
 
   const existingRows = await tx.query<ChangelogRowState[]>(selectSQL, matchParams);
-  let existingRow = existingRows[0] ?? null;
+  if (existingRows.length > 0) return ReferenceRowWriteOutcome.SKIPPED_EXISTING;
 
   const tableColumns = dbColumns.map(column => safeEscapeId(column)).join(', ');
   const placeholders = dbColumns.map(() => '?').join(', ');
   const values = dbColumns.map(column => valueByColumn[column]);
-  const updateAssignments = dbColumns.map(column => `${safeEscapeId(column)} = VALUES(${safeEscapeId(column)})`).join(', ');
   const insertQuery = `INSERT INTO ${safeEscapeId(schema)}.${safeEscapeId(identity.realTableName)} (${tableColumns}) VALUES (${placeholders})`;
-  const upsertQuery = `${insertQuery} ON DUPLICATE KEY UPDATE ${updateAssignments}`;
 
   try {
-    if (existingRow) {
-      await tx.query(upsertQuery, values);
-    } else {
-      try {
-        // READ COMMITTED does not lock an absent natural key. A plain INSERT
-        // detects a peer's first insert without overwriting its uncaptured row.
-        await tx.query(insertQuery, values);
-      } catch (error) {
-        if (!(error instanceof Error) || (error as Error & { code?: string }).code !== 'ER_DUP_ENTRY') throw error;
-        const peerRows = await tx.query<ChangelogRowState[]>(selectSQL, matchParams);
-        existingRow = peerRows[0] ?? null;
-        if (!existingRow) throw error;
-        await tx.query(upsertQuery, values);
-      }
+    try {
+      await tx.query(insertQuery, values);
+    } catch (error) {
+      if (!(error instanceof Error) || (error as Error & { code?: string }).code !== 'ER_DUP_ENTRY') throw error;
+      // A concurrent writer inserted this key first: skip. No row found means another unique key refused the insert.
+      const peerRows = await tx.query<ChangelogRowState[]>(selectSQL, matchParams);
+      if (peerRows.length === 0) throw error;
+      return ReferenceRowWriteOutcome.SKIPPED_EXISTING;
     }
   } catch (error: any) {
     ailogger.error(`INSERT OR UPDATE: error in query execution: ${error}. Returning error breaking row to user... `);
@@ -138,44 +142,23 @@ export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promis
   const newRows = await tx.query<ChangelogRowState[]>(selectSQL, matchParams);
   const newRow = newRows[0];
   if (!newRow) {
-    throw new Error(`insertOrUpdate: ${identity.realTableName} row vanished immediately after its own upsert (formType "${formType}").`);
+    throw new Error(`insertOrUpdate: ${identity.realTableName} row vanished immediately after its own insert (formType "${formType}").`);
   }
   const recordID = newRow[identity.recordIDColumn] as string | number;
   const plotIDForAudit = newRow.PlotID !== undefined && newRow.PlotID !== null ? Number(newRow.PlotID) : null;
-
-  if (!existingRow) {
-    await recordMutation({
-      tx,
-      schema,
-      tableName: identity.realTableName,
-      recordID,
-      operation: ChangelogOperation.INSERT,
-      newRowState: newRow,
-      changedBy,
-      plotID: plotIDForAudit,
-      censusID: null
-    });
-    return;
-  }
-
-  if (JSON.stringify(existingRow) === JSON.stringify(newRow)) {
-    // True no-op: every value this upsert would write already matched. Logging
-    // this would put a changelog row in front of a change that never happened.
-    return;
-  }
 
   await recordMutation({
     tx,
     schema,
     tableName: identity.realTableName,
     recordID,
-    operation: ChangelogOperation.UPDATE,
-    oldRowState: existingRow,
+    operation: ChangelogOperation.INSERT,
     newRowState: newRow,
     changedBy,
     plotID: plotIDForAudit,
     censusID: null
   });
+  return ReferenceRowWriteOutcome.WRITTEN;
 }
 
 type FieldList = string[];
