@@ -287,6 +287,8 @@ Most supporting-data grids (Stem Codes, Personnel, Quadrats, Species List) still
 | Description | Explanation of the code | No |
 | Status | Category: alive, dead, missing, etc. | No |
 
+**Codes that already exist.** The Manual Entry Form never changes a code that already exists, whatever its letter case (`a` and `A` are the same code). If the same code appears twice in one submission, the first row is saved and the later ones are not. After **Finalize Changes** the form stays open and lists the codes it did not save; the other rows are saved. If every code already exists, nothing is saved and the form says so. To change an existing code, edit it in the grid.
+
 ### Personnel Grid
 
 **Purpose**: Record field staff working on the census
@@ -314,6 +316,8 @@ Role *descriptions* are not a column here — they live in the roles list, which
 | DimY | Width along Y axis | Yes |
 | Area | Calculated area | Yes |
 | QuadratShape | Description of shape | No |
+
+**Adding quadrats with the Manual Entry Form.** Quadrat names are compared within the selected plot, whatever their letter case. A name that plot already has is not changed and is listed after **Finalize Changes**; the other rows are saved. If the same name appears twice in one submission, the first row is saved and the later ones are not. If every name already exists, nothing is saved and the form says so. To change an existing quadrat, edit it in the grid. A new quadrat that overlaps another is saved, and the form lists each overlapping pair; the overlap is also recorded in **Recent Changes** and in its CSV export. A row with a missing or non-numeric position or size, a fractional size, a size of zero or less, a negative start, or a footprint outside the plot's recorded size refuses the whole submission: nothing is saved, and the message names each such row. The **Area** you enter on the form is saved as entered.
 
 ### Species List Grid
 
