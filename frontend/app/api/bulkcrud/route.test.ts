@@ -900,7 +900,13 @@ describe('bulkcrud POST route: existing entries and manual quadrats', () => {
     expect(body.overlapSummary).toEqual(OVERLAP_SUMMARY);
     expect(recordManualQuadratOverlapWarning).toHaveBeenCalledTimes(1);
     const warningCall = vi.mocked(recordManualQuadratOverlapWarning).mock.calls[0];
-    expect(warningCall[0], 'the warning is written through the request transaction').toEqual(expect.objectContaining({ query: expect.any(Function) }));
+    const executeQuerySpy = vi.spyOn((ConnectionManager as any).getInstance(), 'executeQuery').mockResolvedValue([]);
+    await warningCall[0].query('SELECT 1', []);
+    expect(executeQuerySpy, 'the warning is written through the request transaction, so it commits or rolls back with the quadrats').toHaveBeenCalledWith(
+      'SELECT 1',
+      [],
+      'tx-overlap'
+    );
     expect(warningCall.slice(1)).toEqual([TEST_SCHEMA, TEST_PLOT_ID, SESSION_USER, OVERLAP_SUMMARY]);
     expect(transaction.commit).toHaveBeenCalledTimes(1);
   });
