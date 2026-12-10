@@ -20,6 +20,12 @@ export enum ReferenceRowWriteOutcome {
   SKIPPED_EXISTING = 'skipped-existing'
 }
 
+export interface ReferenceRowWriteResult {
+  outcome: ReferenceRowWriteOutcome;
+  /** The key of the row this call inserted. Absent when the row was skipped or written by special processing. */
+  recordID?: string | number;
+}
+
 interface GenericInsertIdentity {
   /** The table actually written. Lowercase, matching db/sql/tablestructures.sql — never `mapping.tableName`'s casing, which is cosmetic. */
   realTableName: string;
@@ -55,7 +61,7 @@ const GENERIC_INSERT_IDENTITY: Record<string, GenericInsertIdentity> = {
   }
 };
 
-export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promise<ReferenceRowWriteOutcome> {
+export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promise<ReferenceRowWriteResult> {
   const { formType, schema, ...subProps } = props;
   const { connectionManager, rowData, transactionID } = subProps;
   const mapping = fileMappings[formType];
@@ -70,7 +76,7 @@ export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promis
     // specialProcessing implementations (processPersonnel, processSpecies) read
     // subProps.transactionID themselves; passed through untouched here.
     await mapping.specialProcessing({ ...subProps, schema });
-    return ReferenceRowWriteOutcome.WRITTEN;
+    return { outcome: ReferenceRowWriteOutcome.WRITTEN };
   }
 
   const identity = GENERIC_INSERT_IDENTITY[formType];
@@ -117,7 +123,7 @@ export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promis
   const selectSQL = safeFormatQuery(schema, `SELECT * FROM ??.${safeEscapeId(identity.realTableName)} WHERE ${matchWhere}`);
 
   const existingRows = await tx.query<ChangelogRowState[]>(selectSQL, matchParams);
-  if (existingRows.length > 0) return ReferenceRowWriteOutcome.SKIPPED_EXISTING;
+  if (existingRows.length > 0) return { outcome: ReferenceRowWriteOutcome.SKIPPED_EXISTING };
 
   const tableColumns = dbColumns.map(column => safeEscapeId(column)).join(', ');
   const placeholders = dbColumns.map(() => '?').join(', ');
@@ -132,7 +138,7 @@ export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promis
       // A concurrent writer inserted this key first: skip. No row found means another unique key refused the insert.
       const peerRows = await tx.query<ChangelogRowState[]>(selectSQL, matchParams);
       if (peerRows.length === 0) throw error;
-      return ReferenceRowWriteOutcome.SKIPPED_EXISTING;
+      return { outcome: ReferenceRowWriteOutcome.SKIPPED_EXISTING };
     }
   } catch (error: any) {
     ailogger.error(`INSERT OR UPDATE: error in query execution: ${error}. Returning error breaking row to user... `);
@@ -158,7 +164,7 @@ export async function insertOrUpdate(props: InsertUpdateProcessingProps): Promis
     plotID: plotIDForAudit,
     censusID: null
   });
-  return ReferenceRowWriteOutcome.WRITTEN;
+  return { outcome: ReferenceRowWriteOutcome.WRITTEN, recordID };
 }
 
 type FieldList = string[];

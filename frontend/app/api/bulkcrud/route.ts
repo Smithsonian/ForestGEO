@@ -89,10 +89,10 @@ async function writeReferenceRows(write: ReferenceRowsWrite): Promise<BulkcrudSu
   }
 
   const skippedRows: BulkcrudSkippedRow[] = [];
-  const insertedQuadratNames: string[] = [];
+  const insertedQuadratIDs: number[] = [];
   let savedRowCount = 0;
   for (const [rowID, rowData] of rowsToWrite) {
-    const outcome = await insertOrUpdate({
+    const { outcome, recordID } = await insertOrUpdate({
       schema,
       connectionManager,
       formType: dataType,
@@ -108,11 +108,11 @@ async function writeReferenceRows(write: ReferenceRowsWrite): Promise<BulkcrudSu
       continue;
     }
     savedRowCount += 1;
-    if (manualQuadratEntry) insertedQuadratNames.push(enteredName(dataType, rowData));
+    if (manualQuadratEntry) insertedQuadratIDs.push(Number(recordID));
   }
 
   if (!manualQuadratEntry || savedRowCount === 0) return { savedRowCount, skippedRows, overlapSummary: null };
-  const overlapSummary = await summarizeOverlapsIntroducedByQuadrats(connectionManager, schema, manualQuadratEntry.plotID, insertedQuadratNames, transactionID);
+  const overlapSummary = await summarizeOverlapsIntroducedByQuadrats(connectionManager, schema, manualQuadratEntry.plotID, insertedQuadratIDs, transactionID);
   if (overlapSummary) {
     await recordManualQuadratOverlapWarning(
       transactionExecutorFor(connectionManager, transactionID),

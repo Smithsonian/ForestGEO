@@ -81,6 +81,7 @@ vi.mock('@/auth', () => ({
 }));
 
 // Mock just local helpers
+const INSERTED_QUADRAT_ID = 41;
 const WRITE_OUTCOME = vi.hoisted(() => ({ WRITTEN: 'written', SKIPPED_EXISTING: 'skipped-existing' }) as const);
 
 vi.mock('@/components/processors/processorhelperfunctions', () => ({
@@ -151,6 +152,7 @@ describe('bulkcrud POST route', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     normalizeConnectionManager();
+    vi.mocked(insertOrUpdate).mockResolvedValue({ outcome: WRITE_OUTCOME.WRITTEN } as never);
   });
 
   it('rejects a census-scoped grid without a census with a JSON error and starts no transaction', async () => {
@@ -504,6 +506,7 @@ describe('bulkcrud POST route', () => {
     const closeSpy = vi.spyOn(instance, 'closeConnection');
     vi.mocked(lockPlotForManualQuadratEntry).mockResolvedValue(TEST_PLOT_BOUNDS);
     vi.mocked(summarizeOverlapsIntroducedByQuadrats).mockResolvedValue(null);
+    vi.mocked(insertOrUpdate).mockResolvedValue({ outcome: WRITE_OUTCOME.WRITTEN, recordID: INSERTED_QUADRAT_ID } as never);
 
     beginSpy.mockResolvedValueOnce('tx-2');
 
@@ -755,8 +758,8 @@ describe('bulkcrud POST route: existing entries and manual quadrats', () => {
   it('stem codes: lists the rows insertOrUpdate skipped and counts the rest as saved', async () => {
     const transaction = spyOnTransaction('tx-skip-some');
     vi.mocked(insertOrUpdate)
-      .mockResolvedValueOnce(WRITE_OUTCOME.SKIPPED_EXISTING as never)
-      .mockResolvedValueOnce(WRITE_OUTCOME.WRITTEN as never);
+      .mockResolvedValueOnce({ outcome: WRITE_OUTCOME.SKIPPED_EXISTING } as never)
+      .mockResolvedValueOnce({ outcome: WRITE_OUTCOME.WRITTEN, recordID: 'NEW1' } as never);
 
     const res = await POST(makeGridRequest('attributes', { r1: { code: 'A' }, r2: { code: 'NEW1' } }));
 
@@ -772,7 +775,7 @@ describe('bulkcrud POST route: existing entries and manual quadrats', () => {
 
   it('answers 409 and rolls back when every row already exists', async () => {
     const transaction = spyOnTransaction('tx-skip-all');
-    vi.mocked(insertOrUpdate).mockResolvedValue(WRITE_OUTCOME.SKIPPED_EXISTING as never);
+    vi.mocked(insertOrUpdate).mockResolvedValue({ outcome: WRITE_OUTCOME.SKIPPED_EXISTING } as never);
 
     const res = await POST(makeGridRequest('attributes', { r1: { code: 'A' }, r2: { code: 'D' } }));
 
@@ -891,7 +894,7 @@ describe('bulkcrud POST route: existing entries and manual quadrats', () => {
 
   it('quadrats: locks the plot before the first row is written and hands insertOrUpdate the parsed values', async () => {
     spyOnTransaction('tx-lock-order');
-    vi.mocked(insertOrUpdate).mockResolvedValue(WRITE_OUTCOME.WRITTEN as never);
+    vi.mocked(insertOrUpdate).mockResolvedValue({ outcome: WRITE_OUTCOME.WRITTEN, recordID: INSERTED_QUADRAT_ID } as never);
     const instance = (ConnectionManager as any).getInstance();
 
     const res = await POST(makeGridRequest('quadrats', { r1: quadratRow('PAD1', { quadrat: '  PAD1 ', startx: ' 10 ', starty: '1e1' }) }));
@@ -904,7 +907,13 @@ describe('bulkcrud POST route: existing entries and manual quadrats', () => {
     const summaryOrder = vi.mocked(summarizeOverlapsIntroducedByQuadrats).mock.invocationCallOrder[0];
     expect(lockOrder, 'lock before the first write').toBeLessThan(writeOrder);
     expect(writeOrder, 'overlap summary after the last write').toBeLessThan(summaryOrder);
-    expect(summarizeOverlapsIntroducedByQuadrats).toHaveBeenCalledWith(instance, TEST_SCHEMA, TEST_PLOT_ID, ['PAD1'], 'tx-lock-order');
+    expect(summarizeOverlapsIntroducedByQuadrats, 'the rows this Finalize inserted are named by id').toHaveBeenCalledWith(
+      instance,
+      TEST_SCHEMA,
+      TEST_PLOT_ID,
+      [INSERTED_QUADRAT_ID],
+      'tx-lock-order'
+    );
     const [writeProps] = vi.mocked(insertOrUpdate).mock.calls[0];
     expect(writeProps.rowData).toMatchObject({ quadrat: 'PAD1', startx: '10', starty: '10' });
     expect(writeProps.transactionID).toBe('tx-lock-order');
@@ -912,7 +921,7 @@ describe('bulkcrud POST route: existing entries and manual quadrats', () => {
 
   it('quadrats: returns the overlap summary and records the warning in the same transaction', async () => {
     const transaction = spyOnTransaction('tx-overlap');
-    vi.mocked(insertOrUpdate).mockResolvedValue(WRITE_OUTCOME.WRITTEN as never);
+    vi.mocked(insertOrUpdate).mockResolvedValue({ outcome: WRITE_OUTCOME.WRITTEN, recordID: INSERTED_QUADRAT_ID } as never);
     vi.mocked(summarizeOverlapsIntroducedByQuadrats).mockResolvedValue(OVERLAP_SUMMARY);
 
     const res = await POST(makeGridRequest('quadrats', { r1: quadratRow('OVER1') }));
@@ -937,7 +946,7 @@ describe('bulkcrud POST route: existing entries and manual quadrats', () => {
   it('quadrats: a failed warning write rolls everything back and answers the generic 500', async () => {
     const transaction = spyOnTransaction('tx-warning-fails');
     vi.spyOn(ailogger, 'error').mockImplementation(() => undefined);
-    vi.mocked(insertOrUpdate).mockResolvedValue(WRITE_OUTCOME.WRITTEN as never);
+    vi.mocked(insertOrUpdate).mockResolvedValue({ outcome: WRITE_OUTCOME.WRITTEN, recordID: INSERTED_QUADRAT_ID } as never);
     vi.mocked(summarizeOverlapsIntroducedByQuadrats).mockResolvedValue(OVERLAP_SUMMARY);
     vi.mocked(recordManualQuadratOverlapWarning).mockRejectedValue(
       new ChangelogWriteError(ChangelogOperation.INSERT, 'quadrat_overlap_warning', 'sig', new Error('disk full'))
@@ -957,7 +966,7 @@ describe('bulkcrud POST route: existing entries and manual quadrats', () => {
   it('quadrats: a layout over the cap is refused and rolled back', async () => {
     const transaction = spyOnTransaction('tx-layout-cap');
     const capSentence = `The plot would hold ${MAX_GENERATED_QUADRATS + 1} quadrats; the most allowed in one plot is ${MAX_GENERATED_QUADRATS}. Nothing was saved.`;
-    vi.mocked(insertOrUpdate).mockResolvedValue(WRITE_OUTCOME.WRITTEN as never);
+    vi.mocked(insertOrUpdate).mockResolvedValue({ outcome: WRITE_OUTCOME.WRITTEN, recordID: INSERTED_QUADRAT_ID } as never);
     vi.mocked(summarizeOverlapsIntroducedByQuadrats).mockRejectedValue(new QuadratGeometryValidationError(capSentence));
 
     const res = await POST(makeGridRequest('quadrats', { r1: quadratRow('Q1') }));

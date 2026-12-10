@@ -716,16 +716,18 @@ describe('generic reference inserts leave an existing entry as it is (#507)', ()
     const outcomes: ReferenceRowWriteOutcome[] = [];
     for (const description of ['first', 'updated', 'updated']) {
       outcomes.push(
-        await inTransaction(transactionID =>
-          insertOrUpdate({
-            connectionManager,
-            schema,
-            transactionID,
-            formType: 'attributes',
-            rowData: attributeRow('DIRECT01', { description }),
-            fullName: TEST_CHANGED_BY
-          })
-        )
+        (
+          await inTransaction(transactionID =>
+            insertOrUpdate({
+              connectionManager,
+              schema,
+              transactionID,
+              formType: 'attributes',
+              rowData: attributeRow('DIRECT01', { description }),
+              fullName: TEST_CHANGED_BY
+            })
+          )
+        ).outcome
       );
     }
     const rows = await readChangelog('attributes');
@@ -781,7 +783,7 @@ describe('generic reference inserts leave an existing entry as it is (#507)', ()
       });
       // Attach a rejection handler before waiting on the captured-query gate.
       const settled = first.then(
-        outcome => ({ outcome, error: null }),
+        result => ({ outcome: result.outcome, error: null }),
         error => ({ outcome: null, error })
       );
       try {

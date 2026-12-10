@@ -565,7 +565,7 @@ export async function summarizeOverlapsIntroducedByQuadrats(
   connectionManager: ConnectionManager,
   schema: string,
   plotID: number,
-  insertedQuadratNames: string[],
+  insertedQuadratIDs: number[],
   transactionID: string
 ): Promise<QuadratOverlapSummary | null> {
   const activeQuadratsSQL = safeFormatQuery(
@@ -580,7 +580,7 @@ export async function summarizeOverlapsIntroducedByQuadrats(
     );
   }
 
-  const insertedNamesLower = new Set(insertedQuadratNames.map(name => name.toLowerCase()));
+  const insertedIDs = new Set(insertedQuadratIDs);
   const layout: QuadratCsvRow[] = [];
   const insertedGeometry = new Set<QuadratCsvRow>();
   const unvalidatableNames: string[] = [];
@@ -600,7 +600,7 @@ export async function summarizeOverlapsIntroducedByQuadrats(
     }
     if (geometry.dimensionX <= 0 || geometry.dimensionY <= 0) continue;
     layout.push(geometry);
-    if (storedName && insertedNamesLower.has(storedName.toLowerCase())) insertedGeometry.add(geometry);
+    if (insertedIDs.has(Number(storedQuadrat.QuadratID))) insertedGeometry.add(geometry);
   }
   if (unvalidatableNames.length > 0) {
     ailogger.warn(

@@ -353,7 +353,7 @@ describe('summarizeOverlapsIntroducedByQuadrats', () => {
     );
     const { manager } = connectionManagerReturning(storedLayout);
 
-    const outcome = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, ['Q0'], TRANSACTION_ID).then(
+    const outcome = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, [0], TRANSACTION_ID).then(
       () => new Error('the oversized layout was accepted'),
       (error: unknown) => error
     );
@@ -366,13 +366,13 @@ describe('summarizeOverlapsIntroducedByQuadrats', () => {
   it('does not report an overlap between two quadrats that were already stored', async () => {
     const { manager } = connectionManagerReturning([storedQuadrat('OLD1', { QuadratID: 1 }), storedQuadrat('OLD2', { QuadratID: 2, StartX: '10.000000' })]);
 
-    await expect(summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, ['NEW'], TRANSACTION_ID)).resolves.toBeNull();
+    await expect(summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, [3], TRANSACTION_ID)).resolves.toBeNull();
   });
 
   it('reports an overlap between a stored quadrat and an inserted one', async () => {
     const { manager } = connectionManagerReturning([storedQuadrat('OLD1', { QuadratID: 1 }), storedQuadrat('NEW1', { QuadratID: 2, StartX: '10.000000' })]);
 
-    const summary = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, ['NEW1'], TRANSACTION_ID);
+    const summary = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, [2], TRANSACTION_ID);
 
     expect(summary, 'NEW1 overlaps OLD1, so a summary is expected').not.toBeNull();
     expect(summary!.minimumPairCount).toBe(1);
@@ -387,7 +387,7 @@ describe('summarizeOverlapsIntroducedByQuadrats', () => {
       storedQuadrat('NEW1', { QuadratID: 3, StartX: '10.000000' })
     ]);
 
-    const summary = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, ['NEW1'], TRANSACTION_ID);
+    const summary = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, [3], TRANSACTION_ID);
 
     expect(summary, 'the sweep goes on without the broken row').not.toBeNull();
     expect(summary!.minimumPairCount).toBe(1);
@@ -401,18 +401,8 @@ describe('summarizeOverlapsIntroducedByQuadrats', () => {
     ]);
     const insertedQuadratIDs = [3];
 
-    const summary = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, insertedQuadratIDs as never, TRANSACTION_ID);
+    const summary = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, insertedQuadratIDs, TRANSACTION_ID);
 
     expect(summary, 'the inserted Q1 (id 3) overlaps nothing; the stored " Q1" (id 1) was not inserted by this Finalize').toBeNull();
-  });
-
-  it('matches an inserted name to the stored name whatever its case', async () => {
-    const { manager } = connectionManagerReturning([storedQuadrat('Q02', { QuadratID: 1 }), storedQuadrat('S1OVER', { QuadratID: 2, StartX: '10.000000' })]);
-
-    const summary = await summarizeOverlapsIntroducedByQuadrats(manager, SCHEMA, PLOT_ID, ['s1over'], TRANSACTION_ID);
-
-    expect(summary, 's1over is the stored S1OVER, which overlaps Q02').not.toBeNull();
-    expect(summary!.pairs[0].message).toContain('S1OVER');
-    expect(summary!.pairs[0].message).toContain('Q02');
   });
 });
