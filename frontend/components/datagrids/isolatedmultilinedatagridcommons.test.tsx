@@ -683,4 +683,23 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
     expect(screen.getByRole('button', { name: /Finalize Changes/ }), 'a quadrat with no Area must not be finalizable').toBeDisabled();
     expect(bulkcrudCallCount(), 'nothing may be sent for a quadrat with no Area').toBe(0);
   });
+
+  it('does not let a quadrat row whose Start X and Start Y were never entered be finalized', async () => {
+    const user = userEvent.setup();
+    renderManualForm('quadrats');
+    await enterRows(user, QUADRATS_NAME_FIELD, [OVERLAPPING_QUADRAT]);
+    await editCell(user, 0, 'dimx', QUADRAT_SIZE, { commit: true });
+    await editCell(user, 0, 'dimy', QUADRAT_SIZE, { commit: true });
+    await editCell(user, 0, 'area', QUADRAT_AREA, { commit: true });
+
+    await user.click(screen.getByRole('button', { name: /^Save$/ }));
+
+    console.log(`[C10] ${describeFormState()}`);
+    expect(
+      screen.getByText(MISSING_REQUIRED_VALUES_MESSAGE),
+      'Start X and Start Y were never entered, so the row is missing required values; an untouched 0 must not stand in for a position'
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Finalize Changes/ }), 'a quadrat with no start position must not be finalizable').toBeDisabled();
+    expect(bulkcrudCallCount(), 'nothing may be sent for a quadrat with no start position').toBe(0);
+  });
 });
