@@ -329,19 +329,27 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
     setFormMessage('');
     markSubmitting(true);
     try {
-      const response = await fetch(`/api/bulkcrud`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          gridType: gridType,
-          schema: currentSite?.schemaName,
-          plot: currentPlot,
-          census: currentCensus,
-          fileRowSet: fileRowSet
-        })
-      });
+      let response: Response;
+      try {
+        response = await fetch(`/api/bulkcrud`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            gridType: gridType,
+            schema: currentSite?.schemaName,
+            plot: currentPlot,
+            census: currentCensus,
+            fileRowSet: fileRowSet
+          })
+        });
+      } catch (error: unknown) {
+        if (!(error instanceof TypeError)) throw error;
+        setFormMessage(BULKCRUD_SAVE_UNCONFIRMED_MESSAGE);
+        onRowsSavedFormStaysOpen?.();
+        return;
+      }
       if (!response.ok) {
         setFormMessage(await describeBulkcrudSubmitFailure(response));
         return;
