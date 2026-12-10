@@ -32,7 +32,10 @@ function isSkippedRow(value: unknown): value is BulkcrudSkippedRow {
   return isPlainObject(value) && typeof value.rowID === 'string' && typeof value.name === 'string';
 }
 function isOverlapSummary(value: unknown): value is QuadratOverlapSummary {
-  return isPlainObject(value) && Array.isArray(value.pairs) && value.pairs.every(pair => isPlainObject(pair) && typeof pair.message === 'string');
+  if (!isPlainObject(value) || !Array.isArray(value.pairs)) return false;
+  if (!value.pairs.every(pair => isPlainObject(pair) && typeof pair.message === 'string')) return false;
+  if (typeof value.truncated !== 'boolean') return false;
+  return !value.truncated || (Number.isInteger(value.minimumPairCount) && (value.minimumPairCount as number) >= value.pairs.length);
 }
 
 /** Returns null when a 200 reply is not a complete outcome for the rows submitted: the save could not be confirmed. */
