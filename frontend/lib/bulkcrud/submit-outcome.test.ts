@@ -54,6 +54,17 @@ describe('readBulkcrudSubmitOutcome treats anything that is not a complete, cons
     { label: 'overlapSummary as a number', payload: reply({ overlapSummary: 5 }) },
     { label: 'overlapSummary without pairs', payload: reply({ overlapSummary: {} }) },
     { label: 'an overlap pair without a message', payload: reply({ overlapSummary: { pairs: [{}] } }) },
+    { label: 'an overlap summary with truncated sent as text', payload: reply({ overlapSummary: { ...OVERLAP_SUMMARY, truncated: 'false' } }) },
+    { label: 'an overlap summary without truncated', payload: reply({ overlapSummary: { pairs: OVERLAP_SUMMARY.pairs } }) },
+    { label: 'a truncated overlap summary without a pair count', payload: reply({ overlapSummary: { pairs: OVERLAP_SUMMARY.pairs, truncated: true } }) },
+    {
+      label: 'a truncated overlap summary with a fractional pair count',
+      payload: reply({ overlapSummary: { ...OVERLAP_SUMMARY, truncated: true, minimumPairCount: 1.5 } })
+    },
+    {
+      label: 'a truncated overlap summary with fewer pairs counted than shown',
+      payload: reply({ overlapSummary: { ...OVERLAP_SUMMARY, truncated: true, minimumPairCount: 0 } })
+    },
     { label: 'more rows saved and skipped than were submitted', payload: reply({ savedRowCount: 2 }) },
     { label: 'fewer rows saved and skipped than were submitted', payload: reply({ savedRowCount: 0 }) }
   ])('returns null for $label', ({ payload }) => {
@@ -63,6 +74,10 @@ describe('readBulkcrudSubmitOutcome treats anything that is not a complete, cons
 
   it.each([
     { label: 'one row saved and one skipped', payload: reply({}) },
+    {
+      label: 'both rows saved with a truncated overlap summary that gives its count',
+      payload: reply({ savedRowCount: 2, skippedRows: [], overlapSummary: { ...OVERLAP_SUMMARY, truncated: true, minimumPairCount: 2 } })
+    },
     { label: 'both rows saved with an overlap summary', payload: reply({ savedRowCount: 2, skippedRows: [], overlapSummary: OVERLAP_SUMMARY }) }
   ])('returns exactly savedRowCount, skippedRows and overlapSummary for $label', ({ payload }) => {
     const outcome = readBulkcrudSubmitOutcome(payload, SUBMITTED_ROW_IDS);
