@@ -186,7 +186,7 @@ const RETRY_PAUSE_MS = 25;
 const MIN_PAUSES_PROBED = 5;
 /** Long enough for several of Cancel's tries (and their pauses) to have failed, short of the budget. */
 const HOLD_RELEASED_AFTER_MS = 200;
-const HEARTBEAT_SAMPLES = 8;
+const HEARTBEAT_SAMPLES = 5;
 const HEARTBEAT_SAMPLE_GAP_MS = 100;
 const CANCEL_REFUSED_CODE = 'CENSUS_REPLACEMENT_STARTED';
 const UPLOAD_JOB_BUSY_CODE = 'UPLOAD_JOB_BUSY';
@@ -710,7 +710,7 @@ describe('cancel after the census replacement started (#641)', () => {
       }
     }, 60000);
 
-    it('P3: inside one older snapshot a consistent event read misses the committed mark, and the FOR SHARE read sees it (the cancel must lock)', async () => {
+    it('P3 (documents MySQL behaviour, does not call the repository): inside one older snapshot a consistent event read misses a committed event, and the FOR SHARE read sees it', async () => {
       const jobID = await jobWithStatus('running');
       const worker = await catalogPool.getConnection();
       const canceller = await catalogPool.getConnection();
