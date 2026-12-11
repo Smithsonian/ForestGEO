@@ -17,6 +17,7 @@ const POLL_INTERVAL_MS = 15_000;
 const SESSION_ID = 'upload_mj3k2_first';
 const NEXT_SESSION_ID = 'upload_mj3k9_second';
 const HTTP_OK = 200;
+const HTTP_FORBIDDEN = 403;
 const HTTP_SERVER_ERROR = 500;
 
 const NONE: InterruptedUploadResult = { status: INTERRUPTED_UPLOAD_STATUS.none };
@@ -291,11 +292,16 @@ describe('InterruptedUploadNotice', () => {
   });
 
   describe('failed requests', () => {
-    it('logs a non-OK answer and shows nothing', async () => {
-      fetchMock.mockImplementation(async () => jsonResponse({ error: 'boom' }, HTTP_SERVER_ERROR));
+    it('logs a refusal that will not pass, shows nothing, and stops asking', async () => {
+      fetchMock.mockImplementation(async () => jsonResponse({ error: 'forbidden' }, HTTP_FORBIDDEN));
       await renderNotice();
       expect(screen.queryByRole('status')).toBeNull();
       expect(vi.mocked(ailogger.error)).toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await advance(POLL_INTERVAL_MS * 2);
+
+      expect(fetchMock, 'a 403 will not pass by asking again, so the polling stops').toHaveBeenCalledTimes(1);
     });
 
     it('asks again after a lost connection, because the drop that ended the upload may still be there', async () => {

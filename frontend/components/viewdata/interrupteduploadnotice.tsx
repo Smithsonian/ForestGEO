@@ -47,8 +47,8 @@ function parseInterruptedUploadAnswer(body: unknown): InterruptedUploadResult {
   throw new UnrecognizedInterruptedUploadAnswerError(body);
 }
 
-/** The connection that interrupted the upload may still be down: keep a notice already shown, and keep asking either way. */
-function answerWhileDisconnected(previous: ScopedAnswer | null, scope: string): ScopedAnswer {
+/** The lookup could not be answered (connection lost, gateway error or a failed catalog read) and may be answered next time: keep a notice already shown, and keep asking either way. */
+function answerWhileLookupFails(previous: ScopedAnswer | null, scope: string): ScopedAnswer {
   if (previous?.scope === scope && previous.result.status === INTERRUPTED_UPLOAD_STATUS.interrupted) return { ...previous };
   return { scope, result: { status: INTERRUPTED_UPLOAD_STATUS.inProgress } };
 }
@@ -92,19 +92,19 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
     const query = new URLSearchParams({ schema: schema as string, plotID: String(plotID), censusID: String(censusID) });
 
     async function readAnswer() {
-      let gatewayFailed = false;
+      let retryableLookupFailure = false;
       try {
         const response = await fetch(`${INTERRUPTED_UPLOAD_ENDPOINT}?${query}`, { signal: controller.signal });
-        gatewayFailed = RETRYABLE_LOOKUP_FAILURE_STATUSES.includes(response.status);
+        retryableLookupFailure = RETRYABLE_LOOKUP_FAILURE_STATUSES.includes(response.status);
         if (!response.ok) throw new Error(`Interrupted-upload request returned ${response.status}`);
         const result = parseInterruptedUploadAnswer(await response.json());
         if (!controller.signal.aborted) setAnswer({ scope: requestScope, result });
       } catch (error: unknown) {
         if (controller.signal.aborted) return;
         ailogger.error(`Failed to read the interrupted-upload state for ${requestScope}:`, error instanceof Error ? error : new Error(String(error)));
-        const connectionLost = gatewayFailed || error instanceof TypeError;
+        const lookupMayAnswerNextTime = retryableLookupFailure || error instanceof TypeError;
         setAnswer(previous =>
-          connectionLost ? answerWhileDisconnected(previous, requestScope) : { scope: requestScope, result: { status: INTERRUPTED_UPLOAD_STATUS.none } }
+          lookupMayAnswerNextTime ? answerWhileLookupFails(previous, requestScope) : { scope: requestScope, result: { status: INTERRUPTED_UPLOAD_STATUS.none } }
         );
       }
     }
