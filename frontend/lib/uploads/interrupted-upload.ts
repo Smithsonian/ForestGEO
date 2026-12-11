@@ -10,6 +10,8 @@ import {
 } from '@/config/uploadsessiontracker';
 import { UploadMode } from '@/config/uploadmodes';
 import { BACKGROUND_JOB_FILE_ID_PREFIX } from '@/lib/background-jobs/worker';
+import { CENSUS_REPLACEMENT_STARTED_JOB_EVENT } from '@/lib/background-jobs/types';
+import { parseJobID } from '@/lib/background-jobs/route-helpers';
 import { CENSUS_REPLACEMENT_TABLE_NAME } from '@/lib/changelog/deletion-summary';
 import { INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 
@@ -146,6 +148,32 @@ function finishedJobWithoutReplacing(session: CandidateSession): boolean {
   );
 }
 
+const BACKGROUND_JOB_FILE_ID_PATTERN = new RegExp(`^${BACKGROUND_JOB_FILE_ID_PREFIX}(\\d+)$`);
+const STOPPED_BACKGROUND_JOB_STATUSES: readonly string[] = ['cancelled', 'failed'];
+
+/** #641 slice B: the job stopped for good, and the worker recorded that THIS session's attempt started the replacement. */
+async function backgroundJobStoppedAfterReplacementInSession(
+  connectionManager: ConnectionManager,
+  schema: string,
+  plotID: number,
+  censusID: number,
+  session: CandidateSession
+): Promise<boolean> {
+  const match = BACKGROUND_JOB_FILE_ID_PATTERN.exec(session.fileID);
+  const jobID = match ? parseJobID(match[1]) : null;
+  if (jobID === null) return false;
+  const rows = await connectionManager.executeQuery(
+    `SELECT j.Status,
+            EXISTS (SELECT 1 FROM catalog.background_job_events e
+                    WHERE e.JobID = j.JobID AND e.EventType = ? AND JSON_UNQUOTE(JSON_EXTRACT(e.Details, '$.uploadSessionID')) = ?) AS ReplacementRanInSession
+     FROM catalog.background_jobs j
+     WHERE j.JobID = ? AND j.SchemaName = ? AND j.PlotID = ? AND j.CensusID = ?`,
+    [CENSUS_REPLACEMENT_STARTED_JOB_EVENT, session.sessionID, jobID, schema, plotID, censusID]
+  );
+  const [job] = rows as Array<Record<string, unknown>>;
+  return job !== undefined && STOPPED_BACKGROUND_JOB_STATUSES.includes(String(job.Status)) && Number(job.ReplacementRanInSession) === 1;
+}
+
 /**
  * Whether the latest browser measurement upload on this plot/census did not finish. Sessions are read newest first and the walk
  * stops at the first completed one, because everything older was settled by it. A background job that finished without
@@ -175,7 +203,16 @@ export async function findInterruptedUpload(
     if (session.state === UploadSessionState.COMPLETED) break;
     if (isActive(session.state) && session.heartbeatIsFresh) return { status: INTERRUPTED_UPLOAD_STATUS.inProgress };
     if (session.isBackgroundJob && session.replacementMarkerSet && jobsFinishedWithoutReplacing.has(session.fileID)) break;
-    if (session.isBackgroundJob) continue;
+    if (session.isBackgroundJob) {
+      if (await backgroundJobStoppedAfterReplacementInSession(connectionManager, schema, plotID, censusID, session)) {
+        return {
+          status: INTERRUPTED_UPLOAD_STATUS.interrupted,
+          sessionID: interruptedSessions[0]?.sessionID ?? session.sessionID,
+          censusMayBeIncomplete: true
+        };
+      }
+      continue;
+    }
     if (INTERRUPTED_SESSION_STATES.includes(session.state) || isActive(session.state)) interruptedSessions.push(session);
   }
 
