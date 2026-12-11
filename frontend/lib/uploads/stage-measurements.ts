@@ -809,8 +809,9 @@ function uploadSessionReplacementOwner(
 }
 
 /**
- * #641 slice A. checkBeforeUnit takes the background job's row lock before a unit runs; markStarted records the start in the same
- * transaction as the first unit that changed a row. The sync browser route passes none.
+ * #641 slice A. checkBeforeUnit takes the background job's row lock inside a unit's transaction, after the owner locked the upload
+ * session row and before the census rows (lock order: upload session row, job row, census rows); markStarted records the start in
+ * the same transaction as the first unit that changed a row. The sync browser route passes none.
  *
  * What the lock proves, and no more: a Cancel accepted before this job's first guarded replacement transaction commits stops that
  * job's replacement from starting. It says nothing about a build without the guard, about an ArcGIS import another job already

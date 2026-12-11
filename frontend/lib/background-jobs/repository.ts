@@ -755,8 +755,9 @@ export async function cancelUploadBackgroundJob(catalogPool: Pool, jobID: number
 }
 
 /**
- * First statements of every census-replacement transaction until this attempt is marked. The UPDATE renews the lease and
- * takes the job row's X lock, so the stale-lease clock restarts when the window starts; the locked read then decides.
+ * Runs in every census-replacement transaction until this attempt is marked, after the transaction has locked its upload session
+ * row. The lock order of a unit is: upload session row, job row, census rows. The UPDATE renews the lease and takes the job row's
+ * X lock, so the stale-lease clock restarts when the window starts; the locked read then decides.
  * A Cancel accepted before this transaction commits stops this job's replacement from starting; nothing wider is promised.
  */
 export async function lockJobForCensusReplacement(tx: Pick<TxExecutor, 'query'>, jobID: number, workerID: string): Promise<void> {
