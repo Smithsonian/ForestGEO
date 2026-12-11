@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { JOB_POLL_INTERVAL_MS, selectVisibleJobs, summarizeJobs, type UploadJobSummary } from './uploadjobstatusbadge';
 import UploadJobStatusBadge from './uploadjobstatusbadge';
 import { registerSubmittedUploadJob, resetUploadJobCompletionTrackerForTests } from '@/components/uploadsystemhelpers/uploadjobcompletiontracker';
 import ailogger from '@/ailogger';
+import { UPLOAD_JOB_BUSY_CODE, UPLOAD_JOB_BUSY_MESSAGE, UPLOAD_JOB_CANCEL_REFUSED_CODE, UPLOAD_JOB_CANCEL_REFUSED_MESSAGE } from '@/lib/background-jobs/types';
 
 const { mockInvalidateAfter, mockTriggerRefresh } = vi.hoisted(() => ({ mockInvalidateAfter: vi.fn(), mockTriggerRefresh: vi.fn() }));
 vi.mock('@/lib/query/invalidateAfter', () => ({ invalidateAfter: mockInvalidateAfter }));
@@ -293,5 +294,330 @@ describe('UploadJobStatusBadge refreshes data when an upload job finishes (#525 
     expectPolls(2, 'after a rejected invalidation');
     expect(mockTriggerRefresh).toHaveBeenCalledTimes(1);
     expect(vi.mocked(ailogger.error)).toHaveBeenCalledWith(expect.stringContaining(String(REJECTED_INVALIDATION_JOB_ID)), invalidationFailure);
+  });
+});
+
+describe('UploadJobStatusBadge cancel (#641)', () => {
+  const SCHEMA = 'forest';
+  const PLOT_ID = 1;
+  const CENSUS_ID = 7;
+  const JOB_ID = 51;
+  const OPEN_DETAILS = 'Open upload job progress details';
+  const STOP_DIALOG_TITLE = 'Stop this upload?';
+  const KEEP_UPLOADING_LABEL = 'Keep uploading';
+  const STOP_UPLOAD_LABEL = 'Stop upload';
+  const CLEAN_REUPLOAD = 'clean_reupload';
+  const REVISIONS = 'revisions';
+  // The wording is pinned here, not imported, so a missing or reworded dialog text fails as wrong text rather than a missing export.
+  const REPLACED_DATA_NOT_RESTORED_TEXT = 'The upload has not finished. Stopping it will not bring back any data that has already been replaced.';
+  const CHANGES_MAY_BE_PARTLY_SAVED_TEXT = 'The upload has not finished. Changes already saved will be kept, and the rest may not be saved.';
+
+  interface FakeAnswer {
+    status: number;
+    body: unknown;
+  }
+  interface FetchCall {
+    method: string;
+    url: string;
+    body: string | null;
+  }
+
+  let jobsNow: UploadJobSummary[];
+  let cancelAnswer: FakeAnswer;
+  let calls: FetchCall[];
+  let holdCancelAnswer: Promise<void> | null;
+
+  const posts = () => calls.filter(call => call.method === 'POST');
+  const gets = () => calls.filter(call => call.method === 'GET');
+
+  function runningJob(overrides: Partial<UploadJobSummary> = {}): UploadJobSummary {
+    return { ...job('running', new Date().toISOString(), JOB_ID), uploadMode: CLEAN_REUPLOAD, censusReplacementStarted: false, ...overrides };
+  }
+
+  beforeEach(() => {
+    resetUploadJobCompletionTrackerForTests();
+    calls = [];
+    holdCancelAnswer = null;
+    cancelAnswer = { status: 200, body: { success: true, pending: true } };
+    jobsNow = [runningJob()];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const method = init?.method ?? 'GET';
+        calls.push({ method, url: String(input), body: typeof init?.body === 'string' ? init.body : null });
+        if (method === 'POST') {
+          await holdCancelAnswer;
+          const answer = cancelAnswer;
+          return { ok: answer.status >= 200 && answer.status < 300, status: answer.status, json: async () => answer.body };
+        }
+        return { ok: true, status: 200, json: async () => ({ jobs: jobsNow }) };
+      })
+    );
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function settle() {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  }
+
+  async function advanceToNextPoll() {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(JOB_POLL_INTERVAL_MS);
+    });
+  }
+
+  function holdTheCancelAnswer(): () => void {
+    let release!: () => void;
+    holdCancelAnswer = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    return release;
+  }
+
+  async function openJobDetails() {
+    render(createElement(UploadJobStatusBadge, { schema: SCHEMA, plotID: PLOT_ID, censusID: CENSUS_ID }));
+    await settle();
+    fireEvent.click(screen.getByRole('button', { name: OPEN_DETAILS }));
+    await settle();
+  }
+
+  async function press(name: string) {
+    fireEvent.click(screen.getByRole('button', { name }));
+    await settle();
+  }
+
+  const stopDialog = () => screen.queryByRole('alertdialog', { name: STOP_DIALOG_TITLE });
+  const openedStopDialog = () => {
+    const dialog = stopDialog();
+    expect(dialog, 'Cancel asks before anything is sent').not.toBeNull();
+    return dialog!;
+  };
+
+  it('shows Cancel disabled, with the reason, once the replacement started, and sends nothing when it is clicked', async () => {
+    jobsNow = [runningJob({ censusReplacementStarted: true })];
+    await openJobDetails();
+
+    const cancel = screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement;
+    expect(cancel.disabled).toBe(true);
+    const reasonID = cancel.getAttribute('aria-describedby');
+    expect(reasonID, 'the reason is linked to the button').toBeTruthy();
+    expect(document.getElementById(reasonID!)?.textContent).toBe(UPLOAD_JOB_CANCEL_REFUSED_MESSAGE);
+
+    fireEvent.click(cancel);
+    await settle();
+
+    expect(stopDialog()).toBeNull();
+    expect(posts()).toHaveLength(0);
+  });
+
+  it('keeps Cancel enabled and gives no reason while the replacement has not started', async () => {
+    await openJobDetails();
+
+    expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText(UPLOAD_JOB_CANCEL_REFUSED_MESSAGE)).toBeNull();
+  });
+
+  it('asks first, sends nothing for Keep uploading, and sends one cancel for Stop upload', async () => {
+    await openJobDetails();
+
+    await press('Cancel');
+    expect(within(openedStopDialog()).getByText(REPLACED_DATA_NOT_RESTORED_TEXT)).toBeTruthy();
+    expect(posts(), 'nothing is sent while the dialog is open').toHaveLength(0);
+
+    await press(KEEP_UPLOADING_LABEL);
+    expect(stopDialog()).toBeNull();
+    expect(posts()).toHaveLength(0);
+
+    await press('Cancel');
+    await press(STOP_UPLOAD_LABEL);
+
+    expect(posts()).toHaveLength(1);
+    expect(posts()[0].url).toContain(`/api/uploadjobs/${JOB_ID}?schema=${SCHEMA}`);
+    expect(JSON.parse(posts()[0].body!)).toEqual({ action: 'cancel' });
+    expect(screen.getAllByText(/Cancelling…/).length, 'the pending cancel is shown').toBeGreaterThan(0);
+  });
+
+  it.each([
+    ['a Clean Re-Upload', CLEAN_REUPLOAD, REPLACED_DATA_NOT_RESTORED_TEXT],
+    ['a job with no recorded mode, which the worker treats as a Clean Re-Upload', null, REPLACED_DATA_NOT_RESTORED_TEXT],
+    ['a Revisions Upload', REVISIONS, CHANGES_MAY_BE_PARTLY_SAVED_TEXT]
+  ])('says what stopping leaves behind for %s', async (_label, uploadMode, text) => {
+    jobsNow = [runningJob({ uploadMode })];
+    await openJobDetails();
+
+    await press('Cancel');
+
+    const dialog = openedStopDialog();
+    expect(within(dialog).getByText(text)).toBeTruthy();
+    expect(dialog.textContent, 'promises nothing about data still in place').not.toMatch(/stay as it is|will stay|has not been changed/i);
+  });
+
+  it('closes the dialog, sending nothing, when a poll shows the replacement started', async () => {
+    await openJobDetails();
+    await press('Cancel');
+    expect(stopDialog()).not.toBeNull();
+
+    jobsNow = [runningJob({ censusReplacementStarted: true })];
+    await advanceToNextPoll();
+
+    expect(stopDialog()).toBeNull();
+    expect(posts()).toHaveLength(0);
+    expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it('refetches, and shows the reason, when the server refuses because the replacement started', async () => {
+    cancelAnswer = { status: 409, body: { error: UPLOAD_JOB_CANCEL_REFUSED_MESSAGE, code: UPLOAD_JOB_CANCEL_REFUSED_CODE } };
+    await openJobDetails();
+    const getsBefore = gets().length;
+    jobsNow = [runningJob({ censusReplacementStarted: true })];
+
+    await press('Cancel');
+    await press(STOP_UPLOAD_LABEL);
+
+    expect(posts()).toHaveLength(1);
+    expect(gets().length, 'the list is refetched at once').toBe(getsBefore + 1);
+    expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeNull();
+  });
+
+  describe('when the server answers busy', () => {
+    beforeEach(() => {
+      cancelAnswer = { status: 423, body: { error: UPLOAD_JOB_BUSY_MESSAGE, code: UPLOAD_JOB_BUSY_CODE } };
+    });
+
+    it('says the request was not applied, keeps Cancel enabled, refetches with a GET, and never resends the POST', async () => {
+      await openJobDetails();
+      const getsBefore = gets().length;
+
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+
+      expect(screen.getByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeTruthy();
+      expect(screen.getByText(UPLOAD_JOB_BUSY_MESSAGE).getAttribute('role')).toBe('status');
+      expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(false);
+      expect(gets().length).toBe(getsBefore + 1);
+      await advanceToNextPoll();
+      await advanceToNextPoll();
+      expect(posts(), 'only the one POST the user asked for').toHaveLength(1);
+    });
+
+    it('keeps the message through a poll that changes only progress, and clears it when the job gets the flag', async () => {
+      await openJobDetails();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+      expect(screen.getByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeTruthy();
+
+      jobsNow = [runningJob({ percentComplete: 55, processedRows: 900 })];
+      await advanceToNextPoll();
+      expect(screen.getByText(UPLOAD_JOB_BUSY_MESSAGE), 'a progress-only poll keeps it').toBeTruthy();
+
+      jobsNow = [runningJob({ percentComplete: 56, censusReplacementStarted: true })];
+      await advanceToNextPoll();
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeNull();
+      expect(screen.getByText(UPLOAD_JOB_CANCEL_REFUSED_MESSAGE)).toBeTruthy();
+    });
+
+    it('clears the message when the user next clicks Cancel, before anything is sent, and when they then keep uploading', async () => {
+      await openJobDetails();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+      expect(screen.getByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeTruthy();
+
+      await press('Cancel');
+      expect(posts(), 'the click itself sent nothing').toHaveLength(1);
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'the next click clears the old answer').toBeNull();
+
+      await press(KEEP_UPLOADING_LABEL);
+      expect(stopDialog()).toBeNull();
+      expect(posts(), 'Keep uploading sends nothing').toHaveLength(1);
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'the old answer does not come back').toBeNull();
+    });
+
+    it('clears the message when the next cancel is applied', async () => {
+      await openJobDetails();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+      expect(screen.getByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeTruthy();
+
+      cancelAnswer = { status: 200, body: { success: true, pending: true } };
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeNull();
+      expect(posts()).toHaveLength(2);
+    });
+
+    it('does not bring the message back when the job leaves its status and returns to it (running, waiting_retry, running)', async () => {
+      await openJobDetails();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+      expect(screen.getByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeTruthy();
+
+      jobsNow = [{ ...runningJob(), status: 'waiting_retry', phase: 'waiting_retry' }];
+      await advanceToNextPoll();
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'the answer was for the running job').toBeNull();
+
+      jobsNow = [runningJob()];
+      await advanceToNextPoll();
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'a stale answer must not return with the old status').toBeNull();
+      expect(posts(), 'nothing was resent').toHaveLength(1);
+    });
+
+    it('drops a busy answer that arrives after a poll saw the job leave its status, even if the job is back in it by then', async () => {
+      await openJobDetails();
+      const release = holdTheCancelAnswer();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+      expect(posts()).toHaveLength(1);
+
+      jobsNow = [{ ...runningJob(), status: 'waiting_retry', phase: 'waiting_retry' }];
+      await advanceToNextPoll();
+      jobsNow = [runningJob()];
+      release();
+      await settle();
+
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'the answer was for the earlier running attempt').toBeNull();
+      await advanceToNextPoll();
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'a late answer must not return with the old status').toBeNull();
+      expect(posts(), 'nothing was resent').toHaveLength(1);
+    });
+
+    it('drops a busy answer that arrives after the job went running, waiting_retry, running, even when both polls came first', async () => {
+      await openJobDetails();
+      const release = holdTheCancelAnswer();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+      expect(posts()).toHaveLength(1);
+
+      jobsNow = [{ ...runningJob(), status: 'waiting_retry', phase: 'waiting_retry' }];
+      await advanceToNextPoll();
+      jobsNow = [runningJob()];
+      await advanceToNextPoll();
+      release();
+      await settle();
+
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'the answer was for the earlier running attempt').toBeNull();
+      expect(posts(), 'nothing was resent').toHaveLength(1);
+    });
+
+    it('shows a busy answer that arrives after a poll that changed only progress', async () => {
+      await openJobDetails();
+      const release = holdTheCancelAnswer();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+
+      jobsNow = [runningJob({ percentComplete: 55, processedRows: 900 })];
+      await advanceToNextPoll();
+      release();
+      await settle();
+
+      expect(screen.getByText(UPLOAD_JOB_BUSY_MESSAGE), 'a progress-only poll does not make the answer stale').toBeTruthy();
+    });
   });
 });
