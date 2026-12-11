@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, IconButton } from '@mui/joy';
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded';
 import ailogger from '@/ailogger';
+import { useReloadOnFinishedUploadJob } from '@/components/datagrids/hooks/usereloadonfinisheduploadjob';
 import { INTERRUPTED_UPLOAD_ENDPOINT, INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 
 export const INTERRUPTED_UPLOAD_NOTICE_TEXT = {
@@ -76,6 +77,9 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
   const [answer, setAnswer] = useState<ScopedAnswer | null>(null);
   const [dismissedSessionIDs, setDismissedSessionIDs] = useState<ReadonlySet<string>>(new Set());
   const [pollCount, setPollCount] = useState(0);
+  const noticeScope = useMemo(() => ({ siteSchema: schema, plotID, censusID }), [schema, plotID, censusID]);
+  const askAgain = useCallback(async () => setPollCount(count => count + 1), []);
+  useReloadOnFinishedUploadJob(noticeScope, scope !== '', askAgain);
 
   const currentResult = answer?.scope === scope ? answer.result : null;
   const shownSessionID =
