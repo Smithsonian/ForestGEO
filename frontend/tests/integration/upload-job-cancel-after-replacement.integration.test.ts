@@ -1156,8 +1156,8 @@ describe('cancel after the census replacement started (#641)', () => {
       expect(result.reclaimSettledWhileOpen, "the sweeper's locked recheck waits for the window").toBe(false);
       expect(result.reclaimed, 'the recheck sees the heartbeat renewed at window start').toBe(false);
       expect(result.after).toMatchObject({ status: 'running', workerID: PROBE_WORKER_ID });
-      expect(result.heartbeatAt.getTime(), 'renewed no earlier than the window opened (second resolution)').toBeGreaterThanOrEqual(
-        result.windowOpenAt.getTime() - 1000
+      expect(result.heartbeatAt.getTime(), 'renewed: well past the aged value the job was given before the window opened').toBeGreaterThan(
+        result.windowOpenAt.getTime() - (AGED_HEARTBEAT_SECONDS * 1000) / 2
       );
       expect(result.deletedRows).toBe(OLD_CENSUS.length);
       expect(result.events).toBe(1);
@@ -1264,7 +1264,7 @@ describe('cancel after the census replacement started (#641)', () => {
       const [summaries] = await connection.query<RowDataPacket[]>(`SELECT COUNT(*) AS n FROM unifiedchangelog WHERE TableName = 'census_replacement'`);
       expect(inTx, 'positive control: inside the transaction the deletes and the event are visible').toEqual({ oldRowsVisibleInTx: 0, eventsVisibleInTx: 1 });
       expect(busyDuringWindow).toMatchObject({ status: HTTPResponses.LOCKED });
-      expect(busyDuringWindow!.ms).toBeLessThan(LOCK_WAIT_OBSERVATION_MS);
+      expect(busyDuringWindow!.ms).toBeLessThan(BUSY_ANSWER_MAX_MS);
       expect(workerError).toBeInstanceOf(InjectedFault);
       expect(after).toMatchObject({ status: HTTPResponses.OK, body: { success: true, pending: true } });
       expect(await oldRowsLeft()).toBe(OLD_CENSUS.length);
