@@ -31,6 +31,7 @@ import {
   runCensusReplacementUnits,
   stageMeasurementChunk,
   StagedRowsMismatchError,
+  type CensusReplacementGuard,
   type CensusReplacementOwner,
   type CensusReplacementParams,
   type CensusReplacementTarget,
@@ -927,6 +928,104 @@ describe('runCensusReplacementUnits with a caller-supplied owner (#561)', () => 
     expect(harness.transactions).toHaveLength(expectedTransactions);
     expect(harness.transactions.at(-1)!.statements, 'the transaction that saw the marker ran no window statement').toEqual([]);
     expect(owner.recordCompletion).not.toHaveBeenCalled();
+  });
+});
+
+describe('runCensusReplacementUnits with a census-replacement guard (#641)', () => {
+  const TARGET: CensusReplacementTarget = {
+    schema: SCHEMA,
+    plotID: PLOT_ID,
+    censusID: CENSUS_ID,
+    incomingBatchIDs: [BATCH_ID],
+    summary: { recordID: 'guard-test:replacement', fileName: FILE_NAME, batchID: BATCH_ID, changedBy: 'guard-test' }
+  };
+  const PROCEED_OWNER: CensusReplacementOwner = { lockForUnit: async () => 'proceed', recordCompletion: async () => undefined };
+  const NO_ROWS_SCRIPT: ReplacementScript = { measurementPages: [{ cursor: 'zero', rows: 0 }], legacy: [0], metrics: [0] };
+  const METRICS_ONLY_SCRIPT: ReplacementScript = { measurementPages: [{ cursor: 'zero', rows: 0 }], legacy: [0], metrics: [SHORT_WINDOW_ROWS] };
+  const GUARD_STEP = { CHECK: 'check', MARK: 'mark' } as const;
+
+  function recordingGuard(harness: ReturnType<typeof makeReplacementConnectionManager>) {
+    const calls: Array<{ step: (typeof GUARD_STEP)[keyof typeof GUARD_STEP]; transactionNumber: number }> = [];
+    const guard: CensusReplacementGuard = {
+      checkBeforeUnit: async () => {
+        calls.push({ step: GUARD_STEP.CHECK, transactionNumber: harness.transactions.length });
+      },
+      markStarted: async () => {
+        calls.push({ step: GUARD_STEP.MARK, transactionNumber: harness.transactions.length });
+      }
+    };
+    return { guard, calls };
+  }
+
+  it('checks before the first deleting window, marks in the transaction that deleted, and leaves every later unit alone', async () => {
+    const harness = makeReplacementConnectionManager(SINGLE_SHORT_WINDOW_SCRIPT);
+    const { guard, calls } = recordingGuard(harness);
+
+    const result = await runCensusReplacementUnits(harness.connectionManager, TARGET, PROCEED_OWNER, guard);
+
+    console.log(`[guard] result=${JSON.stringify(result)} calls=${JSON.stringify(calls)} transactions=${harness.transactions.length}`);
+    expect(result.deletedRows).toBe(SHORT_WINDOW_ROWS);
+    expect(calls, 'one check and one mark, both inside the first window transaction').toEqual([
+      { step: GUARD_STEP.CHECK, transactionNumber: 1 },
+      { step: GUARD_STEP.MARK, transactionNumber: 1 }
+    ]);
+  });
+
+  it('does not mark a unit that deleted nothing, and marks in the first later unit that changed rows', async () => {
+    const harness = makeReplacementConnectionManager(METRICS_ONLY_SCRIPT);
+    const { guard, calls } = recordingGuard(harness);
+
+    await runCensusReplacementUnits(harness.connectionManager, TARGET, PROCEED_OWNER, guard);
+
+    console.log(`[guard] calls=${JSON.stringify(calls)}`);
+    expect(calls).toEqual([
+      { step: GUARD_STEP.CHECK, transactionNumber: 1 },
+      { step: GUARD_STEP.CHECK, transactionNumber: 2 },
+      { step: GUARD_STEP.CHECK, transactionNumber: 3 },
+      { step: GUARD_STEP.MARK, transactionNumber: 3 }
+    ]);
+  });
+
+  it('marks in the completion unit when no unit deleted a row', async () => {
+    const harness = makeReplacementConnectionManager(NO_ROWS_SCRIPT);
+    const { guard, calls } = recordingGuard(harness);
+
+    const result = await runCensusReplacementUnits(harness.connectionManager, TARGET, PROCEED_OWNER, guard);
+
+    console.log(`[guard] result=${JSON.stringify(result)} calls=${JSON.stringify(calls)}`);
+    expect(result.deletedRows).toBe(0);
+    expect(calls).toEqual([
+      { step: GUARD_STEP.CHECK, transactionNumber: 1 },
+      { step: GUARD_STEP.CHECK, transactionNumber: 2 },
+      { step: GUARD_STEP.CHECK, transactionNumber: 3 },
+      { step: GUARD_STEP.CHECK, transactionNumber: 4 },
+      { step: GUARD_STEP.MARK, transactionNumber: 4 }
+    ]);
+  });
+
+  it('rolls the transaction back and runs no later unit when the mark cannot be written', async () => {
+    const harness = makeReplacementConnectionManager(SINGLE_SHORT_WINDOW_SCRIPT);
+    const markFailure = new Error('the event could not be recorded');
+    const guard: CensusReplacementGuard = {
+      checkBeforeUnit: async () => undefined,
+      markStarted: async () => {
+        throw markFailure;
+      }
+    };
+
+    await expect(runCensusReplacementUnits(harness.connectionManager, TARGET, PROCEED_OWNER, guard)).rejects.toBe(markFailure);
+
+    console.log(describeTransactions(harness.transactions));
+    expect(harness.transactions.map(transaction => transaction.outcome)).toEqual(['rolled_back']);
+  });
+
+  it('runs with no guard exactly as before', async () => {
+    const harness = makeReplacementConnectionManager(SINGLE_SHORT_WINDOW_SCRIPT);
+
+    const result = await runCensusReplacementUnits(harness.connectionManager, TARGET, PROCEED_OWNER);
+
+    expect(result.outcome).toBe('replaced');
+    expect(harness.transactions.every(transaction => transaction.outcome === 'committed')).toBe(true);
   });
 });
 

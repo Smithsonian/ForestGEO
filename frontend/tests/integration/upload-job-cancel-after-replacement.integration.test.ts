@@ -129,8 +129,18 @@ vi.mock('@/lib/background-jobs/repository', async importOriginal => {
 import { applyCatalogMigrationsForTests } from '../setup/catalog-migrations';
 import { seedCatalogTables } from './admin-provision/_shared';
 import { testDbServerOptions } from '../setup/test-db-connection';
-import { createUploadBackgroundJob, getBackgroundJob, heartbeatBackgroundJob } from '@/lib/background-jobs/repository';
-import { runJobIfClaimable, type WorkerDeps } from '@/lib/background-jobs/worker';
+import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
+import { seedArcgisImport, type ArcgisImportScope, type SeededArcgisImport } from '../setup/arcgis-commit-fixtures';
+import {
+  createUploadBackgroundJob,
+  finalizeJobAsSystem,
+  findStaleRunningJobs,
+  getBackgroundJob,
+  heartbeatBackgroundJob,
+  lockJobForCensusReplacement,
+  recordCensusReplacementStarted
+} from '@/lib/background-jobs/repository';
+import { runJobIfClaimable, STALE_LEASE_THRESHOLD_MS, type WorkerDeps } from '@/lib/background-jobs/worker';
 import type { BackgroundJobFileRecord } from '@/lib/background-jobs/types';
 import { ensureUploadSessionsTable } from '@/config/uploadsessiontracker';
 import { findInterruptedUpload } from '@/lib/uploads/interrupted-upload';
@@ -140,11 +150,20 @@ import { UploadMode } from '@/config/uploadmodes';
 import { HTTPResponses } from '@/config/macros';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { POST as postUploadJobAction } from '@/app/api/uploadjobs/[jobId]/route';
+import { sweepOnce } from '@/lib/background-jobs/sweeper';
+import { CancelRequestedBeforeReplacementError } from '@/lib/background-jobs/errors';
+import { runCensusReplacementUnits, type CensusReplacementGuard, type CensusReplacementOwner } from '@/lib/uploads/stage-measurements';
+import { buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
+import { ensureArcgisImportTables } from '@/lib/arcgis/import-session';
+import { sanitizeUploadFileName } from '@/lib/uploads/file-names';
 
 const TEST_USER = 'issue-641@forestgeo.test';
 const BLOB_CONTAINER = 'issue-641-container';
 const FILE1_NAME = 'clean-reupload-one.csv';
 const FILE2_NAME = 'clean-reupload-two.csv';
+const FILE3_NAME = 'revisions-three.csv';
+const ARCGIS_FILE_NAME = 'issue-641-arcgis.xlsx';
+const ARCGIS_ROW_COUNT = 4;
 const CSV_HEADER = 'tag,stemtag,spcode,quadrat,lx,ly,dbh,hom,date,codes';
 const MEASUREMENT_DATE = '2024-03-15';
 const FILE1_VALID_ROW_COUNT = 5;
@@ -164,7 +183,10 @@ const FILE2_CSV = [
   `N2003,1,PINUST,Q03,4.5,7.5,32.1,1.3,${MEASUREMENT_DATE},A`,
   `N2004,1,FAGUGR,Q01,6.5,5.5,17.2,1.3,${MEASUREMENT_DATE},A`
 ].join('\n');
-const FIXTURE_TEXTS: Record<string, string> = { [FILE1_NAME]: FILE1_CSV, [FILE2_NAME]: FILE2_CSV };
+const FILE3_CSV = [CSV_HEADER, `N3001,1,ACERRU,Q01,0.7,1.7,13.5,1.3,${MEASUREMENT_DATE},A`, `N3002,1,QUERCO,Q02,2.7,9.7,23.4,1.3,${MEASUREMENT_DATE},A`].join(
+  '\n'
+);
+const FIXTURE_TEXTS: Record<string, string> = { [FILE1_NAME]: FILE1_CSV, [FILE2_NAME]: FILE2_CSV, [FILE3_NAME]: FILE3_CSV };
 const OLD_CENSUS = [
   { treeTag: 'OLD-1', stemTag: '1', speciesCode: 'ACERRU', quadratName: 'Q01', x: 1.1, y: 1.1, dbh: 11.25, hom: 1.3, date: MEASUREMENT_DATE },
   { treeTag: 'OLD-2', stemTag: '1', speciesCode: 'QUERCO', quadratName: 'Q02', x: 2.2, y: 2.2, dbh: 22.5, hom: 1.3, date: MEASUREMENT_DATE },
@@ -193,6 +215,16 @@ const UPLOAD_JOB_BUSY_CODE = 'UPLOAD_JOB_BUSY';
 const STATE_CONFLICT_MESSAGE = 'Upload job cannot be cancelled from its current state';
 const REPLACEMENT_STARTED_EVENT = 'census_replacement_started';
 const MISSING_JOB_ID = 987654321;
+const REPLACING_CENSUS_PROGRESS_MESSAGE = 'Replacing existing census data';
+const BULK_INGESTION_CALL = /^\s*CALL\s+\S+\.bulkingestionprocess/i;
+const INCOMING_PROBE_BATCH = 'issue641-incoming-batch';
+const INJECTED_WINDOW_FAULT = 'injected fault before the replacement window committed';
+const STALE_LEASE_SECONDS = STALE_LEASE_THRESHOLD_MS / 1000;
+/** A last heartbeat older than the stale threshold: the window began long after the previous tick. */
+const AGED_HEARTBEAT_SECONDS = 200;
+/** N2a residual: a threshold the test can outlast, standing in for a window longer than STALE_LEASE_SECONDS. */
+const SHORT_STALE_SECONDS = 2;
+const SESSION_ORDER_GAP_MS = 1_100;
 /** How long a request must stay unsettled to count as waiting on a lock. */
 const LOCK_WAIT_OBSERVATION_MS = 1_500;
 const PROBE_WORKER_ID = 'probe-worker';
@@ -223,6 +255,16 @@ async function endTransactionAndRelease(connection: PoolConnection): Promise<voi
   connection.release();
 }
 
+class InjectedFault extends Error {}
+
+function barrier(): { reached: Promise<void>; markReached: () => void; opened: Promise<void>; open: () => void } {
+  let markReached!: () => void;
+  let open!: () => void;
+  const reached = new Promise<void>(resolve => (markReached = resolve));
+  const opened = new Promise<void>(resolve => (open = resolve));
+  return { reached, markReached, opened, open };
+}
+
 describe('cancel after the census replacement started (#641)', () => {
   let connection: Connection;
   let testData: TestData;
@@ -232,6 +274,7 @@ describe('cancel after the census replacement started (#641)', () => {
   let censusID: number;
   let catalogPool: Pool;
   let oldCoreMeasurementIDs: number[];
+  let arcgisScope: ArcgisImportScope;
   const cm = () => ConnectionManager.getInstance();
 
   beforeAll(async () => {
@@ -256,6 +299,8 @@ describe('cancel after the census replacement started (#641)', () => {
       [schema]
     );
     await ensureUploadSessionsTable(schema);
+    await ensureArcgisImportTables(schema);
+    arcgisScope = { schema, plotID, censusID, speciesCode: testData.species[0].SpeciesCode, quadratName: testData.quadrats[0].QuadratName };
     sharedState.session = { user: { email: TEST_USER, name: TEST_USER, userStatus: 'field crew', sites: [{ schemaName: schema }] } };
   }, 120000);
 
@@ -280,6 +325,8 @@ describe('cancel after the census replacement started (#641)', () => {
       sharedState.activeTransactionID = null;
     }
     await cleanupTestMeasurements(connection, testData, { additionalTables: ['unifiedchangelog', 'upload_sessions', 'validation_runs'] });
+    await connection.query('DELETE FROM arcgis_import_rows');
+    await connection.query('DELETE FROM arcgis_import_sessions');
     await catalogPool.query(`DELETE FROM catalog.background_job_events`);
     await catalogPool.query(`DELETE FROM catalog.background_job_files`);
     await catalogPool.query(`DELETE FROM catalog.background_jobs`);
@@ -317,6 +364,81 @@ describe('cancel after the census replacement started (#641)', () => {
     }
   };
 
+  async function createArcgisJob(seeded: SeededArcgisImport): Promise<number> {
+    const job = await createUploadBackgroundJob(
+      catalogPool,
+      {
+        schema,
+        plotID,
+        censusID,
+        uploadMode: UploadMode.CLEAN_REUPLOAD,
+        sourceFormat: SourceFormat.arcgis_xlsx,
+        formType: FormType.measurements,
+        payload: { arcgisImportSession: { importSessionId: seeded.importSessionId, fileName: seeded.fileName, rowCount: seeded.rowCount } },
+        files: [
+          {
+            fileName: sanitizeUploadFileName(seeded.fileName),
+            blobContainer: BLOB_CONTAINER,
+            blobName: `uploads/${seeded.fileName}`,
+            expectedRows: seeded.rowCount
+          }
+        ]
+      },
+      TEST_USER
+    );
+    return job.jobID;
+  }
+
+  const arcgisDeps: WorkerDeps = {
+    fetchFileText: async file => {
+      throw new Error(`an ArcGIS job must not download ${file.fileName}`);
+    }
+  };
+
+  async function setLastTry(jobID: number): Promise<void> {
+    await catalogPool.query(`UPDATE catalog.background_jobs SET RetryCount = MaxRetries - 1 WHERE JobID = ?`, [jobID]);
+  }
+
+  async function makeDue(jobID: number): Promise<void> {
+    await catalogPool.query(`UPDATE catalog.background_jobs SET NextAttemptAt = NOW() - INTERVAL 1 SECOND WHERE JobID = ?`, [jobID]);
+  }
+
+  async function deleteOldCensus(): Promise<void> {
+    await connection.query(`DELETE FROM coremeasurements WHERE CoreMeasurementID IN (?)`, [oldCoreMeasurementIDs]);
+  }
+
+  async function oldRowsLeft(): Promise<number> {
+    const [old] = await connection.query<RowDataPacket[]>(`SELECT COUNT(*) AS n FROM coremeasurements WHERE CoreMeasurementID IN (?)`, [oldCoreMeasurementIDs]);
+    return Number(old[0].n);
+  }
+
+  async function validatedRows(): Promise<number> {
+    const [validated] = await connection.query<RowDataPacket[]>(`SELECT COUNT(*) AS n FROM coremeasurements WHERE CensusID = ? AND IsValidated = 1`, [
+      censusID
+    ]);
+    return Number(validated[0].n);
+  }
+
+  async function replacementEventSessions(jobID: number): Promise<string[]> {
+    const [rows] = await catalogPool.query<RowDataPacket[]>(
+      `SELECT JSON_UNQUOTE(JSON_EXTRACT(Details, '$.uploadSessionID')) AS uploadSessionID FROM catalog.background_job_events WHERE JobID = ? AND EventType = ? ORDER BY EventID`,
+      [jobID, REPLACEMENT_STARTED_EVENT]
+    );
+    return rows.map(row => String(row.uploadSessionID));
+  }
+
+  async function jobSessions(jobID: number): Promise<Array<{ sessionID: string; state: string; markerSet: number }>> {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT session_id, state, census_replacement_completed_at IS NOT NULL AS markerSet FROM upload_sessions WHERE file_id = ? ORDER BY created_at, session_id`,
+      [`async-job-${jobID}`]
+    );
+    return rows.map(row => ({ sessionID: String(row.session_id), state: String(row.state), markerSet: Number(row.markerSet) }));
+  }
+
+  async function notice() {
+    return findInterruptedUpload(cm(), schema, plotID, censusID);
+  }
+
   /** The route as Next.js serves it: an error the route does not map reaches the framework as a 500. */
   async function pressCancel(jobID: number): Promise<{ status: number; body: Record<string, unknown> }> {
     const request = new NextRequest(`http://localhost/api/uploadjobs/${jobID}?schema=${schema}`, {
@@ -353,9 +475,12 @@ describe('cancel after the census replacement started (#641)', () => {
     return rows.map(row => String(row.EventType));
   }
 
-  async function jobRow(jobID: number): Promise<{ status: string; workerID: string | null }> {
-    const [rows] = await catalogPool.query<RowDataPacket[]>(`SELECT Status, WorkerID FROM catalog.background_jobs WHERE JobID = ?`, [jobID]);
-    return { status: String(rows[0].Status), workerID: rows[0].WorkerID ?? null };
+  async function jobRow(jobID: number): Promise<{ status: string; workerID: string | null; heartbeatAgeSeconds: number | null }> {
+    const [rows] = await catalogPool.query<RowDataPacket[]>(
+      `SELECT Status, WorkerID, TIMESTAMPDIFF(SECOND, WorkerHeartbeatAt, NOW()) AS age FROM catalog.background_jobs WHERE JobID = ?`,
+      [jobID]
+    );
+    return { status: String(rows[0].Status), workerID: rows[0].WorkerID ?? null, heartbeatAgeSeconds: rows[0].age === null ? null : Number(rows[0].age) };
   }
 
   async function writeReplacementEvent(jobID: number, uploadSessionID = 'seeded-session'): Promise<void> {
@@ -384,6 +509,182 @@ describe('cancel after the census replacement started (#641)', () => {
     expect(await newRowsByFile()).toEqual({ [FILE1_NAME]: FILE1_VALID_ROW_COUNT, [FILE2_NAME]: FILE2_VALID_ROW_COUNT });
     expect(await findInterruptedUpload(cm(), schema, plotID, censusID)).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
   }, 180000);
+
+  it('C0 (event): an uncancelled Clean Re-Upload records one replacement event, for the session of the attempt that ran it', async () => {
+    const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+
+    await runJobIfClaimable(jobID, fixtureDeps);
+
+    expect(await replacementEventSessions(jobID), 'the replacement is recorded once, for the attempt that ran it').toEqual(
+      (await jobSessions(jobID)).map(session => session.sessionID)
+    );
+  }, 180000);
+
+  describe('slice A through the worker and the route', () => {
+    it('R1 (the issue): Cancel pressed while the new file ingests is refused and the job finishes', async () => {
+      const jobID = await createJob([FILE1_NAME]);
+      let cancelResponse: Awaited<ReturnType<typeof pressCancel>> | null = null;
+      sharedState.onSchemaQuery = async query => {
+        if (cancelResponse || !BULK_INGESTION_CALL.test(query)) return;
+        cancelResponse = await pressCancel(jobID);
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      expect(cancelResponse!.status, 'a cancel after the replacement started must be refused').toBe(HTTPResponses.CONFLICT);
+      expect(cancelResponse!.body.code).toBe(CANCEL_REFUSED_CODE);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('completed');
+      expect(await validatedRows()).toBeGreaterThan(0);
+    }, 180000);
+
+    it('R2 (race, just before): a cancel during the "Replacing existing census data" write is accepted and nothing is deleted', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      let cancelResponse: Awaited<ReturnType<typeof pressCancel>> | null = null;
+      sharedState.onJobStatusWrite = async update => {
+        if (cancelResponse || update.eventMessage !== REPLACING_CENSUS_PROGRESS_MESSAGE) return;
+        cancelResponse = await pressCancel(jobID);
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      expect(cancelResponse!.status).toBe(HTTPResponses.OK);
+      expect(cancelResponse!.body).toEqual({ success: true, pending: true });
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
+      expect(sharedState.statementLog.filter(sql => CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE.test(sql))).toEqual([]);
+      expect(await oldRowsLeft()).toBe(OLD_CENSUS.length);
+      expect(await replacementEventSessions(jobID)).toEqual([]);
+    }, 180000);
+
+    it('R3 (N2b, race at the first delete): Cancel while the first destructive window is open answers 423 after its tries and changes nothing; after the commit it is refused', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      let duringWindow: Record<string, unknown> | null = null;
+      let windowCancel: Promise<Awaited<ReturnType<typeof pressCancel>>> | null = null;
+      let afterCommit: Awaited<ReturnType<typeof pressCancel>> | null = null;
+      sharedState.onSchemaQuery = async query => {
+        if (!windowCancel && CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE.test(query)) {
+          const startedAt = Date.now();
+          windowCancel = pressCancel(jobID);
+          const settled = await settledWithin(windowCancel, LOCK_WAIT_OBSERVATION_MS);
+          duringWindow = {
+            settledWhileWindowOpen: settled,
+            elapsedMs: Date.now() - startedAt,
+            committedStatus: (await jobRow(jobID)).status,
+            cancelRequestedEvents: await countEventsOfType(jobID, 'cancel_requested')
+          };
+          return;
+        }
+        if (windowCancel && !afterCommit && BULK_INGESTION_CALL.test(query)) afterCommit = await pressCancel(jobID);
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      const windowResponse = await windowCancel!;
+      expect(windowResponse.status, 'a cancel that meets the open window is answered busy, not accepted').toBe(HTTPResponses.LOCKED);
+      expect(windowResponse.body).toEqual({ error: BUSY_MESSAGE, code: UPLOAD_JOB_BUSY_CODE });
+      expect(duringWindow).toMatchObject({ settledWhileWindowOpen: true, committedStatus: 'running', cancelRequestedEvents: 0 });
+      expect(afterCommit!.status).toBe(HTTPResponses.CONFLICT);
+      expect(afterCommit!.body.code).toBe(CANCEL_REFUSED_CODE);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('completed');
+      expect(await newRowsByFile()).toEqual({ [FILE1_NAME]: FILE1_VALID_ROW_COUNT, [FILE2_NAME]: FILE2_VALID_ROW_COUNT });
+    }, 180000);
+
+    it('R3b (rollback): the window fails before commit; the busy cancel changed nothing, and a later cancel is accepted with the old census intact', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      let windowCancel: Promise<Awaited<ReturnType<typeof pressCancel>>> | null = null;
+      sharedState.onSchemaQuery = async query => {
+        if (windowCancel || !CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE.test(query)) return;
+        windowCancel = pressCancel(jobID);
+        await settledWithin(windowCancel, LOCK_WAIT_OBSERVATION_MS);
+        throw new InjectedFault(INJECTED_WINDOW_FAULT);
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      sharedState.onSchemaQuery = null;
+      const windowResponse = await windowCancel!;
+      const statusAfterRollback = (await getBackgroundJob(catalogPool, jobID))!.status;
+      const laterCancel = await pressCancel(jobID);
+      expect(windowResponse.status).toBe(HTTPResponses.LOCKED);
+      expect(statusAfterRollback, 'the rolled-back window parks the job for a retry').toBe('waiting_retry');
+      expect(laterCancel.status, 'nothing was deleted, so the cancel is accepted').toBe(HTTPResponses.OK);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
+      expect(await oldRowsLeft(), 'the old census is intact').toBe(OLD_CENSUS.length);
+      expect(await replacementEventSessions(jobID), 'the rolled-back mark left no event').toEqual([]);
+    }, 180000);
+
+    it('R4: a job parked waiting_retry after the replacement cannot be cancelled', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventMessage === `Ingesting ${FILE2_NAME}`) throw new Error('injected fault while ingesting file two');
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      sharedState.onJobStatusWrite = null;
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('waiting_retry');
+      const cancelResponse = await pressCancel(jobID);
+      expect(cancelResponse.status).toBe(HTTPResponses.CONFLICT);
+      expect(cancelResponse.body.code).toBe(CANCEL_REFUSED_CODE);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('waiting_retry');
+    }, 180000);
+
+    it('R6 (ArcGIS Clean Re-Upload): Cancel pressed while the import ingests is refused', async () => {
+      const seeded = await seedArcgisImport(arcgisScope, ARCGIS_FILE_NAME, ARCGIS_ROW_COUNT, 'A641-', TEST_USER);
+      const jobID = await createArcgisJob(seeded);
+      let cancelResponse: Awaited<ReturnType<typeof pressCancel>> | null = null;
+      sharedState.onSchemaQuery = async query => {
+        if (cancelResponse || !BULK_INGESTION_CALL.test(query)) return;
+        cancelResponse = await pressCancel(jobID);
+      };
+      await runJobIfClaimable(jobID, arcgisDeps);
+      expect(await oldRowsLeft(), 'the ArcGIS commit replaced the census before ingesting').toBe(0);
+      expect(cancelResponse!.status, 'a cancel after the ArcGIS replacement started must be refused').toBe(HTTPResponses.CONFLICT);
+      expect(cancelResponse!.body.code).toBe(CANCEL_REFUSED_CODE);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('completed');
+    }, 180000);
+
+    it('R7 (empty census): Cancel pressed while the first upload ingests is refused (the point of no return is Unit D)', async () => {
+      await deleteOldCensus();
+      const jobID = await createJob([FILE1_NAME]);
+      let cancelResponse: Awaited<ReturnType<typeof pressCancel>> | null = null;
+      sharedState.onSchemaQuery = async query => {
+        if (cancelResponse || !BULK_INGESTION_CALL.test(query)) return;
+        cancelResponse = await pressCancel(jobID);
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      expect(cancelResponse!.status).toBe(HTTPResponses.CONFLICT);
+      expect(cancelResponse!.body.code).toBe(CANCEL_REFUSED_CODE);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('completed');
+    }, 180000);
+    it('F7: s1 replaces and parks, a revisions upload C completes, the s2 retry (alreadyIngesting) fails: s2 inherits no evidence and C settles the census', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventMessage === `Ingesting ${FILE2_NAME}`) throw new Error('injected fault while ingesting file two (s1)');
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      sharedState.onJobStatusWrite = null;
+      const afterS1 = {
+        status: (await getBackgroundJob(catalogPool, jobID))!.status,
+        sessions: await jobSessions(jobID),
+        events: await replacementEventSessions(jobID)
+      };
+      await sleep(SESSION_ORDER_GAP_MS);
+
+      const revisionsJobID = await createJob([FILE3_NAME], UploadMode.REVISIONS);
+      await runJobIfClaimable(revisionsJobID, fixtureDeps);
+      const cStatus = (await getBackgroundJob(catalogPool, revisionsJobID))!.status;
+      await sleep(SESSION_ORDER_GAP_MS);
+
+      await makeDue(jobID);
+      await setLastTry(jobID);
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventMessage === `Ingesting ${FILE2_NAME}`) throw new Error('injected fault while ingesting file two (s2, last try)');
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      sharedState.onJobStatusWrite = null;
+
+      const sessions = await jobSessions(jobID);
+      const [s1, s2] = sessions;
+      expect(afterS1.status, 's1 parks after replacing and loading file one').toBe('waiting_retry');
+      expect(afterS1.events, 's1 recorded its replacement').toEqual([afterS1.sessions[0].sessionID]);
+      expect(cStatus, 'C completes').toBe('completed');
+      expect((await getBackgroundJob(catalogPool, jobID))!.status, 's2 fails for good').toBe('failed');
+      expect(sessions.length).toBe(2);
+      expect(s2.markerSet, 's2 ran the alreadyIngesting completion (Unit D) without deleting').toBe(1);
+      expect(await replacementEventSessions(jobID), 's2 inherited the replacement and recorded none of its own').toEqual([s1.sessionID]);
+      expect(await notice(), "C's completed upload is newer than the only session that replaced").toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    }, 300000);
+  });
 
   describe('the route answers a cancel from the locked evidence', () => {
     it.each(['queued', 'running', 'waiting_retry'])(
@@ -738,5 +1039,299 @@ describe('cancel after the census replacement started (#641)', () => {
         await endTransactionAndRelease(canceller);
       }
     }, 60000);
+  });
+
+  describe('the guard protocol and the Cancel lock', () => {
+    function guardFor(jobID: number): CensusReplacementGuard {
+      return {
+        checkBeforeUnit: tx => lockJobForCensusReplacement(tx, jobID, PROBE_WORKER_ID),
+        markStarted: tx => recordCensusReplacementStarted(tx, jobID, { attemptID: PROBE_WORKER_ID, uploadSessionID: 'probe-session' })
+      };
+    }
+
+    /** Revision 1's guard: a locking read with no lease renewal. The control that shows the N2a test can fail. */
+    function revisionOneGuardFor(jobID: number): CensusReplacementGuard {
+      return {
+        checkBeforeUnit: async tx => {
+          await tx.query(`SELECT Status FROM catalog.background_jobs WHERE JobID = ? AND WorkerID = ? FOR UPDATE`, [jobID, PROBE_WORKER_ID]);
+        },
+        markStarted: guardFor(jobID).markStarted
+      };
+    }
+
+    const owner: CensusReplacementOwner = { lockForUnit: async () => 'proceed', recordCompletion: async () => undefined };
+
+    function target() {
+      return {
+        schema,
+        plotID,
+        censusID,
+        incomingBatchIDs: [INCOMING_PROBE_BATCH],
+        summary: {
+          recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.backgroundJobFile, 641),
+          fileName: FILE1_NAME,
+          batchID: INCOMING_PROBE_BATCH,
+          changedBy: TEST_USER
+        }
+      };
+    }
+
+    /**
+     * Runs the guarded replacement and holds its first destructive window open at the coremeasurements DELETE while `body` observes.
+     * Whatever `body` does, the window is opened again and the run and every request it started are joined before the test ends,
+     * so a failed assertion never leaves a transaction parked with its locks. A run that ends before a window is held fails at once.
+     */
+    async function withFirstWindowHeld<T>(
+      guard: CensusReplacementGuard,
+      body: (window: {
+        run: ReturnType<typeof runCensusReplacementUnits>;
+        gate: ReturnType<typeof barrier>;
+        track: (pending: Promise<unknown>) => void;
+      }) => Promise<T>
+    ): Promise<T> {
+      const gate = barrier();
+      const pending: Array<Promise<unknown>> = [];
+      let held = false;
+      sharedState.onSchemaQuery = async query => {
+        if (held || !CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE.test(query)) return;
+        held = true;
+        gate.markReached();
+        await gate.opened;
+      };
+      const run = runCensusReplacementUnits(cm(), target(), owner, guard);
+      run.catch(() => undefined);
+      try {
+        await Promise.race([gate.reached, run.then(() => Promise.reject(new Error('the run ended before the first window was held')))]);
+        return await body({ run, gate, track: promise => pending.push(promise) });
+      } finally {
+        gate.open();
+        await Promise.allSettled([run, ...pending]);
+      }
+    }
+
+    async function serverNow(): Promise<Date> {
+      const [rows] = await catalogPool.query<RowDataPacket[]>(`SELECT NOW() AS now`);
+      return new Date(rows[0].now);
+    }
+
+    async function heartbeatAt(jobID: number): Promise<Date> {
+      const [rows] = await catalogPool.query<RowDataPacket[]>(`SELECT WorkerHeartbeatAt FROM catalog.background_jobs WHERE JobID = ?`, [jobID]);
+      return new Date(rows[0].WorkerHeartbeatAt);
+    }
+
+    async function sweeperDuringWindow(jobID: number, guard: CensusReplacementGuard, staleSeconds: number, holdBeforeSweepMs: number) {
+      return withFirstWindowHeld(guard, async ({ run, gate, track }) => {
+        const windowOpenAt = await serverNow();
+        const committedViewDuringWindow = await jobRow(jobID);
+        await sleep(holdBeforeSweepMs);
+        const staleScan = (await findStaleRunningJobs(catalogPool, staleSeconds)).map(job => job.jobID);
+        const reclaim = finalizeJobAsSystem(catalogPool, jobID, 'waiting_retry', 'stale lease', new Date(), staleSeconds);
+        track(reclaim);
+        const reclaimSettledWhileOpen = await settledWithin(reclaim, LOCK_WAIT_OBSERVATION_MS);
+        gate.open();
+        const runResult = await run;
+        const reclaimed = await reclaim;
+        return {
+          windowOpenAt,
+          committedViewDuringWindow,
+          staleScanFoundJob: staleScan.includes(jobID),
+          reclaimSettledWhileOpen,
+          reclaimed,
+          deletedRows: runResult.deletedRows,
+          after: await jobRow(jobID),
+          heartbeatAt: await heartbeatAt(jobID),
+          events: await countEventsOfType(jobID, REPLACEMENT_STARTED_EVENT)
+        };
+      });
+    }
+
+    it('N2a: the guard renews the lease when the window opens; a sweeper queued behind a window shorter than the threshold does not reclaim the live job', async () => {
+      const jobID = await jobWithStatus('running', AGED_HEARTBEAT_SECONDS);
+      const result = await sweeperDuringWindow(jobID, guardFor(jobID), STALE_LEASE_SECONDS, 0);
+      expect(
+        result.committedViewDuringWindow.heartbeatAgeSeconds,
+        'the renewal is uncommitted, so a plain read still sees the aged heartbeat'
+      ).toBeGreaterThanOrEqual(AGED_HEARTBEAT_SECONDS);
+      expect(result.staleScanFoundJob, "the sweeper's plain scan picks the job").toBe(true);
+      expect(result.reclaimSettledWhileOpen, "the sweeper's locked recheck waits for the window").toBe(false);
+      expect(result.reclaimed, 'the recheck sees the heartbeat renewed at window start').toBe(false);
+      expect(result.after).toMatchObject({ status: 'running', workerID: PROBE_WORKER_ID });
+      expect(result.heartbeatAt.getTime(), 'renewed no earlier than the window opened (second resolution)').toBeGreaterThanOrEqual(
+        result.windowOpenAt.getTime() - 1000
+      );
+      expect(result.deletedRows).toBe(OLD_CENSUS.length);
+      expect(result.events).toBe(1);
+    }, 60000);
+
+    it('N2a control: Revision 1 guard (no renewal) under the same interleaving lets the sweeper reclaim the live job', async () => {
+      const jobID = await jobWithStatus('running', AGED_HEARTBEAT_SECONDS);
+      const result = await sweeperDuringWindow(jobID, revisionOneGuardFor(jobID), STALE_LEASE_SECONDS, 0);
+      expect(result.reclaimed).toBe(true);
+      expect(result.after).toMatchObject({ status: 'waiting_retry', workerID: null });
+    }, 60000);
+
+    it('N2a residual: a window that outlasts the stale threshold is still reclaimed after it commits (the deletes and the event stay)', async () => {
+      const jobID = await jobWithStatus('running', AGED_HEARTBEAT_SECONDS);
+      const result = await sweeperDuringWindow(jobID, guardFor(jobID), SHORT_STALE_SECONDS, (SHORT_STALE_SECONDS + 2) * 1000);
+      expect(result.reclaimed).toBe(true);
+      expect(result.after.status).toBe('waiting_retry');
+      expect(result.deletedRows).toBe(OLD_CENSUS.length);
+      expect(result.events).toBe(1);
+    }, 60000);
+
+    it('N2b: Cancel during the window answers 423 after its tries and changes nothing; the worker heartbeat waits; after the commit Cancel is refused', async () => {
+      const jobID = await jobWithStatus('running');
+      await withFirstWindowHeld(guardFor(jobID), async ({ run, gate, track }) => {
+        const startedAt = Date.now();
+        const cancel = await pressCancel(jobID);
+        const cancelMs = Date.now() - startedAt;
+        const heartbeat = heartbeatBackgroundJob(catalogPool, jobID, PROBE_WORKER_ID);
+        track(heartbeat);
+        const heartbeatSettledWhileOpen = await settledWithin(heartbeat, LOCK_WAIT_OBSERVATION_MS);
+        const during = { job: await jobRow(jobID), cancelRequestedEvents: await countEventsOfType(jobID, 'cancel_requested') };
+        gate.open();
+        await run;
+        const heartbeatAccepted = await heartbeat;
+        const afterCommit = await pressCancel(jobID);
+        expect(cancel.status).toBe(HTTPResponses.LOCKED);
+        expect(cancel.body.code).toBe(UPLOAD_JOB_BUSY_CODE);
+        expect(cancelMs, 'Cancel tries again for about a second and does not wait for the window').toBeGreaterThanOrEqual(BUSY_RETRY_MIN_MS);
+        expect(cancelMs).toBeLessThan(BUSY_ANSWER_MAX_MS);
+        expect(during).toEqual({ job: expect.objectContaining({ status: 'running' }), cancelRequestedEvents: 0 });
+        expect(heartbeatSettledWhileOpen).toBe(false);
+        expect(heartbeatAccepted).toBe(true);
+        expect(afterCommit.status).toBe(HTTPResponses.CONFLICT);
+        expect(afterCommit.body.code).toBe(CANCEL_REFUSED_CODE);
+        expect((await jobRow(jobID)).status).toBe('running');
+      });
+    }, 60000);
+
+    it('P6 (cancel first): the guard waits for the uncommitted cancel, then stops before any delete; the old census is intact', async () => {
+      const jobID = await jobWithStatus('running');
+      const canceller = await catalogPool.getConnection();
+      let run: ReturnType<typeof runCensusReplacementUnits> | null = null;
+      try {
+        await canceller.beginTransaction();
+        await canceller.query(`SELECT Status FROM catalog.background_jobs WHERE JobID = ? FOR UPDATE NOWAIT`, [jobID]);
+        await canceller.query(`UPDATE catalog.background_jobs SET Status = 'cancel_requested' WHERE JobID = ?`, [jobID]);
+        sharedState.statementLog = [];
+        run = runCensusReplacementUnits(cm(), target(), owner, guardFor(jobID));
+        const workerSettledWhileCancelOpen = await settledWithin(run, LOCK_WAIT_OBSERVATION_MS);
+        const replacementStatementsWhileWaiting = sharedState.statementLog.filter(
+          sql => CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_ID_SELECT.test(sql) || CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE.test(sql)
+        ).length;
+        await canceller.commit();
+        const workerError = await run.then(
+          () => null,
+          (error: unknown) => error
+        );
+        expect(workerSettledWhileCancelOpen).toBe(false);
+        expect(replacementStatementsWhileWaiting).toBe(0);
+        expect(workerError).toBeInstanceOf(CancelRequestedBeforeReplacementError);
+        expect(await oldRowsLeft()).toBe(OLD_CENSUS.length);
+        expect(await countEventsOfType(jobID, REPLACEMENT_STARTED_EVENT)).toBe(0);
+      } finally {
+        await endTransactionAndRelease(canceller);
+        await run?.catch(() => undefined);
+      }
+    }, 60000);
+
+    it('P7 (rollback): the window fails after its deletes and event; nothing survives, the cancel meanwhile is busy, and a cancel afterwards is accepted', async () => {
+      const jobID = await jobWithStatus('running');
+      const real = guardFor(jobID);
+      let inTx: Record<string, number> | null = null;
+      let busyDuringWindow: { status: number; ms: number } | null = null;
+      const faultingGuard: CensusReplacementGuard = {
+        checkBeforeUnit: real.checkBeforeUnit,
+        markStarted: async tx => {
+          await real.markStarted(tx);
+          const old = (await tx.query(`SELECT COUNT(*) AS n FROM coremeasurements WHERE CoreMeasurementID IN (?)`, [oldCoreMeasurementIDs])) as RowDataPacket[];
+          const events = (await tx.query(`SELECT COUNT(*) AS n FROM catalog.background_job_events WHERE JobID = ? AND EventType = ?`, [
+            jobID,
+            REPLACEMENT_STARTED_EVENT
+          ])) as RowDataPacket[];
+          inTx = { oldRowsVisibleInTx: Number(old[0].n), eventsVisibleInTx: Number(events[0].n) };
+          const startedAt = Date.now();
+          busyDuringWindow = { status: (await pressCancel(jobID)).status, ms: Date.now() - startedAt };
+          throw new InjectedFault(INJECTED_WINDOW_FAULT);
+        }
+      };
+      const workerError = await runCensusReplacementUnits(cm(), target(), owner, faultingGuard).then(
+        () => null,
+        (error: unknown) => error
+      );
+      const after = await pressCancel(jobID);
+      const [summaries] = await connection.query<RowDataPacket[]>(`SELECT COUNT(*) AS n FROM unifiedchangelog WHERE TableName = 'census_replacement'`);
+      expect(inTx, 'positive control: inside the transaction the deletes and the event are visible').toEqual({ oldRowsVisibleInTx: 0, eventsVisibleInTx: 1 });
+      expect(busyDuringWindow).toMatchObject({ status: HTTPResponses.LOCKED });
+      expect(busyDuringWindow!.ms).toBeLessThan(LOCK_WAIT_OBSERVATION_MS);
+      expect(workerError).toBeInstanceOf(InjectedFault);
+      expect(after).toMatchObject({ status: HTTPResponses.OK, body: { success: true, pending: true } });
+      expect(await oldRowsLeft()).toBe(OLD_CENSUS.length);
+      expect(await countEventsOfType(jobID, REPLACEMENT_STARTED_EVENT)).toBe(0);
+      expect(Number(summaries[0].n)).toBe(0);
+    }, 60000);
+
+    it('P8 (empty census): no unit deletes a row, so Unit D carries the mark', async () => {
+      await deleteOldCensus();
+      const jobID = await jobWithStatus('running');
+
+      const run = await runCensusReplacementUnits(cm(), target(), owner, guardFor(jobID));
+
+      expect(run.deletedRows).toBe(0);
+      expect(await countEventsOfType(jobID, REPLACEMENT_STARTED_EVENT)).toBe(1);
+    }, 60000);
+  });
+
+  describe('reclaim after a committed window, decided by the real sweeper', () => {
+    async function ageSessionHeartbeats(jobID: number): Promise<void> {
+      await connection.query(`UPDATE upload_sessions SET last_heartbeat = NOW() - INTERVAL ? SECOND WHERE file_id = ?`, [
+        AGED_HEARTBEAT_SECONDS,
+        `async-job-${jobID}`
+      ]);
+    }
+
+    /**
+     * The real worker commits its first destructive window; before its next site transaction, the lease is aged (standing in for a
+     * window that lasted longer than the threshold) and one real sweepOnce pass decides the job's fate.
+     */
+    async function runUntilReclaimedAfterFirstWindow(jobID: number) {
+      let windowTransactionID: string | null = null;
+      let swept: { statusAfterSweep: string; oldRowsLeft: number; cancel: Awaited<ReturnType<typeof pressCancel>> } | null = null;
+      sharedState.onSchemaQuery = async query => {
+        if (!windowTransactionID) {
+          if (CENSUS_REPLACEMENT_STATEMENT.MEASUREMENT_DELETE.test(query)) windowTransactionID = sharedState.activeTransactionID;
+          return;
+        }
+        if (swept || sharedState.activeTransactionID === windowTransactionID) return;
+        await catalogPool.query(`UPDATE catalog.background_jobs SET WorkerHeartbeatAt = NOW() - INTERVAL ? SECOND WHERE JobID = ?`, [
+          AGED_HEARTBEAT_SECONDS,
+          jobID
+        ]);
+        await sweepOnce(catalogPool, { dispatch: async () => undefined });
+        swept = { statusAfterSweep: (await jobRow(jobID)).status, oldRowsLeft: await oldRowsLeft(), cancel: await pressCancel(jobID) };
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      sharedState.onSchemaQuery = null;
+      const noticeWhileSessionFresh = await notice();
+      await ageSessionHeartbeats(jobID);
+      return { swept: swept!, noticeWhileSessionFresh, noticeOnceSessionStale: await notice() };
+    }
+
+    it('N2(ii) retries left: the sweeper parks the job; Cancel stays refused, View Data stays silent, and the next attempt completes', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      const result = await runUntilReclaimedAfterFirstWindow(jobID);
+      await makeDue(jobID);
+      await runJobIfClaimable(jobID, fixtureDeps);
+      expect(result.swept).toMatchObject({
+        statusAfterSweep: 'waiting_retry',
+        oldRowsLeft: 0,
+        cancel: { status: HTTPResponses.CONFLICT, body: { code: CANCEL_REFUSED_CODE } }
+      });
+      expect(result.noticeWhileSessionFresh).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.inProgress });
+      expect(result.noticeOnceSessionStale).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('completed');
+      expect(await newRowsByFile()).toEqual({ [FILE1_NAME]: FILE1_VALID_ROW_COUNT, [FILE2_NAME]: FILE2_VALID_ROW_COUNT });
+    }, 180000);
   });
 });
