@@ -130,6 +130,7 @@ import { applyCatalogMigrationsForTests } from '../setup/catalog-migrations';
 import { seedCatalogTables } from './admin-provision/_shared';
 import { testDbServerOptions } from '../setup/test-db-connection';
 import { CENSUS_REPLACEMENT_STATEMENT } from '../setup/census-replacement-statement-patterns';
+import { ARCGIS_COMMIT_STATEMENT } from '../setup/arcgis-commit-statement-patterns';
 import { seedArcgisImport, type ArcgisImportScope, type SeededArcgisImport } from '../setup/arcgis-commit-fixtures';
 import {
   createUploadBackgroundJob,
@@ -216,6 +217,7 @@ const STATE_CONFLICT_MESSAGE = 'Upload job cannot be cancelled from its current 
 const REPLACEMENT_STARTED_EVENT = 'census_replacement_started';
 const MISSING_JOB_ID = 987654321;
 const REPLACING_CENSUS_PROGRESS_MESSAGE = 'Replacing existing census data';
+const VALIDATION_PROGRESS_MESSAGE = 'Running post-ingestion validations';
 const BULK_INGESTION_CALL = /^\s*CALL\s+\S+\.bulkingestionprocess/i;
 const INCOMING_PROBE_BATCH = 'issue641-incoming-batch';
 const INJECTED_WINDOW_FAULT = 'injected fault before the replacement window committed';
@@ -437,6 +439,10 @@ describe('cancel after the census replacement started (#641)', () => {
 
   async function notice() {
     return findInterruptedUpload(cm(), schema, plotID, censusID);
+  }
+
+  async function writeCancelRequested(jobID: number): Promise<void> {
+    await catalogPool.query(`UPDATE catalog.background_jobs SET Status = 'cancel_requested' WHERE JobID = ? AND Status = 'running'`, [jobID]);
   }
 
   /** The route as Next.js serves it: an error the route does not map reaches the framework as a 500. */
@@ -684,6 +690,105 @@ describe('cancel after the census replacement started (#641)', () => {
       expect(await replacementEventSessions(jobID), 's2 inherited the replacement and recorded none of its own').toEqual([s1.sessionID]);
       expect(await notice(), "C's completed upload is newer than the only session that replaced").toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
     }, 300000);
+  });
+
+  describe('slice B (event-only evidence)', () => {
+    const INTERRUPTED_MAY_BE_INCOMPLETE = { status: INTERRUPTED_UPLOAD_STATUS.interrupted, censusMayBeIncomplete: true };
+
+    it('B2: failed for good after the replacement: interrupted', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      await setLastTry(jobID);
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventMessage === `Ingesting ${FILE2_NAME}`) throw new Error('injected fault while ingesting file two');
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('failed');
+      expect(await notice()).toMatchObject({ ...INTERRUPTED_MAY_BE_INCOMPLETE, sessionID: (await jobSessions(jobID))[0].sessionID });
+    }, 180000);
+
+    it('B3: cancelled before the replacement: none', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      sharedState.onJobStatusWrite = async update => {
+        if (update.eventMessage === REPLACING_CENSUS_PROGRESS_MESSAGE) await writeCancelRequested(jobID);
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('cancelled');
+      expect(await oldRowsLeft()).toBe(OLD_CENSUS.length);
+      expect(await notice()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    }, 180000);
+
+    it('B5: failed for good after a committed measurement window, marker unset: interrupted', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      await setLastTry(jobID);
+      sharedState.onSchemaQuery = query => {
+        if (CENSUS_REPLACEMENT_STATEMENT.METRICS_DELETE.test(query)) throw new InjectedFault('injected fault in the metrics unit');
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('failed');
+      expect(await oldRowsLeft(), 'unit A committed its deletes').toBe(0);
+      expect(
+        (await jobSessions(jobID)).map(session => session.markerSet),
+        'the completion marker was never set'
+      ).toEqual([0]);
+      expect(await notice()).toMatchObject(INTERRUPTED_MAY_BE_INCOMPLETE);
+    }, 180000);
+
+    it('B6 (F9b, ArcGIS): failed for good after its replacement; the event for its own session is the evidence (ArcGIS markers removed)', async () => {
+      const seeded = await seedArcgisImport(arcgisScope, ARCGIS_FILE_NAME, ARCGIS_ROW_COUNT, 'B641-', TEST_USER);
+      const jobID = await createArcgisJob(seeded);
+      await setLastTry(jobID);
+      let faults = 0;
+      sharedState.onSchemaQuery = query => {
+        if (faults > 0 || !ARCGIS_COMMIT_STATEMENT.FILE_UPLOAD_CHANGELOG_INSERT.test(query)) return;
+        faults += 1;
+        throw new InjectedFault('injected fault in the ArcGIS finalization');
+      };
+      await runJobIfClaimable(jobID, arcgisDeps);
+      sharedState.onSchemaQuery = null;
+      await connection.query(`UPDATE arcgis_import_sessions SET census_replacement_completed_at = NULL, committed_upload_session_id = NULL`);
+      const sessions = await jobSessions(jobID);
+      expect(faults).toBe(1);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('failed');
+      expect(await oldRowsLeft()).toBe(0);
+      expect(await replacementEventSessions(jobID), 'the worker recorded the ArcGIS replacement for its own session').toEqual(sessions.map(s => s.sessionID));
+      expect(await notice()).toMatchObject(INTERRUPTED_MAY_BE_INCOMPLETE);
+    }, 180000);
+
+    it('B7 (settled): A loads and parks, a newer Clean Re-Upload B completes, A retries and fails without loading: none', async () => {
+      const olderJobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventMessage === VALIDATION_PROGRESS_MESSAGE) throw new Error('injected fault at validation');
+      };
+      await runJobIfClaimable(olderJobID, fixtureDeps);
+      sharedState.onJobStatusWrite = null;
+      expect((await getBackgroundJob(catalogPool, olderJobID))!.status, 'A parks after loading').toBe('waiting_retry');
+      await sleep(SESSION_ORDER_GAP_MS);
+      const newerJobID = await createJob([FILE1_NAME]);
+      await runJobIfClaimable(newerJobID, fixtureDeps);
+      expect((await getBackgroundJob(catalogPool, newerJobID))!.status, 'B completes').toBe('completed');
+      await sleep(SESSION_ORDER_GAP_MS);
+      await makeDue(olderJobID);
+      await setLastTry(olderJobID);
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventMessage === VALIDATION_PROGRESS_MESSAGE) throw new Error('injected fault at validation, last try');
+      };
+      await runJobIfClaimable(olderJobID, fixtureDeps);
+      sharedState.onJobStatusWrite = null;
+      expect((await getBackgroundJob(catalogPool, olderJobID))!.status, "A's retry fails").toBe('failed');
+      expect(await notice(), "B's completed upload settles the census").toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    }, 240000);
+
+    it('B8 (empty census): a first upload that failed for good after its replacement ran: interrupted', async () => {
+      await deleteOldCensus();
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      await setLastTry(jobID);
+      sharedState.onJobStatusWrite = update => {
+        if (update.eventMessage === `Ingesting ${FILE2_NAME}`) throw new Error('injected fault while ingesting file two');
+      };
+      await runJobIfClaimable(jobID, fixtureDeps);
+      expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('failed');
+      expect(await notice()).toMatchObject(INTERRUPTED_MAY_BE_INCOMPLETE);
+    }, 180000);
   });
 
   describe('the route answers a cancel from the locked evidence', () => {
@@ -1317,6 +1422,27 @@ describe('cancel after the census replacement started (#641)', () => {
       await ageSessionHeartbeats(jobID);
       return { swept: swept!, noticeWhileSessionFresh, noticeOnceSessionStale: await notice() };
     }
+
+    it('N2(ii) retries exhausted: the sweeper fails the job for good; the deletes and the event stay, and View Data reports it once the session is stale', async () => {
+      const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
+      await setLastTry(jobID);
+      const result = await runUntilReclaimedAfterFirstWindow(jobID);
+      const [session] = await jobSessions(jobID);
+      expect(result.swept).toMatchObject({
+        statusAfterSweep: 'failed',
+        oldRowsLeft: 0,
+        cancel: { status: HTTPResponses.CONFLICT, body: { error: STATE_CONFLICT_MESSAGE } }
+      });
+      expect((await getBackgroundJob(catalogPool, jobID))!.status, 'the displaced worker cannot revive the job').toBe('failed');
+      expect(await newRowsByFile(), 'no file was ingested').toEqual({});
+      expect(await replacementEventSessions(jobID)).toEqual([session.sessionID]);
+      expect(result.noticeWhileSessionFresh).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.inProgress });
+      expect(result.noticeOnceSessionStale).toEqual({
+        status: INTERRUPTED_UPLOAD_STATUS.interrupted,
+        sessionID: session.sessionID,
+        censusMayBeIncomplete: true
+      });
+    }, 180000);
 
     it('N2(ii) retries left: the sweeper parks the job; Cancel stays refused, View Data stays silent, and the next attempt completes', async () => {
       const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
