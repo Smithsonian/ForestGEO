@@ -20,7 +20,7 @@
 
 import crypto from 'crypto';
 import moment from 'moment/moment';
-import ConnectionManager from '@/lib/db/connectionmanager';
+import ConnectionManager, { type TxExecutor } from '@/lib/db/connectionmanager';
 import ailogger from '@/ailogger';
 import { FileRow, FormType, RequiredTableHeadersByFormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
@@ -808,22 +808,50 @@ function uploadSessionReplacementOwner(
   };
 }
 
+/**
+ * #641 slice A. checkBeforeUnit takes the background job's row lock before a unit runs; markStarted records the start in the same
+ * transaction as the first unit that changed a row. The sync browser route passes none.
+ *
+ * What the lock proves, and no more: a Cancel accepted before this job's first guarded replacement transaction commits stops that
+ * job's replacement from starting. It says nothing about a build without the guard, about an ArcGIS import another job already
+ * committed, or about the staged rows ArcGIS staging clears before it reaches this guard.
+ */
+export interface CensusReplacementGuard {
+  checkBeforeUnit: (tx: Pick<TxExecutor, 'query'>) => Promise<void>;
+  markStarted: (tx: Pick<TxExecutor, 'query'>) => Promise<void>;
+}
+interface CensusReplacementGuardState {
+  guard: CensusReplacementGuard;
+  marked: boolean;
+}
+type GuardedUnit<T> = { state: CensusReplacementGuardState; changedRowsOf: (value: T) => number } | null;
+
 async function runCensusReplacementUnit<T>(
   connectionManager: ConnectionManager,
   owner: CensusReplacementOwner,
   progress: CensusReplacementProgress | null,
-  work: (transactionID: string) => Promise<T>
+  work: (transactionID: string) => Promise<T>,
+  guarded: GuardedUnit<T> = null
 ): Promise<CensusReplacementUnitResult<T>> {
   const startedAt = Date.now();
   try {
-    return await connectionManager.withTransaction<CensusReplacementUnitResult<T>>(
+    const result = await connectionManager.withTransaction<CensusReplacementUnitResult<T> & { markedNow?: boolean }>(
       async tx => {
         const sessionLock = await owner.lockForUnit(tx.id);
         if (sessionLock === 'marker_already_set') return { completedByPeer: true };
-        return { completedByPeer: false, value: await work(tx.id) };
+        const mustMark = guarded !== null && !guarded.state.marked;
+        if (mustMark) await guarded.state.guard.checkBeforeUnit(tx);
+        const value = await work(tx.id);
+        if (mustMark && guarded.changedRowsOf(value) > 0) {
+          await guarded.state.guard.markStarted(tx);
+          return { completedByPeer: false, value, markedNow: true };
+        }
+        return { completedByPeer: false, value };
       },
       { timeoutMs: CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS }
     );
+    if (result.markedNow && guarded) guarded.state.marked = true;
+    return result;
   } finally {
     if (progress) progress.slowestWindowMs = Math.max(progress.slowestWindowMs, Date.now() - startedAt);
   }
@@ -833,22 +861,28 @@ async function deleteMeasurementWindows(
   connectionManager: ConnectionManager,
   target: CensusReplacementTarget,
   owner: CensusReplacementOwner,
-  progress: CensusReplacementProgress
+  progress: CensusReplacementProgress,
+  guardState: CensusReplacementGuardState | null
 ): Promise<CensusReplacementLoopEnd> {
   let cursor: number | null = 0;
   while (cursor !== null) {
     const windowCursor: number = cursor;
-    const unit = await runCensusReplacementUnit(connectionManager, owner, progress, transactionID =>
-      deleteCensusReplacementChunk(
-        connectionManager,
-        target.schema,
-        target.incomingBatchIDs,
-        target.plotID,
-        target.censusID,
-        windowCursor,
-        target.summary,
-        transactionID
-      )
+    const unit = await runCensusReplacementUnit(
+      connectionManager,
+      owner,
+      progress,
+      transactionID =>
+        deleteCensusReplacementChunk(
+          connectionManager,
+          target.schema,
+          target.incomingBatchIDs,
+          target.plotID,
+          target.censusID,
+          windowCursor,
+          target.summary,
+          transactionID
+        ),
+      guardState && { state: guardState, changedRowsOf: window => window.deletedRows }
     );
     if (unit.completedByPeer) return 'completed_by_peer';
     progress.windowCount += 1;
@@ -862,11 +896,16 @@ async function deleteLegacyFailureWindows(
   connectionManager: ConnectionManager,
   target: CensusReplacementTarget,
   owner: CensusReplacementOwner,
-  progress: CensusReplacementProgress
+  progress: CensusReplacementProgress,
+  guardState: CensusReplacementGuardState | null
 ): Promise<CensusReplacementLoopEnd> {
   for (;;) {
-    const unit = await runCensusReplacementUnit(connectionManager, owner, progress, transactionID =>
-      deleteCensusReplacementLegacyFailuresWindow(connectionManager, target.schema, target.incomingBatchIDs, target.censusID, transactionID)
+    const unit = await runCensusReplacementUnit(
+      connectionManager,
+      owner,
+      progress,
+      transactionID => deleteCensusReplacementLegacyFailuresWindow(connectionManager, target.schema, target.incomingBatchIDs, target.censusID, transactionID),
+      guardState && { state: guardState, changedRowsOf: pass => pass.deletedRows }
     );
     if (unit.completedByPeer) return 'completed_by_peer';
     if (unit.value.legacyTableMissing || unit.value.deletedRows < CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE) return 'done';
@@ -877,11 +916,17 @@ async function deleteMetricsWindows(
   connectionManager: ConnectionManager,
   target: CensusReplacementTarget,
   owner: CensusReplacementOwner,
-  progress: CensusReplacementProgress
+  progress: CensusReplacementProgress,
+  guardState: CensusReplacementGuardState | null
 ): Promise<CensusReplacementLoopEnd> {
   for (;;) {
-    const unit = await runCensusReplacementUnit(connectionManager, owner, progress, transactionID =>
-      deleteCensusReplacementMetricsWindow(connectionManager, target.schema, target.incomingBatchIDs, target.plotID, target.censusID, transactionID)
+    const unit = await runCensusReplacementUnit(
+      connectionManager,
+      owner,
+      progress,
+      transactionID =>
+        deleteCensusReplacementMetricsWindow(connectionManager, target.schema, target.incomingBatchIDs, target.plotID, target.censusID, transactionID),
+      guardState && { state: guardState, changedRowsOf: deleted => deleted }
     );
     if (unit.completedByPeer) return 'completed_by_peer';
     if (unit.value < CENSUS_REPLACEMENT_DELETE_CHUNK_SIZE) return 'done';
@@ -891,9 +936,16 @@ async function deleteMetricsWindows(
 /** Unit D: the owner's completion write, in a transaction of its own, so it happens only after every deleting unit committed. */
 async function completeCensusReplacementForOwner(
   connectionManager: ConnectionManager,
-  owner: CensusReplacementOwner
+  owner: CensusReplacementOwner,
+  guardState: CensusReplacementGuardState | null = null
 ): Promise<'replaced' | 'completed_by_peer'> {
-  const unit = await runCensusReplacementUnit(connectionManager, owner, null, transactionID => owner.recordCompletion(transactionID));
+  const unit = await runCensusReplacementUnit(
+    connectionManager,
+    owner,
+    null,
+    transactionID => owner.recordCompletion(transactionID),
+    guardState && { state: guardState, changedRowsOf: () => Number.POSITIVE_INFINITY }
+  );
   return unit.completedByPeer ? 'completed_by_peer' : 'replaced';
 }
 
@@ -909,16 +961,18 @@ export async function completeCensusReplacement(
 export async function runCensusReplacementUnits(
   connectionManager: ConnectionManager,
   target: CensusReplacementTarget,
-  owner: CensusReplacementOwner
+  owner: CensusReplacementOwner,
+  guard?: CensusReplacementGuard
 ): Promise<CensusReplacementRunResult> {
+  const guardState: CensusReplacementGuardState | null = guard ? { guard, marked: false } : null;
   const progress: CensusReplacementProgress = { deletedRows: 0, windowCount: 0, slowestWindowMs: 0 };
   const finish = (outcome: CensusReplacementRunResult['outcome']): CensusReplacementRunResult => ({ outcome, ...progress });
-  if ((await deleteMeasurementWindows(connectionManager, target, owner, progress)) === 'completed_by_peer') return finish('completed_by_peer');
-  if ((await deleteLegacyFailureWindows(connectionManager, target, owner, progress)) === 'completed_by_peer') return finish('completed_by_peer');
-  if ((await deleteMetricsWindows(connectionManager, target, owner, progress)) === 'completed_by_peer') return finish('completed_by_peer');
+  if ((await deleteMeasurementWindows(connectionManager, target, owner, progress, guardState)) === 'completed_by_peer') return finish('completed_by_peer');
+  if ((await deleteLegacyFailureWindows(connectionManager, target, owner, progress, guardState)) === 'completed_by_peer') return finish('completed_by_peer');
+  if ((await deleteMetricsWindows(connectionManager, target, owner, progress, guardState)) === 'completed_by_peer') return finish('completed_by_peer');
 
   const completionStartedAt = Date.now();
-  const completion = await completeCensusReplacementForOwner(connectionManager, owner);
+  const completion = await completeCensusReplacementForOwner(connectionManager, owner, guardState);
   progress.slowestWindowMs = Math.max(progress.slowestWindowMs, Date.now() - completionStartedAt);
   return finish(completion);
 }
@@ -942,6 +996,8 @@ export interface CensusReplacementParams {
   summaryRecordID?: string;
   /** Epoch ms after which no further replacement transaction starts: CensusReplacementBudgetSpentError. */
   deadlineAt?: number;
+  /** #641: the background job's guard; the browser route passes none. */
+  censusReplacementGuard?: CensusReplacementGuard;
 }
 
 const STAGED_ROWS_PER_FAMILY_SQL = `SELECT FileID, BatchID, COUNT(*) AS stagedRows FROM ??.temporarymeasurements
@@ -1044,7 +1100,12 @@ export async function replaceCensusForCleanReupload(connectionManager: Connectio
       changedBy: params.changedBy ?? null
     }
   };
-  const run = await runCensusReplacementUnits(connectionManager, target, uploadSessionReplacementOwner(connectionManager, scope, params.deadlineAt));
+  const run = await runCensusReplacementUnits(
+    connectionManager,
+    target,
+    uploadSessionReplacementOwner(connectionManager, scope, params.deadlineAt),
+    params.censusReplacementGuard
+  );
   const { outcome, ...progress } = run;
   ailogger.info(CENSUS_REPLACEMENT_COMPLETED_EVENT, { ...logKeys, outcome, ...progress, elapsedMs: Date.now() - startedAt });
   return { outcome, deletedRows: run.deletedRows, windowCount: run.windowCount };

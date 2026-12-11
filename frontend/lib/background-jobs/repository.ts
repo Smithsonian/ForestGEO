@@ -266,7 +266,12 @@ function mapEvent(row: BackgroundJobEventRow): BackgroundJobEventRecord {
   };
 }
 
-async function addJobEvent(conn: Pool | PoolConnection, jobID: number, eventType: string, message?: string, details?: Record<string, unknown>): Promise<void> {
+/** Accepts a pool, a pooled connection, or a site transaction's tx.query: the event is written in whichever transaction the caller is in. */
+interface JobEventExecutor {
+  query(sql: string, params?: unknown[]): Promise<unknown>;
+}
+
+async function addJobEvent(conn: JobEventExecutor, jobID: number, eventType: string, message?: string, details?: Record<string, unknown>): Promise<void> {
   await conn.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, ?, ?)`, [
     jobID,
     eventType,
@@ -747,6 +752,33 @@ export async function cancelUploadBackgroundJob(catalogPool: Pool, jobID: number
       throw error;
     }
   }
+}
+
+/**
+ * First statements of every census-replacement transaction until this attempt is marked. The UPDATE renews the lease and
+ * takes the job row's X lock, so the stale-lease clock restarts when the window starts; the locked read then decides.
+ * A Cancel accepted before this transaction commits stops this job's replacement from starting; nothing wider is promised.
+ */
+export async function lockJobForCensusReplacement(tx: Pick<TxExecutor, 'query'>, jobID: number, workerID: string): Promise<void> {
+  await tx.query(
+    `UPDATE catalog.background_jobs SET WorkerHeartbeatAt = NOW()
+     WHERE JobID = ? AND WorkerID = ? AND Status IN (${FENCED_WRITE_STATUSES.map(() => '?').join(', ')})`,
+    [jobID, workerID, ...FENCED_WRITE_STATUSES]
+  );
+  const rows = (await tx.query(`SELECT Status, WorkerID FROM catalog.background_jobs WHERE JobID = ? FOR UPDATE`, [jobID])) as RowDataPacket[];
+  const status = rows[0]?.Status;
+  if (rows.length === 0 || rows[0].WorkerID !== workerID || !(FENCED_WRITE_STATUSES as readonly string[]).includes(String(status))) {
+    throw new WorkerLeaseLostError(jobID, workerID);
+  }
+  if (status === 'cancel_requested') throw new CancelRequestedBeforeReplacementError(jobID);
+}
+
+export async function recordCensusReplacementStarted(
+  tx: Pick<TxExecutor, 'query'>,
+  jobID: number,
+  details: { attemptID: string; uploadSessionID: string }
+): Promise<void> {
+  await addJobEvent(tx, jobID, CENSUS_REPLACEMENT_STARTED_JOB_EVENT, 'The census replacement started; the job can no longer be cancelled', details);
 }
 
 export async function setBackgroundJobStatus(
