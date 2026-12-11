@@ -9,13 +9,21 @@
  * Run in isolation:
  *   npx vitest run --config vitest.integration.config.mts tests/integration/background-jobs-repository.test.ts
  */
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import mysql, { type Pool, type RowDataPacket } from 'mysql2/promise';
 import { applyCatalogMigrationsForTests } from '../setup/catalog-migrations';
-import { BackgroundJobScopeUnavailableError, IdempotencyKeyConflictError, JobFileNotFoundError, WorkerLeaseLostError } from '@/lib/background-jobs/errors';
+import {
+  BackgroundJobScopeUnavailableError,
+  IdempotencyKeyConflictError,
+  JobFileNotFoundError,
+  UploadJobBusyError,
+  UploadJobCancelRefusedError,
+  WorkerLeaseLostError
+} from '@/lib/background-jobs/errors';
 import {
   assignFileBatchID,
   cancelBackgroundJob,
+  cancelUploadBackgroundJob,
   claimBackgroundJobForWorker,
   createUploadBackgroundJob,
   finalizeJobAsSystem,
@@ -29,7 +37,7 @@ import {
   updateBackgroundJobFileStatus
 } from '@/lib/background-jobs/repository';
 import type { CreateUploadJobInput } from '@/lib/background-jobs/types';
-import { UPLOAD_JOB_MAX_RETRIES } from '@/lib/background-jobs/types';
+import { CENSUS_REPLACEMENT_STARTED_JOB_EVENT, UPLOAD_JOB_MAX_RETRIES } from '@/lib/background-jobs/types';
 import { releaseSchemaOperationLock, tryAcquireSchemaOperationLock } from '@/lib/provisioning/schema-operation-lock';
 import { seedCatalogTables } from './admin-provision/_shared';
 import { testDbServerOptions } from '../setup/test-db-connection';
@@ -523,6 +531,263 @@ describe('cancelBackgroundJob', () => {
     const unchanged = await getBackgroundJob(pool, job.jobID);
     console.log(`[cancel] status after refused cancel: ${unchanged?.status}`);
     expect(unchanged!.status).toBe('running');
+  });
+});
+
+describe('cancelUploadBackgroundJob (#641)', () => {
+  const eventTypes = async (jobID: number): Promise<string[]> => {
+    const [rows] = await pool.query<RowDataPacket[]>(`SELECT EventType FROM catalog.background_job_events WHERE JobID = ? ORDER BY EventID`, [jobID]);
+    return rows.map(row => String(row.EventType));
+  };
+  const setStatus = async (jobID: number, status: string): Promise<void> => {
+    await pool.query(`UPDATE catalog.background_jobs SET Status = ?, WorkerID = 'worker-1' WHERE JobID = ?`, [status, jobID]);
+  };
+  const markReplacementStarted = async (jobID: number): Promise<void> => {
+    await pool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', '{}')`, [
+      jobID,
+      CENSUS_REPLACEMENT_STARTED_JOB_EVENT
+    ]);
+  };
+  /** Every cancel attempt checks one connection out of the pool; `beforeCheckout` can hold an attempt back, as a busy pool would. */
+  const observedPool = (source: Pool, beforeCheckout: (checkout: number) => Promise<void> = async () => undefined) => {
+    let checkouts = 0;
+    const observed = new Proxy(source, {
+      get(target, property) {
+        if (property === 'getConnection') {
+          return async () => {
+            checkouts += 1;
+            await beforeCheckout(checkouts);
+            return target.getConnection();
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+    });
+    return { pool: observed, checkouts: () => checkouts };
+  };
+  const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+  it('cancels a queued job directly', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+
+    expect(await cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A)).toBe('cancelled');
+
+    const updated = await getBackgroundJob(pool, job.jobID);
+    expect(updated!.status).toBe('cancelled');
+    expect(updated!.phase).toBe('cancelled');
+    expect(updated!.finishedAt).toBeInstanceOf(Date);
+    expect(await eventTypes(job.jobID)).toContain('cancelled');
+  });
+
+  it('cancels a waiting_retry job directly', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+    await setStatus(job.jobID, 'waiting_retry');
+
+    expect(await cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A)).toBe('cancelled');
+
+    expect((await getBackgroundJob(pool, job.jobID))!.status).toBe('cancelled');
+  });
+
+  it('asks the worker to stop a running job: cancel_requested, one event, no terminal write', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+    await setStatus(job.jobID, 'running');
+
+    expect(await cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A)).toBe('cancel_requested');
+
+    const updated = await getBackgroundJob(pool, job.jobID);
+    expect(updated!.status).toBe('cancel_requested');
+    expect(updated!.finishedAt).toBeNull();
+    expect((await eventTypes(job.jobID)).filter(type => type === 'cancel_requested')).toHaveLength(1);
+  });
+
+  it('answers cancel_requested for a repeat cancel and writes nothing', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+    await setStatus(job.jobID, 'running');
+    await cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A);
+    const eventsBefore = await eventTypes(job.jobID);
+
+    expect(await cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A)).toBe('cancel_requested');
+
+    expect(await eventTypes(job.jobID)).toEqual(eventsBefore);
+  });
+
+  it('answers not_cancellable for a terminal job and for an unknown job, changing nothing', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+    await setStatus(job.jobID, 'completed');
+    const eventsBefore = await eventTypes(job.jobID);
+
+    expect(await cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A)).toBe('not_cancellable');
+    expect(await cancelUploadBackgroundJob(pool, 987654321, TEST_USER_A)).toBe('not_cancellable');
+
+    expect((await getBackgroundJob(pool, job.jobID))!.status).toBe('completed');
+    expect(await eventTypes(job.jobID)).toEqual(eventsBefore);
+  });
+
+  it.each(['queued', 'running', 'waiting_retry'])('refuses a %s job whose census replacement started, and writes nothing', async status => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+    await setStatus(job.jobID, status);
+    await markReplacementStarted(job.jobID);
+    const eventsBefore = await eventTypes(job.jobID);
+
+    await expect(cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A)).rejects.toBeInstanceOf(UploadJobCancelRefusedError);
+
+    expect((await getBackgroundJob(pool, job.jobID))!.status).toBe(status);
+    expect(await eventTypes(job.jobID)).toEqual(eventsBefore);
+  });
+
+  it('answers busy after trying again for about a second, writing nothing, while another transaction holds the job row', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+    await setStatus(job.jobID, 'running');
+    const holder = await pool.getConnection();
+    const observed = observedPool(pool);
+    try {
+      await holder.beginTransaction();
+      await holder.query(`SELECT JobID FROM catalog.background_jobs WHERE JobID = ? FOR UPDATE`, [job.jobID]);
+
+      const startedAt = Date.now();
+      const failure = await cancelUploadBackgroundJob(observed.pool, job.jobID, TEST_USER_A).catch((error: unknown) => error);
+      const waitedMs = Date.now() - startedAt;
+
+      expect(failure).toBeInstanceOf(UploadJobBusyError);
+      expect((failure as UploadJobBusyError).jobID).toBe(job.jobID);
+      expect(((failure as UploadJobBusyError).cause as { errno?: number }).errno).toBe(3572);
+      expect(waitedMs, 'the cancel tried again for about a second').toBeGreaterThanOrEqual(900);
+      expect(waitedMs, 'the cancel does not wait for the holder to let go (a local sanity bound)').toBeLessThan(2000);
+      expect(observed.checkouts(), 'the cancel started over more than once').toBeGreaterThan(1);
+      expect(observed.checkouts(), 'a pause of 25 ms separates the tries, so a second of budget allows about 40').toBeLessThanOrEqual(45);
+    } finally {
+      try {
+        await holder.rollback();
+      } finally {
+        holder.release();
+      }
+    }
+    expect((await getBackgroundJob(pool, job.jobID))!.status).toBe('running');
+    expect(await cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A)).toBe('cancel_requested');
+  });
+
+  it('writes nothing and answers busy when a retry gets its connection only after the retry budget has passed, even if the row is free by then', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+    await setStatus(job.jobID, 'running');
+    const eventsBefore = await eventTypes(job.jobID);
+    const holder = await pool.getConnection();
+    try {
+      await holder.beginTransaction();
+      await holder.query(`SELECT JobID FROM catalog.background_jobs WHERE JobID = ? FOR UPDATE`, [job.jobID]);
+      const observed = observedPool(pool, async checkout => {
+        if (checkout !== 2) return;
+        await pause(200);
+        await holder.rollback();
+        await pause(1000);
+      });
+
+      const startedAt = Date.now();
+      const failure = await cancelUploadBackgroundJob(observed.pool, job.jobID, TEST_USER_A).catch((error: unknown) => error);
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(failure, 'a retry that starts after the budget is over is not run').toBeInstanceOf(UploadJobBusyError);
+      expect(elapsedMs).toBeGreaterThanOrEqual(1000);
+      expect((await getBackgroundJob(pool, job.jobID))!.status).toBe('running');
+      expect(await eventTypes(job.jobID)).toEqual(eventsBefore);
+    } finally {
+      try {
+        await holder.rollback();
+      } finally {
+        holder.release();
+      }
+    }
+  });
+
+  describe('lock errors raised by the cancel transaction', () => {
+    const triggerName = 'test_cancel_event_insert_failure';
+    const failEventInsertWith = async (errno: number): Promise<void> => {
+      await pool.query(`DROP TRIGGER IF EXISTS catalog.${triggerName}`);
+      await pool.query(
+        `CREATE TRIGGER catalog.${triggerName} BEFORE INSERT ON catalog.background_job_events
+         FOR EACH ROW SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = ${errno}, MESSAGE_TEXT = 'injected cancel failure'`
+      );
+    };
+    afterEach(async () => {
+      await pool.query(`DROP TRIGGER IF EXISTS catalog.${triggerName}`);
+    });
+
+    it.each([1205, 1213])('maps errno %i to UploadJobBusyError and keeps the job as it was', async errno => {
+      const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+      await setStatus(job.jobID, 'running');
+      await failEventInsertWith(errno);
+      const observed = observedPool(pool);
+
+      const startedAt = Date.now();
+      const failure = await cancelUploadBackgroundJob(observed.pool, job.jobID, TEST_USER_A).catch((error: unknown) => error);
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(failure).toBeInstanceOf(UploadJobBusyError);
+      expect(((failure as UploadJobBusyError).cause as { errno?: number }).errno).toBe(errno);
+      expect(observed.checkouts(), 'a lock wait timeout or a deadlock is tried exactly once').toBe(1);
+      expect(elapsedMs, 'and no pause was spent on a retry').toBeLessThan(500);
+      expect((await getBackgroundJob(pool, job.jobID))!.status).toBe('running');
+    });
+
+    it('lets any other database error through unchanged', async () => {
+      const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+      await setStatus(job.jobID, 'running');
+      await failEventInsertWith(1644);
+
+      const failure = await cancelUploadBackgroundJob(pool, job.jobID, TEST_USER_A).catch((error: unknown) => error);
+
+      expect(failure).not.toBeInstanceOf(UploadJobBusyError);
+      expect((failure as Error).message).toContain('injected cancel failure');
+      expect((await getBackgroundJob(pool, job.jobID))!.status).toBe('running');
+    });
+  });
+});
+
+describe('censusReplacementStarted flag (#641)', () => {
+  const markStarted = async (jobID: number): Promise<void> => {
+    await pool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', '{}')`, [
+      jobID,
+      CENSUS_REPLACEMENT_STARTED_JOB_EVENT
+    ]);
+  };
+
+  it('is false before the event and true after it, on every read that maps a job', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput({ idempotencyKey: 'flag-replay' }), TEST_USER_A);
+    expect(job.censusReplacementStarted).toBe(false);
+    expect((await getBackgroundJob(pool, job.jobID))!.censusReplacementStarted).toBe(false);
+
+    await markStarted(job.jobID);
+
+    expect((await getBackgroundJob(pool, job.jobID))!.censusReplacementStarted).toBe(true);
+    expect((await getBackgroundJobWithDetails(pool, job.jobID))!.censusReplacementStarted).toBe(true);
+    const listed = await listBackgroundJobs(pool, { userID: TEST_USER_A, activeOnly: false });
+    expect(listed.find(candidate => candidate.jobID === job.jobID)!.censusReplacementStarted).toBe(true);
+    const replay = await createUploadBackgroundJob(pool, makeJobInput({ idempotencyKey: 'flag-replay' }), TEST_USER_A);
+    expect(replay.jobID).toBe(job.jobID);
+    expect(replay.censusReplacementStarted).toBe(true);
+  });
+
+  it('survives more than 100 later events, which push the event out of the detail view', async () => {
+    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
+    await markStarted(job.jobID);
+    for (let index = 0; index < 101; index += 1) {
+      await pool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message) VALUES (?, 'progress', 'later')`, [job.jobID]);
+    }
+
+    const detail = await getBackgroundJobWithDetails(pool, job.jobID);
+
+    expect(detail!.events.some(event => event.eventType === CENSUS_REPLACEMENT_STARTED_JOB_EVENT)).toBe(false);
+    expect(detail!.censusReplacementStarted).toBe(true);
+  });
+
+  it('is on the job a retry transition returns', async () => {
+    const { jobID } = await createAndClaimJob(WORKER_A);
+    await markStarted(jobID);
+
+    const parked = await markBackgroundJobWaitingRetryAsWorker(pool, jobID, WORKER_A, new Error('parked after the replacement'), 30);
+
+    expect(parked!.status).toBe('waiting_retry');
+    expect(parked!.censusReplacementStarted).toBe(true);
   });
 });
 
