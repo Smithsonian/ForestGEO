@@ -143,7 +143,18 @@ function describeJobStatus(status: string): string | null {
   return null;
 }
 
-export default function UploadJobStatusBadge({ schema, plotID, censusID }: { schema?: string; plotID?: number; censusID?: number }) {
+interface UploadJobStatusBadgeProps {
+  schema?: string;
+  plotID?: number;
+  censusID?: number;
+}
+
+/** Everything the badge holds (jobs, open details, confirmation, cancels in flight) belongs to one site, plot and census, so a new scope starts from nothing. */
+export default function UploadJobStatusBadge(props: UploadJobStatusBadgeProps) {
+  return <UploadJobStatusBadgeForScope key={`${props.schema}:${props.plotID}:${props.censusID}`} {...props} />;
+}
+
+function UploadJobStatusBadgeForScope({ schema, plotID, censusID }: UploadJobStatusBadgeProps) {
   const { triggerRefresh } = useDataValidityContext();
   const [jobs, setJobs] = useState<UploadJobSummary[]>([]);
   const [detailOpen, setDetailOpen] = useState(false);

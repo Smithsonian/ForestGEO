@@ -326,6 +326,7 @@ describe('UploadJobStatusBadge cancel (#641)', () => {
   let cancelAnswer: FakeAnswer;
   let calls: FetchCall[];
   let holdCancelAnswer: Promise<void> | null;
+  let holdPollAnswer: Promise<void> | null;
 
   const posts = () => calls.filter(call => call.method === 'POST');
   const gets = () => calls.filter(call => call.method === 'GET');
@@ -338,6 +339,7 @@ describe('UploadJobStatusBadge cancel (#641)', () => {
     resetUploadJobCompletionTrackerForTests();
     calls = [];
     holdCancelAnswer = null;
+    holdPollAnswer = null;
     cancelAnswer = { status: 200, body: { success: true, pending: true } };
     jobsNow = [runningJob()];
     vi.stubGlobal(
@@ -350,6 +352,7 @@ describe('UploadJobStatusBadge cancel (#641)', () => {
           const answer = cancelAnswer;
           return { ok: answer.status >= 200 && answer.status < 300, status: answer.status, json: async () => answer.body };
         }
+        await holdPollAnswer;
         return { ok: true, status: 200, json: async () => ({ jobs: jobsNow }) };
       })
     );
@@ -380,11 +383,22 @@ describe('UploadJobStatusBadge cancel (#641)', () => {
     return release;
   }
 
+  function holdThePollAnswer(): () => void {
+    let release!: () => void;
+    holdPollAnswer = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    return release;
+  }
+
+  const badgeForCensus = (censusID: number, schema: string = SCHEMA) => createElement(UploadJobStatusBadge, { schema, plotID: PLOT_ID, censusID });
+
   async function openJobDetails() {
-    render(createElement(UploadJobStatusBadge, { schema: SCHEMA, plotID: PLOT_ID, censusID: CENSUS_ID }));
+    const view = render(badgeForCensus(CENSUS_ID));
     await settle();
     fireEvent.click(screen.getByRole('button', { name: OPEN_DETAILS }));
     await settle();
+    return view;
   }
 
   async function press(name: string) {
@@ -485,6 +499,79 @@ describe('UploadJobStatusBadge cancel (#641)', () => {
     expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText(UPLOAD_JOB_CANCEL_REFUSED_MESSAGE), 'the reason is on screen').toBeTruthy();
     expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeNull();
+  });
+
+  describe('when the site, plot or census changes (#641)', () => {
+    const OTHER_CENSUS_ID = 8;
+    const OTHER_SCHEMA = 'other_site';
+
+    beforeEach(() => {
+      mockInvalidateAfter.mockReset();
+      mockInvalidateAfter.mockResolvedValue(undefined);
+    });
+
+    it('drops the open confirmation, the old job and the way to send its cancel while the new list is loading', async () => {
+      const view = await openJobDetails();
+      await press('Cancel');
+      expect(stopDialog()).not.toBeNull();
+
+      holdThePollAnswer();
+      view.rerender(badgeForCensus(OTHER_CENSUS_ID));
+      await settle();
+
+      expect(stopDialog(), 'the confirmation belonged to the census that is no longer selected').toBeNull();
+      expect(screen.queryByRole('button', { name: STOP_UPLOAD_LABEL })).toBeNull();
+      expect(screen.queryByRole('button', { name: OPEN_DETAILS }), 'the old census job is not shown under the new census').toBeNull();
+      expect(screen.queryByText(`Job ${JOB_ID}`)).toBeNull();
+      expect(posts(), 'nothing was sent').toHaveLength(0);
+    });
+
+    it.each([
+      ['census', () => badgeForCensus(OTHER_CENSUS_ID)],
+      ['site', () => badgeForCensus(CENSUS_ID, OTHER_SCHEMA)],
+      ['plot', () => createElement(UploadJobStatusBadge, { schema: SCHEMA, plotID: PLOT_ID + 1, censusID: CENSUS_ID })]
+    ])('closes the job details when the %s changes, so they do not open again for the new scope', async (_label, nextScope) => {
+      const view = await openJobDetails();
+      expect(screen.queryByRole('button', { name: 'Cancel' })).not.toBeNull();
+
+      view.rerender(nextScope());
+      await settle();
+
+      expect(screen.queryByRole('button', { name: 'Cancel' }), 'the details panel was open for the old scope').toBeNull();
+      expect(screen.getByRole('button', { name: OPEN_DETAILS }), 'the new scope shows its own job').toBeTruthy();
+    });
+
+    it('ignores a busy answer to a cancel sent under the old census', async () => {
+      cancelAnswer = { status: 423, body: { error: UPLOAD_JOB_BUSY_MESSAGE, code: UPLOAD_JOB_BUSY_CODE } };
+      const view = await openJobDetails();
+      const release = holdTheCancelAnswer();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+      expect(posts()).toHaveLength(1);
+
+      view.rerender(badgeForCensus(OTHER_CENSUS_ID));
+      await settle();
+      const getsBefore = gets().length;
+      fireEvent.click(screen.getByRole('button', { name: OPEN_DETAILS, hidden: true }));
+      await settle();
+      release();
+      await settle();
+
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'the answer was for the earlier census').toBeNull();
+      expect(gets().length, 'the late answer asks for no refetch of the new scope').toBe(getsBefore);
+      expect(posts(), 'nothing was resent').toHaveLength(1);
+    });
+
+    it('still refreshes the grids once for a job that finished after a scope change', async () => {
+      const view = await openJobDetails();
+      view.rerender(badgeForCensus(OTHER_CENSUS_ID));
+      await settle();
+      jobsNow = [{ ...runningJob(), status: 'completed', phase: 'completed' }];
+      await advanceToNextPoll();
+
+      expect(mockInvalidateAfter).toHaveBeenCalledTimes(1);
+      expect(mockInvalidateAfter.mock.calls[0]).toEqual(['upload-job', { siteSchema: SCHEMA, plotID: PLOT_ID, censusID: OTHER_CENSUS_ID }]);
+    });
   });
 
   describe('when the server answers busy', () => {
