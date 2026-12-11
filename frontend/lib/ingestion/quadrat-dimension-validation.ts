@@ -21,6 +21,13 @@ function isFractionalNumber(value: unknown): boolean {
   return Number.isFinite(parsed) && !Number.isInteger(parsed);
 }
 
+export const ECHO_PREVIEW_ELLIPSIS = '…';
+
+/** Shortens text that a message repeats back. For display only: callers judge the whole text first. */
+export function toEchoPreview(text: string, maxLength: number): string {
+  return text.length <= maxLength ? text : `${text.slice(0, maxLength)}${ECHO_PREVIEW_ELLIPSIS}`;
+}
+
 /**
  * quadrats.DimensionX/DimensionY are INT columns, so MySQL rounds a fractional size (2.5 becomes 3)
  * without a warning. Returns the refusal message for an incoming row that would be rounded, or null.
@@ -29,11 +36,16 @@ function isFractionalNumber(value: unknown): boolean {
 export function fractionalQuadratDimensionError(
   quadratName: string,
   dimensions: QuadratDimensionInput,
-  labels: QuadratDimensionLabels = UPLOAD_DIMENSION_LABELS
+  labels: QuadratDimensionLabels = UPLOAD_DIMENSION_LABELS,
+  dimensionTextPreviewLength?: number
 ): string | null {
   const fractionalFields = DIMENSION_FIELDS.filter(field => isFractionalNumber(dimensions[field]));
   if (fractionalFields.length === 0) return null;
 
-  const described = fractionalFields.map(field => `${labels[field]}=${String(dimensions[field]).trim()}`).join(', ');
+  const describeSize = (field: (typeof DIMENSION_FIELDS)[number]): string => {
+    const sizeAsEntered = String(dimensions[field]).trim();
+    return dimensionTextPreviewLength === undefined ? sizeAsEntered : toEchoPreview(sizeAsEntered, dimensionTextPreviewLength);
+  };
+  const described = fractionalFields.map(field => `${labels[field]}=${describeSize(field)}`).join(', ');
   return `Quadrat "${quadratName}" has a fractional size (${described}). Quadrat dimensions are stored as whole numbers, so enter ${labels.dimx} and ${labels.dimy} as whole numbers.`;
 }

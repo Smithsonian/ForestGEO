@@ -1,8 +1,8 @@
 // bulk data CRUD flow API endpoint -- intended to allow multiline interactions and bulk updates via datagrid
 import { NextRequest, NextResponse } from 'next/server';
-import { FileRowSet } from '@/config/macros/formdetails';
-import { insertOrUpdate } from '@/components/processors/processorhelperfunctions';
-import { HTTPResponses, InsertUpdateProcessingProps } from '@/config/macros';
+import { FileRow, FileRowSet } from '@/config/macros/formdetails';
+import { insertOrUpdate, ReferenceRowWriteOutcome } from '@/components/processors/processorhelperfunctions';
+import { HTTPResponses } from '@/config/macros';
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { Plot } from '@/lib/db/definitions/zones';
 import { OrgCensus } from '@/lib/db/definitions/timekeeping';
@@ -17,13 +17,112 @@ import { authenticatedSessionIdentity } from '@/lib/changelog/identity';
 import { BULK_CRUD_FILE_ID } from '@/lib/uploads/file-names';
 import { BULKCRUD_REJECTION_MESSAGES, findMissingBulkcrudContext, isMeasurementGridType } from '@/lib/bulkcrud/required-context';
 import { INTERNAL_SERVER_ERROR_MESSAGE, toError } from '@/lib/errorhelpers';
-import { FORM_DIMENSION_LABELS, fractionalQuadratDimensionError } from '@/lib/ingestion/quadrat-dimension-validation';
+import { MAX_GENERATED_QUADRATS } from '@/lib/provisioning/grid-generator';
+import {
+  BULKCRUD_ENTRY_NAME_FIELD,
+  BULKCRUD_REFUSAL_CODES,
+  BULKCRUD_SUCCESS_MESSAGE,
+  describeAllRowsAlreadyExist,
+  type BulkcrudSkippedRow,
+  type BulkcrudSubmitOutcome
+} from '@/lib/bulkcrud/submit-outcome';
+import {
+  describeQuadratsOutsidePlot,
+  describeTooManyManualQuadratRows,
+  describeUnusableManualQuadratRows,
+  lockPlotForManualQuadratEntry,
+  parseManualQuadratRows,
+  PlotNotFoundError,
+  QuadratGeometryValidationError,
+  recordManualQuadratOverlapWarning,
+  summarizeOverlapsIntroducedByQuadrats,
+  toManualQuadratFileRow,
+  type ParsedManualQuadratRows
+} from '@/lib/ingestion/quadrat-write-boundary';
 import { dataTooLongMessage } from '@/lib/db/datatoolong';
 import { UploadRefusedError } from '@/lib/uploads/upload-refused-error';
 
 /** Measurement uploads store these identifiers trimmed, and stored ones are compared with spaces counted. */
 function withoutOuterSpaces(identifier: string | null): string | null {
   return typeof identifier === 'string' ? identifier.trim() : identifier;
+}
+
+interface ManualQuadratEntry {
+  parsedRows: ParsedManualQuadratRows;
+  plotID: number;
+}
+
+interface ReferenceRowsWrite {
+  connectionManager: ConnectionManager;
+  schema: string;
+  dataType: string;
+  rows: FileRowSet;
+  manualQuadratEntry: ManualQuadratEntry | undefined;
+  plot: Plot | undefined;
+  census: OrgCensus | undefined;
+  transactionID: string;
+  changedBy: string;
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0;
+}
+
+function refuseQuadratRows(sentence: string): NextResponse {
+  return NextResponse.json({ error: sentence, code: BULKCRUD_REFUSAL_CODES.invalidQuadratGeometry }, { status: HTTPResponses.INVALID_REQUEST });
+}
+
+function enteredName(dataType: string, rowData: FileRow): string {
+  return String(rowData[BULKCRUD_ENTRY_NAME_FIELD[dataType]] ?? '').trim();
+}
+
+/** Writes the rows of a non-measurement grid in the caller's transaction and says which were skipped as existing. */
+async function writeReferenceRows(write: ReferenceRowsWrite): Promise<BulkcrudSubmitOutcome> {
+  const { connectionManager, schema, dataType, rows, manualQuadratEntry, plot, census, transactionID, changedBy } = write;
+  let rowsToWrite: [string, FileRow][] = Object.entries(rows);
+  if (manualQuadratEntry) {
+    const { parsedRows, plotID } = manualQuadratEntry;
+    const plotBounds = await lockPlotForManualQuadratEntry(connectionManager, schema, plotID, transactionID);
+    const unusableRowMessages = [...parsedRows.unusableRowMessages, ...describeQuadratsOutsidePlot(parsedRows.usableRows, plotBounds)];
+    if (unusableRowMessages.length > 0) throw new QuadratGeometryValidationError(describeUnusableManualQuadratRows(unusableRowMessages));
+    rowsToWrite = parsedRows.usableRows.map(row => [row.rowID, toManualQuadratFileRow(row)]);
+  }
+
+  const skippedRows: BulkcrudSkippedRow[] = [];
+  const insertedQuadratIDs: number[] = [];
+  let savedRowCount = 0;
+  for (const [rowID, rowData] of rowsToWrite) {
+    const { outcome, recordID } = await insertOrUpdate({
+      schema,
+      connectionManager,
+      formType: dataType,
+      rowData,
+      plot,
+      census,
+      quadratID: undefined,
+      transactionID,
+      fullName: changedBy
+    });
+    if (outcome === ReferenceRowWriteOutcome.SKIPPED_EXISTING) {
+      skippedRows.push({ rowID, name: enteredName(dataType, rowData) });
+      continue;
+    }
+    savedRowCount += 1;
+    if (manualQuadratEntry) insertedQuadratIDs.push(Number(recordID));
+  }
+
+  if (!manualQuadratEntry || savedRowCount === 0) return { savedRowCount, skippedRows, overlapSummary: null };
+  const overlapSummary = await summarizeOverlapsIntroducedByQuadrats(connectionManager, schema, manualQuadratEntry.plotID, insertedQuadratIDs, transactionID);
+  if (overlapSummary) {
+    await recordManualQuadratOverlapWarning(
+      transactionExecutorFor(connectionManager, transactionID),
+      schema,
+      manualQuadratEntry.plotID,
+      changedBy,
+      overlapSummary
+    );
+  }
+  return { savedRowCount, skippedRows, overlapSummary };
 }
 
 // Force Node.js runtime for database and Azure SDK compatibility
@@ -91,15 +190,20 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: error.message }, { status: HTTPResponses.BAD_REQUEST });
   }
 
+  let manualQuadratEntry: ManualQuadratEntry | undefined;
   if (dataType === 'quadrats') {
-    for (const row of Object.values(rows)) {
-      const fractionalSizeError = fractionalQuadratDimensionError(String(row.quadrat ?? ''), { dimx: row.dimx, dimy: row.dimy }, FORM_DIMENSION_LABELS);
-      if (fractionalSizeError) return NextResponse.json({ error: fractionalSizeError }, { status: HTTPResponses.INVALID_REQUEST });
-    }
+    const plotID = plot?.plotID;
+    if (!isPositiveInteger(plotID)) return NextResponse.json({ error: BULKCRUD_REJECTION_MESSAGES.missingPlot }, { status: HTTPResponses.BAD_REQUEST });
+    const rowCount = Object.keys(rows).length;
+    if (rowCount > MAX_GENERATED_QUADRATS) return refuseQuadratRows(describeTooManyManualQuadratRows(rowCount));
+    const parsedRows = parseManualQuadratRows(rows);
+    if (parsedRows.usableRows.length === 0) return refuseQuadratRows(describeUnusableManualQuadratRows(parsedRows.unusableRowMessages));
+    manualQuadratEntry = { parsedRows, plotID };
   }
 
   const connectionManager = ConnectionManager.getInstance();
   let transactionID: string | undefined = undefined;
+  let referenceOutcome: BulkcrudSubmitOutcome | undefined;
   try {
     const activeTransactionID = await connectionManager.beginTransaction();
     transactionID = activeTransactionID;
@@ -143,27 +247,38 @@ export async function POST(request: NextRequest) {
         censusID
       });
     } else {
-      for (const rowID in rows) {
-        const rowData = rows[rowID];
-        const props: InsertUpdateProcessingProps = {
-          schema,
-          connectionManager: connectionManager,
-          formType: dataType,
-          rowData,
-          plot: plot,
-          census: census,
-          quadratID: undefined,
-          transactionID,
-          fullName: changedBy
-        };
-        await insertOrUpdate(props);
+      referenceOutcome = await writeReferenceRows({
+        connectionManager,
+        schema,
+        dataType,
+        rows,
+        manualQuadratEntry,
+        plot,
+        census,
+        transactionID: activeTransactionID,
+        changedBy
+      });
+      if (referenceOutcome.savedRowCount === 0) {
+        await connectionManager.rollbackTransaction(activeTransactionID);
+        return NextResponse.json(
+          {
+            error: describeAllRowsAlreadyExist(dataType, referenceOutcome.skippedRows),
+            code: BULKCRUD_REFUSAL_CODES.allRowsAlreadyExist,
+            skippedRows: referenceOutcome.skippedRows
+          },
+          { status: HTTPResponses.CONFLICT }
+        );
       }
     }
     await connectionManager.commitTransaction(transactionID ?? '');
-    return new NextResponse(JSON.stringify({ message: 'Insert to SQL successful' }), { status: HTTPResponses.OK });
+    return new NextResponse(JSON.stringify({ message: BULKCRUD_SUCCESS_MESSAGE, ...referenceOutcome }), { status: HTTPResponses.OK });
   } catch (e: unknown) {
     ailogger.error(`bulkcrud ${dataType} write failed:`, toError(e));
     await connectionManager.rollbackTransaction(transactionID ?? '');
+    if (e instanceof QuadratGeometryValidationError) return refuseQuadratRows(e.message);
+    if (e instanceof PlotNotFoundError) {
+      return NextResponse.json({ error: e.message, code: BULKCRUD_REFUSAL_CODES.plotNotFound }, { status: HTTPResponses.INVALID_REQUEST });
+    }
     const tooLongMessage = isMeasurementUpload ? undefined : dataTooLongMessage(e);
     if (tooLongMessage) return NextResponse.json({ error: tooLongMessage }, { status: HTTPResponses.INVALID_REQUEST });
     return new NextResponse(

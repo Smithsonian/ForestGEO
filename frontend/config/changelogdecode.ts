@@ -22,6 +22,7 @@ export interface DecodedChangelogRow {
 
 export const FILE_UPLOAD_CHANGELOG_TABLE = 'file_upload';
 export const QUADRAT_OVERLAP_ACKNOWLEDGMENT_CHANGELOG_TABLE = 'quadrat_overlap_acknowledgment';
+export const QUADRAT_OVERLAP_WARNING_CHANGELOG_TABLE = 'quadrat_overlap_warning';
 export const BULK_REVISION_CHANGELOG_TABLE = 'bulk-revision-apply';
 
 /** Tables whose changelog rows summarize an event; their state is never a row image. */

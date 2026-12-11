@@ -44,9 +44,21 @@ export default function MultilineModal(props: MultilineModalProps) {
       case 'species':
         return <MultilineSpeciesDataGrid setChangesSubmitted={setChangesSubmitted} setIsSubmittingChanges={setIsSubmittingChanges} />;
       case 'attributes':
-        return <MultilineAttributesDataGrid setChangesSubmitted={setChangesSubmitted} setIsSubmittingChanges={setIsSubmittingChanges} />;
+        return (
+          <MultilineAttributesDataGrid
+            setChangesSubmitted={setChangesSubmitted}
+            setIsSubmittingChanges={setIsSubmittingChanges}
+            onRowsSavedFormStaysOpen={triggerRefresh}
+          />
+        );
       case 'quadrats':
-        return <MultilineQuadratsDataGrid setChangesSubmitted={setChangesSubmitted} setIsSubmittingChanges={setIsSubmittingChanges} />;
+        return (
+          <MultilineQuadratsDataGrid
+            setChangesSubmitted={setChangesSubmitted}
+            setIsSubmittingChanges={setIsSubmittingChanges}
+            onRowsSavedFormStaysOpen={triggerRefresh}
+          />
+        );
       case 'personnel':
         return <MultilinePersonnelDataGrid setChangesSubmitted={setChangesSubmitted} setIsSubmittingChanges={setIsSubmittingChanges} />;
       case 'measurements':

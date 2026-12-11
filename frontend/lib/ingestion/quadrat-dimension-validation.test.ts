@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fractionalQuadratDimensionError, type QuadratDimensionLabels } from './quadrat-dimension-validation';
+import { FORM_DIMENSION_LABELS, fractionalQuadratDimensionError, type QuadratDimensionLabels } from './quadrat-dimension-validation';
 
 describe('fractionalQuadratDimensionError', () => {
   it.each([
@@ -46,5 +46,24 @@ describe('fractionalQuadratDimensionError with the grid labels', () => {
 
   it('still accepts a whole number written with a decimal point', () => {
     expect(fractionalQuadratDimensionError('Q0042', { dimx: '20.0', dimy: 20 }, GRID_LABELS)).toBeNull();
+  });
+});
+
+describe('fractionalQuadratDimensionError with a preview length', () => {
+  const PREVIEW_LENGTH = 40;
+  const LONG_FRACTIONAL_SIZE = `${'0'.repeat(45)}7.25`;
+
+  it('with a preview length, still refuses a very long fractional size and shows only its first characters', () => {
+    const message = fractionalQuadratDimensionError('Q1', { dimx: 20, dimy: LONG_FRACTIONAL_SIZE }, FORM_DIMENSION_LABELS, PREVIEW_LENGTH);
+
+    expect(message, 'the whole text is judged, so the size is fractional').not.toBeNull();
+    expect(message).toContain(`Dimension Y=${'0'.repeat(PREVIEW_LENGTH)}…`);
+    expect(message).not.toContain(LONG_FRACTIONAL_SIZE);
+  });
+
+  it('without a preview length, shows the size whole, as the CSV upload and the grid edit call it', () => {
+    expect(fractionalQuadratDimensionError('Q1', { dimx: 20, dimy: LONG_FRACTIONAL_SIZE }, FORM_DIMENSION_LABELS)).toContain(
+      `Dimension Y=${LONG_FRACTIONAL_SIZE}`
+    );
   });
 });

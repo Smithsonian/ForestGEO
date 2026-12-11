@@ -27,6 +27,15 @@ import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/conte
 import { FileRow, FileRowSet, FormType, RequiredTableHeadersByFormType } from '@/config/macros/formdetails';
 import { validateAttributesRow } from '@/lib/db/definitions/core';
 import { describeBulkcrudSubmitFailure } from '@/components/datagrids/bulkcrudsubmitfailure';
+import { readResponsePayload } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
+import {
+  BULKCRUD_SAVE_UNCONFIRMED_MESSAGE,
+  EDIT_EXISTING_ENTRIES_SENTENCE,
+  describeSkippedRows,
+  readBulkcrudSubmitOutcome,
+  reportsSkippedRows,
+  type BulkcrudSubmitOutcome
+} from '@/lib/bulkcrud/submit-outcome';
 
 export interface IsolatedDataGridCommonProps {
   gridType: string;
@@ -38,10 +47,26 @@ export interface IsolatedDataGridCommonProps {
   initialRow?: GridValidRowModel;
   locked?: boolean;
   clusters?: Record<string, string[]>;
+  onRowsSavedFormStaysOpen?: () => void;
+}
+
+function isSameFileRow(first: FileRow | undefined, second: FileRow | undefined): boolean {
+  if (!first || !second) return false;
+  const fields = new Set([...Object.keys(first), ...Object.keys(second)]);
+  return [...fields].every(field => first[field] === second[field]);
 }
 
 export default function IsolatedMultilineDataGridCommons(props: Readonly<IsolatedDataGridCommonProps>) {
-  const { gridColumns, gridType, refresh: _refresh, setRefresh: _setRefresh, initialRow, setChangesSubmitted, setIsSubmittingChanges } = props;
+  const {
+    gridColumns,
+    gridType,
+    refresh: _refresh,
+    setRefresh: _setRefresh,
+    initialRow,
+    setChangesSubmitted,
+    setIsSubmittingChanges,
+    onRowsSavedFormStaysOpen
+  } = props;
   const apiRef = useGridApiRef();
 
   const [rows, setRows] = useState<GridRowsProp>([]);
@@ -50,6 +75,10 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formMessage, setFormMessage] = useState('');
   const [cellModesModel, setCellModesModel] = useState<GridCellModesModel>({});
+  const [submitReport, setSubmitReport] = useState<{ outcome: BulkcrudSubmitOutcome; submittedRowCount: number } | null>(null);
+  // submitChanges is async: after its fetch it still holds the cell modes of the render in which Finalize was clicked.
+  const latestCellModesModelRef = useRef<GridCellModesModel>(cellModesModel);
+  latestCellModesModelRef.current = cellModesModel;
 
   const currentSite = useSiteContext();
   const currentPlot = usePlotContext();
@@ -296,26 +325,65 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
     }
 
     const fileRowSet: FileRowSet = convertRowsToFileRowSet(rows);
+    setSubmitReport(null);
+    setFormMessage('');
     markSubmitting(true);
     try {
-      const response = await fetch(`/api/bulkcrud`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          gridType: gridType,
-          schema: currentSite?.schemaName,
-          plot: currentPlot,
-          census: currentCensus,
-          fileRowSet: fileRowSet
-        })
-      });
+      let response: Response;
+      try {
+        response = await fetch(`/api/bulkcrud`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            gridType: gridType,
+            schema: currentSite?.schemaName,
+            plot: currentPlot,
+            census: currentCensus,
+            fileRowSet: fileRowSet
+          })
+        });
+      } catch (error: unknown) {
+        if (!(error instanceof TypeError)) throw error;
+        setFormMessage(BULKCRUD_SAVE_UNCONFIRMED_MESSAGE);
+        onRowsSavedFormStaysOpen?.();
+        return;
+      }
       if (!response.ok) {
         setFormMessage(await describeBulkcrudSubmitFailure(response));
         return;
       }
-      setChangesSubmitted(true);
+      if (!reportsSkippedRows(gridType)) {
+        setChangesSubmitted(true);
+        return;
+      }
+      const submittedRowIDs = Object.keys(fileRowSet);
+      const outcome = readBulkcrudSubmitOutcome(await readResponsePayload(response), submittedRowIDs);
+      if (outcome === null) {
+        setFormMessage(BULKCRUD_SAVE_UNCONFIRMED_MESSAGE);
+        onRowsSavedFormStaysOpen?.();
+        return;
+      }
+      if (outcome.skippedRows.length === 0 && outcome.overlapSummary === null) {
+        setChangesSubmitted(true);
+        return;
+      }
+      const skippedRowIDs = new Set(outcome.skippedRows.map(skipped => skipped.rowID));
+      const isSavedAndUntouched = (row: GridValidRowModel): boolean => {
+        const rowID = String(row.id);
+        return (
+          rowID in fileRowSet &&
+          !skippedRowIDs.has(rowID) &&
+          isSameFileRow(convertRowsToFileRowSet([row])[rowID], fileRowSet[rowID]) &&
+          unsavedChangesRef.current.unsavedRows[row.id] === undefined &&
+          latestCellModesModelRef.current[row.id] === undefined
+        );
+      };
+      setSubmitReport({ outcome, submittedRowCount: submittedRowIDs.length });
+      setFormMessage('');
+      setRows(currentRows => currentRows.filter(row => !isSavedAndUntouched(row)));
+      onRowsSavedFormStaysOpen?.();
     } finally {
       markSubmitting(false);
     }
@@ -333,6 +401,32 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
         {formMessage && (
           <Alert color={formMessage.startsWith('New row') ? 'primary' : 'warning'} aria-live="polite">
             {formMessage}
+          </Alert>
+        )}
+        {submitReport && (
+          <Alert color="warning" aria-live="polite" data-testid="manual-entry-submit-report">
+            <Stack spacing={0.5}>
+              <Typography level="body-sm">{`Saved ${submitReport.outcome.savedRowCount} of ${submitReport.submittedRowCount} rows.`}</Typography>
+              {submitReport.outcome.skippedRows.length > 0 && (
+                <Typography level="body-sm">{describeSkippedRows(gridType, submitReport.outcome.skippedRows)}</Typography>
+              )}
+              {submitReport.outcome.overlapSummary && (
+                <>
+                  <Typography level="body-sm">These quadrats were saved and overlap other quadrats:</Typography>
+                  {submitReport.outcome.overlapSummary.pairs.map((pair, pairIndex) => (
+                    <Typography level="body-sm" key={`${pairIndex}-${pair.message}`}>
+                      {pair.message}
+                    </Typography>
+                  ))}
+                  {submitReport.outcome.overlapSummary.truncated && (
+                    <Typography level="body-sm">
+                      {`Showing ${submitReport.outcome.overlapSummary.pairs.length} of at least ${submitReport.outcome.overlapSummary.minimumPairCount} overlapping pairs.`}
+                    </Typography>
+                  )}
+                </>
+              )}
+              <Typography level="body-sm">{EDIT_EXISTING_ENTRIES_SENTENCE}</Typography>
+            </Stack>
           </Alert>
         )}
       </Stack>
