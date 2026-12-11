@@ -22,7 +22,6 @@ import {
 } from '@/lib/background-jobs/errors';
 import {
   assignFileBatchID,
-  cancelBackgroundJob,
   cancelUploadBackgroundJob,
   claimBackgroundJobForWorker,
   createUploadBackgroundJob,
@@ -499,38 +498,6 @@ describe('listBackgroundJobs — filtering', () => {
     console.log(`[list-filter] schema/plot/census filter returned IDs: ${results.map(j => j.jobID).join(', ')}`);
     expect(results).toHaveLength(1);
     expect(results[0].jobID).toBe(targetJob.jobID);
-  });
-});
-
-describe('cancelBackgroundJob', () => {
-  it('cancels a queued job and returns true', async () => {
-    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
-    console.log(`[cancel] attempting cancel of queued jobID=${job.jobID}`);
-
-    const cancelled = await cancelBackgroundJob(pool, job.jobID, TEST_USER_A);
-    expect(cancelled).toBe(true);
-
-    const updated = await getBackgroundJob(pool, job.jobID);
-    console.log(`[cancel] post-cancel status=${updated?.status} phase=${updated?.phase}`);
-    expect(updated!.status).toBe('cancelled');
-    expect(updated!.phase).toBe('cancelled');
-    expect(updated!.finishedAt).toBeInstanceOf(Date);
-  });
-
-  it('refuses to cancel a running job and returns false', async () => {
-    const job = await createUploadBackgroundJob(pool, makeJobInput(), TEST_USER_A);
-    // Simulate the worker claiming the job.
-    await pool.query(`UPDATE catalog.background_jobs SET Status = 'running', Phase = 'staging', StartedAt = NOW(), WorkerID = 'worker-1' WHERE JobID = ?`, [
-      job.jobID
-    ]);
-    console.log(`[cancel] attempting cancel of running jobID=${job.jobID}`);
-
-    const cancelled = await cancelBackgroundJob(pool, job.jobID, TEST_USER_A);
-    expect(cancelled).toBe(false);
-
-    const unchanged = await getBackgroundJob(pool, job.jobID);
-    console.log(`[cancel] status after refused cancel: ${unchanged?.status}`);
-    expect(unchanged!.status).toBe('running');
   });
 });
 

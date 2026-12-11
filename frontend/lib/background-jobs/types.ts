@@ -129,6 +129,8 @@ export interface BackgroundJobRecord {
   updatedAt: Date;
   startedAt: Date | null;
   finishedAt: Date | null;
+  /** Display only: the route never trusts it. True once this job recorded the start of its census replacement. */
+  censusReplacementStarted: boolean;
 }
 
 export interface UploadJobFailureContext {

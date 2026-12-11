@@ -3,7 +3,8 @@ import { auth } from '@/auth';
 import { requireSession, getSessionUserId } from '@/lib/auth-helpers';
 import { HTTPResponses } from '@/config/macros';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
-import { cancelBackgroundJob, getBackgroundJobWithDetails, requestBackgroundJobCancel, selectFailureContext } from '@/lib/background-jobs/repository';
+import { cancelUploadBackgroundJob, getBackgroundJobWithDetails, selectFailureContext } from '@/lib/background-jobs/repository';
+import { UploadJobBusyError, UploadJobCancelRefusedError } from '@/lib/background-jobs/errors';
 import { cleanupCancelledUnclaimedJobArtifacts } from '@/lib/background-jobs/worker';
 import { parseJobID, requireJobAccess } from '@/lib/background-jobs/route-helpers';
 import type { BackgroundJobWithDetails } from '@/lib/background-jobs/types';
@@ -114,21 +115,20 @@ async function postHandler(request: NextRequest, context: RouteContext) {
     return NextResponse.json({ error: 'Unsupported job action' }, { status: HTTPResponses.INVALID_REQUEST });
   }
 
-  // Idempotent cancel: a job already flipped to cancel_requested needs no
-  // further write — the owning worker will finalize it. Report the same
-  // pending shape the original cancel returned instead of a 409.
-  if (job.status === 'cancel_requested') {
-    return NextResponse.json({ success: true, pending: true }, { status: HTTPResponses.OK });
-  }
-
   const userID = getSessionUserId(session!) ?? 'unknown';
-  // queued/waiting_retry jobs have no worker and are cancelled directly.
-  const cancelled = await cancelBackgroundJob(catalogPool, parsedJobID, userID);
-  if (cancelled) {
-    // A waiting_retry job's dead attempt may have left staged rows and parse
-    // rejects behind; with no worker to finalize this cancel, clean them here.
-    // Best-effort: the cancel itself is already durable, and the cleanup is
-    // idempotent hygiene — a failure here must not turn the cancel into a 500.
+  let outcome;
+  try {
+    outcome = await cancelUploadBackgroundJob(catalogPool, parsedJobID, userID);
+  } catch (error: unknown) {
+    if (error instanceof UploadJobCancelRefusedError) {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: HTTPResponses.CONFLICT });
+    }
+    if (error instanceof UploadJobBusyError) {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: HTTPResponses.LOCKED });
+    }
+    throw error;
+  }
+  if (outcome === 'cancelled') {
     try {
       await cleanupCancelledUnclaimedJobArtifacts(ConnectionManager.getInstance(), job);
     } catch (cleanupError) {
@@ -139,14 +139,9 @@ async function postHandler(request: NextRequest, context: RouteContext) {
     }
     return NextResponse.json({ success: true }, { status: HTTPResponses.OK });
   }
-
-  // Running jobs flip to cancel_requested; the owning worker finalizes the
-  // terminal 'cancelled' state cooperatively at its next stage boundary.
-  const cancelPending = await requestBackgroundJobCancel(catalogPool, parsedJobID, userID);
-  if (cancelPending) {
+  if (outcome === 'cancel_requested') {
     return NextResponse.json({ success: true, pending: true }, { status: HTTPResponses.OK });
   }
-
   return NextResponse.json({ error: 'Upload job cannot be cancelled from its current state' }, { status: HTTPResponses.CONFLICT });
 }
 
