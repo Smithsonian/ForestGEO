@@ -175,3 +175,11 @@ export interface BackgroundJobWithDetails extends BackgroundJobRecord {
   files: BackgroundJobFileRecord[];
   events: BackgroundJobEventRecord[];
 }
+
+/** Written by the worker in the transaction of the first replacement unit that changes a row (or of Unit D). */
+export const CENSUS_REPLACEMENT_STARTED_JOB_EVENT = 'census_replacement_started';
+export const UPLOAD_JOB_CANCEL_REFUSED_CODE = 'CENSUS_REPLACEMENT_STARTED';
+export const UPLOAD_JOB_CANCEL_REFUSED_MESSAGE = 'The old census is being replaced, so this upload can no longer be cancelled. It must finish.';
+export const UPLOAD_JOB_BUSY_CODE = 'UPLOAD_JOB_BUSY';
+export const UPLOAD_JOB_BUSY_MESSAGE = "Your cancellation request wasn't applied. Try Cancel again in a few seconds.";
+export type CancelUploadJobOutcome = 'cancelled' | 'cancel_requested' | 'not_cancellable';
