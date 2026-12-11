@@ -687,8 +687,10 @@ export async function listBackgroundJobs(catalogPool: Pool, options: ListBackgro
 const CANCELLABLE_UPLOAD_JOB_STATUSES = ['queued', 'running', 'waiting_retry'] as const;
 /** ER_LOCK_NOWAIT: the job row or its events are locked at this moment, usually by the worker's progress write or heartbeat, for milliseconds. */
 const ER_LOCK_NOWAIT = 3572;
+const ER_LOCK_WAIT_TIMEOUT = 1205;
+const ER_LOCK_DEADLOCK = 1213;
 /** ER_LOCK_NOWAIT, ER_LOCK_WAIT_TIMEOUT, ER_LOCK_DEADLOCK: the cancel transaction changed nothing. Only the first is tried again. */
-const CANCEL_LOCK_BUSY_ERRNOS: readonly number[] = [ER_LOCK_NOWAIT, 1205, 1213];
+const CANCEL_LOCK_BUSY_ERRNOS: readonly number[] = [ER_LOCK_NOWAIT, ER_LOCK_WAIT_TIMEOUT, ER_LOCK_DEADLOCK];
 /** The approximate time Cancel keeps starting over on ER_LOCK_NOWAIT before it answers busy, and the pause between starts (no lock, no connection held). */
 const CANCEL_LOCK_RETRY_BUDGET_MS = 1_000;
 const CANCEL_LOCK_RETRY_PAUSE_MS = 25;
