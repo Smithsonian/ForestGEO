@@ -12,7 +12,8 @@ export const INTERRUPTED_UPLOAD_NOTICE_TEXT = {
 } as const;
 
 const POLL_INTERVAL_MS = 15_000;
-const GATEWAY_FAILURE_STATUSES: readonly number[] = [502, 503, 504];
+/** 500 is the lookup route's "could not decide" answer (a catalog read failed): keep a shown notice and keep asking. */
+const RETRYABLE_LOOKUP_FAILURE_STATUSES: readonly number[] = [500, 502, 503, 504];
 const DISMISSED_SESSION_STORAGE_KEY_PREFIX = 'forestgeo:dismissed-interrupted-upload:';
 const DISMISSED_MARKER = '1';
 
@@ -94,7 +95,7 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
       let gatewayFailed = false;
       try {
         const response = await fetch(`${INTERRUPTED_UPLOAD_ENDPOINT}?${query}`, { signal: controller.signal });
-        gatewayFailed = GATEWAY_FAILURE_STATUSES.includes(response.status);
+        gatewayFailed = RETRYABLE_LOOKUP_FAILURE_STATUSES.includes(response.status);
         if (!response.ok) throw new Error(`Interrupted-upload request returned ${response.status}`);
         const result = parseInterruptedUploadAnswer(await response.json());
         if (!controller.signal.aborted) setAnswer({ scope: requestScope, result });
