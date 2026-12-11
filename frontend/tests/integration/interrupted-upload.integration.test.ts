@@ -7,7 +7,7 @@
  * Prerequisites: docker compose up -d mysql. Run only through the relay's integration lock script.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Connection, RowDataPacket } from 'mysql2/promise';
+import type { Connection, Pool, RowDataPacket } from 'mysql2/promise';
 import { setupTestDatabase, teardownTestDatabase, type TestData } from '../setup/local-db-setup';
 
 vi.mock('@/ailogger', () => ({
@@ -24,8 +24,14 @@ import { ensureArcgisImportTables } from '@/lib/arcgis/import-session';
 import { findInterruptedUpload } from '@/lib/uploads/interrupted-upload';
 import { INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 import { BACKGROUND_JOB_FILE_ID_PREFIX } from '@/lib/background-jobs/worker';
+import { createUploadBackgroundJob } from '@/lib/background-jobs/repository';
+import { CENSUS_REPLACEMENT_STARTED_JOB_EVENT } from '@/lib/background-jobs/types';
+import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
+import { applyCatalogMigrationsForTests } from '../setup/catalog-migrations';
+import { seedCatalogTables } from './admin-provision/_shared';
+import { UploadMode } from '@/config/uploadmodes';
 import { addToCensusReplacementSummary, buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
-import { FormType } from '@/config/macros/formdetails';
+import { FormType, SourceFormat } from '@/config/macros/formdetails';
 
 const LOCAL_SQL_HOSTS = ['localhost', '127.0.0.1'];
 const TEST_USER = 'interrupted-upload@forestgeo.test';
@@ -63,6 +69,7 @@ describe('findInterruptedUpload', () => {
   let schema: string;
   let plotID: number;
   let censusID: number;
+  let catalogPool: Pool;
   const connectionManager = ConnectionManager.getInstance();
 
   beforeAll(async () => {
@@ -76,6 +83,9 @@ describe('findInterruptedUpload', () => {
     censusID = testData.census[0].censusID;
     await ensureUploadSessionsTable(schema);
     await ensureArcgisImportTables(schema);
+    catalogPool = await getPoolMonitorInstance().getUsablePool();
+    await seedCatalogTables(catalogPool);
+    await applyCatalogMigrationsForTests();
     console.log(`[setup] schema=${schema} plot=${plotID} census=${censusID}`);
   }, 120_000);
 
@@ -265,7 +275,7 @@ describe('findInterruptedUpload', () => {
   describe('background-job sessions', () => {
     const jobFileID = `${BACKGROUND_JOB_FILE_ID_PREFIX}41`;
 
-    it('gives no notice for an interrupted background job, which has its own display', async () => {
+    it('gives no notice for an interrupted background job that never started its replacement', async () => {
       await seed({ label: 'job-abandoned', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, keyFormat: 'none', fileID: jobFileID });
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
     });
@@ -297,6 +307,148 @@ describe('findInterruptedUpload', () => {
     it('ignores a session with no key that is not a background job', async () => {
       await seed({ label: 'keyless', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600, keyFormat: 'none', fileID: 'manual.csv' });
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+
+    describe('a job that stopped after its census replacement started (#641)', () => {
+      /** A real job row, so the lookup reads what the worker and the repository wrote. */
+      async function seedJob(status: string, eventForSession: string | null, overrides: { plotID?: number; censusID?: number } = {}): Promise<number> {
+        const job = await createUploadBackgroundJob(
+          catalogPool,
+          {
+            schema,
+            plotID: overrides.plotID ?? plotID,
+            censusID: overrides.censusID ?? censusID,
+            uploadMode: UploadMode.CLEAN_REUPLOAD,
+            sourceFormat: SourceFormat.csv,
+            formType: FormType.measurements,
+            payload: { selectedDelimiters: { 'job.csv': ',' } },
+            files: [{ fileName: 'job.csv', blobContainer: 'issue-641-container', blobName: 'uploads/job.csv', expectedRows: null }]
+          },
+          TEST_USER
+        );
+        await catalogPool.query(`UPDATE catalog.background_jobs SET Status = ? WHERE JobID = ?`, [status, job.jobID]);
+        if (eventForSession !== null) {
+          await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
+            job.jobID,
+            CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
+            JSON.stringify({ attemptID: 'worker-1', uploadSessionID: eventForSession })
+          ]);
+        }
+        return job.jobID;
+      }
+
+      async function seedJobSession(
+        jobID: number,
+        label: string,
+        createdSecondsAgo: number,
+        fileID = `${BACKGROUND_JOB_FILE_ID_PREFIX}${jobID}`
+      ): Promise<string> {
+        return seed({ label, state: UploadSessionState.ABANDONED, createdSecondsAgo, keyFormat: 'none', fileID });
+      }
+
+      beforeAll(async () => {
+        await catalogPool.query(`DELETE FROM catalog.sites WHERE SchemaName = ?`, [schema]);
+        await catalogPool.query(
+          `INSERT INTO catalog.sites (SiteName, SchemaName, SQDimX, SQDimY, DefaultUOMDBH, DefaultUOMHOM, DoubleDataEntry)
+           VALUES ('Issue 641 Interrupted Site', ?, 20, 20, 'cm', 'm', 0)`,
+          [schema]
+        );
+      });
+
+      afterAll(async () => {
+        await deleteJobsOfSchema();
+        await catalogPool.query(`DELETE FROM catalog.sites WHERE SchemaName = ?`, [schema]);
+      });
+
+      beforeEach(async () => {
+        await deleteJobsOfSchema();
+      });
+
+      async function deleteJobsOfSchema(): Promise<void> {
+        const ofSchema = `JobID IN (SELECT JobID FROM catalog.background_jobs WHERE SchemaName = ?)`;
+        await catalogPool.query(`DELETE FROM catalog.background_job_events WHERE ${ofSchema}`, [schema]);
+        await catalogPool.query(`DELETE FROM catalog.background_job_files WHERE ${ofSchema}`, [schema]);
+        await catalogPool.query(`DELETE FROM catalog.background_jobs WHERE SchemaName = ?`, [schema]);
+      }
+
+      /** Seeds the session first, then the job whose event names that session, so the event carries the real id. */
+      async function stoppedJob(status: string, createdSecondsAgo = 3600): Promise<{ jobID: number; sessionID: string }> {
+        const placeholder = await seedJob(status, null);
+        const sessionID = await seedJobSession(placeholder, `job-${status}`, createdSecondsAgo);
+        await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
+          placeholder,
+          CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
+          JSON.stringify({ attemptID: 'worker-1', uploadSessionID: sessionID })
+        ]);
+        return { jobID: placeholder, sessionID };
+      }
+
+      it.each(['cancelled', 'failed'])('reports a %s job whose own session started the replacement, naming that session', async status => {
+        const { sessionID } = await stoppedJob(status);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+      });
+
+      it.each(['completed', 'waiting_retry', 'queued', 'running'])('does not report a %s job that has the event', async status => {
+        await stoppedJob(status);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      });
+
+      it('does not report a cancelled job that never started the replacement', async () => {
+        const jobID = await seedJob('cancelled', null);
+        await seedJobSession(jobID, 'job-cancelled-early', 3600);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      });
+
+      it('does not report a session the event does not name: a later attempt resumed after the one that replaced', async () => {
+        const jobID = await seedJob('failed', 'upload_some_other_attempt');
+        await seedJobSession(jobID, 'job-later-attempt', 3600);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      });
+
+      it('does not report a job of another census', async () => {
+        const jobID = await seedJob('failed', null, { censusID: censusID + OTHER_CENSUS_OFFSET });
+        const sessionID = await seedJobSession(jobID, 'job-other-census', 3600);
+        await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
+          jobID,
+          CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
+          JSON.stringify({ attemptID: 'worker-1', uploadSessionID: sessionID })
+        ]);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      });
+
+      it.each([
+        ['a leading zero', (jobID: number) => `${BACKGROUND_JOB_FILE_ID_PREFIX}0${jobID}`],
+        ['a trailing letter', (jobID: number) => `${BACKGROUND_JOB_FILE_ID_PREFIX}${jobID}x`]
+      ])('skips a session whose file id is not a plain job id (%s), even when that job qualifies', async (_label, fileIDFor) => {
+        const jobID = await seedJob('failed', null);
+        const sessionID = await seedJobSession(jobID, 'job-odd-file-id', 3600, fileIDFor(jobID));
+        await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
+          jobID,
+          CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
+          JSON.stringify({ attemptID: 'worker-1', uploadSessionID: sessionID })
+        ]);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      });
+
+      it('keeps the id of a newer interrupted browser upload, so dismissing it covers the newest interruption', async () => {
+        await stoppedJob('failed', 7200);
+        const browserSessionID = await seed({ label: 'browser-newer', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: browserSessionID, censusMayBeIncomplete: true });
+      });
+
+      it('lets a lookup failure through instead of answering none', async () => {
+        await stoppedJob('failed');
+        const executeQuery = connectionManager.executeQuery.bind(connectionManager);
+        const lookup = vi.spyOn(connectionManager, 'executeQuery').mockImplementation(async (sql: string, params?: unknown[]) => {
+          if (sql.includes('catalog.background_jobs')) throw new Error('catalog unavailable');
+          return executeQuery(sql, params);
+        });
+        try {
+          await expect(findInterruptedUpload(connectionManager, schema, plotID, censusID)).rejects.toThrow('catalog unavailable');
+        } finally {
+          lookup.mockRestore();
+        }
+      });
     });
   });
 

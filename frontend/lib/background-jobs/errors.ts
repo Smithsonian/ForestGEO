@@ -1,3 +1,5 @@
+import { UPLOAD_JOB_BUSY_CODE, UPLOAD_JOB_BUSY_MESSAGE, UPLOAD_JOB_CANCEL_REFUSED_CODE, UPLOAD_JOB_CANCEL_REFUSED_MESSAGE } from './types';
+
 export class WorkerLeaseLostError extends Error {
   constructor(
     public readonly jobID: number,
@@ -49,5 +51,31 @@ export class NonRetryableJobError extends Error {
   constructor(message: string, options?: ErrorOptions) {
     super(message, options);
     this.name = 'NonRetryableJobError';
+  }
+}
+
+export class UploadJobCancelRefusedError extends Error {
+  readonly code = UPLOAD_JOB_CANCEL_REFUSED_CODE;
+  constructor(public readonly jobID: number) {
+    super(UPLOAD_JOB_CANCEL_REFUSED_MESSAGE);
+    this.name = 'UploadJobCancelRefusedError';
+  }
+}
+
+export class UploadJobBusyError extends Error {
+  readonly code = UPLOAD_JOB_BUSY_CODE;
+  constructor(
+    public readonly jobID: number,
+    options?: ErrorOptions
+  ) {
+    super(UPLOAD_JOB_BUSY_MESSAGE, options);
+    this.name = 'UploadJobBusyError';
+  }
+}
+
+export class CancelRequestedBeforeReplacementError extends Error {
+  constructor(public readonly jobID: number) {
+    super(`Cancel of job ${jobID} was requested before the census replacement started`);
+    this.name = 'CancelRequestedBeforeReplacementError';
   }
 }

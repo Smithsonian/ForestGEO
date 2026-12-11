@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, IconButton } from '@mui/joy';
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded';
 import ailogger from '@/ailogger';
+import { useReloadOnFinishedUploadJob } from '@/components/datagrids/hooks/usereloadonfinisheduploadjob';
 import { INTERRUPTED_UPLOAD_ENDPOINT, INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 
 export const INTERRUPTED_UPLOAD_NOTICE_TEXT = {
@@ -12,7 +13,8 @@ export const INTERRUPTED_UPLOAD_NOTICE_TEXT = {
 } as const;
 
 const POLL_INTERVAL_MS = 15_000;
-const GATEWAY_FAILURE_STATUSES: readonly number[] = [502, 503, 504];
+/** 500 is the lookup route's "could not decide" answer (a catalog read failed): keep a shown notice and keep asking. */
+const RETRYABLE_LOOKUP_FAILURE_STATUSES: readonly number[] = [500, 502, 503, 504];
 const DISMISSED_SESSION_STORAGE_KEY_PREFIX = 'forestgeo:dismissed-interrupted-upload:';
 const DISMISSED_MARKER = '1';
 
@@ -26,6 +28,8 @@ export interface InterruptedUploadNoticeProps {
 interface ScopedAnswer {
   scope: string;
   result: InterruptedUploadResult;
+  /** The last lookup failed in a way that may pass, so it must be asked again whatever `result` shows. A parsed answer clears it. */
+  lookupMustBeAskedAgain?: boolean;
 }
 
 class UnrecognizedInterruptedUploadAnswerError extends Error {
@@ -46,10 +50,10 @@ function parseInterruptedUploadAnswer(body: unknown): InterruptedUploadResult {
   throw new UnrecognizedInterruptedUploadAnswerError(body);
 }
 
-/** The connection that interrupted the upload may still be down: keep a notice already shown, and keep asking either way. */
-function answerWhileDisconnected(previous: ScopedAnswer | null, scope: string): ScopedAnswer {
-  if (previous?.scope === scope && previous.result.status === INTERRUPTED_UPLOAD_STATUS.interrupted) return { ...previous };
-  return { scope, result: { status: INTERRUPTED_UPLOAD_STATUS.inProgress } };
+/** The lookup could not be answered (connection lost, gateway error or a failed catalog read) and may be answered next time: keep a notice already shown, and keep asking either way. */
+function answerWhileLookupFails(previous: ScopedAnswer | null, scope: string): ScopedAnswer {
+  if (previous?.scope === scope && previous.result.status === INTERRUPTED_UPLOAD_STATUS.interrupted) return { ...previous, lookupMustBeAskedAgain: true };
+  return { scope, result: { status: INTERRUPTED_UPLOAD_STATUS.inProgress }, lookupMustBeAskedAgain: true };
 }
 
 function isDismissedInThisBrowser(sessionID: string): boolean {
@@ -73,6 +77,9 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
   const [answer, setAnswer] = useState<ScopedAnswer | null>(null);
   const [dismissedSessionIDs, setDismissedSessionIDs] = useState<ReadonlySet<string>>(new Set());
   const [pollCount, setPollCount] = useState(0);
+  const noticeScope = useMemo(() => ({ siteSchema: schema, plotID, censusID }), [schema, plotID, censusID]);
+  const askAgain = useCallback(async () => setPollCount(count => count + 1), []);
+  useReloadOnFinishedUploadJob(noticeScope, scope !== '', askAgain);
 
   const currentResult = answer?.scope === scope ? answer.result : null;
   const shownSessionID =
@@ -81,7 +88,10 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
     !isDismissedInThisBrowser(currentResult.sessionID)
       ? currentResult.sessionID
       : null;
-  const shouldPoll = currentResult?.status === INTERRUPTED_UPLOAD_STATUS.inProgress || shownSessionID !== null;
+  const shouldPoll =
+    currentResult?.status === INTERRUPTED_UPLOAD_STATUS.inProgress ||
+    shownSessionID !== null ||
+    (answer?.scope === scope && answer.lookupMustBeAskedAgain === true);
 
   useEffect(() => {
     if (!scope || isUploadDialogOpen) return;
@@ -91,19 +101,19 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
     const query = new URLSearchParams({ schema: schema as string, plotID: String(plotID), censusID: String(censusID) });
 
     async function readAnswer() {
-      let gatewayFailed = false;
+      let retryableLookupFailure = false;
       try {
         const response = await fetch(`${INTERRUPTED_UPLOAD_ENDPOINT}?${query}`, { signal: controller.signal });
-        gatewayFailed = GATEWAY_FAILURE_STATUSES.includes(response.status);
+        retryableLookupFailure = RETRYABLE_LOOKUP_FAILURE_STATUSES.includes(response.status);
         if (!response.ok) throw new Error(`Interrupted-upload request returned ${response.status}`);
         const result = parseInterruptedUploadAnswer(await response.json());
         if (!controller.signal.aborted) setAnswer({ scope: requestScope, result });
       } catch (error: unknown) {
         if (controller.signal.aborted) return;
         ailogger.error(`Failed to read the interrupted-upload state for ${requestScope}:`, error instanceof Error ? error : new Error(String(error)));
-        const connectionLost = gatewayFailed || error instanceof TypeError;
+        const lookupMayAnswerNextTime = retryableLookupFailure || error instanceof TypeError;
         setAnswer(previous =>
-          connectionLost ? answerWhileDisconnected(previous, requestScope) : { scope: requestScope, result: { status: INTERRUPTED_UPLOAD_STATUS.none } }
+          lookupMayAnswerNextTime ? answerWhileLookupFails(previous, requestScope) : { scope: requestScope, result: { status: INTERRUPTED_UPLOAD_STATUS.none } }
         );
       }
     }
