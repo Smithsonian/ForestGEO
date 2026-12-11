@@ -1120,29 +1120,32 @@ describe('cancel after the census replacement started (#641)', () => {
     it('P3 (documents MySQL behaviour, does not call the repository): inside one older snapshot a consistent event read misses a committed event, and the FOR SHARE read sees it', async () => {
       const jobID = await jobWithStatus('running');
       const worker = await catalogPool.getConnection();
-      const canceller = await catalogPool.getConnection();
-      const decide = async (eventRead: 'FOR SHARE' | 'consistent') => {
-        await canceller.query(`SELECT Status FROM catalog.background_jobs WHERE JobID = ? FOR UPDATE`, [jobID]);
-        const [events] = await canceller.query<RowDataPacket[]>(
-          `SELECT 1 FROM catalog.background_job_events WHERE JobID = ? AND EventType = ? LIMIT 1 ${eventRead === 'FOR SHARE' ? 'FOR SHARE' : ''}`,
-          [jobID, REPLACEMENT_STARTED_EVENT]
-        );
-        return events.length > 0 ? 'refused' : 'accepted';
-      };
       try {
-        await canceller.beginTransaction();
-        await canceller.query(`SELECT COUNT(*) FROM catalog.background_job_events WHERE JobID = ?`, [jobID]);
-        await worker.beginTransaction();
-        await worker.query(`UPDATE catalog.background_jobs SET Phase = 'staging' WHERE JobID = ?`, [jobID]);
-        await worker.query(`INSERT INTO catalog.background_job_events (JobID, EventType) VALUES (?, ?)`, [jobID, REPLACEMENT_STARTED_EVENT]);
-        await worker.commit();
-        const consistent = await decide('consistent');
-        const locking = await decide('FOR SHARE');
-        expect(consistent, 'the older snapshot has no mark').toBe('accepted');
-        expect(locking, 'the locking read in the same snapshot sees the committed mark').toBe('refused');
+        const canceller = await catalogPool.getConnection();
+        const decide = async (eventRead: 'FOR SHARE' | 'consistent') => {
+          await canceller.query(`SELECT Status FROM catalog.background_jobs WHERE JobID = ? FOR UPDATE`, [jobID]);
+          const [events] = await canceller.query<RowDataPacket[]>(
+            `SELECT 1 FROM catalog.background_job_events WHERE JobID = ? AND EventType = ? LIMIT 1 ${eventRead === 'FOR SHARE' ? 'FOR SHARE' : ''}`,
+            [jobID, REPLACEMENT_STARTED_EVENT]
+          );
+          return events.length > 0 ? 'refused' : 'accepted';
+        };
+        try {
+          await canceller.beginTransaction();
+          await canceller.query(`SELECT COUNT(*) FROM catalog.background_job_events WHERE JobID = ?`, [jobID]);
+          await worker.beginTransaction();
+          await worker.query(`UPDATE catalog.background_jobs SET Phase = 'staging' WHERE JobID = ?`, [jobID]);
+          await worker.query(`INSERT INTO catalog.background_job_events (JobID, EventType) VALUES (?, ?)`, [jobID, REPLACEMENT_STARTED_EVENT]);
+          await worker.commit();
+          const consistent = await decide('consistent');
+          const locking = await decide('FOR SHARE');
+          expect(consistent, 'the older snapshot has no mark').toBe('accepted');
+          expect(locking, 'the locking read in the same snapshot sees the committed mark').toBe('refused');
+        } finally {
+          await endTransactionAndRelease(canceller);
+        }
       } finally {
         await endTransactionAndRelease(worker);
-        await endTransactionAndRelease(canceller);
       }
     }, 60000);
   });
