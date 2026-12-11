@@ -869,20 +869,37 @@ describe('cancel after the census replacement started (#641)', () => {
   });
 
   describe('the cancel starts over on a busy lock and holds nothing while it waits', () => {
-    /** A cancel pool whose lock waits last `seconds`, so a wait is measurable and the test ends. */
-    async function poolWithLockWait(seconds: number): Promise<Pool> {
-      const pool = mysql.createPool({ ...testDbServerOptions(), connectionLimit: 1 });
-      const connectionWithWait = await pool.getConnection();
-      await connectionWithWait.query('SET SESSION innodb_lock_wait_timeout = ?', [seconds]);
-      connectionWithWait.release();
-      return pool;
+    /**
+     * A transaction-holding connection and a one-connection Cancel pool whose lock waits last `seconds`, so a wait is measurable and the
+     * test ends. Both are acquired under the cleanup: a failed checkout or session setup leaves neither open, and the pool is ended even
+     * when the blocker's rollback is rejected.
+     */
+    async function withBlockerAndCancelPool(seconds: number, body: (blocker: PoolConnection, cancelPool: Pool) => Promise<void>): Promise<void> {
+      let blocker: PoolConnection | undefined;
+      let cancelPool: Pool | undefined;
+      try {
+        blocker = await catalogPool.getConnection();
+        cancelPool = mysql.createPool({ ...testDbServerOptions(), connectionLimit: 1 });
+        const connectionWithWait = await cancelPool.getConnection();
+        try {
+          await connectionWithWait.query('SET SESSION innodb_lock_wait_timeout = ?', [seconds]);
+        } finally {
+          connectionWithWait.release();
+        }
+        await body(blocker, cancelPool);
+      } finally {
+        sharedState.catalogPool = catalogPool;
+        try {
+          if (blocker) await endTransactionAndRelease(blocker);
+        } finally {
+          await cancelPool?.end();
+        }
+      }
     }
 
     it("N2b (evidence locked, 3572): another transaction holds this job's event row; Cancel keeps trying for about a second, answers 423, and the worker heartbeat is accepted between its tries", async () => {
       const jobID = await jobWithStatus('running');
-      const blocker = await catalogPool.getConnection();
-      const cancelPool = await poolWithLockWait(3);
-      try {
+      await withBlockerAndCancelPool(3, async (blocker, cancelPool) => {
         await blocker.beginTransaction();
         await blocker.query(`DELETE FROM catalog.background_job_events WHERE JobID = ?`, [jobID]);
         sharedState.catalogPool = cancelPool;
@@ -909,11 +926,7 @@ describe('cancel after the census replacement started (#641)', () => {
         expect(cancel.ms).toBeLessThan(BUSY_ANSWER_MAX_MS);
         expect(cancelRequestedEvents).toBe(0);
         expect((await jobRow(jobID)).status).toBe('running');
-      } finally {
-        sharedState.catalogPool = catalogPool;
-        await endTransactionAndRelease(blocker);
-        await cancelPool.end();
-      }
+      });
     }, 60000);
 
     /**
@@ -1065,9 +1078,7 @@ describe('cancel after the census replacement started (#641)', () => {
     it("N2b (1205): the cancel's own event insert waits on a neighbouring job's teardown-style delete; it times out, answers 423 and changes nothing", async () => {
       const jobID = await jobWithStatus('running');
       const neighbourJobID = await jobWithStatus('running');
-      const blocker = await catalogPool.getConnection();
-      const cancelPool = await poolWithLockWait(1);
-      try {
+      await withBlockerAndCancelPool(1, async (blocker, cancelPool) => {
         await blocker.beginTransaction();
         await blocker.query(`DELETE FROM catalog.background_job_events WHERE JobID = ?`, [neighbourJobID]);
         sharedState.catalogPool = cancelPool;
@@ -1079,19 +1090,13 @@ describe('cancel after the census replacement started (#641)', () => {
         expect(cancel).toEqual({ status: HTTPResponses.LOCKED, body: { error: BUSY_MESSAGE, code: UPLOAD_JOB_BUSY_CODE } });
         expect(cancelMs, 'the 1205 path waited for the lock').toBeGreaterThanOrEqual(900);
         expect(after).toEqual({ status: 'running', cancelRequestedEvents: 0 });
-      } finally {
-        sharedState.catalogPool = catalogPool;
-        await endTransactionAndRelease(blocker);
-        await cancelPool.end();
-      }
+      });
     }, 60000);
 
     it("N2b (1205 not reached): the neighbour's lock is released before the wait runs out; the cancel's event insert goes through and the cancel is accepted after the wait", async () => {
       const jobID = await jobWithStatus('running');
       const neighbourJobID = await jobWithStatus('running');
-      const blocker = await catalogPool.getConnection();
-      const cancelPool = await poolWithLockWait(LONG_LOCK_WAIT_SECONDS);
-      try {
+      await withBlockerAndCancelPool(LONG_LOCK_WAIT_SECONDS, async (blocker, cancelPool) => {
         await blocker.beginTransaction();
         await blocker.query(`DELETE FROM catalog.background_job_events WHERE JobID = ?`, [neighbourJobID]);
         sharedState.catalogPool = cancelPool;
@@ -1109,11 +1114,7 @@ describe('cancel after the census replacement started (#641)', () => {
         });
         expect(cancel.ms).toBeGreaterThanOrEqual(RELEASE_NEIGHBOUR_AFTER_MS);
         expect(after).toEqual({ status: 'cancel_requested', cancelRequestedEvents: 1 });
-      } finally {
-        sharedState.catalogPool = catalogPool;
-        await endTransactionAndRelease(blocker);
-        await cancelPool.end();
-      }
+      });
     }, 60000);
 
     it('P3 (documents MySQL behaviour, does not call the repository): inside one older snapshot a consistent event read misses a committed event, and the FOR SHARE read sees it', async () => {

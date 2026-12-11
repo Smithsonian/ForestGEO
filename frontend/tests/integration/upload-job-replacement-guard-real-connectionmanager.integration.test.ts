@@ -200,13 +200,20 @@ describe('census-replacement guard on the real ConnectionManager (#641)', () => 
     return Number(rows[0].n);
   }
 
-  /** Polls until one transaction is waiting for a row lock; fails at once if the attempt ended without waiting. */
-  async function waitUntilATransactionWaitsForALock(attemptOutcome: Promise<unknown>): Promise<void> {
+  /** Polls until a transaction waits for a lock on this fixture's own coremeasurements table that `blocking` holds; fails at once if the attempt ended without waiting. */
+  async function waitUntilATransactionWaitsForALock(attemptOutcome: Promise<unknown>, blocking: PoolConnection): Promise<void> {
     let ended = false;
     void attemptOutcome.then(() => (ended = true));
     for (let poll = 0; poll < LOCK_WAIT_POLLS; poll += 1) {
       if (ended) throw new Error('the attempt ended before it waited for a lock');
-      const [rows] = await catalogPool.query<RowDataPacket[]>(`SELECT COUNT(*) AS n FROM performance_schema.data_lock_waits`);
+      const [rows] = await catalogPool.query<RowDataPacket[]>(
+        `SELECT COUNT(*) AS n
+           FROM performance_schema.data_lock_waits waits
+           JOIN performance_schema.data_locks requested ON requested.ENGINE_LOCK_ID = waits.REQUESTING_ENGINE_LOCK_ID
+           JOIN information_schema.INNODB_TRX blocker ON blocker.trx_id = waits.BLOCKING_ENGINE_TRANSACTION_ID
+          WHERE requested.OBJECT_SCHEMA = ? AND requested.OBJECT_NAME = 'coremeasurements' AND blocker.trx_mysql_thread_id = ?`,
+        [schema, blocking.threadId]
+      );
       if (Number(rows[0].n) > 0) return;
       await new Promise(resolve => setTimeout(resolve, LOCK_WAIT_POLL_MS));
     }
@@ -351,7 +358,7 @@ describe('census-replacement guard on the real ConnectionManager (#641)', () => 
         () => null,
         (error: unknown) => error
       );
-      await waitUntilATransactionWaitsForALock(attemptOutcome);
+      await waitUntilATransactionWaitsForALock(attemptOutcome, rival);
       rivalWrite = rival.query(`UPDATE catalog.background_jobs SET Phase = Phase WHERE JobID = ?`, [jobID]);
       const attemptEnded = await settledWithin(attemptOutcome, DEADLOCK_RESOLUTION_MS);
       expect(attemptEnded, 'the rival write and the callback wait for each other, so InnoDB rolls the callback back at once').toBe(true);
