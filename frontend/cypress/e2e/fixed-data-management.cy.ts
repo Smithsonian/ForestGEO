@@ -21,6 +21,7 @@ function openStatusEditor() {
 const MANUAL_ATTRIBUTES_FORM = '[role="alertdialog"]';
 const UNSPECIFIED_STATUS_OPTION = 'Unspecified (blank)';
 const POST_FINALIZE_SETTLE_MS = 2000;
+const ONE_ROW_SAVED_REPLY = { message: 'Insert to SQL successful', savedRowCount: 1, skippedRows: [], overlapSummary: null };
 
 /**
  * Opens the manual form's first-row Status cell editor (cell edit mode opens the select at once), picks an option and commits it
@@ -59,7 +60,7 @@ function interceptFinalizedStatus(alias: string, expectedCode: string, expectedS
     expect(fileRows, `submitted rows ${JSON.stringify(fileRows)}`).to.have.length(1);
     expect(fileRows[0].code).to.equal(expectedCode);
     expect(fileRows[0].status, `submitted status for ${expectedCode}`).to.equal(expectedStatus);
-    req.reply({ statusCode: 200, body: { success: true } });
+    req.reply({ statusCode: 200, body: ONE_ROW_SAVED_REPLY });
   }).as(alias);
 }
 
@@ -280,7 +281,7 @@ describe('Fixed Data Management', () => {
       // An untouched status can only serialise to SQL NULL (convertRowsToFileRowSet, isolatedmultilinedatagridcommons.tsx:224-225);
       // '' and the string 'null' are both wrong.
       expect(fileRows[0].status, 'an untouched status must be sent as SQL NULL').to.equal(null);
-      req.reply({ statusCode: 200, body: { success: true } });
+      req.reply({ statusCode: 200, body: ONE_ROW_SAVED_REPLY });
     }).as('finalizeAttributeRows');
 
     openFixedDataGrid('Stem Codes');
@@ -302,7 +303,7 @@ describe('Fixed Data Management', () => {
 
   it('refetches the Stem Codes grid after Finalize Changes and then stops, instead of looping (#511)', () => {
     mockIsolatedGridApi({ gridType: 'attributes', rows: [] });
-    cy.intercept('POST', '**/api/bulkcrud', { statusCode: 200, body: { success: true } }).as('finalizeLoopCheckRows');
+    cy.intercept('POST', '**/api/bulkcrud', { statusCode: 200, body: ONE_ROW_SAVED_REPLY }).as('finalizeLoopCheckRows');
 
     openFixedDataGrid('Stem Codes');
     startManualStemCodeRow('ATTR104');

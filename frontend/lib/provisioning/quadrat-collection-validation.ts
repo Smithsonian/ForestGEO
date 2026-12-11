@@ -155,7 +155,7 @@ export function isBlankQuadratPaddingRow(row: UploadShapedRow): boolean {
  * never 0. `Number('')` is 0 in JavaScript, so a naive `Number(value)` would silently turn a
  * missing coordinate into a quadrat pinned to the plot origin.
  */
-function parseRequiredNumber(value: unknown): number | null {
+export function parseRequiredNumber(value: unknown): number | null {
   if (value === null || value === undefined) return null;
   const trimmed = String(value).trim();
   if (trimmed === '') return null;

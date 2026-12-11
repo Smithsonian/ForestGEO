@@ -263,6 +263,28 @@ describe('expandChange: rule precedence (spec §6.2)', () => {
   });
 
   it.each([
+    { label: 'one pair', summary: { truncated: false, minimumPairCount: 1 }, expected: 'Saved overlapping quadrats entered by hand (1 overlapping pair)' },
+    { label: 'three pairs', summary: { truncated: false, minimumPairCount: 3 }, expected: 'Saved overlapping quadrats entered by hand (3 overlapping pairs)' },
+    {
+      label: 'a truncated summary',
+      summary: { truncated: true, minimumPairCount: 26 },
+      expected: 'Saved overlapping quadrats entered by hand (at least 26 overlapping pairs)'
+    }
+  ])('rule 2: a manual-entry quadrat overlap warning is one * row describing $label', ({ summary, expected }) => {
+    const drafts = expandChange(
+      change({
+        tableName: 'quadrat_overlap_warning',
+        recordID: 'quadrat-layout-v1-abc',
+        operation: 'INSERT',
+        newRowState: { source: 'manual-entry', enteredBy: CHANGED_BY, summaries: [{ layoutSignature: 'quadrat-layout-v1-abc', pairs: [], ...summary }] }
+      })
+    );
+    expect(fieldRows(drafts)).toEqual([[SUMMARY_COLUMN_MARKER, 'I', '', '']]);
+    expect(drafts[0].primaryKey).toBe('quadrat-layout-v1-abc');
+    expect(descriptions(drafts)).toEqual([expected]);
+  });
+
+  it.each([
     { label: 'an undecodable state', newRowState: 5 as unknown },
     { label: 'no image on either side', newRowState: null as unknown },
     { label: 'empty arrays on both sides', newRowState: [] as unknown }

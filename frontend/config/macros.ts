@@ -191,7 +191,7 @@ export const fileMappings: Record<string, FileMapping> = {
       starty: 'StartY',
       dimx: 'DimensionX',
       dimy: 'DimensionY',
-      dimensionunit: 'DimensionUnits',
+      area: 'Area',
       quadratshape: 'QuadratShape'
     }
   },
