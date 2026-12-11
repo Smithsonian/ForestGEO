@@ -308,13 +308,19 @@ describe('cancel after the census replacement started (#641)', () => {
 
   afterAll(async () => {
     sharedState.catalogPool = null;
-    if (catalogPool) {
-      await catalogPool.query(`DELETE FROM catalog.background_jobs WHERE SchemaName = ?`, [schema]);
-      await catalogPool.query(`DELETE FROM catalog.sites WHERE SchemaName = ?`, [schema]);
-      await catalogPool.end();
+    try {
+      if (catalogPool) {
+        try {
+          await catalogPool.query(`DELETE FROM catalog.background_jobs WHERE SchemaName = ?`, [schema]);
+          await catalogPool.query(`DELETE FROM catalog.sites WHERE SchemaName = ?`, [schema]);
+        } finally {
+          await catalogPool.end();
+        }
+      }
+    } finally {
+      sharedState.connection = null;
+      await teardownTestDatabase(connection, config);
     }
-    sharedState.connection = null;
-    await teardownTestDatabase(connection, config);
   });
 
   beforeEach(async () => {

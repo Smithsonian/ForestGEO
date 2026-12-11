@@ -118,10 +118,18 @@ describe('census-replacement guard on the real ConnectionManager (#641)', () => 
   }, 120_000);
 
   afterAll(async () => {
-    await deleteJobsOfSchema();
-    await catalogPool.query(`DELETE FROM catalog.sites WHERE SchemaName = ?`, [schema]);
-    await connectionManager.closeConnection();
-    await teardownTestDatabase(setupConnection, config);
+    try {
+      if (catalogPool) {
+        await deleteJobsOfSchema();
+        await catalogPool.query(`DELETE FROM catalog.sites WHERE SchemaName = ?`, [schema]);
+      }
+    } finally {
+      try {
+        await connectionManager.closeConnection();
+      } finally {
+        await teardownTestDatabase(setupConnection, config);
+      }
+    }
   });
 
   beforeEach(async () => {
