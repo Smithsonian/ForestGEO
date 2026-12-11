@@ -328,6 +328,39 @@ describe('InterruptedUploadNotice', () => {
       expect(fetchMock).toHaveBeenCalledTimes(3);
     });
 
+    it('keeps asking after a 500, and shows the notice when a later answer reports the interruption (#641)', async () => {
+      answerEveryRequestWith(interrupted(SESSION_ID, true));
+      fetchMock.mockImplementationOnce(async () => jsonResponse({ error: 'Unable to determine whether the last upload finished.' }, HTTP_SERVER_ERROR));
+      await renderNotice();
+      expect(screen.queryByRole('status')).toBeNull();
+
+      await advance(POLL_INTERVAL_MS);
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete);
+    });
+
+    it('keeps a shown notice when a later poll answers 500, and asks again until the answer changes (#641)', async () => {
+      answerEveryRequestWith(interrupted(SESSION_ID, true), interrupted(SESSION_ID, true), NONE);
+      await renderNotice();
+      fetchMock.mockImplementationOnce(async () => jsonResponse({ error: 'boom' }, HTTP_SERVER_ERROR));
+
+      await advance(POLL_INTERVAL_MS);
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete);
+
+      await advance(POLL_INTERVAL_MS);
+
+      expect(fetchMock, 'the 500 did not end the polling').toHaveBeenCalledTimes(3);
+      expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete);
+
+      await advance(POLL_INTERVAL_MS);
+
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(screen.queryByRole('status'), 'a later answer of none removes the notice').toBeNull();
+    });
+
     it('logs an answer of an unknown shape and shows nothing', async () => {
       fetchMock.mockImplementation(async () => jsonResponse({ status: 'surprise' }));
       await renderNotice();
