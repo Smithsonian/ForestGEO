@@ -179,8 +179,7 @@ export default function UploadJobStatusBadge({ schema, plotID, censusID }: { sch
     setConfirmJobID(jobID);
   }
 
-  async function handleCancelJob(job: UploadJobSummary) {
-    const jobID = job.jobID;
+  async function handleCancelJob(jobID: number) {
     const generationWhenSent = cancelGenerationsRef.current.byJob.get(jobID)?.generation;
     if (!schema) {
       ailogger.warn(`[UploadJobStatusBadge] Cannot cancel job ${jobID}: no schema in scope`);
@@ -454,7 +453,7 @@ export default function UploadJobStatusBadge({ schema, plotID, censusID }: { sch
         onStopUpload={() => {
           const stopping = confirmJob;
           setConfirmJobID(null);
-          if (stopping) void handleCancelJob(stopping);
+          if (stopping) void handleCancelJob(stopping.jobID);
         }}
       />
     </>

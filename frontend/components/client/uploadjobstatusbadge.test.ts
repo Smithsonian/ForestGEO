@@ -483,6 +483,7 @@ describe('UploadJobStatusBadge cancel (#641)', () => {
     expect(posts()).toHaveLength(1);
     expect(gets().length, 'the list is refetched at once').toBe(getsBefore + 1);
     expect((screen.getByRole('button', { name: 'Cancel' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(UPLOAD_JOB_CANCEL_REFUSED_MESSAGE), 'the reason is on screen').toBeTruthy();
     expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE)).toBeNull();
   });
 
@@ -603,6 +604,24 @@ describe('UploadJobStatusBadge cancel (#641)', () => {
       await settle();
 
       expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'the answer was for the earlier running attempt').toBeNull();
+      expect(posts(), 'nothing was resent').toHaveLength(1);
+    });
+
+    it('drops a busy answer that arrives after a poll no longer showed the job, even if the next poll shows it again', async () => {
+      await openJobDetails();
+      const release = holdTheCancelAnswer();
+      await press('Cancel');
+      await press(STOP_UPLOAD_LABEL);
+      expect(posts()).toHaveLength(1);
+
+      jobsNow = [];
+      await advanceToNextPoll();
+      jobsNow = [runningJob()];
+      await advanceToNextPoll();
+      release();
+      await settle();
+
+      expect(screen.queryByText(UPLOAD_JOB_BUSY_MESSAGE), 'the answer was for the job before it left the list').toBeNull();
       expect(posts(), 'nothing was resent').toHaveLength(1);
     });
 
