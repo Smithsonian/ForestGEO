@@ -339,8 +339,6 @@ describe('upload pipeline equivalence — sync route vs background worker', () =
     const [plotRows] = await connection.query<RowDataPacket[]>(`SELECT PlotID FROM plots WHERE PlotName = 'Equivalence Plot B'`);
     plotB = Number(plotRows[0].PlotID);
 
-    // Distinct StartX/StartY per plot-B quadrat: uq_quadrats_full does not
-    // include PlotID, so re-using plot A's (name, 0, 0, ...) tuple collides.
     const PLOT_B_QUADRAT_OFFSET = 100;
     const quadratNames = ['Q01', 'Q02', 'Q03'];
     for (let i = 0; i < quadratNames.length; i++) {

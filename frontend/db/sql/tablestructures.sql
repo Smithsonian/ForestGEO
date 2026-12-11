@@ -320,10 +320,11 @@ create table if not exists quadrats
                                             coalesce(`DimensionX`, _utf8mb4''), coalesce(`DimensionY`, _utf8mb4''),
                                             coalesce(`Area`, _utf8mb4''), coalesce(`QuadratShape`, _utf8mb4''),
                                             coalesce(`IsActive`, _utf8mb4''))) stored invisible,
+    -- uq_quadrats_full (unique_sig) removed by migration 2026-12-11-01: unique_sig has no
+    -- PlotID, so it stopped two plots of a site holding the same quadrats. The per-plot
+    -- keys below enforce what a plot must not repeat.
     constraint unique_full_quadrat
         unique (PlotID, QuadratName, StartX, StartY, DimensionX, DimensionY, Area, IsActive),
-    constraint uq_quadrats_full
-        unique (unique_sig),
     constraint uq_quadrats_active_name
         unique (PlotID, QuadratName, IsActive),
     constraint Quadrats_Plots_FK

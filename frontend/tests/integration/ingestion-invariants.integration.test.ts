@@ -622,9 +622,8 @@ describe('Ingestion invariants (bulkingestionprocess)', () => {
       );
       const plot2ID = plotResult.insertId;
       try {
-        // Geometry differs from the seed Q01 so the (non-plot-scoped) uq_quadrats_full sig
-        // passes; the plot-scoped uq_quadrats_active_name is the constraint under test and
-        // it permits the same name in a different plot.
+        // The plot-scoped uq_quadrats_active_name is the constraint under test and it
+        // permits the same name in a different plot.
         await expect(
           connection.query(
             `INSERT INTO quadrats (PlotID, QuadratName, StartX, StartY, DimensionX, DimensionY, Area, QuadratShape, IsActive)
