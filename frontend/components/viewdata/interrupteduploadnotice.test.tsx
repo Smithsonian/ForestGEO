@@ -367,6 +367,33 @@ describe('InterruptedUploadNotice', () => {
       expect(screen.queryByRole('status'), 'a later answer of none removes the notice').toBeNull();
     });
 
+    it('keeps asking after a 500 over a dismissed notice, keeps it hidden, and shows a later session (#641)', async () => {
+      answerEveryRequestWith(interrupted(SESSION_ID, true));
+      const view = await renderNotice();
+      fireEvent.click(screen.getByRole('button', { name: /dismiss/i }));
+      expect(screen.queryByRole('status')).toBeNull();
+
+      view.rerender(<InterruptedUploadNotice {...defaultProps} isUploadDialogOpen />);
+      await settle();
+      fetchMock.mockClear();
+      fetchMock.mockImplementation(async () => jsonResponse({ error: 'boom' }, HTTP_SERVER_ERROR));
+      view.rerender(<InterruptedUploadNotice {...defaultProps} isUploadDialogOpen={false} />);
+      await settle();
+      expect(fetchMock, 'closing the upload dialog asks again, and that ask answers 500').toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('status'), 'the dismissed notice stays hidden').toBeNull();
+
+      await advance(POLL_INTERVAL_MS);
+
+      expect(fetchMock, 'a 500 can pass, so the lookup is asked again').toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('status'), 'the dismissed notice does not come back').toBeNull();
+
+      answerEveryRequestWith(interrupted(NEXT_SESSION_ID, false));
+      await advance(POLL_INTERVAL_MS);
+
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(screen.getByRole('status').textContent, 'a later session with a new id is shown').toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusUntouched);
+    });
+
     it('logs an answer of an unknown shape and shows nothing', async () => {
       fetchMock.mockImplementation(async () => jsonResponse({ status: 'surprise' }));
       await renderNotice();

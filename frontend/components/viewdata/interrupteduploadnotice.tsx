@@ -27,6 +27,8 @@ export interface InterruptedUploadNoticeProps {
 interface ScopedAnswer {
   scope: string;
   result: InterruptedUploadResult;
+  /** The last lookup failed in a way that may pass, so it must be asked again whatever `result` shows. A parsed answer clears it. */
+  lookupMustBeAskedAgain?: boolean;
 }
 
 class UnrecognizedInterruptedUploadAnswerError extends Error {
@@ -49,8 +51,8 @@ function parseInterruptedUploadAnswer(body: unknown): InterruptedUploadResult {
 
 /** The lookup could not be answered (connection lost, gateway error or a failed catalog read) and may be answered next time: keep a notice already shown, and keep asking either way. */
 function answerWhileLookupFails(previous: ScopedAnswer | null, scope: string): ScopedAnswer {
-  if (previous?.scope === scope && previous.result.status === INTERRUPTED_UPLOAD_STATUS.interrupted) return { ...previous };
-  return { scope, result: { status: INTERRUPTED_UPLOAD_STATUS.inProgress } };
+  if (previous?.scope === scope && previous.result.status === INTERRUPTED_UPLOAD_STATUS.interrupted) return { ...previous, lookupMustBeAskedAgain: true };
+  return { scope, result: { status: INTERRUPTED_UPLOAD_STATUS.inProgress }, lookupMustBeAskedAgain: true };
 }
 
 function isDismissedInThisBrowser(sessionID: string): boolean {
@@ -82,7 +84,10 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
     !isDismissedInThisBrowser(currentResult.sessionID)
       ? currentResult.sessionID
       : null;
-  const shouldPoll = currentResult?.status === INTERRUPTED_UPLOAD_STATUS.inProgress || shownSessionID !== null;
+  const shouldPoll =
+    currentResult?.status === INTERRUPTED_UPLOAD_STATUS.inProgress ||
+    shownSessionID !== null ||
+    (answer?.scope === scope && answer.lookupMustBeAskedAgain === true);
 
   useEffect(() => {
     if (!scope || isUploadDialogOpen) return;
