@@ -129,6 +129,15 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
         return;
       }
 
+      const warnHeader = response.headers.get('X-CTFS-Precondition-Warnings');
+      if (warnHeader) {
+        try {
+          setDownloadWarnings({ entries: orderShortfallFirst(JSON.parse(warnHeader) as PublishWarningEntry[]), dryRun: submittedDryRun });
+        } catch {
+          // Malformed header — surface nothing rather than crash the download.
+        }
+      }
+
       // Successful artifact — pull filename from Content-Disposition, fall back
       // to a deterministic name. The endpoint always sets attachment;filename=
       // for downloads.
@@ -150,14 +159,6 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
         URL.revokeObjectURL(objectUrl);
       }
 
-      const warnHeader = response.headers.get('X-CTFS-Precondition-Warnings');
-      if (warnHeader) {
-        try {
-          setDownloadWarnings({ entries: orderShortfallFirst(JSON.parse(warnHeader) as PublishWarningEntry[]), dryRun: submittedDryRun });
-        } catch {
-          // Malformed header — surface nothing rather than crash the download.
-        }
-      }
       setStatus('success');
     } catch (err: unknown) {
       const error = err instanceof Error ? err : new Error(String(err));
