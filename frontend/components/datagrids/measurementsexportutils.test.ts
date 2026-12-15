@@ -95,6 +95,19 @@ describe('buildMeasurementsTableCsv', () => {
     expect(row[headerRow.indexOf('MeasurementDate')]).toBe('2024-03-05');
   });
 
+  it('preserves failed, passed and pending states from the API alongside the measurement error', () => {
+    const growthError = 'DBH growth exceeds maximum rate of 65 mm';
+    const measurements = [
+      { ...buildRow(0, '', '1012'), IsValidated: { type: 'Buffer', data: [0] }, Errors: growthError },
+      { ...buildRow(1, ''), IsValidated: { type: 'Buffer', data: [1] } },
+      { ...buildRow(2, ''), IsValidated: null }
+    ];
+    const [headers, ...exported] = parseCsv(buildMeasurementsTableCsv(measurements, {})).data;
+
+    expect(exported.map(row => row[headers.indexOf('IsValidated')])).toEqual(['false', 'true', 'NULL']);
+    expect(exported[0][headers.indexOf('Errors')]).toBe(growthError);
+  });
+
   it('writes NULL, not 0, for the stem and tree ids of a failed row that has none', () => {
     const failedCsv = buildMeasurementsTableCsv([{ ...buildRow(0, 'failed'), StemGUID: null, TreeID: null }], {});
     const [failedHeaders, failedRow] = parseCsv(failedCsv).data;

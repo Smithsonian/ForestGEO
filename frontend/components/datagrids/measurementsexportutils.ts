@@ -52,7 +52,7 @@ export function writeCsv(headers: string[], rows: unknown[][]): string {
 
 function tableCsvCell(header: string, row: Record<string, unknown>, validationErrors: ErrorMap): unknown {
   const value = header === 'Errors' || header === 'errors' ? getMeasurementCsvErrorValue(row, validationErrors) : row[header];
-  if (header === 'IsValidated') return bitToBoolean(row[header]);
+  if (header === 'IsValidated') return row[header] === null || row[header] === undefined ? CSV_NULL_TEXT : bitToBoolean(row[header]);
   if (header === 'MeasurementDate') return formatMeasurementDateForCsv(value);
   if (Object.prototype.toString.call(value) === '[object Object]') return JSON.stringify(value);
   return value ?? CSV_NULL_TEXT;
