@@ -544,3 +544,45 @@ describe('useInfiniteGridRows', () => {
     expect(result.current.error).toBeNull();
   });
 });
+
+it('observes the status of each actual refresh, including a skipped and superseded call, without affecting strict followers', async () => {
+  const controlled = createControllableFetcher<R>();
+  const { result } = renderHook(() =>
+    useInfiniteGridRows<R>({ fetcher: controlled.fetcher, initialPageSize: 10, resetKey: 'k', rowIdKey: 'id', paginated: PAGINATED_EMPTY })
+  );
+  const skipped = vi.fn();
+  await act(() => result.current.refresh({ onSettled: skipped }));
+  expect(skipped).toHaveBeenCalledExactlyOnceWith('skipped');
+  expect(controlled.fetcher).not.toHaveBeenCalled();
+
+  act(() => result.current.setMode('infinite'));
+  await act(async () => controlled.resolveCall(0, { rows: buildRows(0, 1), totalRows: 1 }));
+
+  const first = vi.fn();
+  const second = vi.fn(() => {
+    throw new Error('observer');
+  });
+  let earlier!: Promise<void>;
+  let later!: Promise<void>;
+  act(() => {
+    earlier = result.current.refresh({ strict: true, onSettled: first });
+    later = result.current.refresh({ onSettled: second });
+  });
+  await act(async () => {
+    controlled.resolveCall(1, { rows: buildRows(5, 6), totalRows: 1 });
+    controlled.resolveCall(2, { rows: buildRows(1, 2), totalRows: 1 });
+    await Promise.all([earlier, later]);
+  });
+  expect(first).toHaveBeenCalledExactlyOnceWith('cancelled');
+  expect(second).toHaveBeenCalledExactlyOnceWith('completed');
+  expect(result.current.rows.map(row => row.id)).toEqual([1]);
+
+  const failed = vi.fn();
+  const failure = new Error('read');
+  await act(async () => {
+    const read = result.current.refresh({ strict: true, onSettled: failed });
+    controlled.rejectCall(3, failure);
+    await expect(read).rejects.toBe(failure);
+  });
+  expect(failed).toHaveBeenCalledExactlyOnceWith('failed');
+});

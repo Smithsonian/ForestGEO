@@ -2,10 +2,34 @@
 
 import { useCallback, useRef, useState } from 'react';
 import { ApplyResult, EditPlan, EditPlanDataType } from '@/config/editplan/types';
+import { HTTPResponses } from '@/config/macros';
+import { LOCAL_TIMING_HEADER, LOCAL_TIMING_HEADER_VALUE } from '@/lib/telemetry/edit-server-timing';
+import type { InteractionHandle, InteractionWrite } from '@/lib/telemetry/interaction';
 
 const PREVIEW_ENDPOINT = '/api/edits/preview';
 const APPLY_ENDPOINT = '/api/edits/apply';
-const HASH_DRIFT_STATUS = 409;
+const HASH_DRIFT_STATUS = HTTPResponses.CONFLICT;
+const REJECTED_APPLY_STATUSES: ReadonlySet<number> = new Set([
+  HTTPResponses.BAD_REQUEST,
+  HTTPResponses.UNAUTHORIZED,
+  HTTPResponses.FORBIDDEN,
+  HTTPResponses.NOT_FOUND,
+  HTTPResponses.CONFLICT,
+  HTTPResponses.UNPROCESSABLE_ENTITY,
+  HTTPResponses.LOCKED
+]);
+
+interface ApplyTimingObservation {
+  handle: InteractionHandle | undefined;
+  onWrite: (write: InteractionWrite) => void;
+}
+
+export interface EditTimingObserver {
+  handle: () => InteractionHandle | undefined;
+  onReview: () => void;
+  onApply: (gesture: boolean) => ApplyTimingObservation;
+  onCancel: () => void;
+}
 
 export interface UseEditPreviewFlowArgs {
   schema: string;
@@ -24,6 +48,7 @@ export interface BeginEditOptions {
   dataType?: EditPlanDataType;
   /** The row's own physical census; defaults to the census the hook was created with. */
   censusID?: number;
+  timing?: EditTimingObserver;
 }
 
 /** What cancelPendingOperation found: nothing, an operation it cancelled before any apply, or an apply it could only detach. */
@@ -46,6 +71,7 @@ export interface DialogState {
   // beginEdit. PreviewDialog uses this to render a banner and reset the
   // typed-confirm input.
   wasRefreshed: boolean;
+  timing?: EditTimingObserver;
 }
 
 export class PreviewRequestError extends Error {
@@ -79,18 +105,45 @@ function toError(value: unknown): Error {
   return value instanceof Error ? value : new Error(String(value));
 }
 
-async function postPreview(body: Record<string, unknown>, signal: AbortSignal): Promise<EditPlan> {
-  const response = await fetch(PREVIEW_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal
-  });
+function editHeaders(observed: boolean): Record<string, string> {
+  return { 'Content-Type': 'application/json', ...(observed ? { [LOCAL_TIMING_HEADER]: LOCAL_TIMING_HEADER_VALUE } : {}) };
+}
+
+function isExactEditResponse(response: Response, endpoint: string) {
+  return !response.redirected && response.url === window.location.origin + endpoint;
+}
+
+async function postPreview(body: Record<string, unknown>, signal: AbortSignal, handle?: InteractionHandle): Promise<EditPlan> {
+  const request = handle?.startRequest('preview');
+  let response: Response;
+  try {
+    response = await fetch(PREVIEW_ENDPOINT, {
+      method: 'POST',
+      headers: editHeaders(!!request),
+      body: JSON.stringify(body),
+      signal
+    });
+    if (request) {
+      request.response(
+        isExactEditResponse(response, PREVIEW_ENDPOINT)
+          ? response
+          : {
+              status: response.status,
+              headers: response.headers,
+              redirected: true
+            }
+      );
+    }
+  } finally {
+    request?.error();
+  }
   if (!response.ok) {
     const text = await response.text().catch(() => response.statusText);
     throw new PreviewRequestError(response.status, text || `preview failed (${response.status})`);
   }
-  return (await response.json()) as EditPlan;
+  const plan = (await response.json()) as EditPlan;
+  if (handle) observeAffectedCount(handle, plan, 'previewAffectedCount');
+  return plan;
 }
 
 interface ApplyResponseSuccess {
@@ -103,12 +156,40 @@ interface ApplyResponseConflict {
   freshPlan: EditPlan;
 }
 
-async function postApply(body: Record<string, unknown>): Promise<ApplyResponseSuccess | ApplyResponseConflict> {
-  const response = await fetch(APPLY_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
-  });
+function observeAffectedCount(handle: InteractionHandle, plan: EditPlan, field: 'previewAffectedCount' | 'appliedAffectedCount') {
+  const measurements = plan?.speciesCorrection?.measurements;
+  if (Array.isArray(measurements)) handle.update({ [field]: measurements.length });
+}
+
+async function postApply(
+  body: Record<string, unknown>,
+  plan: EditPlan,
+  timing?: ApplyTimingObservation
+): Promise<ApplyResponseSuccess | ApplyResponseConflict> {
+  const request = timing?.handle?.startRequest('apply');
+  const serializedBody = JSON.stringify(body);
+  let response: Response;
+  try {
+    timing?.onWrite('unknown');
+    response = await fetch(APPLY_ENDPOINT, {
+      method: 'POST',
+      headers: editHeaders(!!request),
+      body: serializedBody
+    });
+    if (request && timing?.handle) {
+      const exact = isExactEditResponse(response, APPLY_ENDPOINT);
+      request.response(exact ? response : { status: response.status, headers: response.headers, redirected: true });
+      timing.handle.mark('applyResponse');
+      if (exact && response.status === HTTPResponses.OK) {
+        timing.onWrite('confirmed');
+        observeAffectedCount(timing.handle, plan, 'appliedAffectedCount');
+      } else if (exact && REJECTED_APPLY_STATUSES.has(response.status)) {
+        timing.onWrite('none');
+      }
+    }
+  } finally {
+    request?.error();
+  }
   if (response.status === HASH_DRIFT_STATUS) {
     const payload = (await response.json().catch(() => null)) as { freshPlan?: EditPlan } | null;
     if (!payload?.freshPlan) {
@@ -131,6 +212,7 @@ interface PendingEditRef {
   censusID: number;
   /** The operation generation it belongs to; a later cancelPendingOperation() advances the current one. */
   generation: number;
+  timing?: EditTimingObserver;
   resolve: (result: ApplyResult) => void;
   reject: (err: Error) => void;
 }
@@ -158,10 +240,17 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
   );
 
   const executeApply = useCallback(
-    async (plan: EditPlan, targetID: number, newRow: Record<string, unknown>, callDataType: EditPlanDataType, callCensusID: number) => {
+    async (
+      plan: EditPlan,
+      targetID: number,
+      newRow: Record<string, unknown>,
+      callDataType: EditPlanDataType,
+      callCensusID: number,
+      timing?: ApplyTimingObservation
+    ) => {
       applyInFlightRef.current = true;
       try {
-        return await postApply(buildRequestBody(targetID, newRow, callDataType, callCensusID, plan.planHash));
+        return await postApply(buildRequestBody(targetID, newRow, callDataType, callCensusID, plan.planHash), plan, timing);
       } finally {
         applyInFlightRef.current = false;
       }
@@ -178,6 +267,7 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
     pendingRef.current = null;
     setDialogState(CLOSED_DIALOG_STATE);
     if (pending) {
+      pending.timing?.onCancel();
       pending.reject(new Error('cancelled'));
     }
   }, []);
@@ -214,7 +304,14 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
 
     setDialogState(prev => ({ ...prev, busy: true }));
     try {
-      const applyResponse = await executeApply(currentPlan, pending.targetID, pending.newRow, pending.dataType, pending.censusID);
+      const applyResponse = await executeApply(
+        currentPlan,
+        pending.targetID,
+        pending.newRow,
+        pending.dataType,
+        pending.censusID,
+        pending.timing?.onApply(true)
+      );
       const detached = pending.generation !== generationRef.current;
       if (applyResponse.kind === 'conflict') {
         if (detached) {
@@ -222,7 +319,10 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
           pending.reject(new EditOperationCancelledError());
           return;
         }
-        setDialogState({ open: true, plan: applyResponse.freshPlan, busy: false, wasRefreshed: true });
+        const handle = pending.timing?.handle();
+        if (handle) observeAffectedCount(handle, applyResponse.freshPlan, 'previewAffectedCount');
+        pending.timing?.onReview();
+        setDialogState({ open: true, plan: applyResponse.freshPlan, busy: false, wasRefreshed: true, ...(pending.timing ? { timing: pending.timing } : {}) });
         return;
       }
 
@@ -255,6 +355,7 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
       const isDetached = () => generation !== generationRef.current;
       const callDataType: EditPlanDataType = options?.dataType ?? dataType;
       const callCensusID = options?.censusID ?? censusID;
+      const timing = options?.timing;
       let blockingBusy = false;
       const setBlockingBusy = (busy: boolean) => {
         if (blockingBusy === busy) return;
@@ -271,7 +372,7 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
       previewControllerRef.current = previewController;
       try {
         setBlockingBusy(true);
-        plan = await postPreview(buildRequestBody(targetID, newRow, callDataType, callCensusID), previewController.signal);
+        plan = await postPreview(buildRequestBody(targetID, newRow, callDataType, callCensusID), previewController.signal, timing?.handle());
       } catch (err) {
         finishBlockingPhase();
         if (isDetached()) throw new EditOperationCancelledError();
@@ -289,7 +390,7 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
       if (plan.maxSeverity === 'info' && plan.canApply !== false) {
         let applyResponse: ApplyResponseSuccess | ApplyResponseConflict;
         try {
-          applyResponse = await executeApply(plan, targetID, newRow, callDataType, callCensusID);
+          applyResponse = await executeApply(plan, targetID, newRow, callDataType, callCensusID, timing?.onApply(false));
         } catch (err) {
           finishBlockingPhase();
           const error = toError(err);
@@ -301,8 +402,11 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
           if (isDetached()) throw new EditOperationCancelledError();
           const freshPlan = applyResponse.freshPlan;
           return new Promise<ApplyResult>((resolve, reject) => {
-            pendingRef.current = { targetID, newRow, dataType: callDataType, censusID: callCensusID, generation, resolve, reject };
-            setDialogState({ open: true, plan: freshPlan, busy: false, wasRefreshed: true });
+            pendingRef.current = { targetID, newRow, dataType: callDataType, censusID: callCensusID, generation, timing, resolve, reject };
+            const handle = timing?.handle();
+            if (handle) observeAffectedCount(handle, freshPlan, 'previewAffectedCount');
+            timing?.onReview();
+            setDialogState({ open: true, plan: freshPlan, busy: false, wasRefreshed: true, ...(timing ? { timing } : {}) });
           });
         }
         if (!isDetached() && onSuccess) onSuccess(applyResponse.result, plan);
@@ -311,8 +415,9 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
 
       finishBlockingPhase();
       return new Promise<ApplyResult>((resolve, reject) => {
-        pendingRef.current = { targetID, newRow, dataType: callDataType, censusID: callCensusID, generation, resolve, reject };
-        setDialogState({ open: true, plan, busy: false, wasRefreshed: false });
+        pendingRef.current = { targetID, newRow, dataType: callDataType, censusID: callCensusID, generation, timing, resolve, reject };
+        timing?.onReview();
+        setDialogState({ open: true, plan, busy: false, wasRefreshed: false, ...(timing ? { timing } : {}) });
       });
     },
     [buildRequestBody, censusID, dataType, executeApply, onBlockingBusyChange, onError, onSuccess]

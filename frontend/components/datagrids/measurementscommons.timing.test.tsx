@@ -1,0 +1,658 @@
+import React, { useState } from 'react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { MeasurementsSummaryViewGridColumns } from '@/components/client/datagridcolumns';
+import { VIEW_DATA_TEXT } from '@/config/viewdata';
+import type { InteractionRecord } from '@/lib/telemetry/interaction';
+import { SWRConfig, mutate } from 'swr';
+import type { GridRowModesModel, GridRowsProp } from '@mui/x-data-grid';
+import type { AlertProps } from '@mui/material';
+import { LOCAL_TIMING_HEADER } from '@/lib/telemetry/edit-server-timing';
+import { queryKey, useForestQuery } from '@/lib/query';
+import { INFINITE_DEFAULT_CHUNK } from './hooks/useinfinitegridrows';
+import MeasurementsCommons from './measurementscommons';
+
+const scope = vi.hoisted(() => ({
+  site: { schemaName: 'testschema', siteName: 'Test Site' },
+  plot: { plotID: 1, plotName: 'Test Plot' },
+  census: { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] },
+  loading: { setLoading: () => undefined },
+  session: { data: { user: { userStatus: 'db admin' } }, status: 'authenticated' },
+  router: { push: () => undefined, replace: () => undefined }
+}));
+
+vi.mock('@/app/contexts/compat-hooks', () => ({
+  useSiteContext: () => scope.site,
+  usePlotContext: () => scope.plot,
+  useOrgCensusContext: () => scope.census,
+  useOrgCensusListContext: () => [{ plotCensusNumber: 1, censusIDs: [1] }]
+}));
+vi.mock('@/app/contexts/loadingprovider', () => ({ useLoading: () => scope.loading }));
+vi.mock('next-auth/react', () => ({ useSession: () => scope.session }));
+vi.mock('next/navigation', () => ({ useRouter: () => scope.router }));
+
+vi.mock('@/config/datamapper', async importOriginal => importOriginal());
+vi.mock('@/lib/db/definitions/core', async importOriginal => importOriginal());
+vi.mock('@/lib/db/definitions/views', async importOriginal => importOriginal());
+vi.mock('@/lib/db/definitions/zones', async importOriginal => importOriginal());
+vi.mock('@/lib/db/definitions/personnel', async importOriginal => importOriginal());
+vi.mock('@/lib/db/definitions/taxonomies', async importOriginal => importOriginal());
+vi.mock('@/lib/db/definitions/timekeeping', async importOriginal => importOriginal());
+vi.mock('@/lib/db/definitions/validations', async importOriginal => importOriginal());
+vi.mock('@/lib/db/definitions/admin', async importOriginal => importOriginal());
+
+const ROW = {
+  id: 1,
+  coreMeasurementID: 501,
+  censusID: 1,
+  treeTag: '010203',
+  stemTag: '1',
+  speciesCode: 'ACRU',
+  speciesName: 'Acer rubrum',
+  quadratName: '0102',
+  measuredDBH: 12.5,
+  measurementDate: '2024-06-15',
+  attributes: 'A',
+  measurementStatus: 'passed',
+  stemStatuses: 'alive'
+};
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+const records: InteractionRecord[] = [];
+const requests: Array<{ url: string; init?: RequestInit }> = [];
+const PLAN = {
+  dataType: 'measurementssummary',
+  targetID: 501,
+  fieldChanges: [{ field: 'SpeciesCode', from: 'ACRU', to: 'QURU' }],
+  effects: [],
+  maxSeverity: 'warn',
+  planHash: 'a'.repeat(64),
+  speciesCorrection: { measurements: [{}, {}, {}, {}] }
+};
+const APPLIED = { updatedIDs: { trees: 2 }, applyErrors: [], editOperationID: 1, validationPending: false };
+const PREVIEW = '/api/edits/preview';
+const APPLY = '/api/edits/apply';
+const VALIDATION = '/api/validations/validationerrordisplay';
+const FILTER = '/api/fixeddatafilter/';
+const SPECIES = '/api/fetchall/species/';
+let testScope = 0;
+let writes = 0;
+let stored = ROW;
+
+function editResponse(url: string, body: unknown, status = 200) {
+  const response = json(body, status);
+  Object.defineProperty(response, 'url', { value: window.location.origin + url });
+  return response;
+}
+
+function deferredResponse() {
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>(done => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+const posted = (url: string) => requests.filter(request => request.url === url);
+const gridReads = () => requests.filter(request => request.url.startsWith(FILTER));
+const infiniteRead = (url: string) => url.includes(`/${INFINITE_DEFAULT_CHUNK}/`);
+const options = [{ SpeciesCode: 'ACRU' }, { SpeciesCode: 'QURU' }];
+
+let respond: (url: string) => Response | Promise<Response>;
+
+function Grid({ infinite = false, children }: { infinite?: boolean; children?: React.ReactNode }) {
+  const [rows, setRows] = useState<GridRowsProp>([ROW]);
+  const [rowCount, setRowCount] = useState(1);
+  const [rowModesModel, setRowModesModel] = useState<GridRowModesModel>({});
+  const [snackbar, setSnackbar] = useState<Pick<AlertProps, 'children' | 'severity'> | null>(null);
+  const [refresh, setRefresh] = useState(false);
+  const [paginationModel, setPaginationModel] = useState({ page: 0, pageSize: 25 });
+  const [isNewRowAdded, setIsNewRowAdded] = useState(false);
+  const [shouldAddRowAfterFetch, setShouldAddRowAfterFetch] = useState(false);
+  return (
+    <SWRConfig value={{ revalidateOnFocus: false, dedupingInterval: 0, shouldRetryOnError: false }}>
+      <div style={{ width: 2400, height: 600 }}>
+        <MeasurementsCommons
+          gridType="measurementssummary"
+          gridColumns={MeasurementsSummaryViewGridColumns}
+          rows={rows}
+          setRows={setRows}
+          rowCount={rowCount}
+          setRowCount={setRowCount}
+          rowModesModel={rowModesModel}
+          setRowModesModel={setRowModesModel}
+          snackbar={snackbar}
+          setSnackbar={setSnackbar}
+          refresh={refresh}
+          setRefresh={setRefresh}
+          paginationModel={paginationModel}
+          setPaginationModel={setPaginationModel}
+          isNewRowAdded={isNewRowAdded}
+          setIsNewRowAdded={setIsNewRowAdded}
+          shouldAddRowAfterFetch={shouldAddRowAfterFetch}
+          setShouldAddRowAfterFetch={setShouldAddRowAfterFetch}
+          addNewRowToGrid={() => undefined}
+          enablePageJump={infinite}
+          enableInfiniteScroll={infinite}
+        />
+      </div>
+      {children}
+    </SWRConfig>
+  );
+}
+
+async function openSpeciesEditor(user: ReturnType<typeof userEvent.setup>) {
+  const cell = await waitFor(() => {
+    const cell = document.querySelector<HTMLElement>('.MuiDataGrid-row [data-field="speciesCode"]');
+    expect(cell).not.toBeNull();
+    return cell!;
+  });
+  await user.dblClick(cell);
+  return within(cell).findByRole<HTMLInputElement>('combobox');
+}
+
+beforeEach(() => {
+  records.length = 0;
+  stored = ROW;
+  writes = 0;
+  scope.site = { ...scope.site, schemaName: `testscope_${++testScope}` };
+  scope.census = { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] };
+  requests.length = 0;
+  vi.stubEnv('NEXT_PUBLIC_FORESTGEO_LOCAL_TIMING', '1');
+  vi.stubGlobal('__forestGeoLocalTiming', { full: true, emit: (record: InteractionRecord) => records.push(record) });
+  respond = url => {
+    if (url.startsWith(FILTER)) return json({ output: [stored], totalCount: 1 });
+    if (url.startsWith(VALIDATION)) return json({ failed: [] });
+    if (url.startsWith(SPECIES)) return json(options);
+    if (url === PREVIEW) return editResponse(PREVIEW, PLAN);
+    if (url === APPLY) {
+      writes++;
+      stored = { ...stored, speciesCode: 'QURU' };
+      return editResponse(APPLY, APPLIED);
+    }
+    return json([]);
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push({ url: String(input), init });
+      return respond(String(input));
+    })
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+it('records one lost species attempt after a failed lookup without sending preview', async () => {
+  const user = userEvent.setup();
+  const normal = respond;
+  respond = url => (url.startsWith(SPECIES) ? json([], 503) : normal(url));
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await user.clear(input);
+  await user.type(input, 'QURU');
+  expect(input).toHaveValue('QURU');
+  await user.tab();
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  expect(posted(PREVIEW)).toHaveLength(0);
+  await waitFor(() => expect(records, 'one rendered species attempt should reach the local sink').toHaveLength(1));
+  expect(records[0]).toMatchObject({
+    outcome: 'lost-input',
+    write: 'none',
+    observations: { lookupAtIntent: 'failed', lookupAtSave: 'failed', speciesInDiff: false, lostInput: true }
+  });
+});
+
+type User = ReturnType<typeof userEvent.setup>;
+
+async function saveChanges(user: User) {
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
+}
+
+async function selectSpecies(user: User, input: HTMLInputElement, code = 'QURU') {
+  await user.click(input);
+  await user.click(await screen.findByRole('option', { name: code }));
+}
+
+async function beginReview(user: User) {
+  const input = await openSpeciesEditor(user);
+  await selectSpecies(user, input);
+  await saveChanges(user);
+  return screen.findByTestId('edit-preview-apply');
+}
+
+async function expectRecords(count: number) {
+  await waitFor(() => expect(records).toHaveLength(count));
+  return records[count - 1];
+}
+
+it.each(['tags held', 'empty'] as const)('records %s without preview and preserves the typed node through the input gesture', async scenario => {
+  const user = userEvent.setup();
+  const normal = respond;
+  const tags = deferredResponse();
+  respond = url => {
+    if (scenario === 'empty' && url.startsWith(SPECIES)) return json([]);
+    if (scenario === 'tags held' && url.startsWith('/api/fetchall/trees/')) return tags.promise;
+    return normal(url);
+  };
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await user.clear(input);
+  await user.type(input, 'QURU');
+  expect(document.activeElement).toBe(input);
+  expect(input).toHaveValue('QURU');
+  await user.tab();
+  await saveChanges(user);
+  expect(await expectRecords(1)).toMatchObject({
+    outcome: 'lost-input',
+    write: 'none',
+    observations: { lookupAtIntent: scenario === 'empty' ? 'empty' : 'loading', lostInput: true }
+  });
+  expect(posted(PREVIEW)).toHaveLength(0);
+  await act(async () => tags.resolve(json([])));
+  expect(records).toHaveLength(1);
+});
+
+it.each(['full', 'off', 'throws', 'rejects'] as const)('keeps the actual editor and Apply behavior in %s mode', async mode => {
+  const user = userEvent.setup();
+  const sink = vi.fn(window.__forestGeoLocalTiming?.emit);
+  if (mode === 'off') vi.stubEnv('NEXT_PUBLIC_FORESTGEO_LOCAL_TIMING', '0');
+  if (mode === 'throws')
+    sink.mockImplementation(() => {
+      throw new Error('delivery');
+    });
+  if (mode === 'rejects') sink.mockRejectedValue(new Error('delivery'));
+  vi.stubGlobal('__forestGeoLocalTiming', { full: true, emit: sink });
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await user.clear(input);
+  await user.type(input, 'QU');
+  expect(document.activeElement).toBe(input);
+  expect(input).toHaveValue('QU');
+  await selectSpecies(user, input);
+  await saveChanges(user);
+  await user.click(await screen.findByTestId('edit-preview-apply'));
+  await waitFor(() => expect(gridReads().length).toBeGreaterThanOrEqual(2));
+  if (mode !== 'off') await waitFor(() => expect(sink).toHaveBeenCalledTimes(1));
+  expect(writes).toBe(1);
+  expect(stored.speciesCode).toBe('QURU');
+  expect(posted(PREVIEW)).toHaveLength(1);
+  expect(posted(APPLY)).toHaveLength(1);
+  for (const { init } of [...posted(PREVIEW), ...posted(APPLY)]) {
+    expect(new Headers(init?.headers).get(LOCAL_TIMING_HEADER)).toBe(mode === 'off' ? null : '1');
+    expect(JSON.parse(String(init?.body))).not.toHaveProperty('timing');
+  }
+  for (const { url, init } of requests) {
+    if (url !== PREVIEW && url !== APPLY) expect(new Headers(init?.headers).has(LOCAL_TIMING_HEADER)).toBe(false);
+  }
+  if (mode !== 'full') expect(records).toHaveLength(0);
+  else {
+    expect(await expectRecords(1)).toMatchObject({
+      outcome: 'success',
+      write: 'confirmed',
+      observations: { previewAffectedCount: 4, appliedAffectedCount: 4, returnedRowCount: 1, selected: true, speciesInDiff: true },
+      requests: [
+        { operation: 'preview', status: 200 },
+        { operation: 'apply', status: 200 },
+        { operation: 'validation', status: 200 },
+        { operation: 'grid', status: 200 }
+      ]
+    });
+  }
+});
+
+it('records manual reversal separately from an Esc abandonment without preview', async () => {
+  const user = userEvent.setup();
+  render(<Grid />);
+  let input = await openSpeciesEditor(user);
+  await selectSpecies(user, input);
+  await user.click(input);
+  await selectSpecies(user, input, 'ACRU');
+  await saveChanges(user);
+  expect(await expectRecords(1)).toMatchObject({
+    outcome: 'unchanged',
+    write: 'none',
+    observations: { restoredOriginal: true, speciesInDiff: false }
+  });
+
+  input = await openSpeciesEditor(user);
+  await user.type(input, 'X');
+  await user.keyboard('{Escape}');
+  // The first Escape may dismiss the selectable options popup.
+  if (input.isConnected) await user.keyboard('{Escape}');
+  expect(await expectRecords(2)).toMatchObject({ outcome: 'cancelled', write: 'none' });
+  expect(posted(PREVIEW)).toHaveLength(0);
+});
+
+it('retains mixed-field loss alongside a real write and a failed save validation read', async () => {
+  const user = userEvent.setup();
+  const normal = respond;
+  respond = url => {
+    if (url.startsWith(SPECIES) || (writes && url.startsWith(VALIDATION))) return json({}, 503);
+    if (url === PREVIEW) return editResponse(PREVIEW, { ...PLAN, speciesCorrection: undefined, maxSeverity: 'info' });
+    if (url === APPLY) {
+      writes++;
+      stored = { ...stored, treeTag: '010203X' };
+      return editResponse(APPLY, APPLIED);
+    }
+    return normal(url);
+  };
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await user.clear(input);
+  await user.type(input, 'QURU');
+  const tag = document.querySelector<HTMLInputElement>('.MuiDataGrid-row [data-field="treeTag"] input')!;
+  await user.type(tag, 'X');
+  await saveChanges(user);
+  const record = await expectRecords(1);
+  expect(record).toMatchObject({
+    outcome: 'committed-read-failed',
+    write: 'confirmed',
+    observations: { lostInput: true, speciesInDiff: false }
+  });
+  expect(record.requests).toEqual(expect.arrayContaining([expect.objectContaining({ operation: 'validation', status: 503 })]));
+  expect(JSON.parse(String(posted(PREVIEW)[0].init?.body)).newRow).toEqual({ TreeTag: '010203X' });
+  expect(writes).toBe(1);
+});
+
+it.each([true, false])('attributes only the visible infinite read when it succeeds=%s', async visibleSuccess => {
+  const user = userEvent.setup();
+  const normal = respond;
+  respond = url => {
+    if (writes && url.startsWith(FILTER) && infiniteRead(url) !== visibleSuccess) return json({}, 503);
+    return normal(url);
+  };
+  render(<Grid infinite />);
+  await screen.findByTestId('custom-grid-pagination');
+  await waitFor(() => expect(gridReads()).toHaveLength(1));
+  await act(async () => {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  fireEvent.keyDown(screen.getByRole('combobox', { name: /rows per page/i }), { key: 'ArrowDown' });
+  await user.click(await screen.findByRole('option', { name: 'Infinite scroll' }));
+  await waitFor(() => expect(gridReads().some(read => infiniteRead(read.url))).toBe(true));
+  const apply = await beginReview(user);
+  const readsBefore = gridReads().length;
+  await user.click(apply);
+  await waitFor(() => expect(gridReads().length).toBe(readsBefore + 2));
+  const record = await expectRecords(1);
+  expect(record).toMatchObject({ outcome: visibleSuccess ? 'success' : 'committed-read-failed', write: 'confirmed', refreshStrategy: 'infinite' });
+  expect(record.requests.filter(request => request.operation === 'grid')).toEqual([expect.objectContaining({ status: visibleSuccess ? 200 : 503 })]);
+});
+
+it.each([true, false])('attributes only the save validation when it succeeds=%s', async saveSuccess => {
+  const user = userEvent.setup();
+  const normal = respond;
+  const effect = deferredResponse();
+  const save = deferredResponse();
+  respond = url => (url.startsWith(VALIDATION) ? (writes ? save.promise : effect.promise) : normal(url));
+  render(<Grid />);
+  await user.click(await beginReview(user));
+  await waitFor(() => expect(requests.filter(request => request.url.startsWith(VALIDATION)).length).toBeGreaterThanOrEqual(2));
+  expect(records).toHaveLength(0);
+  await act(async () => {
+    effect.resolve(json({ failed: [] }, saveSuccess ? 503 : 200));
+    save.resolve(json({ failed: [] }, saveSuccess ? 200 : 503));
+  });
+  const record = await expectRecords(1);
+  expect(record).toMatchObject({ outcome: saveSuccess ? 'success' : 'committed-read-failed', write: 'confirmed' });
+  expect(record.requests.filter(request => request.operation === 'validation')).toEqual([expect.objectContaining({ status: saveSuccess ? 200 : 503 })]);
+});
+
+it.each([false, true])('waits for the owned paginated read and detects a later revalidation=%s', async replaced => {
+  const user = userEvent.setup();
+  const normal = respond;
+  const held = deferredResponse();
+  let heldReadStarted = false;
+  respond = url => {
+    if (writes && url.startsWith(FILTER) && !heldReadStarted) {
+      heldReadStarted = true;
+      return held.promise;
+    }
+    return normal(url);
+  };
+  render(<Grid />);
+  await user.click(await beginReview(user));
+  await waitFor(() => expect(heldReadStarted).toBe(true));
+  expect(records, 'a resolved edit promise does not acknowledge an unsettled SWR read').toHaveLength(0);
+  if (replaced) {
+    await act(() => mutate(key => Array.isArray(key) && key[0] === 'grid:measurementssummary', undefined, { revalidate: true }));
+    expect(await expectRecords(1)).toMatchObject({ outcome: 'superseded', write: 'confirmed' });
+  }
+  await act(async () => held.resolve(json({}, 503)));
+  expect(await expectRecords(1)).toMatchObject({ outcome: replaced ? 'superseded' : 'committed-read-failed', write: 'confirmed' });
+  expect(posted(APPLY)).toHaveLength(1);
+});
+
+it('retries a retained species change after actual confirmation and review cancellation without more input', async () => {
+  const user = userEvent.setup();
+  render(<Grid />);
+  await selectSpecies(user, await openSpeciesEditor(user));
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  await user.click(await screen.findByRole('button', { name: 'Cancel' }));
+  expect(await expectRecords(1)).toMatchObject({ outcome: 'cancelled', write: 'none' });
+  expect(posted(PREVIEW)).toHaveLength(0);
+  await waitFor(() => expect(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow })).toBeInTheDocument());
+  await saveChanges(user);
+  await user.click(await screen.findByTestId('edit-preview-cancel'));
+  expect(await expectRecords(2)).toMatchObject({ outcome: 'cancelled', write: 'none' });
+  await waitFor(() => expect(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow })).toBeInTheDocument());
+  await saveChanges(user);
+  await user.click(await screen.findByTestId('edit-preview-apply'));
+  expect(await expectRecords(3)).toMatchObject({ outcome: 'success', write: 'confirmed' });
+  expect(posted(PREVIEW)).toHaveLength(2);
+  expect(posted(APPLY)).toHaveLength(1);
+});
+
+it('marks a renewed 409 review on one attempt and acknowledges one write', async () => {
+  const user = userEvent.setup();
+  const normal = respond;
+  const freshPlan = { ...PLAN, planHash: 'b'.repeat(64) };
+  respond = url => (url === APPLY && posted(APPLY).length === 1 ? editResponse(APPLY, { freshPlan }, 409) : normal(url));
+  render(<Grid />);
+  await user.click(await beginReview(user));
+  expect(await screen.findByTestId('edit-preview-refreshed-banner')).toBeVisible();
+  expect(records).toHaveLength(0);
+  await user.click(screen.getByTestId('edit-preview-apply'));
+  expect(await expectRecords(1)).toMatchObject({
+    outcome: 'success',
+    write: 'confirmed',
+    requests: [
+      { operation: 'preview', status: 200 },
+      { operation: 'apply', status: 409 },
+      { operation: 'apply', status: 200 },
+      { operation: 'validation', status: 200 },
+      { operation: 'grid', status: 200 }
+    ]
+  });
+  expect(posted(APPLY).map(({ init }) => JSON.parse(String(init?.body)).planHash)).toEqual([PLAN.planHash, freshPlan.planHash]);
+  expect(writes).toBe(1);
+});
+
+function switchCensus(censusID: number) {
+  scope.census = { plotCensusNumber: censusID, dateRanges: [{ censusID }] };
+}
+
+it.each(['typing', 'confirmation', 'preview', 'review'] as const)('cancels with no write on a scope exit during %s', async stage => {
+  const user = userEvent.setup();
+  const preview = deferredResponse();
+  const normal = respond;
+  respond = url => (url === PREVIEW && stage === 'preview' ? preview.promise : normal(url));
+  const { rerender } = render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  if (stage === 'typing') await user.type(input, 'X');
+  else {
+    await selectSpecies(user, input);
+    await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+    const confirm = await screen.findByRole('button', { name: 'Save Changes' });
+    if (stage !== 'confirmation') {
+      await user.click(confirm);
+      await waitFor(() => expect(posted(PREVIEW)).toHaveLength(1));
+      if (stage === 'review') await screen.findByTestId('edit-preview-apply');
+    }
+  }
+  switchCensus(2);
+  rerender(<Grid />);
+  expect(await expectRecords(1)).toMatchObject({ outcome: 'cancelled', write: 'none' });
+  if (stage === 'preview') {
+    expect(posted(PREVIEW)[0].init?.signal?.aborted).toBe(true);
+    await act(async () => preview.resolve(editResponse(PREVIEW, PLAN)));
+  }
+  expect(records).toHaveLength(1);
+  expect(posted(APPLY)).toHaveLength(0);
+});
+
+it('retains a detached Apply acknowledgement without assigning any new-scope reads', async () => {
+  const user = userEvent.setup();
+  const apply = deferredResponse();
+  const normal = respond;
+  respond = url => (url === APPLY ? apply.promise : normal(url));
+  const { rerender } = render(<Grid />);
+  await user.click(await beginReview(user));
+  await waitFor(() => expect(posted(APPLY)).toHaveLength(1));
+  switchCensus(2);
+  rerender(<Grid />);
+  expect(records).toHaveLength(0);
+  await act(async () => apply.resolve(editResponse(APPLY, APPLIED)));
+  expect(await expectRecords(1)).toMatchObject({
+    outcome: 'superseded',
+    write: 'confirmed',
+    requests: [
+      { operation: 'preview', status: 200 },
+      { operation: 'apply', status: 200 }
+    ]
+  });
+  expect(screen.queryByTestId('edit-preview-apply')).not.toBeInTheDocument();
+});
+
+it('retains scoped provenance when B publishes after A → B → A', async () => {
+  const user = userEvent.setup();
+  const lateB = deferredResponse();
+  const normal = respond;
+  respond = url => (url.startsWith(SPECIES) && url.includes('/1/2?') ? lateB.promise : normal(url));
+  const { rerender } = render(<Grid />);
+  await waitFor(() => expect(requests.filter(request => request.url.startsWith(SPECIES))).toHaveLength(1));
+  switchCensus(2);
+  rerender(<Grid />);
+  await waitFor(() => expect(requests.filter(request => request.url.startsWith(SPECIES))).toHaveLength(2));
+  switchCensus(1);
+  rerender(<Grid />);
+  await waitFor(() => expect(requests.filter(request => request.url.startsWith(SPECIES))).toHaveLength(3));
+  const input = await openSpeciesEditor(user);
+  await user.type(input, 'X');
+  await act(async () => lateB.resolve(json(options)));
+  await saveChanges(user);
+  expect(await expectRecords(1)).toMatchObject({
+    outcome: 'lost-input',
+    write: 'none',
+    observations: { lookupProvenanceAtIntent: 'current', lookupProvenanceAtSave: 'stale', lookupAtSave: 'ready' }
+  });
+  expect(posted(PREVIEW)).toHaveLength(0);
+});
+
+it('reports same-key SWR discard without counting a cached response as the owned read', async () => {
+  const user = userEvent.setup();
+  const normal = respond;
+  const held = deferredResponse();
+  let heldReadStarted = false;
+  respond = url => {
+    if (writes && url.startsWith(FILTER) && !heldReadStarted) {
+      heldReadStarted = true;
+      return held.promise;
+    }
+    return normal(url);
+  };
+  render(<Grid />);
+  await user.click(await beginReview(user));
+  await waitFor(() => expect(heldReadStarted).toBe(true));
+  await act(async () => {
+    await mutate(key => Array.isArray(key) && key[0] === 'grid:measurementssummary', { output: [ROW], totalCount: 1 }, { revalidate: false });
+    held.resolve(json({ output: [stored], totalCount: 1 }));
+  });
+  expect(await expectRecords(1)).toMatchObject({
+    outcome: 'superseded',
+    write: 'confirmed',
+    requests: expect.arrayContaining([expect.objectContaining({ operation: 'grid', status: 200 })])
+  });
+});
+
+it('does not emit before an actual frame and binds visible acknowledgement and usable Apply to their own nodes', async () => {
+  const user = userEvent.setup();
+  // jsdom has no layout. Give the actual DOM nodes a rect without replacing the grid or dialog.
+  vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(function (this: HTMLElement) {
+    const visible = this instanceof HTMLInputElement || this instanceof HTMLButtonElement || this.role === 'dialog';
+    return Object.assign(visible ? [new DOMRect(0, 0, 10, 10)] : [], { item: () => null });
+  });
+  const normal = respond;
+  respond = url => (url === PREVIEW ? editResponse(PREVIEW, { ...PLAN, maxSeverity: 'destructive' }) : normal(url));
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await user.clear(input);
+  await user.type(input, 'QU');
+  await selectSpecies(user, input);
+  await saveChanges(user);
+  const apply = await screen.findByTestId('edit-preview-apply');
+  expect(apply).toBeDisabled();
+  expect(records).toHaveLength(0);
+  await user.type(screen.getByRole('textbox', { name: 'Type APPLY to confirm' }), 'APPLY');
+  expect(apply).toBeEnabled();
+  await act(async () => {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+  });
+  await user.click(apply);
+  const { marks } = await expectRecords(1);
+  expect(marks.acknowledged).toBeLessThanOrEqual(marks.save!);
+  expect(marks.reviewVisible).toBeGreaterThanOrEqual(marks.confirm!);
+  expect(marks.applyUsable).toBeGreaterThanOrEqual(marks.reviewVisible!);
+  expect(marks.applyResponse).toBeGreaterThanOrEqual(marks.apply!);
+  expect(marks.settled).toBeGreaterThanOrEqual(marks.applyResponse!);
+});
+
+it('reports a real negative DBH Save block on a row with a retained species change', async () => {
+  const user = userEvent.setup();
+  render(<Grid />);
+  await selectSpecies(user, await openSpeciesEditor(user));
+  const dbh = document.querySelector<HTMLInputElement>('.MuiDataGrid-row [data-field="measuredDBH"] input')!;
+  await user.clear(dbh);
+  await user.type(dbh, '-1');
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  expect(await screen.findByText(/fix the highlighted invalid value/)).toBeVisible();
+  expect(await expectRecords(1)).toMatchObject({ outcome: 'blocked', write: 'none' });
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expect(screen.queryByRole('button', { name: 'Save Changes' })).not.toBeInTheDocument();
+  expect(dbh).toBeInTheDocument();
+});
+
+it('settles the observed SWR read independently of a held sibling fan-out request', async () => {
+  const user = userEvent.setup();
+  const siblingUrl = '/api/test-sibling-grid';
+  const sibling = deferredResponse();
+  const normal = respond;
+  function SiblingQuery() {
+    useForestQuery(queryKey('grid:failedmeasurements', { siteSchema: scope.site.schemaName, plotID: 1, censusID: 1 }), siblingUrl);
+    return null;
+  }
+  respond = url => (url === siblingUrl && writes ? sibling.promise : normal(url));
+  render(
+    <Grid>
+      <SiblingQuery />
+    </Grid>
+  );
+  await waitFor(() => expect(posted(siblingUrl)).toHaveLength(1));
+  await user.click(await beginReview(user));
+  await waitFor(() => expect(posted(siblingUrl)).toHaveLength(2));
+  const record = await expectRecords(1);
+  expect(record.outcome).toBe('success');
+  expect(record.requests.filter(request => request.operation === 'grid')).toEqual([expect.objectContaining({ status: 200 })]);
+  await act(async () => sibling.resolve(json([], 503)));
+  expect(records).toHaveLength(1);
+});

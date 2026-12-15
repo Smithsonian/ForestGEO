@@ -110,6 +110,21 @@ export function getSelectableOptionsForField(selectableOpts: Record<string, stri
   return selectableOpts[selectableOptionKeyForField(field)] ?? [];
 }
 
+export type SpeciesOptionsStatus = 'failed' | 'empty' | 'ready';
+
+export interface SpeciesOptionsObserver {
+  onStatus: (status: SpeciesOptionsStatus) => void;
+  onPublish: (options: string[]) => void;
+}
+
+function observeOptions<T>(observer: ((value: T) => void) | undefined, value: T) {
+  try {
+    observer?.(value);
+  } catch {
+    // Observation must not change the options or their publication.
+  }
+}
+
 /**
  * Helper function to safely fetch and map data for selectable options
  * RDS = mapped type (what we work with in the app)
@@ -119,8 +134,10 @@ async function fetchAndMapOptions<RDS, Result>(
   endpoint: string,
   mapperType: string,
   extractField: (item: RDS) => string | null | undefined,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onStatus?: SpeciesOptionsObserver['onStatus']
 ): Promise<string[]> {
+  let status: SpeciesOptionsStatus = 'failed';
   try {
     const response = await fetch(endpoint, { signal });
     if (!response.ok) {
@@ -134,7 +151,9 @@ async function fetchAndMapOptions<RDS, Result>(
     // Trees/stems are unique by (TreeTag, SpeciesID, CensusID), not by tag alone, so the
     // same display string can come from distinct rows. Collapse to one autocomplete option
     // per displayed string here.
-    return Array.from(new Set(values)).sort((a, b) => a.localeCompare(b));
+    const options = Array.from(new Set(values)).sort((a, b) => a.localeCompare(b));
+    status = options.length ? 'ready' : 'empty';
+    return options;
   } catch (error: any) {
     // Ignore abort errors - they're expected during cleanup
     if (error.name === 'AbortError') {
@@ -142,6 +161,8 @@ async function fetchAndMapOptions<RDS, Result>(
     }
     console.warn(`Error fetching ${mapperType}:`, error);
     return [];
+  } finally {
+    observeOptions(onStatus, status);
   }
 }
 
@@ -154,7 +175,8 @@ export async function loadSelectableOptions(
   currentPlot: Plot | undefined,
   currentCensus: OrgCensus | undefined,
   setSelectableOpts: Dispatch<SetStateAction<any>>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  speciesObserver?: SpeciesOptionsObserver
 ) {
   // Validate required parameters
   if (!currentSite?.schemaName) {
@@ -177,7 +199,13 @@ export async function loadSelectableOptions(
     fetchAndMapOptions<TreeRDS, TreeResult>(`/api/fetchall/trees/${plotID}/${censusNumber}?schema=${schema}`, 'trees', i => i.treeTag, signal),
     fetchAndMapOptions<StemRDS, StemResult>(`/api/fetchall/stems/${plotID}/${censusNumber}?schema=${schema}`, 'stems', i => i.stemTag, signal),
     fetchAndMapOptions<QuadratRDS, QuadratResult>(`/api/fetchall/quadrats/${plotID}/${censusNumber}?schema=${schema}`, 'quadrats', i => i.quadratName, signal),
-    fetchAndMapOptions<SpeciesRDS, SpeciesResult>(`/api/fetchall/species/${plotID}/${censusNumber}?schema=${schema}`, 'species', i => i.speciesCode, signal)
+    fetchAndMapOptions<SpeciesRDS, SpeciesResult>(
+      `/api/fetchall/species/${plotID}/${censusNumber}?schema=${schema}`,
+      'species',
+      i => i.speciesCode,
+      signal,
+      speciesObserver?.onStatus
+    )
   ]);
 
   // Check if request was aborted before updating state
@@ -185,6 +213,7 @@ export async function loadSelectableOptions(
     return;
   }
 
+  observeOptions(speciesObserver?.onPublish, specOpts);
   setSelectableOpts((prev: any) => {
     return {
       ...prev,

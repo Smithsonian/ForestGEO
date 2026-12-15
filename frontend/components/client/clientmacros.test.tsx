@@ -1,6 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GridColDef } from '@mui/x-data-grid';
 import { loadSelectableOptions, selectableAutocomplete } from './clientmacros';
 
@@ -18,6 +18,8 @@ describe('loadSelectableOptions', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
+
+  afterEach(() => vi.unstubAllGlobals());
 
   it('dedupes selectable option strings before storing autocomplete options', async () => {
     const fetchMock = vi.fn(async (endpoint: string) => {
@@ -46,8 +48,19 @@ describe('loadSelectableOptions', () => {
       nextOptions = updater(previousOptions);
     });
 
-    await loadSelectableOptions({ schemaName: 'myschema' } as any, { plotID: 42 } as any, { plotCensusNumber: 3 } as any, setSelectableOpts as any);
+    const onStatus = vi.fn();
+    const onPublish = vi.fn((_options: string[]) => {
+      throw new Error('observer');
+    });
+    await loadSelectableOptions({ schemaName: 'myschema' } as any, { plotID: 42 } as any, { plotCensusNumber: 3 } as any, setSelectableOpts, undefined, {
+      onStatus,
+      onPublish
+    });
 
+    expect(onStatus).toHaveBeenCalledExactlyOnceWith('ready');
+    expect(onPublish.mock.calls).toHaveLength(1);
+    expect(onPublish.mock.calls[0][0]).toBe(nextOptions.speciesCode);
+    expect(onPublish.mock.invocationCallOrder[0]).toBeLessThan(setSelectableOpts.mock.invocationCallOrder[0]);
     expect(nextOptions).toMatchObject({
       treeTag: ['T1'],
       stemTag: ['S1'],

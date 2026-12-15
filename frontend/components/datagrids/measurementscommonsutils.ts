@@ -182,6 +182,7 @@ export interface RunMeasurementEditSaveArgs {
   notify: (message: string, severity: 'success' | 'info' | 'error') => void;
   // Called only when the server actually recorded an edit operation (so Undo is offered only then).
   onEditOperation: (editOperationID: number) => void;
+  onDecision?: (decision: MeasurementEditSaveDecision) => void;
 }
 
 // The View Data row-save path: validate, drop non-changes (including sub-precision edits),
@@ -190,6 +191,7 @@ export interface RunMeasurementEditSaveArgs {
 export async function runMeasurementEditSave(args: RunMeasurementEditSaveArgs): Promise<GridRowModel> {
   const { coreMeasurementID, newRow, oldRow, beginEdit, notify, onEditOperation } = args;
   const decision = decideMeasurementEditSave(newRow, oldRow, 'measurementssummary');
+  args.onDecision?.(decision);
   if (decision.kind === 'invalid') {
     notify(`Error: ${decision.errors.map(e => e.message).join('; ')}`, 'error');
     throw new MeasurementEditValidationError(decision.errors);

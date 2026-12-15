@@ -10,7 +10,17 @@ export type InfiniteFetcherResult<R> = { rows: R[]; totalRows: number };
 // strict rejects on fetch failure instead of only setting `error`, so an
 // awaiting caller (the post-undo refresh chain) learns refresh failed.
 // loadMore/retry/mode-switch never pass this — they stay void/non-throwing.
-export type RefreshOptions = { strict?: boolean };
+export type GridRefreshStatus = GridReadOutcome['status'] | 'skipped';
+export type RefreshOptions = { strict?: boolean; onSettled?: (status: GridRefreshStatus) => void | Promise<void> };
+
+function observeRefresh(options: RefreshOptions | undefined, status: GridRefreshStatus) {
+  try {
+    const observed = options?.onSettled?.(status);
+    if (observed) void observed.catch(() => undefined);
+  } catch {
+    // A local observation cannot change the refresh result.
+  }
+}
 
 const GRID_REFRESH_CANCELLED_MESSAGE = 'Grid refresh was cancelled before its read completed.';
 
@@ -160,6 +170,7 @@ export function useInfiniteGridRows<R>(opts: UseInfiniteGridRowsOptions<R>): Use
       const outcome = readPage(targetPage, token, ctrl);
       latestReadRef.current = { token, outcome };
       const settledOutcome = await outcome;
+      observeRefresh(options, settledOutcome.status);
       if (options?.strict) await confirmStrictRead(token, settledOutcome);
     },
     [abortInFlight, confirmStrictRead, readPage]
@@ -209,7 +220,10 @@ export function useInfiniteGridRows<R>(opts: UseInfiniteGridRowsOptions<R>): Use
 
   const refresh = useCallback(
     (options?: RefreshOptions) => {
-      if (mode !== 'infinite') return Promise.resolve();
+      if (mode !== 'infinite') {
+        observeRefresh(options, 'skipped');
+        return Promise.resolve();
+      }
       return fetchPage(0, options);
     },
     [mode, fetchPage]
