@@ -767,7 +767,7 @@ it('settles the observed SWR read independently of a held sibling fan-out reques
   expect(records).toHaveLength(1);
 });
 
-it('records explicit restoration when the original option is still the controlled species value', async () => {
+it.each(['click', 'Enter'] as const)('records explicit restoration via %s when the original species option is still selected', async gesture => {
   const user = userEvent.setup();
   render(<Grid />);
   const input = await openSpeciesEditor(user);
@@ -779,7 +779,16 @@ it('records explicit restoration when the original option is still the controlle
   await user.clear(input);
   await user.type(input, 'AC');
   expect(input).toHaveValue('AC');
-  await user.click(await screen.findByRole('option', { name: 'ACRU' }));
+  const original = await screen.findByRole('option', { name: 'ACRU' });
+  if (gesture === 'Enter') {
+    expect(input).toHaveFocus();
+    expect(original).toBeVisible();
+    expect(original).toHaveAttribute('aria-selected', 'true');
+    expect(input).toHaveAttribute('aria-activedescendant', original.id);
+    await user.keyboard('{Enter}');
+  } else {
+    await user.click(original);
+  }
   expect(input).toHaveValue('ACRU');
 
   await saveChanges(user);
