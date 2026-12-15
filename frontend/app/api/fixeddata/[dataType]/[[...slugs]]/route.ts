@@ -144,7 +144,7 @@ async function getHandler(
       case 'quadrats':
         // Attributes and species are site-wide; quadrats belong to a plot.
         paginatedQuery = `
-            SELECT SQL_CALC_FOUND_ROWS q.*
+            SELECT q.*
               FROM ??.quadrats q
              WHERE q.PlotID = ?
             ORDER BY q.${demappedGridID} ASC LIMIT ?, ?;`;
@@ -217,7 +217,10 @@ async function getHandler(
       }
     });
 
-    const totalRowsQuery = 'SELECT FOUND_ROWS() as totalRows';
+    const totalRowsQuery =
+      params.dataType === 'quadrats'
+        ? format(safeFormatQuery(schema, 'SELECT COUNT(*) AS totalRows FROM ??.quadrats q WHERE q.PlotID = ?'), [plotID])
+        : 'SELECT FOUND_ROWS() as totalRows';
     const totalRowsResult = await connectionManager.executeQuery(totalRowsQuery);
     const totalRows = totalRowsResult[0]?.totalRows ?? 0;
 
