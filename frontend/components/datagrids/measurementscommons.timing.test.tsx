@@ -766,3 +766,222 @@ it('settles the observed SWR read independently of a held sibling fan-out reques
   await act(async () => sibling.resolve(json([], 503)));
   expect(records).toHaveLength(1);
 });
+
+it('records explicit restoration when the original option is still the controlled species value', async () => {
+  const user = userEvent.setup();
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  expect(input).toHaveValue('ACRU');
+  await user.clear(input);
+  await user.type(input, 'QU');
+  expect(input).toHaveValue('QU');
+  expect(await screen.findByRole('option', { name: 'QURU' })).toBeVisible();
+  await user.clear(input);
+  await user.type(input, 'AC');
+  expect(input).toHaveValue('AC');
+  await user.click(await screen.findByRole('option', { name: 'ACRU' }));
+  expect(input).toHaveValue('ACRU');
+
+  await saveChanges(user);
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expect(posted(APPLY)).toHaveLength(0);
+  const record = await expectRecords(1);
+  expect(record.outcome, 'choosing the original species explicitly is an unchanged save').toBe('unchanged');
+  expect(record).toMatchObject({
+    write: 'none',
+    observations: { selected: true, restoredOriginal: true, speciesInDiff: false }
+  });
+  expect(record.observations.lostInput).not.toBe(true);
+});
+
+it.each(['Clear button', 'Backspace then Clear button'] as const)('observes one clear-and-cancel attempt via %s', async gesture => {
+  const user = useTestClock();
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  expect(input).toHaveValue('ACRU');
+  await user.click(input);
+  if (gesture === 'Backspace then Clear button') {
+    input.setSelectionRange(input.value.length, input.value.length);
+    await user.keyboard('{Backspace}');
+    expect(input).toHaveValue('ACR');
+  }
+  const speciesEditor = within(input.closest<HTMLElement>('[data-field="speciesCode"]')!);
+  await user.click(speciesEditor.getByRole('button', { name: 'Clear' }));
+  expect(input).toHaveValue('');
+  expect(records).toHaveLength(0);
+
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.cancelRow }));
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expect(posted(APPLY)).toHaveLength(0);
+  expect(records.map(({ outcome, write, requests }) => ({ outcome, write, requests }))).toEqual([{ outcome: 'cancelled', write: 'none', requests: [] }]);
+});
+
+it('records a fresh Save and Cancel after the selected species attempt expires', async () => {
+  const user = useTestClock();
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await selectSpecies(user, input);
+  expect(input).toHaveValue('QURU');
+  expect(records).toHaveLength(0);
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(records.map(record => record.outcome)).toEqual(['timeout']);
+  expect(records[0]).toMatchObject({ write: 'none', observations: { selected: true }, requests: [] });
+  const expired = structuredClone(records[0]);
+  expect(input).toHaveValue('QURU');
+
+  expect(await openSaveConfirmation(user)).toBeVisible();
+  expect(records).toEqual([expired]);
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow })).toBeVisible();
+  await advanceTime(TWO_FRAMES_MS);
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expect(posted(APPLY)).toHaveLength(0);
+  expect(
+    records.map(record => record.outcome),
+    'Save and Cancel on the retained replacement starts a second attempt'
+  ).toEqual(['timeout', 'cancelled']);
+  expect(records[0]).toEqual(expired);
+  expect(records[1].id).not.toBe(expired.id);
+  expect(records[1]).toMatchObject({ write: 'none', marks: { save: 0 }, requests: [] });
+  expect(records[1].marks).not.toHaveProperty('confirm');
+});
+
+it.each([200, 503])('attributes the successful owned read when an older same-key request settles last with %i', async olderStatus => {
+  const user = useTestClock();
+  const older = deferredResponse();
+  const owned = deferredResponse();
+  const normal = respond;
+  render(<Grid />);
+  const apply = await beginReview(user);
+  const readsBefore = gridReads().length;
+  respond = url => (url.startsWith(FILTER) ? (writes ? owned.promise : older.promise) : normal(url));
+
+  await act(async () => {
+    void mutate(key => Array.isArray(key) && key[0] === 'grid:measurementssummary', undefined, { revalidate: true });
+  });
+  expect(gridReads()).toHaveLength(readsBefore + 1);
+  await user.click(apply);
+  await advanceTime(1);
+  expect(posted(APPLY)).toHaveLength(1);
+  expect(writes).toBe(1);
+  const overlappingReads = gridReads().slice(readsBefore);
+  expect(overlappingReads).toHaveLength(2);
+  expect(overlappingReads[1].url).toBe(overlappingReads[0].url);
+  expect(overlappingReads[1].init?.body).toBe(overlappingReads[0].init?.body);
+
+  // Settle the two HTTP responses in order, with no frame in between for the cache ownership check.
+  await act(async () => owned.resolve(json({ output: [stored], totalCount: 1 })));
+  expect(records).toHaveLength(0);
+  await act(async () => older.resolve(olderStatus === 200 ? json({ output: [ROW], totalCount: 1 }) : json({}, olderStatus)));
+  await advanceTime(TWO_FRAMES_MS);
+  const record = await expectRecords(1);
+  expect(record).toMatchObject({
+    write: 'confirmed',
+    requests: [
+      { operation: 'preview', status: 200 },
+      { operation: 'apply', status: 200 },
+      { operation: 'validation', status: 200 },
+      { operation: 'grid', status: 200 }
+    ]
+  });
+  expect(gridReads()).toHaveLength(readsBefore + 2);
+  expect(record.outcome, 'an older error can supersede the owned 200 but cannot turn it into a failed read').toBe(
+    olderStatus === 200 ? 'success' : 'superseded'
+  );
+});
+
+it('starts keyboard cancellation, blocked and failed retries at their own Save gestures', async () => {
+  const user = useTestClock();
+  const emittedAt: number[] = [];
+  vi.stubGlobal('__forestGeoLocalTiming', {
+    full: true,
+    emit(record: InteractionRecord) {
+      emittedAt.push(performance.now());
+      records.push(record);
+    }
+  });
+  const preview = deferredResponse();
+  const normal = respond;
+  respond = url => (url === PREVIEW ? preview.promise : normal(url));
+  render(<Grid />);
+  await selectSpecies(user, await openSpeciesEditor(user));
+  const confirmSave = () => screen.queryByRole('button', { name: 'Save Changes' });
+  const dbhEditor = () => document.querySelector<HTMLInputElement>('.MuiDataGrid-row [data-field="measuredDBH"] input')!;
+
+  function expectSaveAt(index: number, at: number) {
+    expect(records).toHaveLength(index + 1);
+    const { elapsedMs, marks } = records[index];
+    expect(emittedAt[index] - elapsedMs! + marks.save!, 'the Save mark must match this gesture on the clock').toBe(at);
+    if (index > 0) expect(marks.save, 'a retry starts at Save with no intervening species input').toBe(0);
+  }
+
+  for (let index = 0; index < 2; index++) {
+    await advanceTime(TWO_FRAMES_MS);
+    expect(dbhEditor()).toBeVisible();
+    dbhEditor().focus();
+    let saveAt = performance.now();
+    for (let presses = 0; presses < 10 && !confirmSave(); presses++) {
+      saveAt = performance.now();
+      await user.keyboard('{Enter}');
+    }
+    expect(confirmSave()).toBeVisible();
+    expect(records).toHaveLength(index);
+    await advanceTime(TWO_FRAMES_MS);
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expectSaveAt(index, saveAt);
+    expect(records[index]).toMatchObject({ outcome: 'cancelled', write: 'none', requests: [] });
+    expect(records[index].marks).not.toHaveProperty('confirm');
+  }
+
+  const dbh = dbhEditor();
+  await user.clear(dbh);
+  await user.type(dbh, '-1');
+  await advanceTime(TWO_FRAMES_MS);
+  const blockedAt = performance.now();
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  expect(await screen.findByText(/fix the highlighted invalid value/)).toBeVisible();
+  expect(confirmSave()).not.toBeInTheDocument();
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expectSaveAt(2, blockedAt);
+  expect(records[2]).toMatchObject({ outcome: 'blocked', write: 'none', requests: [] });
+  expect(records[2].marks).not.toHaveProperty('confirm');
+
+  await user.clear(dbh);
+  await user.type(dbh, String(ROW.measuredDBH));
+  await advanceTime(TWO_FRAMES_MS);
+  const retryAt = performance.now();
+  const confirm = await openSaveConfirmation(user);
+  await advanceTime(TWO_FRAMES_MS);
+  const confirmedAt = performance.now();
+  await user.click(confirm);
+  expect(posted(PREVIEW)).toHaveLength(1);
+  expect(records).toHaveLength(3);
+  await advanceTime(TWO_FRAMES_MS);
+  await act(async () => preview.resolve(editResponse(PREVIEW, { error: 'preview unavailable' }, 503)));
+  expectSaveAt(3, retryAt);
+  expect(records[3]).toMatchObject({
+    outcome: 'failed',
+    write: 'none',
+    marks: { confirm: confirmedAt - retryAt },
+    requests: [{ operation: 'preview', status: 503 }]
+  });
+
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow });
+  await advanceTime(TWO_FRAMES_MS);
+  const retryAfterFailureAt = performance.now();
+  expect(await openSaveConfirmation(user)).toBeVisible();
+  await advanceTime(TWO_FRAMES_MS);
+  await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  expectSaveAt(4, retryAfterFailureAt);
+  expect(records[4]).toMatchObject({ outcome: 'cancelled', write: 'none', requests: [] });
+  expect(records[4].marks).not.toHaveProperty('confirm');
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(records.map(record => record.outcome)).toEqual(['cancelled', 'cancelled', 'blocked', 'failed', 'cancelled']);
+  expect(new Set(records.map(record => record.id)).size).toBe(5);
+  expect(posted(PREVIEW)).toHaveLength(1);
+  expect(posted(APPLY)).toHaveLength(0);
+  expect(writes).toBe(0);
+});

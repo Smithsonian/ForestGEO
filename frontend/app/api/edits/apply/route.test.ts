@@ -497,6 +497,33 @@ describe('POST /api/edits/apply local Server-Timing', () => {
     expect(response.headers.get('Server-Timing')).toBe(enabled ? 'auth;dur=2, scope;dur=7, apply;dur=11' : null);
   });
 
+  it.each([false, true])('keeps the opted-in Apply response and cleanup with a post-commit clock fault=%s', async fault => {
+    vi.stubEnv('FORESTGEO_LOCAL_TIMING', '1');
+    mocks.auth.mockResolvedValue({ user: { email: 'local@example.invalid', userStatus: 'field crew', sites: [] } });
+    mocks.isValidSchema.mockReturnValue(true);
+    mocks.assertCanEditMeasurementScope.mockResolvedValue(undefined);
+    const body = { updatedIDs: { trees: 2 }, applyErrors: [], editOperationID: 1, validationPending: false };
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1);
+    mocks.applyEdit.mockImplementationOnce(async () => {
+      // The real applyEdit resolves after commit. Inject a fault only in the following observation.
+      if (fault) {
+        clock.mockImplementationOnce(() => {
+          throw new Error('injected post-commit clock fault');
+        });
+      }
+      return body;
+    });
+
+    const completion = POST(request(local, optIn));
+    await Promise.allSettled([completion]);
+    clock.mockRestore();
+
+    expect(mocks.applyEdit).toHaveBeenCalledTimes(1);
+    expect(mocks.closeConnection).toHaveBeenCalledTimes(1);
+    await expect(completion, 'local observation must preserve the response after Apply commits').resolves.toMatchObject({ status: 200 });
+    await expect((await completion).json()).resolves.toEqual(body);
+  });
+
   it.each([undefined, '1'])('keeps authorization and downstream failure behavior with runtime flag %s', async flag => {
     vi.stubEnv('FORESTGEO_LOCAL_TIMING', flag);
     mocks.isValidSchema.mockReturnValue(true);
