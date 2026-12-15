@@ -849,6 +849,53 @@ it('records a fresh Save and Cancel after the selected species attempt expires',
   expect(records[1].marks).not.toHaveProperty('confirm');
 });
 
+it('records a fresh blocked Save after the selected species attempt expires', async () => {
+  const user = useTestClock();
+  let emittedAt = 0;
+  vi.stubGlobal('__forestGeoLocalTiming', {
+    full: true,
+    emit(record: InteractionRecord) {
+      emittedAt = performance.now();
+      records.push(record);
+    }
+  });
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await selectSpecies(user, input);
+  expect(input).toHaveValue('QURU');
+  expect(records).toHaveLength(0);
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(records).toHaveLength(1);
+  expect(records[0]).toMatchObject({ outcome: 'timeout', write: 'none', observations: { selected: true }, requests: [] });
+  const expired = structuredClone(records[0]);
+  expect(input).toHaveValue('QURU');
+
+  const dbh = document.querySelector<HTMLInputElement>('.MuiDataGrid-row [data-field="measuredDBH"] input')!;
+  await user.clear(dbh);
+  await user.type(dbh, '-1');
+  await advanceTime(TWO_FRAMES_MS);
+  expect(dbh).toHaveValue('-1');
+  expect(input).toHaveValue('QURU');
+  expect(records).toEqual([expired]);
+  const saveAt = performance.now();
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  expect(await screen.findByText(/fix the highlighted invalid value/)).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Save Changes' })).not.toBeInTheDocument();
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expect(posted(APPLY)).toHaveLength(0);
+  expect(writes).toBe(0);
+  expect(records[0]).toEqual(expired);
+  expect(
+    records.map(record => record.outcome),
+    'a blocked Save on the retained replacement starts a second attempt'
+  ).toEqual(['timeout', 'blocked']);
+  const blocked = records[1];
+  expect(blocked.id).not.toBe(expired.id);
+  expect(blocked).toMatchObject({ write: 'none', marks: { save: 0 }, requests: [] });
+  expect(blocked.marks).not.toHaveProperty('confirm');
+  expect(emittedAt - blocked.elapsedMs! + blocked.marks.save!, 'the Save mark must match this gesture on the clock').toBe(saveAt);
+});
+
 it.each([200, 503])('attributes the successful owned read when an older same-key request settles last with %i', async olderStatus => {
   const user = useTestClock();
   const older = deferredResponse();
