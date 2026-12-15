@@ -327,6 +327,25 @@ describe('renderArtifact', () => {
     expect(stripHeader(sql)).toBe(stripHeader(renderArtifact(baseInput({ reloadDryRun: true })).sql));
   });
 
+  it('groups the shortfall with other dry-run warnings in the SQL header', () => {
+    const shortfall: PreconditionFailure = {
+      kind: 'insufficient-exportable-rows',
+      message: 'Only 156 of 55567 active measurements are exportable (0.3%)',
+      coreMeasurementIds: []
+    };
+    const { sql } = renderArtifact(baseInput({ reloadDryRun: true, preconditionWarnings: [warning, shortfall] }));
+    const header = sql.slice(0, sql.indexOf('-- END HEADER'));
+
+    expect(header, 'the shortfall appears under warnings alongside the unvalidated rows').toContain(
+      [
+        '-- DRY-RUN PRECONDITION WARNINGS:',
+        '--   not-validated - 2 rows not yet validated - listed CoreMeasurementIDs: 10, 11',
+        `--   insufficient-exportable-rows - ${shortfall.message}`
+      ].join('\n')
+    );
+    expect(header).not.toContain('would block a real publish');
+  });
+
   it('non-dry-run does not embed precondition warnings even if provided', () => {
     const input = baseInput({ measurementRows: [sampleMeasurement] });
     const { sql } = renderArtifact({ ...input, preconditionWarnings: [warning, blocker] });

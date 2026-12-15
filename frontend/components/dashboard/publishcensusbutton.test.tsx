@@ -307,6 +307,27 @@ describe('PublishCensusButton', () => {
       fireEvent.click(await screen.findByRole('button', { name: /Download SQL artifact/i }));
     }
 
+    it('downloads a dry run without acknowledgment and lists the shortfall first under warnings', async () => {
+      vi.mocked(fetch).mockResolvedValueOnce(artifactResponse([notValidated, shortfall]));
+
+      fireEvent.click(await openPublishDialog());
+      fireEvent.click(screen.getByRole('button', { name: /download dry-run artifact/i }));
+
+      expect(await screen.findByText(/Artifact downloaded/i)).toBeTruthy();
+      expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const url = new URL(String(vi.mocked(fetch).mock.calls[0][0]), 'http://localhost');
+      expect(url.searchParams.get('reloadDryRun')).toBe('true');
+      expect(url.searchParams.has(SHORTFALL_ACKNOWLEDGED_PARAM)).toBe(false);
+      expect(screen.queryByRole('checkbox', { name: shortfallConfirmationLabel(EXPORTABLE, TOTAL_ACTIVE) })).toBeNull();
+      const headingsAndReasons = screen.getAllByText(/^(Dry run:|insufficient-exportable-rows:|not-validated:)/).map(node => node.textContent);
+      expect(headingsAndReasons, 'the shortfall leads the dry-run warnings').toEqual([
+        previewWarningsHeading,
+        `insufficient-exportable-rows: ${shortfall.message}`,
+        `not-validated: ${notValidated.message}`
+      ]);
+    });
+
     it('shows the shortfall with its counts and keeps the publish disabled until the confirmation is ticked', async () => {
       (global.fetch as any).mockResolvedValueOnce(confirmationResponse());
 
