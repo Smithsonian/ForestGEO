@@ -335,6 +335,14 @@ describe('Quadrats grid writes require a valid plot and name', () => {
     { label: 'QUADRATNAME set to spaces', changes: { QUADRATNAME: '  ' } },
     { label: 'alternate-cased boolean PlotId', changes: { PlotId: true } },
     { label: 'noncanonical QUADRATID', changes: { QUADRATID: 10_000 } },
+    {
+      label: 'dotted-I plot key',
+      changes: {
+        get 'Plot\u0130D'() {
+          return newPlotID;
+        }
+      }
+    },
     { label: 'dotted plot key', changes: { 'quadrats.plotID': null } },
     { label: 'dotted name key', changes: { 'quadrats.quadratName': '  ' } }
   ])('PATCH refuses $label alongside the canonical fields', async ({ label, changes }) => {
