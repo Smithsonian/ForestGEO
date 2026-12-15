@@ -1374,6 +1374,28 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
                         }
                       : undefined
                   }
+                  onKeyDown={
+                    column.field === 'speciesCode' && !params.row.isNew
+                      ? event => {
+                          const node = event.target;
+                          if (
+                            event.key !== 'Enter' ||
+                            !event.defaultPrevented ||
+                            event.nativeEvent.isComposing ||
+                            !(node instanceof HTMLInputElement) ||
+                            typeof params.value !== 'string' ||
+                            !timingAvailable() ||
+                            node.getAttribute('aria-expanded') !== 'true'
+                          )
+                            return;
+                          // MUI consumes Enter before it bubbles here, but skips onChange for the selected option.
+                          const option = node.ownerDocument.getElementById(node.getAttribute('aria-activedescendant') ?? '');
+                          if (option?.getAttribute('aria-selected') === 'true') {
+                            speciesTiming.input(params.id, params.api.getRow(params.id)?.speciesCode, params.value, true, node);
+                          }
+                        }
+                      : undefined
+                  }
                 >
                   <Autocomplete
                     sx={{ display: 'flex', flex: 1, width: '100%', height: '100%' }}
