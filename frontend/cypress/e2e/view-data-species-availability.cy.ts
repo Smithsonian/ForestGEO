@@ -133,7 +133,7 @@ function expectOriginalRows(rows: ReturnType<typeof buildMeasurementsSummaryRow>
   });
 }
 
-function waitForSaveBoundary(allowConfirmation: boolean, editorSuspendedAtConfirmation = false) {
+function waitForSaveBoundary(allowConfirmation: boolean, retryBeforeSave: boolean, editorSuspendedAtConfirmation = false) {
   return cy.get('body').should($body => {
     if (hasConfirmation($body)) {
       expect(allowConfirmation, 'Save Changes confirmation has closed').to.equal(true);
@@ -142,7 +142,8 @@ function waitForSaveBoundary(allowConfirmation: boolean, editorSuspendedAtConfir
 
     // The input can stay mounted while Save is pending. Recovery requires the editing controls to return.
     const retainedInput = editorSuspendedAtConfirmation && hasRetainedInput($body);
-    const outcome = hasReview($body) || hasSpeciesRetry($body) || rowInView($body) || retainedInput;
+    const newRetry = !retryBeforeSave && hasSpeciesRetry($body);
+    const outcome = hasReview($body) || newRetry || rowInView($body) || retainedInput;
     expect(outcome, 'review, returned view row, or recoverable species editor after Save').to.equal(true);
   });
 }
@@ -204,6 +205,7 @@ describe('View Data species availability', () => {
       matchingOptionBeforeTab: null as boolean | null,
       inputBeforeTab: null as string | null,
       inputAfterTab: null as string | null,
+      retryBeforeSave: false,
       clickedSave: false,
       confirmedSave: false,
       clickedRowCancel: false
@@ -257,15 +259,20 @@ describe('View Data species availability', () => {
         if (lookup !== 'ready' && hasSpeciesRetry($body) && !enabled($body.find(`${EDITED_ROW} ${SAVE}`)).length) return;
         // Give blur its own Cypress command before clicking Save in every case.
         cy.get(`${EDITED_ROW} ${SAVE}`).focus();
-        attempt.clickedSave = true;
-        cy.get(`${EDITED_ROW} ${SAVE}`).click();
-        waitForSaveBoundary(true).then($body => {
-          if (!hasConfirmation($body)) return;
-          editorSuspendedAtConfirmation = !hasEnabledEditActions($body);
-          attempt.confirmedSave = true;
-          cy.contains(CONFIRMATION_BUTTON, SAVE_CHANGES).click();
-          return waitForSaveBoundary(false, editorSuspendedAtConfirmation);
-        });
+        cy.get('body')
+          .then($liveBody => {
+            attempt.retryBeforeSave = hasSpeciesRetry($liveBody);
+            attempt.clickedSave = true;
+            cy.get(`${EDITED_ROW} ${SAVE}`).click();
+            return waitForSaveBoundary(true, attempt.retryBeforeSave);
+          })
+          .then($body => {
+            if (!hasConfirmation($body)) return;
+            editorSuspendedAtConfirmation = !hasEnabledEditActions($body);
+            attempt.confirmedSave = true;
+            cy.contains(CONFIRMATION_BUTTON, SAVE_CHANGES).click();
+            return waitForSaveBoundary(false, attempt.retryBeforeSave, editorSuspendedAtConfirmation);
+          });
       });
     });
 
@@ -285,7 +292,7 @@ describe('View Data species availability', () => {
           else if (previews.length > 0) outcome = 'preview without review';
           else if (attempt.clickedRowCancel) outcome = 'cancelled';
           else if (speciesRetry && attempt.inputBeforeTab === null) outcome = 'block at open';
-          else if (speciesRetry) outcome = attempt.clickedSave ? 'block after Save' : 'block before Save';
+          else if (speciesRetry && (!attempt.clickedSave || !attempt.retryBeforeSave)) outcome = attempt.clickedSave ? 'block after Save' : 'block before Save';
           else if (recoveredInput) outcome = 'retained input';
           else if (attempt.clickedSave && inView && displayed[0] === OLD_SPECIES) outcome = 'silent loss';
 
