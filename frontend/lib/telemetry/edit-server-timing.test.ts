@@ -37,6 +37,33 @@ describe('edit Server-Timing', () => {
     }
   });
 
+  describe('Next loopback requests', () => {
+    const url = 'http://localhost:3000/api/edits/preview';
+    const localHeaders = {
+      host: 'localhost:3000',
+      'X-ForestGeo-Local-Timing': '1',
+      'x-forwarded-host': 'localhost:3000',
+      'x-forwarded-for': '::ffff:127.0.0.1',
+      'x-forwarded-proto': 'http',
+      'x-forwarded-port': '3000'
+    };
+
+    it('accepts matching local headers', () => {
+      expect(isLocalEditTimingRequest({ url, headers: new Headers(localHeaders) })).toBe(true);
+    });
+
+    it.each([
+      ['Via', '1.1 proxy'],
+      ['X-Real-IP', '127.0.0.1'],
+      ['x-forwarded-proto', 'https'],
+      ['x-forwarded-port', '3001']
+    ])('rejects %s with value %s', (name, value) => {
+      const headers = new Headers(localHeaders);
+      headers.set(name, value);
+      expect(isLocalEditTimingRequest({ url, headers })).toBe(false);
+    });
+  });
+
   it.each(['http://LOCALHOST', 'http://127.1', 'http://localhost:00080', 'http://localhost@localhost', 'http://localhost:65536', 'malformed'])(
     'rejects noncanonical or malformed URLs %s',
     url => {
