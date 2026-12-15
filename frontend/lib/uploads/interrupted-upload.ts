@@ -203,9 +203,9 @@ async function readCompletedArcgisReplacements(
   schema: string,
   plotID: number,
   censusID: number,
-  completedSessions: CandidateSession[]
+  attempts: CandidateSession[]
 ): Promise<Set<string>> {
-  if (completedSessions.length === 0) return new Set();
+  if (attempts.length === 0) return new Set();
   const rows = await connectionManager.executeQuery(
     safeFormatQuery(
       schema,
@@ -215,17 +215,17 @@ async function readCompletedArcgisReplacements(
          AND JSON_UNQUOTE(JSON_EXTRACT(NewRowState, '$.formType')) = ?
          AND JSON_UNQUOTE(JSON_EXTRACT(NewRowState, '$.sourceFormat')) = ?
          AND JSON_UNQUOTE(JSON_EXTRACT(NewRowState, '$.uploadMode')) = ?
-         AND JSON_UNQUOTE(JSON_EXTRACT(NewRowState, '$.uploadSessionID')) IN (${buildInPlaceholders(completedSessions.length)})`
+         AND JSON_UNQUOTE(JSON_EXTRACT(NewRowState, '$.uploadSessionID')) IN (${buildInPlaceholders(attempts.length)})`
     ),
     [
       FILE_UPLOAD_CHANGELOG_TABLE,
       plotID,
       censusID,
-      completedSessions[completedSessions.length - 1].createdAt,
+      attempts[attempts.length - 1].createdAt,
       FormType.measurements,
       SourceFormat.arcgis_xlsx,
       UploadMode.CLEAN_REUPLOAD,
-      ...completedSessions.map(session => session.sessionID)
+      ...attempts.map(session => session.sessionID)
     ]
   );
   return new Set((rows as Array<{ uploadSessionID: string }>).map(row => row.uploadSessionID));
@@ -272,15 +272,24 @@ export async function findInterruptedUpload(
     session => isFreshActiveSession(session) || isInterruptedBrowserSession(session) || stoppedAfterReplacing(jobFor(session), session.sessionID)
   );
   const browsersWithoutMarkers = candidates.filter(session => isInterruptedBrowserSession(session) && !session.replacementMarkerSet);
-  const legacyCompletions = candidates.slice(0, Math.max(0, oldestUnsettled)).filter(session => {
+  const legacyCompletionIDs = new Set<string>();
+  const completedJobsWithImports = new Set<BackgroundJobEvidence>();
+  const arcgisCompletionAttempts: CandidateSession[] = [];
+  for (const session of candidates.slice(0, Math.max(0, oldestUnsettled))) {
     const job = jobFor(session);
-    return (
+    if (
       session.state === UploadSessionState.COMPLETED &&
       (!session.isBackgroundJob || session.jobID !== null) &&
       (!job || (job.status === 'completed' && job.replacementSessions.size === 0))
-    );
-  });
-  const completionsWithoutMarkers = legacyCompletions.filter(session => !session.replacementMarkerSet);
+    ) {
+      legacyCompletionIDs.add(session.sessionID);
+      if (job?.importSessionID) completedJobsWithImports.add(job);
+    }
+    // A completed eventless job may have committed its ArcGIS load in an earlier attempt that failed afterward.
+    if (!session.replacementMarkerSet && (legacyCompletionIDs.has(session.sessionID) || (job && completedJobsWithImports.has(job)))) {
+      arcgisCompletionAttempts.push(session);
+    }
+  }
   const summaries = await readReplacementSummaries(connectionManager, schema, plotID, censusID, browsersWithoutMarkers.at(-1)?.createdAt);
   const newestSummary = summaries[0];
   const arcgisSummaries = summaries.filter(summary => summary.recordID.startsWith(ARCGIS_SUMMARY_PREFIX));
@@ -288,7 +297,7 @@ export async function findInterruptedUpload(
   const imports = await readArcgisImportsCommittedBy(
     connectionManager,
     schema,
-    [...browsersWithoutMarkers, ...completionsWithoutMarkers].map(session => session.sessionID),
+    [...browsersWithoutMarkers, ...arcgisCompletionAttempts].map(session => session.sessionID),
     [...new Set([...claimedImports, ...arcgisSummaries.map(summary => summary.recordID.slice(ARCGIS_SUMMARY_PREFIX.length))])]
   );
   const knownImports = new Set(imports.map(arcgisImport => arcgisImport.importSessionID));
@@ -315,13 +324,12 @@ export async function findInterruptedUpload(
     schema,
     plotID,
     censusID,
-    completionsWithoutMarkers.filter(session => {
+    arcgisCompletionAttempts.filter(session => {
       const ownedImport = jobFor(session)?.importSessionID;
       return !linkedImports.has(session.sessionID) && !(ownedImport && knownImports.has(ownedImport));
     })
   );
 
-  const legacyCompletionIDs = new Set(legacyCompletions.map(session => session.sessionID));
   const jobsFinishedWithoutReplacing = new Set<string>();
   let ordinaryCompletionAt: number | undefined;
   let latestInterruptionID: string | undefined;
@@ -347,7 +355,7 @@ export async function findInterruptedUpload(
       censusMayBeIncomplete = true;
       break;
     }
-    if (legacyCompletionIDs.has(sessionID) && (session.replacementMarkerSet || linkedImport?.markerSet || completedArcgisReplacements.has(sessionID))) {
+    if (completedArcgisReplacements.has(sessionID) || (legacyCompletionIDs.has(sessionID) && (session.replacementMarkerSet || linkedImport?.markerSet))) {
       break;
     }
     if (finishedJobWithoutReplacing(session)) {

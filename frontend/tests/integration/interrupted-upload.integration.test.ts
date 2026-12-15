@@ -554,6 +554,16 @@ describe('findInterruptedUpload', () => {
         await seedJobSession(jobID, 'retry', 1800, { state: UploadSessionState.COMPLETED, mode });
         await catalogPool.query('UPDATE catalog.background_jobs SET Status = ? WHERE JobID = ?', ['completed', jobID]);
         expect(await ask(), 'successful recovery settles the interruption before the load').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+        if (arcgis) {
+          const metadata = { fileName, uploadSessionID: load, formType: FormType.measurements, sourceFormat, uploadMode: UploadMode.CLEAN_REUPLOAD };
+          await connection.query(
+            `INSERT INTO unifiedchangelog (TableName, RecordID, Operation, NewRowState, ChangeTimestamp, ChangedBy, PlotID, CensusID)
+             VALUES ('file_upload', ?, 'INSERT', ?, NOW(), ?, ?, ?)`,
+            [buildFileUploadChangelogRecordID(fileName, load), JSON.stringify(metadata), TEST_USER, plotID, censusID]
+          );
+          await connection.query('DELETE FROM arcgis_import_sessions WHERE import_session_id = ?', [importSessionId]);
+          expect(await ask(), 'the earlier load still proves recovery after import cleanup').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+        }
         const newer = await seedIncompleteReplacement('independent-incomplete', 3600);
         expect(await ask(), 'the retry cannot recover an independent replacement after its load').toEqual({
           status: INTERRUPTED_UPLOAD_STATUS.interrupted,
