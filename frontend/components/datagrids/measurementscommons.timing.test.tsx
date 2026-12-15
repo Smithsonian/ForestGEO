@@ -76,6 +76,8 @@ const APPLY = '/api/edits/apply';
 const VALIDATION = '/api/validations/validationerrordisplay';
 const FILTER = '/api/fixeddatafilter/';
 const SPECIES = '/api/fetchall/species/';
+const HUMAN_PAUSE_MS = 181_000;
+const TWO_FRAMES_MS = 32;
 let testScope = 0;
 let writes = 0;
 let stored = ROW;
@@ -184,6 +186,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -213,9 +216,26 @@ it('records one lost species attempt after a failed lookup without sending previ
 
 type User = ReturnType<typeof userEvent.setup>;
 
-async function saveChanges(user: User) {
+function useTestClock() {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+  // Testing Library uses this API to drive its own waits under fake timers.
+  vi.stubGlobal('jest', { advanceTimersByTime: vi.advanceTimersByTime });
+  return userEvent.setup({ advanceTimers: ms => vi.advanceTimersByTimeAsync(ms) });
+}
+
+async function advanceTime(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+async function openSaveConfirmation(user: User) {
   await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
-  await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
+  return screen.findByRole('button', { name: 'Save Changes' });
+}
+
+async function saveChanges(user: User) {
+  await user.click(await openSaveConfirmation(user));
 }
 
 async function selectSpecies(user: User, input: HTMLInputElement, code = 'QURU') {
@@ -453,30 +473,67 @@ it('retries a retained species change after actual confirmation and review cance
   expect(posted(APPLY)).toHaveLength(1);
 });
 
-it('marks a renewed 409 review on one attempt and acknowledges one write', async () => {
-  const user = userEvent.setup();
-  const normal = respond;
-  const freshPlan = { ...PLAN, planHash: 'b'.repeat(64) };
-  respond = url => (url === APPLY && posted(APPLY).length === 1 ? editResponse(APPLY, { freshPlan }, 409) : normal(url));
-  render(<Grid />);
-  await user.click(await beginReview(user));
-  expect(await screen.findByTestId('edit-preview-refreshed-banner')).toBeVisible();
-  expect(records).toHaveLength(0);
-  await user.click(screen.getByTestId('edit-preview-apply'));
-  expect(await expectRecords(1)).toMatchObject({
-    outcome: 'success',
-    write: 'confirmed',
-    requests: [
-      { operation: 'preview', status: 200 },
-      { operation: 'apply', status: 409 },
-      { operation: 'apply', status: 200 },
-      { operation: 'validation', status: 200 },
-      { operation: 'grid', status: 200 }
-    ]
-  });
-  expect(posted(APPLY).map(({ init }) => JSON.parse(String(init?.body)).planHash)).toEqual([PLAN.planHash, freshPlan.planHash]);
-  expect(writes).toBe(1);
-});
+it.each(['Save Changes confirmation', 'open review', 'renewed 409 review'] as const)(
+  'keeps one species attempt live beyond 180 seconds at %s',
+  async waitingAt => {
+    const user = useTestClock();
+    const freshPlan = { ...PLAN, planHash: 'b'.repeat(64) };
+    const conflicts = waitingAt === 'renewed 409 review';
+    const normal = respond;
+    if (conflicts) {
+      respond = url => (url === APPLY && posted(APPLY).length === 1 ? editResponse(APPLY, { freshPlan }, 409) : normal(url));
+    }
+    render(<Grid />);
+    await selectSpecies(user, await openSpeciesEditor(user));
+
+    async function waitForUser(button: HTMLElement, previews: number, applies: number) {
+      expect(button).toBeVisible();
+      expect(button).toBeEnabled();
+      await advanceTime(HUMAN_PAUSE_MS);
+      expect(
+        records.map(record => record.outcome),
+        `${waitingAt} should still be awaiting the user after 181 seconds`
+      ).toEqual([]);
+      expect(posted(PREVIEW)).toHaveLength(previews);
+      expect(posted(APPLY)).toHaveLength(applies);
+      expect(writes).toBe(0);
+      expect(button).toBeEnabled();
+    }
+
+    const confirm = await openSaveConfirmation(user);
+    if (waitingAt === 'Save Changes confirmation') await waitForUser(confirm, 0, 0);
+    await user.click(confirm);
+    let apply = await screen.findByTestId('edit-preview-apply');
+    if (waitingAt === 'open review') await waitForUser(apply, 1, 0);
+    if (conflicts) {
+      await user.click(apply);
+      expect(await screen.findByTestId('edit-preview-refreshed-banner')).toBeVisible();
+      apply = screen.getByTestId('edit-preview-apply');
+      await waitForUser(apply, 1, 1);
+    }
+
+    await user.click(apply);
+    await advanceTime(TWO_FRAMES_MS);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      outcome: 'success',
+      write: 'confirmed',
+      requests: [
+        { operation: 'preview', status: 200 },
+        ...(conflicts ? [{ operation: 'apply', status: 409 }] : []),
+        { operation: 'apply', status: 200 },
+        { operation: 'validation', status: 200 },
+        { operation: 'grid', status: 200 }
+      ]
+    });
+    expect(records[0].elapsedMs).toBeGreaterThanOrEqual(HUMAN_PAUSE_MS);
+    expect(posted(PREVIEW)).toHaveLength(1);
+    expect(posted(APPLY).map(({ init }) => JSON.parse(String(init?.body)).planHash)).toEqual(conflicts ? [PLAN.planHash, freshPlan.planHash] : [PLAN.planHash]);
+    expect(writes).toBe(1);
+    await advanceTime(HUMAN_PAUSE_MS);
+    expect(records).toHaveLength(1);
+  }
+);
 
 function switchCensus(censusID: number) {
   scope.census = { plotCensusNumber: censusID, dateRanges: [{ censusID }] };
@@ -585,12 +642,24 @@ it('reports same-key SWR discard without counting a cached response as the owned
   });
 });
 
-it('does not emit before an actual frame and binds visible acknowledgement and usable Apply to their own nodes', async () => {
-  const user = userEvent.setup();
+function giveTimingNodesLayout() {
   // jsdom has no layout. Give the actual DOM nodes a rect without replacing the grid or dialog.
   vi.spyOn(HTMLElement.prototype, 'getClientRects').mockImplementation(function (this: HTMLElement) {
     const visible = this instanceof HTMLInputElement || this instanceof HTMLButtonElement || this.role === 'dialog';
     return Object.assign(visible ? [new DOMRect(0, 0, 10, 10)] : [], { item: () => null });
+  });
+}
+
+it('first marks Apply usable on an enabled frame after destructive typed confirmation', async () => {
+  const user = useTestClock();
+  giveTimingNodesLayout();
+  let emittedAt = 0;
+  vi.stubGlobal('__forestGeoLocalTiming', {
+    full: true,
+    emit(record: InteractionRecord) {
+      emittedAt = performance.now();
+      records.push(record);
+    }
   });
   const normal = respond;
   respond = url => (url === PREVIEW ? editResponse(PREVIEW, { ...PLAN, maxSeverity: 'destructive' }) : normal(url));
@@ -598,23 +667,64 @@ it('does not emit before an actual frame and binds visible acknowledgement and u
   const input = await openSpeciesEditor(user);
   await user.clear(input);
   await user.type(input, 'QU');
+  await advanceTime(TWO_FRAMES_MS);
   await selectSpecies(user, input);
   await saveChanges(user);
   const apply = await screen.findByTestId('edit-preview-apply');
+  const typed = screen.getByRole('textbox', { name: 'Type APPLY to confirm' });
+  await user.type(typed, 'APPL');
+  expect(apply).toBeVisible();
+  await advanceTime(TWO_FRAMES_MS);
   expect(apply).toBeDisabled();
   expect(records).toHaveLength(0);
-  await user.type(screen.getByRole('textbox', { name: 'Type APPLY to confirm' }), 'APPLY');
+  const disabledThrough = performance.now();
+  await user.type(typed, 'Y');
+  expect(typed).toHaveValue('APPLY');
   expect(apply).toBeEnabled();
-  await act(async () => {
-    await new Promise(resolve => requestAnimationFrame(resolve));
-  });
+  const enabledAt = performance.now();
+  await advanceTime(TWO_FRAMES_MS);
+  const enabledFrameBy = performance.now();
+  expect(records).toHaveLength(0);
+
   await user.click(apply);
-  const { marks } = await expectRecords(1);
+  await advanceTime(TWO_FRAMES_MS);
+  expect(records).toHaveLength(1);
+  const { marks, elapsedMs } = records[0];
+  expect(records[0]).toMatchObject({ outcome: 'success', write: 'confirmed' });
+  const startedAt = emittedAt - elapsedMs!;
   expect(marks.acknowledged).toBeLessThanOrEqual(marks.save!);
   expect(marks.reviewVisible).toBeGreaterThanOrEqual(marks.confirm!);
-  expect(marks.applyUsable).toBeGreaterThanOrEqual(marks.reviewVisible!);
+  expect(startedAt + marks.reviewVisible!).toBeLessThanOrEqual(disabledThrough);
+  expect(startedAt + marks.applyUsable!, 'the first usable Apply must come from the enabled frame').toBeGreaterThan(enabledAt);
+  expect(startedAt + marks.applyUsable!).toBeLessThanOrEqual(enabledFrameBy);
   expect(marks.applyResponse).toBeGreaterThanOrEqual(marks.apply!);
   expect(marks.settled).toBeGreaterThanOrEqual(marks.applyResponse!);
+});
+
+it('records a visible blocked review without marking Apply usable or sending Apply', async () => {
+  const user = useTestClock();
+  giveTimingNodesLayout();
+  const normal = respond;
+  respond = url => (url === PREVIEW ? editResponse(PREVIEW, { ...PLAN, canApply: false }) : normal(url));
+  render(<Grid />);
+  const apply = await beginReview(user);
+  expect(screen.getByTestId('edit-preview-blocked')).toBeVisible();
+  expect(apply).toBeDisabled();
+  await advanceTime(TWO_FRAMES_MS);
+  fireEvent.click(apply);
+  expect(records).toHaveLength(0);
+  expect(posted(APPLY)).toHaveLength(0);
+  await user.click(screen.getByTestId('edit-preview-cancel'));
+  expect(records).toHaveLength(1);
+  expect(records[0]).toMatchObject({
+    outcome: 'cancelled',
+    write: 'none',
+    marks: { reviewVisible: expect.any(Number) },
+    requests: [{ operation: 'preview', status: 200 }]
+  });
+  expect(records[0].marks).not.toHaveProperty('applyUsable');
+  expect(posted(APPLY)).toHaveLength(0);
+  expect(writes).toBe(0);
 });
 
 it('reports a real negative DBH Save block on a row with a retained species change', async () => {
