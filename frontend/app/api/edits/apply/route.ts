@@ -36,11 +36,25 @@ const ApplyBody = z.object({
   planHash: z.string().length(64)
 });
 
+function readTimingClock(enabled: boolean): number | undefined {
+  if (!enabled) return undefined;
+  try {
+    const now = performance.now();
+    return Number.isFinite(now) ? now : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function elapsed(start: number | undefined, end: number | undefined): number | undefined {
+  return start === undefined || end === undefined ? undefined : end - start;
+}
+
 export async function POST(request: NextRequest): Promise<NextResponse> {
   const localTiming = process.env.FORESTGEO_LOCAL_TIMING === '1' && isLocalEditTimingRequest(request);
-  const tEntry = localTiming ? performance.now() : 0;
+  const tEntry = readTimingClock(localTiming);
   const session = await auth();
-  const tAuth = localTiming ? performance.now() : 0;
+  const tAuth = readTimingClock(localTiming);
   const authError = requireSession(session);
   if (authError) return authError;
 
@@ -73,20 +87,20 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
   const cm = ConnectionManager.getInstance();
   try {
-    const tScopeStart = localTiming ? performance.now() : 0;
+    const tScopeStart = readTimingClock(localTiming);
     await assertCanEditMeasurementScope(cm, session!, {
       schema: body.schema,
       plotID: body.plotID,
       censusID: body.censusID
     });
 
-    const tScopeEnd = localTiming ? performance.now() : 0;
+    const tScopeEnd = readTimingClock(localTiming);
     const assertAuthorizationFresh = createFreshAuthorizationCheck(session!, {
       schema: body.schema,
       plotID: body.plotID,
       censusID: body.censusID
     });
-    const tApplyStart = localTiming ? performance.now() : 0;
+    const tApplyStart = readTimingClock(localTiming);
     const result = await applyEdit(cm, {
       dataType: body.dataType,
       schema: body.schema,
@@ -99,11 +113,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       role: session!.user.userStatus,
       assertAuthorizationFresh
     });
-    const tApplyEnd = localTiming ? performance.now() : 0;
+    const tApplyEnd = readTimingClock(localTiming);
     const response = NextResponse.json(result, { status: HTTPResponses.OK });
     if (localTiming) {
-      const timing = formatEditServerTiming({ auth: tAuth - tEntry, scope: tScopeEnd - tScopeStart, apply: tApplyEnd - tApplyStart });
-      if (timing) response.headers.set('Server-Timing', timing);
+      try {
+        const timing = formatEditServerTiming({ auth: elapsed(tEntry, tAuth), scope: elapsed(tScopeStart, tScopeEnd), apply: elapsed(tApplyStart, tApplyEnd) });
+        if (timing) response.headers.set('Server-Timing', timing);
+      } catch {
+        // Optional timing must leave the committed response intact.
+      }
     }
     return response;
   } catch (err) {
