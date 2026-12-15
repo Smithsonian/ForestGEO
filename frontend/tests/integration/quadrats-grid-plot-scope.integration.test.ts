@@ -69,6 +69,9 @@ async function readGrid(plotID: number, pageSize = WHOLE_PLOT_PAGE_SIZE, page = 
   const request = new NextRequest(`http://localhost/api/fixeddata/${QUADRATS_DATA_TYPE}/${slugs.join('/')}`, { method: 'GET' });
   const response = await GET(request, { params: Promise.resolve({ dataType: QUADRATS_DATA_TYPE, slugs }) });
   const body = (await response.json()) as { output?: GridRowIdentity[]; totalCount: number };
+  if (response.status === HTTPResponses.OK) {
+    expect(Array.isArray(body.output), 'a successful grid response must include an output array').toBe(true);
+  }
   const rows = (body.output ?? []).map(({ quadratID, quadratName, plotID }) => ({ quadratID, quadratName, plotID }));
   return {
     status: response.status,
