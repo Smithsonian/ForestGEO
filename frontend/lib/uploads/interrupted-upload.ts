@@ -294,9 +294,11 @@ export async function findInterruptedUpload(
   const knownImports = new Set(imports.map(arcgisImport => arcgisImport.importSessionID));
   const summaryIDs = new Set(summaries.map(summary => summary.recordID));
   const linkedImports = new Map<string, LinkedArcgisEvidence>();
+  const markedArcgisUploads = new Map<string, string>();
   for (const arcgisImport of imports) {
     const { uploadSessionID, importSessionID } = arcgisImport;
     if (uploadSessionID === null || arcgisImport.plotID !== plotID || arcgisImport.censusID !== censusID) continue;
+    if (arcgisImport.replacementMarkerSet) markedArcgisUploads.set(importSessionID, uploadSessionID);
     const previous = linkedImports.get(uploadSessionID);
     const recordID = buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionID);
     linkedImports.set(uploadSessionID, {
@@ -328,10 +330,14 @@ export async function findInterruptedUpload(
     const { sessionID } = session;
     const job = jobFor(session);
     const linkedImport = linkedImports.get(sessionID);
-    if (job?.status === 'completed' && job.replacementSessions.size > 0) {
-      // Order a successful retry at the attempt that replaced the census, even if that attempt is outside retention.
-      if (job.replacementSessions.values().next().value === sessionID) break;
-      if (session.state === UploadSessionState.COMPLETED) continue;
+    const loadBeforeNoLoadRetry = session.isBackgroundJob && session.replacementMarkerSet && jobsFinishedWithoutReplacing.has(session.fileID);
+    if (job?.status === 'completed') {
+      if (job.replacementSessions.size > 0) {
+        // Order recovery at the attempt that replaced the census, even if that attempt is outside retention.
+        if (job.replacementSessions.values().next().value === sessionID) break;
+      } else if (loadBeforeNoLoadRetry || (job.importSessionID && markedArcgisUploads.get(job.importSessionID) === sessionID)) {
+        break;
+      }
     }
     if (ordinaryCompletionAt === undefined && isFreshActiveSession(session)) {
       return { status: INTERRUPTED_UPLOAD_STATUS.inProgress };
@@ -348,10 +354,7 @@ export async function findInterruptedUpload(
       jobsFinishedWithoutReplacing.add(session.fileID);
       continue;
     }
-    if (
-      session.state === UploadSessionState.COMPLETED ||
-      (session.replacementMarkerSet && jobsFinishedWithoutReplacing.has(session.fileID) && session.isBackgroundJob)
-    ) {
+    if (session.state === UploadSessionState.COMPLETED || loadBeforeNoLoadRetry) {
       ordinaryCompletionAt = session.createdAt;
       continue;
     }

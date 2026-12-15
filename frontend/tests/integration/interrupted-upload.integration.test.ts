@@ -498,21 +498,66 @@ describe('findInterruptedUpload', () => {
         expect(await ask(), 'the job owns this expired import even without a replacement event').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
       });
 
-      it.each([false, true])('settles at the completed job’s replacement event, with an inherited-marker retry: %s', async retried => {
+      it.each(['none', 'marked', 'no-load'])('settles at the completed job’s replacement event with retry: %s', async retry => {
         await seedIncompleteReplacement('older-incomplete', 9000);
         const jobID = await seedJob('completed', null);
         const load = await seedJobSession(jobID, 'load', 7200, {
           ...completedReplacement,
-          state: retried ? UploadSessionState.ABANDONED : UploadSessionState.COMPLETED
+          state: retry === 'none' ? UploadSessionState.COMPLETED : UploadSessionState.FAILED
         });
         await recordReplacementEvent(jobID, load);
-        if (retried) await seedJobSession(jobID, 'retry', 1800, completedReplacement);
         expect(await ask(), 'the job repaired the interruption before its load').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+
+        if (retry !== 'none') {
+          await seedJobSession(jobID, 'retry', 1800, { ...completedReplacement, replacementMarker: retry === 'marked' });
+          const untouched = await seed({ label: 'browser-untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 5400 });
+          expect(await ask(), 'only a retry that loaded data settles the intervening untouched warning').toEqual(
+            retry === 'marked'
+              ? { status: INTERRUPTED_UPLOAD_STATUS.none }
+              : { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: untouched, censusMayBeIncomplete: false }
+          );
+        }
 
         const sessionID = await seedIncompleteReplacement('independent-incomplete', 3600);
         expect(await ask(), 'the job never replaced after the independent interruption').toEqual({
           status: INTERRUPTED_UPLOAD_STATUS.interrupted,
           sessionID,
+          censusMayBeIncomplete: true
+        });
+      });
+
+      it.each([SourceFormat.csv, SourceFormat.arcgis_xlsx])('credits eventless %s recovery to the earlier load', async sourceFormat => {
+        const arcgis = sourceFormat === SourceFormat.arcgis_xlsx;
+        const importSessionId = 'legacy-job-import';
+        const fileName = 'arcgis.xlsx';
+        const jobID = await seedJob(
+          'waiting_retry',
+          null,
+          arcgis
+            ? {
+                sourceFormat,
+                payload: { arcgisImportSession: { importSessionId, fileName, rowCount: 1 } },
+                files: [{ fileName, blobContainer: 'issue-641-container', blobName: 'uploads/arcgis.xlsx', expectedRows: 1 }]
+              }
+            : {}
+        );
+        const older = await seedIncompleteReplacement('older-incomplete', 9000);
+        const mode = arcgis ? undefined : UploadMode.CLEAN_REUPLOAD;
+        const load = await seedJobSession(jobID, 'legacy-load', 7200, { state: UploadSessionState.FAILED, mode, replacementMarker: !arcgis });
+        if (arcgis) await seedArcgisImport(importSessionId, load, { completed: true, replacementMarker: true });
+        expect(await ask(), 'a waiting job cannot recover the older interruption').toEqual({
+          status: INTERRUPTED_UPLOAD_STATUS.interrupted,
+          sessionID: older,
+          censusMayBeIncomplete: true
+        });
+
+        await seedJobSession(jobID, 'retry', 1800, { state: UploadSessionState.COMPLETED, mode });
+        await catalogPool.query('UPDATE catalog.background_jobs SET Status = ? WHERE JobID = ?', ['completed', jobID]);
+        expect(await ask(), 'successful recovery settles the interruption before the load').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+        const newer = await seedIncompleteReplacement('independent-incomplete', 3600);
+        expect(await ask(), 'the retry cannot recover an independent replacement after its load').toEqual({
+          status: INTERRUPTED_UPLOAD_STATUS.interrupted,
+          sessionID: newer,
           censusMayBeIncomplete: true
         });
       });

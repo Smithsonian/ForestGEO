@@ -119,7 +119,7 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
       } catch (error: unknown) {
         if (controller.signal.aborted) return;
         ailogger.error(`Failed to read the interrupted-upload state for ${scope}:`, error instanceof Error ? error : new Error(String(error)));
-        const retryable = response ? RETRYABLE_LOOKUP_FAILURE_STATUSES.includes(response.status) : error instanceof TypeError;
+        const retryable = error instanceof TypeError || (response && RETRYABLE_LOOKUP_FAILURE_STATUSES.includes(response.status));
         if (!retryable) {
           lookupState.terminal = true;
           document.removeEventListener('visibilitychange', refreshWhenVisible);

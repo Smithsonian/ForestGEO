@@ -580,13 +580,21 @@ describe('InterruptedUploadNotice', () => {
       expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusUntouched);
     });
 
-    it('keeps the notice on screen when a later poll loses the connection', async () => {
+    it.each(['fetch', 'response body'])('keeps the notice and retries when the connection drops during %s', async failure => {
       answerEveryRequestWith(interrupted(SESSION_ID, true));
       await renderNotice();
-      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      const networkError = new TypeError('Connection lost');
+      if (failure === 'fetch') {
+        fetchMock.mockRejectedValueOnce(networkError);
+      } else {
+        const body = new ReadableStream({ start: controller => controller.error(networkError) });
+        fetchMock.mockResolvedValueOnce(new Response(body));
+      }
       await advance(POLL_INTERVAL_MS);
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete);
+      expect.soft(screen.queryByText(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete), 'the network error keeps the visible warning').toBeTruthy();
+      await advance(POLL_INTERVAL_MS);
+      expect(fetchMock, 'the network error does not stop polling').toHaveBeenCalledTimes(3);
     });
 
     it('keeps the notice and keeps asking when a later poll gets a 502', async () => {
