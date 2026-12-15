@@ -700,6 +700,20 @@ describe('findInterruptedUpload', () => {
     });
 
     it.each([
+      { owner: 'the interrupted upload', sameUpload: true },
+      { owner: 'a different upload', sameUpload: false }
+    ])('checks an ArcGIS summary linked to $owner across revisions', async ({ sameUpload }) => {
+      const sessionID = await seed({ label: 'arcgis-linked-summary', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+      const importSessionID = 'import-linked-summary';
+      await seedArcgisImport(importSessionID, sameUpload ? sessionID : 'upload_unrelated_session');
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionID), 5400);
+      await seedRevisions();
+      expect(await ask()).toEqual(
+        sameUpload ? { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true } : { status: INTERRUPTED_UPLOAD_STATUS.none }
+      );
+    });
+
+    it.each([
       { timing: 'before revisions', summaryAge: 5400, incomplete: true },
       { timing: 'after revisions', summaryAge: 1800, incomplete: false }
     ])('checks an expired ArcGIS import summary recorded $timing', async ({ summaryAge, incomplete }) => {
