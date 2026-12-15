@@ -480,22 +480,24 @@ describe('findInterruptedUpload', () => {
         expect(await ask(), 'the waiting job summary cannot revive the settled browser interruption').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
       });
 
-      it('does not attribute a waiting ArcGIS job’s expired import summary to an older untouched browser upload', async () => {
+      it.each([SourceFormat.arcgis_xlsx, SourceFormat.csv])('checks expired import summary ownership for a waiting %s job', async sourceFormat => {
         const sessionID = await seed({ label: 'browser-untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+        const canOwnImport = sourceFormat === SourceFormat.arcgis_xlsx;
         const importSessionId = 'waiting-job-import';
-        const fileName = 'arcgis.xlsx';
+        const fileName = canOwnImport ? 'arcgis.xlsx' : 'measurements.csv';
         const jobID = await seedJob('waiting_retry', null, {
-          sourceFormat: SourceFormat.arcgis_xlsx,
+          sourceFormat,
           payload: { arcgisImportSession: { importSessionId, fileName, rowCount: 1 } },
-          files: [{ fileName, blobContainer: 'issue-641-container', blobName: 'uploads/arcgis.xlsx', expectedRows: 1 }]
+          files: [{ fileName, blobContainer: 'issue-641-container', blobName: `uploads/${fileName}`, expectedRows: 1 }]
         });
         const load = await seedJobSession(jobID, 'arcgis-waiting-load', 5400);
-        await seedArcgisImport(importSessionId, load);
+        await seedArcgisImport(importSessionId, canOwnImport ? load : sessionID);
         await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionId), 4500);
         await connection.query('DELETE FROM arcgis_import_sessions WHERE import_session_id = ?', [importSessionId]);
-        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+        const incomplete = { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true };
+        expect(await ask()).toEqual(incomplete);
         await seedRevisions();
-        expect(await ask(), 'the job owns this expired import even without a replacement event').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+        expect(await ask(), 'only an ArcGIS job can claim the expired import').toEqual(canOwnImport ? { status: INTERRUPTED_UPLOAD_STATUS.none } : incomplete);
       });
 
       it.each(['none', 'marked', 'no-load'])('settles at the completed job’s replacement event with retry: %s', async retry => {
@@ -697,6 +699,25 @@ describe('findInterruptedUpload', () => {
       await seedArcgisImport('import-summary', sessionID);
       await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, 'import-summary'));
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
+    it.each([
+      { evidence: 'unrecovered', summaryAge: 9000, recovered: false, incomplete: true },
+      { evidence: 'recovered before takeover', summaryAge: 9000, recovered: true, incomplete: false },
+      { evidence: 'expired', summaryAge: THIRTY_ONE_DAYS_SECONDS, recovered: false, incomplete: false }
+    ])('checks $evidence deletion evidence after an abandoned ArcGIS takeover', async ({ summaryAge, recovered, incomplete }) => {
+      await seed({ label: 'taken-over', state: UploadSessionState.FAILED, createdSecondsAgo: summaryAge + 1800 });
+      if (recovered) await seed({ label: 'recovery', state: UploadSessionState.COMPLETED, createdSecondsAgo: 8100, replacementMarker: true });
+      const sessionID = await seed({ label: 'successor', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+      const importSessionID = 'import-taken-over';
+      await seedArcgisImport(importSessionID, sessionID);
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionID), summaryAge);
+      const interruption = { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: incomplete };
+      expect(await ask(), 'takeover carries only retained, unrecovered deletes').toEqual(interruption);
+      await seedRevisions();
+      expect(await ask(), 'revisions settle an untouched takeover and leave an incomplete takeover visible').toEqual(
+        incomplete ? interruption : { status: INTERRUPTED_UPLOAD_STATUS.none }
+      );
     });
 
     it.each([

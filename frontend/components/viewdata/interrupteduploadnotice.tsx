@@ -62,12 +62,15 @@ function isDismissedInThisBrowser(sessionID: string, censusMayBeIncomplete: bool
   }
 }
 
-function rememberDismissalInThisBrowser(sessionID: string, marker: DismissalMarker): void {
+function rememberDismissalInThisBrowser(sessionID: string, marker: DismissalMarker): DismissalMarker {
   try {
-    window.localStorage.setItem(`${DISMISSED_SESSION_STORAGE_KEY_PREFIX}${sessionID}`, marker);
+    const key = `${DISMISSED_SESSION_STORAGE_KEY_PREFIX}${sessionID}`;
+    if (marker === DISMISSED_WARNING_MARKER && window.localStorage.getItem(key) === DISMISSED_MARKER) return DISMISSED_MARKER;
+    window.localStorage.setItem(key, marker);
   } catch {
     // localStorage can be unavailable (private mode, blocked storage); the notice then stays dismissed for this page only.
   }
+  return marker;
 }
 
 export default function InterruptedUploadNotice({ schema, plotID, censusID, isUploadDialogOpen }: InterruptedUploadNoticeProps) {
@@ -145,8 +148,7 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
   }, [scope, schema, plotID, censusID, isUploadDialogOpen, finishCount]);
 
   const dismiss = useCallback((sessionID: string, censusMayBeIncomplete: boolean) => {
-    const marker = censusMayBeIncomplete ? DISMISSED_MARKER : DISMISSED_WARNING_MARKER;
-    rememberDismissalInThisBrowser(sessionID, marker);
+    const marker = rememberDismissalInThisBrowser(sessionID, censusMayBeIncomplete ? DISMISSED_MARKER : DISMISSED_WARNING_MARKER);
     setDismissals(previous => new Map(previous).set(sessionID, marker));
   }, []);
 

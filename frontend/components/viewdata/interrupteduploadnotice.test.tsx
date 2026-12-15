@@ -257,6 +257,19 @@ describe('InterruptedUploadNotice', () => {
       expect(screen.queryByRole('status')).toBeNull();
     });
 
+    it('keeps another tab’s danger dismissal when dismissing a stale untouched notice', async () => {
+      answerEveryRequestWith(interrupted(SESSION_ID, false), interrupted(SESSION_ID, true));
+      await renderNotice();
+      const key = `forestgeo:dismissed-interrupted-upload:${SESSION_ID}`;
+      window.localStorage.setItem(key, '1');
+      fireEvent.click(screen.getByRole('button', { name: /dismiss/i }));
+
+      expect.soft(window.localStorage.getItem(key), 'the stale dismissal preserves the stored danger marker').toBe('1');
+      await advance(POLL_INTERVAL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('status'), 'the same session’s danger remains dismissed after polling').toBeNull();
+    });
+
     it('polls after dismissal, keeps the same session hidden and shows a new interruption', async () => {
       answerEveryRequestWith(interrupted(SESSION_ID, true), interrupted(SESSION_ID, true), interrupted(NEXT_SESSION_ID, false));
       await renderNotice();
