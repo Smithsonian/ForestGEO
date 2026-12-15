@@ -22,6 +22,8 @@ const ARCGIS_IMPORT_SESSIONS_TABLE = 'arcgis_import_sessions';
 const LIKE_ANY_SUFFIX = '%';
 const BACKGROUND_JOB_FILE_ID_PATTERN = new RegExp(`^${BACKGROUND_JOB_FILE_ID_PREFIX}(\\d+)$`);
 const ARCGIS_SUMMARY_PREFIX = `${CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport}:`;
+const ARCGIS_TAKEOVER_PATTERN =
+  /^ArcGIS import ([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}) was taken over by upload session (upload_[a-z0-9]+_[a-z0-9]+)(?![\s\S])/;
 
 interface CandidateSession {
   sessionID: string;
@@ -29,10 +31,12 @@ interface CandidateSession {
   jobID: number | null;
   mode: string | null;
   state: UploadSessionState;
+  userID: string;
   createdAt: number;
   isBackgroundJob: boolean;
   heartbeatIsFresh: boolean;
   replacementMarkerSet: boolean;
+  takeover: { importSessionID: string; successorID: string } | null;
 }
 
 interface ArcgisImportOfSession {
@@ -52,6 +56,7 @@ interface BackgroundJobEvidence {
 interface ReplacementSummary {
   recordID: string;
   changedAt: number;
+  changedBy: string | null;
 }
 
 interface LinkedArcgisEvidence {
@@ -74,9 +79,10 @@ async function readCandidateSessions(connectionManager: ConnectionManager, schem
   const rows = await connectionManager.executeQuery(
     safeFormatQuery(
       schema,
-      `SELECT session_id, file_id, mode, state, UNIX_TIMESTAMP(created_at) AS created_at_seconds, idempotency_key IS NULL AS is_background_job,
+      `SELECT session_id, file_id, mode, state, user_id, UNIX_TIMESTAMP(created_at) AS created_at_seconds, idempotency_key IS NULL AS is_background_job,
               last_heartbeat >= DATE_SUB(NOW(), INTERVAL ? SECOND) AS heartbeat_is_fresh,
-              census_replacement_completed_at IS NOT NULL AS replacement_marker_set
+              census_replacement_completed_at IS NOT NULL AS replacement_marker_set,
+              CASE WHEN state = ? AND idempotency_key IS NOT NULL AND REGEXP_LIKE(error_message, ?, 'c') THEN error_message END AS takeover_message
        FROM ??.${UPLOAD_SESSIONS_TABLE}
        WHERE plot_id = ? AND census_id = ?
          AND created_at >= DATE_SUB(NOW(), INTERVAL ? DAY)
@@ -87,6 +93,8 @@ async function readCandidateSessions(connectionManager: ConnectionManager, schem
     ),
     [
       heartbeatTimeoutSeconds,
+      UploadSessionState.FAILED,
+      ARCGIS_TAKEOVER_PATTERN.source,
       plotID,
       censusID,
       UPLOAD_SESSION_RETENTION_DAYS,
@@ -99,16 +107,19 @@ async function readCandidateSessions(connectionManager: ConnectionManager, schem
     const fileID = String(row.file_id);
     const isBackgroundJob = Boolean(row.is_background_job);
     const match = isBackgroundJob ? BACKGROUND_JOB_FILE_ID_PATTERN.exec(fileID) : null;
+    const takeover = typeof row.takeover_message === 'string' ? ARCGIS_TAKEOVER_PATTERN.exec(row.takeover_message) : null;
     return {
       sessionID: String(row.session_id),
       fileID,
       jobID: match ? parseJobID(match[1]) : null,
       mode: row.mode === null || row.mode === undefined ? null : String(row.mode),
       state: row.state as UploadSessionState,
+      userID: String(row.user_id),
       createdAt: Number(row.created_at_seconds),
       isBackgroundJob,
       heartbeatIsFresh: Boolean(row.heartbeat_is_fresh),
-      replacementMarkerSet: Boolean(row.replacement_marker_set)
+      replacementMarkerSet: Boolean(row.replacement_marker_set),
+      takeover: takeover ? { importSessionID: takeover[1], successorID: takeover[2] } : null
     };
   });
 }
@@ -191,14 +202,18 @@ async function readReplacementSummaries(
   const rows = await connectionManager.executeQuery(
     safeFormatQuery(
       schema,
-      `SELECT RecordID, UNIX_TIMESTAMP(ChangeTimestamp) AS changedAt FROM ??.unifiedchangelog
+      `SELECT RecordID, UNIX_TIMESTAMP(ChangeTimestamp) AS changedAt, ChangedBy FROM ??.unifiedchangelog
        WHERE TableName = ? AND PlotID = ? AND CensusID = ? AND ChangeTimestamp >= ${cutoff}
        ${recordIDs.length > 0 ? `AND RecordID IN (${buildInPlaceholders(recordIDs.length)})` : ''}
        ORDER BY ChangeTimestamp DESC`
     ),
     [CENSUS_REPLACEMENT_TABLE_NAME, plotID, censusID, since ?? UPLOAD_SESSION_RETENTION_DAYS, ...recordIDs]
   );
-  return (rows as Array<Record<string, unknown>>).map(row => ({ recordID: String(row.RecordID), changedAt: Number(row.changedAt) }));
+  return (rows as Array<Record<string, unknown>>).map(row => ({
+    recordID: String(row.RecordID),
+    changedAt: Number(row.changedAt),
+    changedBy: row.ChangedBy as string | null
+  }));
 }
 
 async function readCompletedArcgisReplacements(
@@ -299,23 +314,42 @@ export async function findInterruptedUpload(
   const newestSummary = summaries[0];
   const arcgisSummaries = summaries.filter(summary => summary.recordID.startsWith(ARCGIS_SUMMARY_PREFIX));
   const claimedImports = new Set([...jobs.values()].map(job => job.importSessionID).filter(id => id !== null));
+  const browsersByID = new Map(browsersWithoutMarkers.map(session => [session.sessionID, session]));
+  const takeovers = candidates.flatMap(predecessor => {
+    if (!predecessor.takeover) return [];
+    const { importSessionID, successorID } = predecessor.takeover;
+    const successor = browsersByID.get(successorID);
+    if (!successor || successor.userID !== predecessor.userID || claimedImports.has(importSessionID)) return [];
+    if (predecessor.createdAt > successor.createdAt || (predecessor.createdAt === successor.createdAt && predecessor.sessionID >= successorID)) return [];
+    return [{ predecessor, successor, importSessionID }];
+  });
+  const relevantImportIDs = new Set([...claimedImports, ...takeovers.map(takeover => takeover.importSessionID)]);
+  for (const { recordID } of arcgisSummaries) relevantImportIDs.add(recordID.slice(ARCGIS_SUMMARY_PREFIX.length));
   const imports = await readArcgisImportsCommittedBy(
     connectionManager,
     schema,
     [...browsersWithoutMarkers, ...arcgisCompletionAttempts].map(session => session.sessionID),
-    [...new Set([...claimedImports, ...arcgisSummaries.map(summary => summary.recordID.slice(ARCGIS_SUMMARY_PREFIX.length))])]
+    [...relevantImportIDs]
   );
   const knownImports = new Set(imports.map(arcgisImport => arcgisImport.importSessionID));
-  const summaryTimes = new Map(summaries.map(({ recordID, changedAt }) => [recordID, changedAt] as const).reverse());
-  const browserIDs = new Set(browsersWithoutMarkers.map(session => session.sessionID));
+  const summaryByID = new Map(summaries.map(summary => [summary.recordID, summary] as const).reverse());
   const scopedLinkedImports = imports.filter(arcgisImport => arcgisImport.plotID === plotID && arcgisImport.censusID === censusID);
   // Takeover transfers the link and clears the marker, but leaves the summary at the time of the deletes.
-  const missingSummaryIDs = scopedLinkedImports
-    .filter(({ uploadSessionID, replacementMarkerSet }) => uploadSessionID !== null && browserIDs.has(uploadSessionID) && !replacementMarkerSet)
-    .map(({ importSessionID }) => buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionID))
-    .filter(recordID => !summaryTimes.has(recordID));
-  const olderSummaries = await readReplacementSummaries(connectionManager, schema, plotID, censusID, undefined, missingSummaryIDs);
-  for (const { recordID, changedAt } of olderSummaries.reverse()) summaryTimes.set(recordID, changedAt);
+  const missingLinkedSummaryIDs = new Set(
+    scopedLinkedImports
+      .filter(({ uploadSessionID, replacementMarkerSet }) => uploadSessionID !== null && browsersByID.has(uploadSessionID) && !replacementMarkerSet)
+      .map(({ importSessionID }) => buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionID))
+      .filter(recordID => !summaryByID.has(recordID))
+  );
+  const expiredTakeovers = takeovers
+    .filter(({ importSessionID }) => !knownImports.has(importSessionID))
+    .map(takeover => ({
+      ...takeover,
+      recordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, takeover.importSessionID)
+    }));
+  const olderRecordIDs = new Set([...missingLinkedSummaryIDs, ...expiredTakeovers.map(({ recordID }) => recordID).filter(id => !summaryByID.has(id))]);
+  const olderSummaries = await readReplacementSummaries(connectionManager, schema, plotID, censusID, undefined, [...olderRecordIDs]);
+  for (const summary of olderSummaries.reverse()) summaryByID.set(summary.recordID, summary);
   const linkedImports = new Map<string, LinkedArcgisEvidence>();
   const markedArcgisUploads = new Map<string, string>();
   for (const arcgisImport of scopedLinkedImports) {
@@ -324,7 +358,7 @@ export async function findInterruptedUpload(
     if (arcgisImport.replacementMarkerSet) markedArcgisUploads.set(importSessionID, uploadSessionID);
     const previous = linkedImports.get(uploadSessionID);
     const recordID = buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionID);
-    const summaryAt = Math.max(summaryTimes.get(recordID) ?? -Infinity, previous?.summaryAt ?? -Infinity);
+    const summaryAt = Math.max(summaryByID.get(recordID)?.changedAt ?? -Infinity, previous?.summaryAt ?? -Infinity);
     linkedImports.set(uploadSessionID, {
       markerSet: arcgisImport.replacementMarkerSet || previous?.markerSet === true,
       summaryAt
@@ -334,10 +368,21 @@ export async function findInterruptedUpload(
     const importSessionID = recordID.slice(ARCGIS_SUMMARY_PREFIX.length);
     return !claimedImports.has(importSessionID) && !knownImports.has(importSessionID);
   });
-  const oldestRecoveryEvidenceAt = olderSummaries.reduce(
-    (oldest, summary) => Math.min(oldest, summary.changedAt),
+  let oldestRecoveryEvidenceAt = olderSummaries.reduce(
+    (oldest, { recordID, changedAt }) => (missingLinkedSummaryIDs.has(recordID) ? Math.min(oldest, changedAt) : oldest),
     candidates[oldestUnsettled]?.createdAt ?? Infinity
   );
+  // A client-writable takeover message only points to the predecessor's scoped deletion summary.
+  for (const { predecessor, successor, recordID } of expiredTakeovers) {
+    const summary = summaryByID.get(recordID);
+    if (!summary || summary.changedBy !== predecessor.userID || summary.changedAt < predecessor.createdAt || summary.changedAt > successor.createdAt) continue;
+    const previous = linkedImports.get(successor.sessionID);
+    linkedImports.set(successor.sessionID, {
+      markerSet: previous?.markerSet ?? false,
+      summaryAt: Math.max(previous?.summaryAt ?? -Infinity, summary.changedAt)
+    });
+    oldestRecoveryEvidenceAt = Math.min(oldestRecoveryEvidenceAt, summary.changedAt);
+  }
   const completedArcgisReplacements = await readCompletedArcgisReplacements(
     connectionManager,
     schema,
@@ -412,7 +457,7 @@ export async function findInterruptedUpload(
     if (
       session.replacementMarkerSet ||
       linkedImport?.markerSet ||
-      summaryTimes.has(exactSummary) ||
+      summaryByID.has(exactSummary) ||
       hasLinkedSummary ||
       expiredImportSummaries.some(({ changedAt }) => changedAt >= session.createdAt && changedAt < completedAt)
     ) {

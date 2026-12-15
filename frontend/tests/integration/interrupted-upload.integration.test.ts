@@ -20,7 +20,7 @@ vi.mock('@/ailogger', () => ({
 
 import ConnectionManager from '@/lib/db/connectionmanager';
 import { ensureUploadSessionsTable, generateUploadSessionIdempotencyKey, UploadSessionState } from '@/config/uploadsessiontracker';
-import { ensureArcgisImportTables } from '@/lib/arcgis/import-session';
+import { claimArcgisImportCommitAttempt, cleanupStaleArcgisImportSessions, ensureArcgisImportTables } from '@/lib/arcgis/import-session';
 import { findInterruptedUpload } from '@/lib/uploads/interrupted-upload';
 import { INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 import { BACKGROUND_JOB_FILE_ID_PREFIX } from '@/lib/background-jobs/worker';
@@ -702,22 +702,63 @@ describe('findInterruptedUpload', () => {
     });
 
     it.each([
-      { evidence: 'unrecovered', summaryAge: 9000, recovered: false, incomplete: true },
-      { evidence: 'recovered before takeover', summaryAge: 9000, recovered: true, incomplete: false },
-      { evidence: 'expired', summaryAge: THIRTY_ONE_DAYS_SECONDS, recovered: false, incomplete: false }
-    ])('checks $evidence deletion evidence after an abandoned ArcGIS takeover', async ({ summaryAge, recovered, incomplete }) => {
-      await seed({ label: 'taken-over', state: UploadSessionState.FAILED, createdSecondsAgo: summaryAge + 1800 });
-      if (recovered) await seed({ label: 'recovery', state: UploadSessionState.COMPLETED, createdSecondsAgo: 8100, replacementMarker: true });
-      const sessionID = await seed({ label: 'successor', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
-      const importSessionID = 'import-taken-over';
-      await seedArcgisImport(importSessionID, sessionID);
-      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionID), summaryAge);
+      { evidence: 'unrecovered', incomplete: true },
+      { evidence: 'recovered before takeover', recovered: true },
+      { evidence: 'expired', expired: true },
+      { evidence: 'unrelated import', unrelated: true }
+    ])('checks $evidence deletion evidence after an abandoned ArcGIS takeover', async ({ incomplete = false, recovered, expired, unrelated }) => {
+      const summaryAge = expired ? THIRTY_ONE_DAYS_SECONDS : ONE_DAY_SECONDS + 9000;
+      const predecessor = await seed({ label: 'taken-over', state: UploadSessionState.UPLOADING, createdSecondsAgo: summaryAge + 1800 });
+      const importSessionId = crypto.randomUUID();
+      await seedArcgisImport(importSessionId, predecessor);
+      await connection.query("UPDATE arcgis_import_sessions SET state = 'preflight', committed_upload_session_id = NULL WHERE import_session_id = ?", [
+        importSessionId
+      ]);
+      await connection.query('INSERT INTO arcgis_import_rows (import_session_id, row_index, row_json) VALUES (?, 0, JSON_OBJECT())', [importSessionId]);
+      const claim = {
+        schema,
+        plotID,
+        censusID,
+        importSessionId,
+        userId: TEST_USER,
+        fileName: 'arcgis.xlsx',
+        requestBatchID: null,
+        uploadMode: UploadMode.CLEAN_REUPLOAD
+      };
+      async function claimAndAbandon(uploadSessionID: string): Promise<void> {
+        await connectionManager.withTransaction(tx =>
+          claimArcgisImportCommitAttempt(connectionManager, { ...claim, uploadSessionID, attemptID: crypto.randomUUID() }, tx.id)
+        );
+        await connection.query('UPDATE upload_sessions SET state = ? WHERE session_id = ?', [UploadSessionState.ABANDONED, uploadSessionID]);
+      }
+      await claimAndAbandon(predecessor);
+      const recordID = buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, unrelated ? crypto.randomUUID() : importSessionId);
+      await recordCensusReplacementSummary(recordID, summaryAge);
+      if (recovered) {
+        await seed({ label: 'recovery', state: UploadSessionState.COMPLETED, createdSecondsAgo: ONE_DAY_SECONDS + 8100, replacementMarker: true });
+      }
+      const sessionID = await seed({ label: 'successor', state: UploadSessionState.UPLOADING, createdSecondsAgo: ONE_DAY_SECONDS + 7200 });
+      await claimAndAbandon(sessionID);
       const interruption = { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: incomplete };
       expect(await ask(), 'takeover carries only retained, unrecovered deletes').toEqual(interruption);
-      await seedRevisions();
-      expect(await ask(), 'revisions settle an untouched takeover and leave an incomplete takeover visible').toEqual(
-        incomplete ? interruption : { status: INTERRUPTED_UPLOAD_STATUS.none }
-      );
+      const revisionsID = await seedRevisions();
+      const afterRevisions = incomplete ? interruption : { status: INTERRUPTED_UPLOAD_STATUS.none };
+      expect(await ask(), 'revisions settle only the ordinary interruption').toEqual(afterRevisions);
+      await connection.query('UPDATE arcgis_import_sessions SET updated_at = DATE_SUB(NOW(), INTERVAL 26 HOUR) WHERE import_session_id = ?', [importSessionId]);
+      expect(await cleanupStaleArcgisImportSessions(schema), 'the janitor removes the claimed import').toBe(1);
+      expect(await ask(), 'the same answer through revisions survives import cleanup').toEqual(afterRevisions);
+      await connection.query('DELETE FROM upload_sessions WHERE session_id = ?', [revisionsID]);
+      expect(await ask(), 'the warning has the same severity after cleanup').toEqual(interruption);
+      if (incomplete) {
+        await connection.query('UPDATE unifiedchangelog SET ChangedBy = ? WHERE RecordID = ?', ['other-owner@forestgeo.test', recordID]);
+        expect(await ask(), 'an exact summary owned by another user cannot corroborate the takeover').toEqual({
+          ...interruption,
+          censusMayBeIncomplete: false
+        });
+        await connection.query('UPDATE unifiedchangelog SET ChangedBy = ? WHERE RecordID = ?', [TEST_USER, recordID]);
+        await seed({ label: 'later-recovery', state: UploadSessionState.COMPLETED, createdSecondsAgo: 1800, replacementMarker: true });
+        expect(await ask(), 'a later replacement clears the takeover warning after cleanup').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      }
     });
 
     it.each([
