@@ -17,6 +17,7 @@ import { assertCanEditMeasurementScope, ScopeAccessError, ScopeBusyError } from 
 import { InvalidClearError, InvalidFieldValueError } from '@/config/editplan/fieldpolicy';
 import { assertSessionMayEdit, createFreshAuthorizationCheck, PendingUserEditForbiddenError } from '@/config/editplan/authorization';
 import { requireSession } from '@/lib/auth-helpers';
+import { formatEditServerTiming, isLocalEditTimingRequest } from '@/lib/telemetry/edit-server-timing';
 import {
   SPECIES_CORRECTION_CONFLICT_CODE,
   SPECIES_CORRECTION_CONFLICT_MESSAGE,
@@ -36,7 +37,10 @@ const ApplyBody = z.object({
 });
 
 export async function POST(request: NextRequest): Promise<NextResponse> {
+  const localTiming = process.env.FORESTGEO_LOCAL_TIMING === '1' && isLocalEditTimingRequest(request);
+  const tEntry = localTiming ? performance.now() : 0;
   const session = await auth();
+  const tAuth = localTiming ? performance.now() : 0;
   const authError = requireSession(session);
   if (authError) return authError;
 
@@ -69,12 +73,20 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 
   const cm = ConnectionManager.getInstance();
   try {
+    const tScopeStart = localTiming ? performance.now() : 0;
     await assertCanEditMeasurementScope(cm, session!, {
       schema: body.schema,
       plotID: body.plotID,
       censusID: body.censusID
     });
 
+    const tScopeEnd = localTiming ? performance.now() : 0;
+    const assertAuthorizationFresh = createFreshAuthorizationCheck(session!, {
+      schema: body.schema,
+      plotID: body.plotID,
+      censusID: body.censusID
+    });
+    const tApplyStart = localTiming ? performance.now() : 0;
     const result = await applyEdit(cm, {
       dataType: body.dataType,
       schema: body.schema,
@@ -85,13 +97,15 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       expectedPlanHash: body.planHash,
       createdBy,
       role: session!.user.userStatus,
-      assertAuthorizationFresh: createFreshAuthorizationCheck(session!, {
-        schema: body.schema,
-        plotID: body.plotID,
-        censusID: body.censusID
-      })
+      assertAuthorizationFresh
     });
-    return NextResponse.json(result, { status: HTTPResponses.OK });
+    const tApplyEnd = localTiming ? performance.now() : 0;
+    const response = NextResponse.json(result, { status: HTTPResponses.OK });
+    if (localTiming) {
+      const timing = formatEditServerTiming({ auth: tAuth - tEntry, scope: tScopeEnd - tScopeStart, apply: tApplyEnd - tApplyStart });
+      if (timing) response.headers.set('Server-Timing', timing);
+    }
+    return response;
   } catch (err) {
     if (err instanceof SessionExpiredError) {
       return NextResponse.json({ error: 'session expired' }, { status: HTTPResponses.UNAUTHORIZED });
