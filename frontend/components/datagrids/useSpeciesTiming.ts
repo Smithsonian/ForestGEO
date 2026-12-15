@@ -142,7 +142,10 @@ function createSpeciesTiming(context: () => TimingContext) {
       refreshStrategy: strategy,
       sizeBucket: total === undefined ? 'unknown' : total < 10_000 ? 'under-10k' : total < 100_000 ? '10k-99k' : '100k+',
       filteredTotal: filtered,
-      getTimeoutWrite: () => attempt.write
+      getTimeoutWrite: () => {
+        if (current === attempt && !attempt.dispatched) retry = id;
+        return attempt.write;
+      }
     });
     if (!handle) return;
     const attempt: Attempt = {
@@ -411,14 +414,17 @@ export function useSpeciesTiming(context: TimingContext) {
   return timing;
 }
 
+type GridReadSettlement = { data: GridData } | { error: unknown };
+
 interface OwnedGridRead {
   key: string;
   request?: InteractionRequest;
   save: SpeciesSaveTiming;
   claimed: boolean;
-  accepted?: { data: GridData } | { error: unknown };
+  settlement?: GridReadSettlement;
+  accepted?: boolean;
   finish: (outcome: ReadResult) => void;
-  checkAfterFetch: () => void;
+  checkAfterFetch: (settlement: GridReadSettlement) => void;
 }
 
 export function useTimedGridRead(key: string | undefined) {
@@ -446,8 +452,10 @@ export function useTimedGridRead(key: string | undefined) {
           key,
           save,
           claimed: false,
-          checkAfterFetch: () => {
-            if (owned.current === read) cancelFrame = observeTimingFrame(handle, check);
+          checkAfterFetch(settlement) {
+            if (owned.current !== read) return;
+            read.settlement = settlement;
+            cancelFrame = observeTimingFrame(handle, check);
           },
           finish(outcome) {
             if (owned.current !== read) return;
@@ -469,16 +477,16 @@ export function useTimedGridRead(key: string | undefined) {
         const check = () => {
           if (owned.current !== read) return;
           const entry = config.current.cache.get(key);
-          const accepted = read.accepted;
+          const accepted = read.accepted ? read.settlement : undefined;
           if (!read.save.visible) read.finish('superseded');
           else if (!entry?.isValidating) {
-            if (accepted && 'error' in accepted && accepted.error === entry?.error) read.finish('failed');
+            if (accepted && 'error' in accepted && entry?.error !== undefined && accepted.error === entry.error) read.finish('failed');
             else if (
               accepted &&
               'data' in accepted &&
               Array.isArray(accepted.data?.output) &&
               entry?.data !== undefined &&
-              !entry.error &&
+              entry.error === undefined &&
               config.current.compare(entry.data, accepted.data)
             ) {
               handle.update({ returnedRowCount: accepted.data.output.length });
@@ -506,11 +514,13 @@ export function useTimedGridRead(key: string | undefined) {
       },
       success(data: GridData, key: string) {
         const read = owned.current;
-        if (read?.key === key && read.claimed) read.accepted = { data };
+        const settlement = read?.settlement;
+        if (read?.key === key && settlement && 'data' in settlement && settlement.data === data) read.accepted = true;
       },
       failure(error: unknown, key: string) {
         const read = owned.current;
-        if (read?.key === key && read.claimed) read.accepted = { error };
+        const settlement = read?.settlement;
+        if (read?.key === key && settlement && 'error' in settlement && settlement.error === error) read.accepted = true;
       }
     }),
     []

@@ -486,10 +486,14 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
           const body = await res.json().catch(() => undefined);
           throw new QueryError(res.status, body, `POST ${u} ${res.status}`);
         }
-        return (await res.json()) as { output: any[]; totalCount: number };
+        const data = (await res.json()) as { output: GridRowModel[]; totalCount: number };
+        observation?.checkAfterFetch({ data });
+        return data;
+      } catch (error) {
+        observation?.checkAfterFetch({ error });
+        throw error;
       } finally {
         observation?.request?.error();
-        observation?.checkAfterFetch();
       }
     },
     [filterModel, sortModel, timedGridKey, timedGridRead]
@@ -1381,6 +1385,21 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
                     clearOnBlur={false}
                     isOptionEqualToValue={(option, value) => option === value}
                     options={[...getSelectableOptionsForField(selectableOpts, column.field)].sort((a, b) => a.localeCompare(b))}
+                    slotProps={
+                      column.field === 'speciesCode' && !params.row.isNew
+                        ? {
+                            option: {
+                              onClickCapture: event => {
+                                // MUI skips onChange when the clicked option is already selected.
+                                if (event.currentTarget.getAttribute('aria-selected') !== 'true' || !timingAvailable()) return;
+                                const original = params.api.getRow(params.id)?.speciesCode;
+                                const node = params.api.getCellElement(params.id, params.field)?.querySelector('input');
+                                if (node && typeof params.value === 'string') speciesTiming.input(params.id, original, params.value, true, node);
+                              }
+                            }
+                          }
+                        : undefined
+                    }
                     value={
                       column.field === 'attributes'
                         ? params.value
@@ -1389,10 +1408,13 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
                         : (params.value ?? '')
                     }
                     onChange={(_event, value, reason) => {
-                      if (column.field === 'speciesCode' && !params.row.isNew && typeof value === 'string' && timingAvailable()) {
+                      if (column.field === 'speciesCode' && !params.row.isNew && timingAvailable()) {
+                        const observed = reason === 'clear' ? '' : typeof value === 'string' ? value : undefined;
                         const original = params.api.getRow(params.id)?.speciesCode;
                         const node = params.api.getCellElement(params.id, params.field)?.querySelector('input');
-                        if (node && (reason !== 'blur' || value !== original)) speciesTiming.input(params.id, original, value, true, node);
+                        if (node && observed !== undefined && (reason !== 'blur' || observed !== original)) {
+                          speciesTiming.input(params.id, original, observed, reason !== 'clear', node);
+                        }
                       }
                       if (value) {
                         params.api.setEditCellValue({
