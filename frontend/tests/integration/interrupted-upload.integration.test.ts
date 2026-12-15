@@ -597,6 +597,20 @@ describe('findInterruptedUpload', () => {
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
     });
 
+    it('reports a newer untouched interruption with the danger left by a replacement before revisions', async () => {
+      await seedIncompleteReplacement('incomplete', 7200);
+      await seedRevisions();
+      const sessionID = await seed({ label: 'untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 1800 });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
+    it('keeps the earlier danger when a fresh session predates completed revisions', async () => {
+      const sessionID = await seedIncompleteReplacement('incomplete', 7200);
+      await seed({ label: 'other-tab', state: UploadSessionState.PROCESSING, createdSecondsAgo: 5400, heartbeatSecondsAgo: FRESH_HEARTBEAT_SECONDS });
+      await seedRevisions();
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+    });
+
     it('ignores a replacement recorded before the interrupted upload began', async () => {
       const sessionID = await seed({ label: 'untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
       await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, 'upload_earlier'));
@@ -648,24 +662,32 @@ describe('findInterruptedUpload', () => {
     it.each([
       { evidence: 'linked marker', mode: UploadMode.CLEAN_REUPLOAD, linked: true },
       { evidence: 'clean metadata after cleanup', mode: UploadMode.CLEAN_REUPLOAD, linked: false },
-      { evidence: 'revisions metadata after cleanup', mode: UploadMode.REVISIONS, linked: false }
-    ])('checks recovery by a completed ArcGIS import with $evidence', async ({ mode, linked }) => {
+      { evidence: 'revisions metadata after cleanup', mode: UploadMode.REVISIONS, linked: false },
+      { evidence: 'clean metadata from another upload after cleanup', mode: UploadMode.CLEAN_REUPLOAD, linked: false, unrelated: true }
+    ])('checks recovery by a completed ArcGIS import with $evidence', async ({ mode, linked, unrelated }) => {
       const sessionID = await seedIncompleteReplacement('incomplete', 7200);
       const uploadSessionID = await seed({ label: 'arcgis-completed', state: UploadSessionState.COMPLETED, createdSecondsAgo: 3600 });
       const importSessionID = 'import-completed';
       await seedArcgisImport(importSessionID, uploadSessionID, { completed: true, replacementMarker: mode === UploadMode.CLEAN_REUPLOAD });
       if (!linked) {
         const fileName = 'arcgis.xlsx';
-        const metadata = { fileName, uploadSessionID, formType: FormType.measurements, sourceFormat: SourceFormat.arcgis_xlsx, uploadMode: mode };
+        const metadataSessionID = unrelated ? 'upload_mj3k2_unrelated' : uploadSessionID;
+        const metadata = {
+          fileName,
+          uploadSessionID: metadataSessionID,
+          formType: FormType.measurements,
+          sourceFormat: SourceFormat.arcgis_xlsx,
+          uploadMode: mode
+        };
         await connection.query(
           `INSERT INTO unifiedchangelog (TableName, RecordID, Operation, NewRowState, ChangeTimestamp, ChangedBy, PlotID, CensusID)
            VALUES ('file_upload', ?, 'INSERT', ?, NOW(), ?, ?, ?)`,
-          [buildFileUploadChangelogRecordID(fileName, uploadSessionID), JSON.stringify(metadata), TEST_USER, plotID, censusID]
+          [buildFileUploadChangelogRecordID(fileName, metadataSessionID), JSON.stringify(metadata), TEST_USER, plotID, censusID]
         );
         await connection.query('DELETE FROM arcgis_import_sessions WHERE import_session_id = ?', [importSessionID]);
       }
       expect(await ask()).toEqual(
-        mode === UploadMode.CLEAN_REUPLOAD
+        mode === UploadMode.CLEAN_REUPLOAD && !unrelated
           ? { status: INTERRUPTED_UPLOAD_STATUS.none }
           : { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true }
       );

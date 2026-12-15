@@ -350,6 +350,20 @@ describe('InterruptedUploadNotice', () => {
       expect(screen.queryByRole('status')).toBeNull();
     });
 
+    it('waits for visibility when mounted hidden, even after a matching job finishes', async () => {
+      visibility = 'hidden';
+      answerEveryRequestWith(NONE);
+      await renderNotice();
+      expect.soft(fetchMock, 'mounting hidden sends no request').not.toHaveBeenCalled();
+
+      await announce(thisScope);
+      await advance(POLL_INTERVAL_MS * 3);
+      expect.soft(fetchMock, 'a matching finish and elapsed intervals send no request while hidden').not.toHaveBeenCalled();
+
+      await setVisibility('visible');
+      expect(fetchMock, 'becoming visible triggers one lookup').toHaveBeenCalledTimes(1);
+    });
+
     it('stops asking when the component unmounts', async () => {
       answerEveryRequestWith(IN_PROGRESS);
       const view = await renderNotice();
@@ -547,6 +561,12 @@ describe('InterruptedUploadNotice', () => {
       await settle();
       expect(requestedUrls()).toEqual([`${INTERRUPTED_UPLOAD_ENDPOINT}?schema=${SCHEMA}&plotID=${PLOT_ID}&censusID=${OTHER_CENSUS_ID}`]);
       expect(screen.getByText(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete)).toBeTruthy();
+
+      view.rerender(<InterruptedUploadNotice {...defaultProps} />);
+      await settle();
+      expect(requestedUrls().slice(1), 'returning to the refused scope triggers a fresh lookup').toEqual([
+        `${INTERRUPTED_UPLOAD_ENDPOINT}?schema=${SCHEMA}&plotID=${PLOT_ID}&censusID=${CENSUS_ID}`
+      ]);
     });
 
     it('asks again after a lost connection, because the drop that ended the upload may still be there', async () => {
