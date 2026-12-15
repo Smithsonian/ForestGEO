@@ -179,7 +179,7 @@ function refuseBooleanQuadratPlotID(row: Record<string, unknown>): void {
 
 function validateQuadratWrite(quadrat: Record<string, unknown>): void {
   const invalidFields = Object.keys(quadrat).some(
-    key => key.includes('.') || QUADRAT_IDENTITY_COLUMNS.some(column => key !== column && key.toLowerCase() === column.toLowerCase())
+    key => !/^[A-Za-z0-9_]+$/.test(key) || QUADRAT_IDENTITY_COLUMNS.some(column => key !== column && key.toLowerCase() === column.toLowerCase())
   );
   if (invalidFields) throw new MutationRequestError('Invalid quadrat fields');
 
