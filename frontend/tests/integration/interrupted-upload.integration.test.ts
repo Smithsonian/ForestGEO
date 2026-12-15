@@ -7,7 +7,7 @@
  * Prerequisites: docker compose up -d mysql. Run only through the relay's integration lock script.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Connection, Pool, RowDataPacket } from 'mysql2/promise';
+import type { Connection, Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { setupTestDatabase, teardownTestDatabase, type TestData } from '../setup/local-db-setup';
 
 vi.mock('@/ailogger', () => ({
@@ -489,24 +489,26 @@ describe('findInterruptedUpload', () => {
       it.each([
         { attempt: 'waiting ArcGIS', sourceFormat: SourceFormat.arcgis_xlsx, ownsSummary: true },
         { attempt: 'waiting CSV', sourceFormat: SourceFormat.csv },
-        { attempt: 'failed ArcGIS after deletion', sourceFormat: SourceFormat.arcgis_xlsx, late: true },
+        { attempt: 'failed ArcGIS after deletion', sourceFormat: SourceFormat.arcgis_xlsx, failed: true, attemptAge: 1200 },
+        { attempt: 'waiting ArcGIS after deletion', sourceFormat: SourceFormat.arcgis_xlsx, attemptAge: 1200 },
+        { attempt: 'waiting ArcGIS with a job created after its session', sourceFormat: SourceFormat.arcgis_xlsx, jobAge: 5100 },
         { attempt: 'waiting ArcGIS from a different owner', sourceFormat: SourceFormat.arcgis_xlsx, otherOwner: true }
-      ])('checks expired import summary ownership for a $attempt job', async ({ sourceFormat, ownsSummary, late, otherOwner }) => {
+      ])('checks expired import summary ownership for a $attempt job', async row => {
+        const { sourceFormat, ownsSummary, failed, otherOwner, attemptAge = 5400, jobAge = attemptAge + 600 } = row;
         const sessionID = await seed({ label: 'browser-untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
         const importSessionId = 'waiting-job-import';
         const fileName = sourceFormat === SourceFormat.arcgis_xlsx ? 'arcgis.xlsx' : 'measurements.csv';
         const userID = otherOwner ? 'other-upload@forestgeo.test' : TEST_USER;
-        const jobID = await seedJob(late ? 'failed' : 'waiting_retry', null, {
+        const jobID = await seedJob(failed ? 'failed' : 'waiting_retry', null, {
           sourceFormat,
           payload: { arcgisImportSession: { importSessionId, fileName, rowCount: 1 } },
           files: [{ fileName, blobContainer: 'issue-641-container', blobName: `uploads/${fileName}`, expectedRows: 1 }],
           userID
         });
-        const attemptAge = late ? 1200 : 5400;
-        await catalogPool.query('UPDATE catalog.background_jobs SET CreatedAt = DATE_SUB(NOW(), INTERVAL ? SECOND) WHERE JobID = ?', [attemptAge, jobID]);
+        await catalogPool.query('UPDATE catalog.background_jobs SET CreatedAt = DATE_SUB(NOW(), INTERVAL ? SECOND) WHERE JobID = ?', [jobAge, jobID]);
         const load = await seedJobSession(jobID, 'arcgis-job-load', attemptAge, {
           userID,
-          state: late ? UploadSessionState.FAILED : UploadSessionState.ABANDONED
+          state: failed ? UploadSessionState.FAILED : UploadSessionState.ABANDONED
         });
         await seedArcgisImport(importSessionId, ownsSummary ? load : sessionID);
         await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionId), 4500);
@@ -766,6 +768,35 @@ describe('findInterruptedUpload', () => {
       await connection.query('UPDATE arcgis_import_sessions SET updated_at = DATE_SUB(NOW(), INTERVAL 26 HOUR) WHERE import_session_id = ?', [importSessionId]);
       expect(await cleanupStaleArcgisImportSessions(schema), 'the janitor removes the claimed import').toBe(1);
       expect(await ask(), 'the same answer through revisions survives import cleanup').toEqual(afterRevisions);
+      if (incomplete) {
+        // Simulate a legacy waiting job and its attempt alongside the real takeover.
+        const [{ insertId: jobID }] = await catalogPool.query<ResultSetHeader>(
+          `INSERT INTO catalog.background_jobs (JobType, Status, SchemaName, PlotID, CensusID, SourceFormat, CreatedBy, Payload, CreatedAt)
+           VALUES ('upload_validation', 'waiting_retry', ?, ?, ?, ?, ?, ?, DATE_SUB(NOW(), INTERVAL ? SECOND))`,
+          [schema, plotID, censusID, SourceFormat.arcgis_xlsx, TEST_USER, JSON.stringify({ arcgisImportSession: { importSessionId } }), summaryAge + 900]
+        );
+        const fileID = `${BACKGROUND_JOB_FILE_ID_PREFIX}${jobID}`;
+        try {
+          const attemptID = await seed({
+            label: 'simulated-waiting-attempt',
+            state: UploadSessionState.ABANDONED,
+            createdSecondsAgo: summaryAge - 900,
+            keyFormat: 'none',
+            fileID
+          });
+          expect(await ask(), 'a same-import attempt after the summary leaves the takeover warning intact').toEqual(interruption);
+          await connection.query('UPDATE upload_sessions SET created_at = DATE_SUB(NOW(), INTERVAL ? SECOND) WHERE session_id = ?', [
+            summaryAge + 450,
+            attemptID
+          ]);
+          expect(await ask(), 'a same-import attempt predating the summary excludes it from takeover evidence').toEqual({
+            status: INTERRUPTED_UPLOAD_STATUS.none
+          });
+        } finally {
+          await connection.query('DELETE FROM upload_sessions WHERE file_id = ?', [fileID]);
+          await catalogPool.query('DELETE FROM catalog.background_jobs WHERE JobID = ? AND SchemaName = ?', [jobID, schema]);
+        }
+      }
       await connection.query('DELETE FROM upload_sessions WHERE session_id = ?', [revisionsID]);
       expect(await ask(), 'the warning has the same severity after cleanup').toEqual(interruption);
       if (incomplete) {
