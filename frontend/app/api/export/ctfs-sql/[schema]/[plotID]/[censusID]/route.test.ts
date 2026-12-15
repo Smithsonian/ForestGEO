@@ -537,11 +537,11 @@ describe('GET /api/export/ctfs-sql/:schema/:plotID/:censusID', () => {
     expect(mocks.connRelease).toHaveBeenCalledTimes(1);
   });
 
-  it('includes every blocker in a dry-run preview, including the proportional shortfall', async () => {
-    const reasons = [
-      { kind: 'unknown-attribute-code', message: 'Unknown code', coreMeasurementIds: [1] },
-      { kind: 'insufficient-exportable-rows', message: 'Only 1 of 3 active measurements are exportable', coreMeasurementIds: [] }
-    ];
+  it('marks only the blocker in a dry-run header with mixed reasons', async () => {
+    const warning = { kind: 'not-validated', message: '2 rows not yet validated', coreMeasurementIds: [10, 11] };
+    const blocker = { kind: 'unknown-attribute-code', message: 'Unknown code', coreMeasurementIds: [1] };
+    const shortfall = { kind: 'insufficient-exportable-rows', message: 'Only 1 of 3 active measurements are exportable', coreMeasurementIds: [] };
+    const reasons = [warning, blocker, shortfall];
     mocks.checkFinishedCensus.mockResolvedValue({ ok: false, reasons, count: 1, totalActiveCount: 3 });
     mocks.auth.mockResolvedValue({
       user: { email: 'admin@example.com', name: 'Admin', userStatus: 'db admin', sites: [], allsites: [] }
@@ -550,7 +550,7 @@ describe('GET /api/export/ctfs-sql/:schema/:plotID/:censusID', () => {
     const res = await GET(makeRequest(makeUrl({ reloadDryRun: 'true' })), makeProps());
 
     expect(res.status).toBe(HTTPResponses.OK);
-    expect(JSON.parse(res.headers.get('X-CTFS-Precondition-Warnings')!)).toEqual(reasons);
+    expect(JSON.parse(res.headers.get('X-CTFS-Precondition-Warnings')!)).toEqual([warning, { ...blocker, blocking: true }, shortfall]);
     expect(mocks.renderArtifact).toHaveBeenCalledWith(expect.objectContaining({ reloadDryRun: true, preconditionWarnings: reasons }));
   });
 

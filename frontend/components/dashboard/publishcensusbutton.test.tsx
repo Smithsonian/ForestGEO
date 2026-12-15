@@ -26,6 +26,17 @@ const SCHEMA = 'forestgeo_test';
 const APP_PLOT_ID = 7;
 const APP_CENSUS_ID = 42;
 const PLOT_CENSUS_NUMBER = '2024';
+const previewWarningsHeading = 'Dry run: warnings';
+const previewBlockersHeading = 'Dry run: these would block a real publish';
+const publishedWarningsHeading = 'Published with these warnings';
+const notValidated = { kind: 'not-validated', message: '2 rows not yet validated', coreMeasurementIds: [10, 11] };
+const previewBlocker = { kind: 'unknown-attribute-code', message: 'A linked code is unknown', coreMeasurementIds: [21], blocking: true };
+
+const artifactResponse = (warnings: unknown[]) =>
+  new Response(new Blob(['-- sql --']), {
+    status: HTTPResponses.OK,
+    headers: { 'Content-Disposition': 'attachment; filename=x.sql', 'X-CTFS-Precondition-Warnings': JSON.stringify(warnings) }
+  });
 
 interface RenderOpts {
   canReload?: boolean;
@@ -189,27 +200,87 @@ describe('PublishCensusButton', () => {
     expect(await screen.findByText(/Artifact downloaded/i)).toBeTruthy();
   });
 
-  it('renders dry-run precondition warnings as non-fatal while still downloading the artifact', async () => {
-    const warnings = [{ kind: 'not-validated', message: '2 rows not yet validated', coreMeasurementIds: [10, 11] }];
-    (global.fetch as any).mockResolvedValue(
-      new Response(new Blob(['-- dry run --']), {
-        status: 200,
-        headers: {
-          'Content-Disposition': 'attachment; filename=smithsonian-export-1-2024-1.sql',
-          'X-CTFS-Precondition-Warnings': JSON.stringify(warnings)
-        }
-      })
-    );
-
+  async function openPublishDialog() {
     renderButton({ canReload: true });
     fireEvent.click(screen.getByRole('button', { name: /publish census/i }));
-    fireEvent.click(await screen.findByLabelText(/dry run/i));
+    return screen.findByRole('checkbox', { name: /dry run/i });
+  }
+
+  it.each([
+    { dryRun: true, heading: previewWarningsHeading },
+    { dryRun: false, heading: publishedWarningsHeading }
+  ])('downloads with omission examples and the "$heading" heading', async ({ dryRun, heading }) => {
+    const ids = Array.from({ length: 50 }, (_, i) => 1001 + i);
+    const warning = {
+      kind: 'omitted-stem-codes',
+      message: 'Unrecognized stem codes are omitted. 120 measurements are published without codes that lack a matching link. Valid linked codes are retained.',
+      coreMeasurementIds: ids
+    };
+    const otherIds = ids.map(id => id + 1000);
+    vi.mocked(fetch).mockResolvedValueOnce(
+      artifactResponse([warning, { ...notValidated, message: '55 rows not yet validated', coreMeasurementIds: otherIds }])
+    );
+
+    const checkbox = await openPublishDialog();
+    if (dryRun) fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole('button', { name: dryRun ? /download dry-run artifact/i : /download SQL artifact/i }));
+
+    expect(await screen.findByText(/Artifact downloaded/i)).toBeTruthy();
+    expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const url = new URL(String(vi.mocked(fetch).mock.calls[0][0]), 'http://localhost');
+    expect(url.searchParams.get('reloadDryRun')).toBe(dryRun ? 'true' : null);
+    expect(url.searchParams.has(SHORTFALL_ACKNOWLEDGED_PARAM)).toBe(false);
+    expect(screen.queryByRole('checkbox', { name: /Only .* measurements will be published/i })).toBeNull();
+    expect(screen.getByText(heading)).toBeTruthy();
+    expect(screen.queryByText(previewBlockersHeading)).toBeNull();
+    expect(screen.getByText(`omitted-stem-codes: ${warning.message}`)).toBeTruthy();
+    expect(screen.getByText(`Example CoreMeasurementIDs: ${ids.slice(0, 20).join(', ')}`)).toBeTruthy();
+    expect(screen.getByText(`CoreMeasurementIDs: ${otherIds.slice(0, 20).join(', ')} (+30 more)`)).toBeTruthy();
+  });
+
+  it('shows only the blocker section for a blocker-only preview and retains its IDs', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(artifactResponse([previewBlocker]));
+    fireEvent.click(await openPublishDialog());
     fireEvent.click(screen.getByRole('button', { name: /download dry-run artifact/i }));
 
-    await waitFor(() => expect(createObjectUrlSpy).toHaveBeenCalled());
-    expect(await screen.findByText(/would block a real publish/i)).toBeTruthy();
-    expect(screen.getByText(/not-validated/)).toBeTruthy();
-    expect(screen.getByText(/2 rows not yet validated/)).toBeTruthy();
+    expect(await screen.findByText(previewBlockersHeading)).toBeTruthy();
+    expect(screen.queryByText(previewWarningsHeading)).toBeNull();
+    expect(screen.getByText('unknown-attribute-code: A linked code is unknown')).toBeTruthy();
+    expect(screen.getByText('CoreMeasurementIDs: 21')).toBeTruthy();
+  });
+
+  it('groups blockers and warnings using the completed request mode and clears the result on close', async () => {
+    let respond!: (response: Response) => void;
+    const response = new Promise<Response>(resolve => {
+      respond = resolve;
+    });
+    vi.mocked(fetch).mockReturnValueOnce(response);
+    const dryRun = await openPublishDialog();
+    fireEvent.click(dryRun);
+    fireEvent.click(screen.getByRole('button', { name: /download dry-run artifact/i }));
+    fireEvent.click(dryRun);
+    respond(artifactResponse([previewBlocker, notValidated]));
+
+    await screen.findByText(/Artifact downloaded/i);
+    expect(screen.queryByText(publishedWarningsHeading)).toBeNull();
+    const headingsAndReasons = screen
+      .getAllByText(/^(Dry run:|unknown-attribute-code:|not-validated:)/)
+      .map(node => node.textContent)
+      .join('\n');
+    expect(headingsAndReasons).toContain(`${previewBlockersHeading}\nunknown-attribute-code: A linked code is unknown`);
+    expect(headingsAndReasons).toContain(`${previewWarningsHeading}\nnot-validated: 2 rows not yet validated`);
+    expect(screen.getByText('CoreMeasurementIDs: 10, 11')).toBeTruthy();
+    expect(screen.getByText('CoreMeasurementIDs: 21')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Close$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /publish census/i }));
+    const download = await screen.findByRole('button', { name: /download SQL artifact/i });
+    expect(download).toHaveProperty('disabled', false);
+    expect(screen.queryByText(/Artifact downloaded/i)).toBeNull();
+    expect(screen.queryByText(previewWarningsHeading)).toBeNull();
+    expect(screen.queryByText(previewBlockersHeading)).toBeNull();
+    expect(screen.queryByText(/CoreMeasurementIDs:/)).toBeNull();
   });
   describe('#545 shortfall confirmation', () => {
     const EXPORTABLE = 156;
@@ -228,11 +299,6 @@ describe('PublishCensusButton', () => {
     };
     const confirmationResponse = () =>
       new Response(JSON.stringify(confirmationBody), { status: HTTPResponses.CONFLICT, headers: { 'Content-Type': 'application/json' } });
-    const artifactResponse = (warnings: unknown[]) =>
-      new Response(new Blob(['-- sql --']), {
-        status: HTTPResponses.OK,
-        headers: { 'Content-Disposition': 'attachment; filename=x.sql', 'X-CTFS-Precondition-Warnings': JSON.stringify(warnings) }
-      });
     const fetchedUrls = () => (global.fetch as any).mock.calls.map((call: unknown[]) => String(call[0])) as string[];
 
     async function requestPublish() {

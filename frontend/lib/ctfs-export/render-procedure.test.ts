@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { renderArtifact, renderRebuildViewFullTableArtifact, type RenderArtifactInput } from './render-procedure';
+import type { PreconditionFailure } from './precondition';
 import { MISSING_PLOT_COORDINATE_SCOPE, DESTINATION_PLOT_COORDINATE_TYPE_SCOPE } from '../csv-to-sql-v2';
 import type { MeasurementStagingRow, AttributeStagingRow } from '../csv-to-sql-shared';
 
@@ -305,26 +306,31 @@ describe('renderArtifact', () => {
     expect(sql).toMatch(/SAVEPOINT reload_dry/);
   });
 
-  it('dry-run header includes precondition warnings when provided', () => {
-    const { sql } = renderArtifact(
-      baseInput({
-        reloadDryRun: true,
-        preconditionWarnings: [{ kind: 'not-validated', message: '2 rows not yet validated', coreMeasurementIds: [10, 11] }]
-      })
-    );
-    expect(sql).toMatch(/-- DRY-RUN PRECONDITION WARNINGS \(would block a real publish\):/);
-    expect(sql).toMatch(/--   not-validated - 2 rows not yet validated - listed CoreMeasurementIDs: 10, 11/);
+  const warning: PreconditionFailure = { kind: 'not-validated', message: '2 rows not yet validated', coreMeasurementIds: [10, 11] };
+  const blocker: PreconditionFailure = { kind: 'unknown-attribute-code', message: 'A linked code is unknown', coreMeasurementIds: [21] };
+
+  it.each([
+    { label: 'warning only', reasons: [warning], hasWarnings: true, hasBlockers: false },
+    { label: 'blocker only', reasons: [blocker], hasWarnings: false, hasBlockers: true },
+    { label: 'mixed', reasons: [blocker, warning], hasWarnings: true, hasBlockers: true }
+  ])('groups $label dry-run reasons in the SQL header', ({ reasons, hasWarnings, hasBlockers }) => {
+    const { sql } = renderArtifact(baseInput({ reloadDryRun: true, preconditionWarnings: reasons }));
+    const header = sql.slice(0, sql.indexOf('-- END HEADER'));
+    const warningGroup = /-- DRY-RUN PRECONDITION WARNINGS:\n--   not-validated - 2 rows not yet validated - listed CoreMeasurementIDs: 10, 11\n/;
+    const blockerGroup =
+      /-- DRY-RUN PRECONDITION BLOCKERS \(would block a real publish\):\n--   unknown-attribute-code - A linked code is unknown - listed CoreMeasurementIDs: 21\n/;
+
+    expect(header.includes('DRY-RUN PRECONDITION WARNINGS'), 'only a preview with warnings has a warning heading').toBe(hasWarnings);
+    expect(header.includes('would block a real publish'), 'only a preview with blockers mentions blocking').toBe(hasBlockers);
+    expect(warningGroup.test(header), 'the warning group preserves the kind, message and IDs').toBe(hasWarnings);
+    expect(blockerGroup.test(header), 'the blocker group preserves the kind, message and IDs').toBe(hasBlockers);
+    expect(stripHeader(sql)).toBe(stripHeader(renderArtifact(baseInput({ reloadDryRun: true })).sql));
   });
 
   it('non-dry-run does not embed precondition warnings even if provided', () => {
-    const { sql } = renderArtifact(
-      baseInput({
-        reloadDryRun: false,
-        measurementRows: [sampleMeasurement],
-        preconditionWarnings: [{ kind: 'not-validated', message: 'x', coreMeasurementIds: [1] }]
-      })
-    );
-    expect(sql).not.toMatch(/DRY-RUN PRECONDITION WARNINGS/);
+    const input = baseInput({ measurementRows: [sampleMeasurement] });
+    const { sql } = renderArtifact({ ...input, preconditionWarnings: [warning, blocker] });
+    expect(sql).toBe(renderArtifact(input).sql);
   });
 });
 

@@ -84,8 +84,9 @@ const MODELLED_ROW_KINDS = [
   'unknown-attribute-code',
   'missing-taxonomy-fields',
   'string-too-long',
-  'missing-link'
-] as const satisfies readonly PreconditionFailureKind[];
+  'missing-link',
+  'omitted-stem-codes'
+] as const satisfies readonly (PreconditionFailureKind | 'omitted-stem-codes')[];
 type ModelledRowKind = (typeof MODELLED_ROW_KINDS)[number];
 
 const MODELLED_SKIP_REASON_KINDS = [
@@ -124,6 +125,7 @@ const APP_DB_SEED = {
   plotCensusNumber: 1
 } as const;
 const ACTIVE_ATTRIBUTE_CODE = 'LI'; // app-db-seed.sql
+const GENERATED_RAW_CODES = [null, ' ;\t; ', ' LI ', 'LI,LI', '\tLI ; ZZ ', 'ZZ'] as const;
 const UNKNOWN_ATTRIBUTE_CODES = ['ZZ', 'ZY'] as const;
 const INACTIVE_ONLY_ATTRIBUTE_CODE = 'OLD';
 const GENERATED_ATTRIBUTE_CODES: readonly (string | null)[] = [...UNKNOWN_ATTRIBUTE_CODES, INACTIVE_ONLY_ATTRIBUTE_CODE, null];
@@ -224,7 +226,8 @@ const WITNESS_ROW_IDS = {
   W4: 5005,
   // M5: a guard on gn.FamilyID passes for this unvalidated row whose genus's FamilyID dangles, so missing-link
   // loses it. Family is a leaf link, so no descendant guard masks the change.
-  W5: 5006
+  W5: 5006,
+  W6: 5007
 } as const;
 const WITNESS_DANGLING_TREE_ID = 905_005;
 const WITNESS_DANGLING_FAMILY_ID = 905_006;
@@ -281,6 +284,7 @@ interface MeasurementRow {
   isValidated: boolean | null;
   isActive: boolean;
   description: string | null;
+  rawCodes: string | null;
   attributeCodes: (string | null)[];
   errorLogs: ErrorLogRow[];
 }
@@ -423,6 +427,7 @@ class WorldBuilder {
           isValidated: true,
           isActive: true,
           description: null,
+          rawCodes: null,
           attributeCodes: [ACTIVE_ATTRIBUTE_CODE],
           errorLogs: []
         }
@@ -521,6 +526,8 @@ class WorldBuilder {
         quadratId?: number | null;
         treeId?: number | null;
         stemIsActive?: boolean;
+        rawCodes?: string;
+        attributeCodes?: string[];
       }
     ): void => {
       const treeId = overrides.treeId === undefined ? rowId : overrides.treeId;
@@ -550,7 +557,8 @@ class WorldBuilder {
         isValidated: overrides.isValidated === undefined ? true : overrides.isValidated,
         isActive: true,
         description: overrides.description ?? null,
-        attributeCodes: [],
+        rawCodes: overrides.rawCodes ?? null,
+        attributeCodes: overrides.attributeCodes ?? [],
         errorLogs: []
       });
     };
@@ -560,6 +568,7 @@ class WorldBuilder {
     addWitness(WITNESS_ROW_IDS.W3, { description: DESCRIPTION_FILLER.repeat(CTFS_WIDTH.dbhComments) });
     addWitness(WITNESS_ROW_IDS.W4, { treeId: WITNESS_DANGLING_TREE_ID, stemIsActive: false });
     addWitness(WITNESS_ROW_IDS.W5, { isValidated: false, speciesId: WITNESS_REFERENCE.danglingFamilySpeciesId });
+    addWitness(WITNESS_ROW_IDS.W6, { rawCodes: '\tLI ; ZZ ', attributeCodes: [ACTIVE_ATTRIBUTE_CODE] });
     world.censuses.push(census);
   }
 
@@ -595,13 +604,15 @@ class WorldBuilder {
       errorId,
       isResolved: this.chance(RESOLVED_LOG_CHANCE)
     }));
+    const coreMeasurementId = this.allocate('measurement');
     return {
-      coreMeasurementId: this.allocate('measurement'),
+      coreMeasurementId,
       censusId: census.censusId,
       stemGUID: this.generateStemGUID(census),
       isValidated,
       isActive,
       description,
+      rawCodes: GENERATED_RAW_CODES[coreMeasurementId % GENERATED_RAW_CODES.length],
       attributeCodes,
       errorLogs
     };
@@ -735,6 +746,12 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
   const exportable = fullChain && row.isValidated === true && row.stemGUID !== null && stem?.isActive === true && tree?.isActive === true;
   const hasUnresolvedError = row.errorLogs.some(log => !log.isResolved);
   const missingLink = row.stemGUID !== null && !fullChain;
+  const omittedStemCodes =
+    exportable &&
+    (row.rawCodes ?? '')
+      .split(';')
+      .map(code => code.trim())
+      .some(code => code !== '' && !(row.attributeCodes.includes(code) && world.activeAttributeCodes.has(code)));
   const flags: Record<ModelledRowKind, boolean> = {
     'not-validated': row.isValidated !== true,
     'unresolved-error': hasUnresolvedError && !exportable,
@@ -744,7 +761,8 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
     'unknown-attribute-code': row.attributeCodes.some(code => code === null || !world.activeAttributeCodes.has(code)),
     'missing-taxonomy-fields': taxonomyChain && (species?.speciesCode === null || species?.speciesCode === ''),
     'string-too-long': stringTooLong,
-    'missing-link': missingLink
+    'missing-link': missingLink,
+    'omitted-stem-codes': omittedStemCodes
   };
   const namedSkipReasons = {
     'not-validated': row.isValidated !== true,
@@ -792,11 +810,12 @@ function expectCensus(world: World, census: CensusRow): CensusExpectation {
   };
 }
 
-function expectedBlockers(expectation: CensusExpectation, isBlocking: BlockingKindClassifier): PublishBlockerCount[] {
-  const blockers: PublishBlockerCount[] = [];
+function expectedBlockers(expectation: CensusExpectation, isBlocking: BlockingKindClassifier, includesWarnings: boolean) {
+  const blockers: { kind: string; count: number | null }[] = [];
   for (const kind of MODELLED_ROW_KINDS) {
     const flagged = expectation.flaggedIdsByKind[kind].size;
-    if (flagged > 0 && isBlocking(kind)) blockers.push({ kind, count: flagged });
+    const reportsKind = kind === 'omitted-stem-codes' ? includesWarnings : isBlocking(kind);
+    if (flagged > 0 && reportsKind) blockers.push({ kind, count: flagged });
   }
   const { shortfallKind } = expectation;
   if (shortfallKind !== null && isBlocking(shortfallKind)) blockers.push({ kind: shortfallKind, count: null });
@@ -1013,7 +1032,7 @@ async function insertWorld(conn: Connection, world: World): Promise<void> {
     conn,
     `INSERT INTO coremeasurements
        (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, Description, IsActive,
-        RawTreeTag, RawStemTag, RawSpCode, RawQuadrat)
+        RawTreeTag, RawStemTag, RawSpCode, RawQuadrat, RawCodes)
      VALUES ?`,
     ...partitionByDangling(
       measurements,
@@ -1034,7 +1053,8 @@ async function insertWorld(conn: Connection, world: World): Promise<void> {
           raw,
           raw,
           raw,
-          raw
+          raw,
+          row.rawCodes
         ];
       }
     )
@@ -1071,6 +1091,7 @@ function describeRow(world: World, row: MeasurementRow): string {
     speciesCode: species?.speciesCode,
     genusFamilyId: genus?.familyId,
     descriptionLength: row.description?.length ?? null,
+    rawCodes: row.rawCodes,
     attributeCodes: row.attributeCodes,
     errorLogs: row.errorLogs
   });
@@ -1114,10 +1135,10 @@ const reportsEveryKind: BlockingKindClassifier = (kind): kind is BlockingPrecond
 // The pre-#545 policy, where the 50% rule blocked.
 const treatsInsufficientRowsAsBlocking: BlockingKindClassifier = (kind): kind is BlockingPreconditionKind =>
   kind === 'insufficient-exportable-rows' || isBlockingPreconditionKind(kind);
-const CLASSIFIERS: readonly { label: string; isBlocking: BlockingKindClassifier }[] = [
-  { label: 'every kind blocks', isBlocking: reportsEveryKind },
-  { label: 'isBlockingPreconditionKind', isBlocking: isBlockingPreconditionKind },
-  { label: 'the 50% rule blocking (pre-#545)', isBlocking: treatsInsufficientRowsAsBlocking }
+const CLASSIFIERS = [
+  { label: 'every kind blocks', isBlocking: reportsEveryKind, includesWarnings: true },
+  { label: 'isBlockingPreconditionKind', isBlocking: isBlockingPreconditionKind, includesWarnings: false },
+  { label: 'the 50% rule blocking (pre-#545)', isBlocking: treatsInsufficientRowsAsBlocking, includesWarnings: false }
 ];
 
 // ---------------------------------------------------------------------------
@@ -1149,11 +1170,11 @@ async function compareCensus(conn: Connection, schema: string, world: World, cen
   };
 
   // Party 1: the overview counts, under three classifiers.
-  for (const { label, isBlocking } of CLASSIFIERS) {
+  for (const { label, isBlocking, includesWarnings } of CLASSIFIERS) {
     const actual = await countPublishPreconditionsUnderTest(conn, input, isBlocking);
-    const blockers = expectedBlockers(expectation, isBlocking);
+    const blockers = expectedBlockers(expectation, isBlocking, includesWarnings);
     if (JSON.stringify(actual.blockers) !== JSON.stringify(blockers)) {
-      const reportedCount = (list: PublishBlockerCount[], kind: PreconditionFailureKind) => list.find(blocker => blocker.kind === kind)?.count ?? 0;
+      const reportedCount = (list: typeof blockers, kind: ModelledRowKind) => list.find(blocker => blocker.kind === kind)?.count ?? 0;
       const differingKinds = MODELLED_ROW_KINDS.filter(kind => reportedCount(actual.blockers, kind) !== reportedCount(blockers, kind));
       mismatches.push(`${context}, blockers under "${label}": expected ${JSON.stringify(blockers)}, actual ${JSON.stringify(actual.blockers)}`);
       for (const kind of differingKinds) {
@@ -1216,7 +1237,7 @@ async function compareCensus(conn: Connection, schema: string, world: World, cen
   }
   for (const kind of MODELLED_ROW_KINDS) {
     const expectedIds = expectation.flaggedIdsByKind[kind];
-    const gateIds = new Set(gateReasons.find(reason => reason.kind === kind)?.coreMeasurementIds ?? []);
+    const gateIds = new Set(gateReasons.find((reason: { kind: string }) => reason.kind === kind)?.coreMeasurementIds ?? []);
     const idsMatch =
       expectedIds.size <= GATE_DISPLAY_CAP
         ? gateIds.size === expectedIds.size && [...gateIds].every(id => expectedIds.has(id))
@@ -1317,6 +1338,8 @@ describe('publish-precondition counts equal the model, the gate and each other (
     expect(skipped(WITNESS_ROW_IDS.W4), 'W4').toEqual(['inactive-stem-or-tree', 'missing-link']);
     expect(flaggedKinds(WITNESS_ROW_IDS.W5), 'W5: the inner join to family drops the row from checks 6 and 7').toEqual(['not-validated', 'missing-link']);
     expect(skipped(WITNESS_ROW_IDS.W5), 'W5: skipped as not-validated and missing-link').toEqual(['not-validated', 'missing-link']);
+    expect(flaggedKinds(WITNESS_ROW_IDS.W6), 'W6: only the unlinked token on the mixed row is omitted').toEqual(['omitted-stem-codes']);
+    expect(verdictOf(WITNESS_ROW_IDS.W6).exportable, 'W6 is exported with its linked code').toBe(true);
   });
 
   describe.each(seedsUnderTest().map(seed => ({ seed, world: new WorldBuilder(seed).build() })))('seed $seed', ({ seed, world }) => {
