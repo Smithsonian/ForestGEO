@@ -21,12 +21,22 @@ const SAVE_CHANGES = /^Save Changes$/;
 const REVIEW_TITLE = '#edit-preview-dialog-title';
 const REVIEW_CANCEL = '[data-testid="edit-preview-cancel"]';
 const REVIEW_SPECIES = '[data-testid="edit-preview-field-SpeciesCode"]';
+const BLOCKING_UI = '[role="dialog"], [role="alertdialog"], [role="alert"][aria-busy="true"]';
 const EDITED_ROW = rowSelector(EDITED_MEASUREMENT_ID);
 const ORIGINAL_SPECIES = MEASUREMENT_IDS.map(() => OLD_SPECIES);
 
 type Lookup = 'ready' | 'delayed tags' | 'failed species';
 type Action = 'save' | 'cancel';
-type Outcome = 'block at open' | 'block before Save' | 'block after Save' | 'retained input' | 'review' | 'cancelled' | 'silent loss' | 'unresolved';
+type Outcome =
+  | 'block at open'
+  | 'block before Save'
+  | 'block after Save'
+  | 'retained input'
+  | 'review'
+  | 'preview without review'
+  | 'cancelled'
+  | 'silent loss'
+  | 'unresolved';
 
 function rowSelector(id: number) {
   return `[role="row"][data-id="${id}"]`;
@@ -56,6 +66,19 @@ function speciesInput($body: JQuery) {
 
 function editableSpeciesInput($body: JQuery) {
   return enabled(speciesInput($body)).not('[readonly]');
+}
+
+function hasEnabledEditActions($body: JQuery) {
+  const $row = $body.find(EDITED_ROW);
+  return enabled($row.find(SAVE)).length === 1 && enabled($row.find(CANCEL)).length === 1;
+}
+
+function hasRetainedInput($body: JQuery) {
+  return (
+    hasEnabledEditActions($body) &&
+    editableSpeciesInput($body).val() === NEW_SPECIES &&
+    !visible($body.find(`${BLOCKING_UI}, ${EDITED_ROW}[aria-busy="true"], ${EDITED_ROW} [aria-busy="true"]`)).length
+  );
 }
 
 function hasReplacementOption($body: JQuery) {
@@ -90,9 +113,9 @@ function hasSpeciesRetry($body: JQuery) {
     });
 }
 
-function displayedSpecies($body: JQuery) {
+function displayedValues($body: JQuery, selector = SPECIES_CELL) {
   return MEASUREMENT_IDS.map(id => {
-    const cell = visible($body.find(`${rowSelector(id)} ${SPECIES_CELL}`));
+    const cell = visible($body.find(`${rowSelector(id)} ${selector}`));
     return cell.length ? String(cell.find('input').val() ?? cell.text().trim()) : null;
   });
 }
@@ -101,22 +124,24 @@ function rowInView($body: JQuery) {
   return visible($body.find(`${EDITED_ROW} ${EDIT}`)).length > 0 && speciesInput($body).length === 0;
 }
 
-function expectOriginalRows() {
+function expectOriginalRows(rows: ReturnType<typeof buildMeasurementsSummaryRow>[]) {
   return cy.get('body').should($body => {
     expect(rowInView($body), 'edited row returned to view mode').to.equal(true);
-    expect(displayedSpecies($body), 'all four displayed species').to.deep.equal(ORIGINAL_SPECIES);
+    expect(displayedValues($body), 'all four displayed species').to.deep.equal(ORIGINAL_SPECIES);
+    expect(displayedValues($body, '[data-field="treeTag"]'), 'all four displayed tree tags').to.deep.equal(rows.map(row => row.treeTag));
+    expect(displayedValues($body, '[data-field="stemTag"]'), 'all four displayed stem tags').to.deep.equal(rows.map(row => row.stemTag));
   });
 }
 
-function waitForSaveBoundary(allowConfirmation: boolean) {
+function waitForSaveBoundary(allowConfirmation: boolean, editorSuspendedAtConfirmation = false) {
   return cy.get('body').should($body => {
     if (hasConfirmation($body)) {
       expect(allowConfirmation, 'Save Changes confirmation has closed').to.equal(true);
       return;
     }
 
-    // During confirmation the row can still have an input while MUI awaits processRowUpdate.
-    const retainedInput = editableSpeciesInput($body).val() === NEW_SPECIES && !visible($body.find(`${EDITED_ROW} ${EDIT}`)).length;
+    // The input can stay mounted while Save is pending. Recovery requires the editing controls to return.
+    const retainedInput = editorSuspendedAtConfirmation && hasRetainedInput($body);
     const outcome = hasReview($body) || hasSpeciesRetry($body) || rowInView($body) || retainedInput;
     expect(outcome, 'review, returned view row, or recoverable species editor after Save').to.equal(true);
   });
@@ -147,7 +172,8 @@ describe('View Data species availability', () => {
         speciesCode: OLD_SPECIES
       })
     );
-    const state = mockMeasurementHubWorkflowApi({ summaryRows: rows });
+    const initialState = { summaryRows: rows, viewFullTableRows: rows, errorRows: [], validationFailures: [] };
+    const state = mockMeasurementHubWorkflowApi(initialState);
     const heldTagRequests = { trees: 0, stems: 0 };
     const lookupStatus = lookup === 'failed species' ? LOOKUP_UNAVAILABLE : LOOKUP_OK;
 
@@ -182,6 +208,7 @@ describe('View Data species availability', () => {
       confirmedSave: false,
       clickedRowCancel: false
     };
+    let editorSuspendedAtConfirmation = false;
 
     cy.visitAuthenticatedPage('/dashboard');
     cy.selectSitePlotAndCensus('Luquillo', 'Luquillo Main Plot', 5);
@@ -190,7 +217,7 @@ describe('View Data species availability', () => {
     cy.wait('@speciesLookup').its('response.statusCode').should('eq', lookupStatus);
 
     cy.get('body')
-      .should($body => expect(displayedSpecies($body), 'four original species before editing').to.deep.equal(ORIGINAL_SPECIES))
+      .should($body => expect(displayedValues($body), 'four original species before editing').to.deep.equal(ORIGINAL_SPECIES))
       .then($body => {
         const canEdit = enabled($body.find(`${EDITED_ROW} ${EDIT}`)).length > 0;
         if (lookup !== 'ready' && !canEdit && hasSpeciesRetry($body)) return;
@@ -224,7 +251,7 @@ describe('View Data species availability', () => {
         if (action === 'cancel') {
           attempt.clickedRowCancel = true;
           cy.get(`${EDITED_ROW} ${CANCEL}`).click();
-          return expectOriginalRows();
+          return expectOriginalRows(rows);
         }
 
         if (lookup !== 'ready' && hasSpeciesRetry($body) && !enabled($body.find(`${EDITED_ROW} ${SAVE}`)).length) return;
@@ -234,9 +261,10 @@ describe('View Data species availability', () => {
         cy.get(`${EDITED_ROW} ${SAVE}`).click();
         waitForSaveBoundary(true).then($body => {
           if (!hasConfirmation($body)) return;
+          editorSuspendedAtConfirmation = !hasEnabledEditActions($body);
           attempt.confirmedSave = true;
           cy.contains(CONFIRMATION_BUTTON, SAVE_CHANGES).click();
-          return waitForSaveBoundary(false);
+          return waitForSaveBoundary(false, editorSuspendedAtConfirmation);
         });
       });
     });
@@ -246,18 +274,21 @@ describe('View Data species availability', () => {
       const retainedSpecies = editableSpeciesInput($body).val() === NEW_SPECIES;
       const review = hasReview($body);
       const inView = rowInView($body);
-      const displayed = displayedSpecies($body);
-      let outcome: Outcome = 'unresolved';
-      if (attempt.clickedRowCancel) outcome = 'cancelled';
-      else if (review) outcome = 'review';
-      else if (speciesRetry && attempt.inputBeforeTab === null) outcome = 'block at open';
-      else if (speciesRetry) outcome = attempt.clickedSave ? 'block after Save' : 'block before Save';
-      else if (attempt.clickedSave && retainedSpecies) outcome = 'retained input';
-      else if (attempt.clickedSave && inView && displayed[0] === OLD_SPECIES) outcome = 'silent loss';
+      const displayed = displayedValues($body);
+      const recoveredInput = attempt.confirmedSave && editorSuspendedAtConfirmation && hasRetainedInput($body);
 
       cy.get<Interception[]>('@previewEdit.all')
         .then(previews => cy.get<Interception[]>('@applyEdit.all').then(applies => ({ previews, applies })))
         .then(({ previews, applies }) => {
+          let outcome: Outcome = 'unresolved';
+          if (review) outcome = 'review';
+          else if (previews.length > 0) outcome = 'preview without review';
+          else if (attempt.clickedRowCancel) outcome = 'cancelled';
+          else if (speciesRetry && attempt.inputBeforeTab === null) outcome = 'block at open';
+          else if (speciesRetry) outcome = attempt.clickedSave ? 'block after Save' : 'block before Save';
+          else if (recoveredInput) outcome = 'retained input';
+          else if (attempt.clickedSave && inView && displayed[0] === OLD_SPECIES) outcome = 'silent loss';
+
           const mockSiblingSpecies = state.summaryRows.map(row => row.speciesCode);
           const diagnostic = JSON.stringify({
             ...attempt,
@@ -275,10 +306,12 @@ describe('View Data species availability', () => {
 
           cy.task('log', `[View Data species] ${diagnostic}`).then(() => {
             expect(applies, 'Apply requests before review or recovery').to.have.length(0);
-            expect(mockSiblingSpecies, 'backing mock sibling species').to.deep.equal(ORIGINAL_SPECIES);
+            expect(state, 'backing mock state after the attempt').to.deep.equal(initialState);
             expect(displayed.slice(1), 'other displayed sibling species').to.deep.equal(ORIGINAL_SPECIES.slice(1));
             if (inView || outcome === 'block at open') expect(displayed, 'displayed sibling species without Apply').to.deep.equal(ORIGINAL_SPECIES);
-            if (!attempt.clickedSave) expect(previews, 'preview requests without submitting Save').to.have.length(0);
+            if (!attempt.clickedSave || outcome !== 'review') {
+              expect(previews, `preview requests require a submitted Save and a visible review. ${diagnostic}`).to.have.length(0);
+            }
 
             if (outcome === 'review') {
               expect(action, 'row cancellation never opens review').to.equal('save');
@@ -292,19 +325,14 @@ describe('View Data species availability', () => {
               cy.get(REVIEW_TITLE).should('not.exist');
               cy.get('body').should($body => {
                 if (rowInView($body)) {
-                  expect(displayedSpecies($body), 'original species if review cancellation returns to view').to.deep.equal(ORIGINAL_SPECIES);
+                  expect(displayedValues($body), 'original species if review cancellation returns to view').to.deep.equal(ORIGINAL_SPECIES);
                 } else {
                   expect(enabled($body.find(`${EDITED_ROW} ${CANCEL}`)).length, 'row editing resumed after review cancellation').to.equal(1);
                 }
               });
               cy.get('@previewEdit.all').should('have.length', 1);
               cy.get('@applyEdit.all').should('have.length', 0);
-              cy.then(() =>
-                expect(
-                  state.summaryRows.map(row => row.speciesCode),
-                  'backing mock species after review cancellation'
-                ).to.deep.equal(ORIGINAL_SPECIES)
-              );
+              cy.then(() => expect(state, 'backing mock state after review cancellation').to.deep.equal(initialState));
               return;
             }
 
@@ -315,6 +343,15 @@ describe('View Data species availability', () => {
             } else {
               const message = outcome === 'silent loss' ? 'Species edit silently lost.' : 'Species edit ended without review or recovery.';
               expect(outcome, `${message} ${diagnostic}`).to.be.oneOf(['block at open', 'block before Save', 'block after Save', 'retained input']);
+            }
+
+            if (outcome === 'retained input') {
+              cy.get('body').should($liveBody => {
+                expect(hasRetainedInput($liveBody), 'post-confirmation editor still usable with the replacement and no blocking operation').to.equal(true);
+              });
+              cy.get('@previewEdit.all').should('have.length', 0);
+              cy.get('@applyEdit.all').should('have.length', 0);
+              cy.then(() => expect(state, 'backing mock state after input recovery').to.deep.equal(initialState));
             }
           });
         });
