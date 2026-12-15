@@ -186,7 +186,9 @@ export enum ReviewStates {
 export enum UploadCloseConsequence {
   EXISTING_DATA_UNCHANGED = 'existing_data_unchanged',
   CENSUS_MAY_BE_INCOMPLETE = 'census_may_be_incomplete',
-  CHANGES_MAY_BE_PARTLY_SAVED = 'changes_may_be_partly_saved'
+  CHANGES_MAY_BE_PARTLY_SAVED = 'changes_may_be_partly_saved',
+  /** A background Clean Re-Upload that may already have replaced the census: stopping it restores nothing. */
+  REPLACED_DATA_NOT_RESTORED = 'replaced_data_not_restored'
 }
 
 export enum ReviewProgress {

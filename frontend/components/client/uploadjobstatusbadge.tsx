@@ -13,8 +13,11 @@ import {
   takeNewlyFinishedUploadJobIDs
 } from '@/components/uploadsystemhelpers/uploadjobcompletiontracker';
 import { invalidateAfter } from '@/lib/query';
+import StopUploadConfirmDialog from '@/components/uploadsystemhelpers/stopuploadconfirmdialog';
 import { SourceFormat } from '@/config/macros/formdetails';
-import type { UploadJobFailureContext } from '@/lib/background-jobs/types';
+import { UploadCloseConsequence } from '@/config/macros/uploadsystemmacros';
+import { normalizeUploadMode, UploadMode } from '@/config/uploadmodes';
+import { UPLOAD_JOB_BUSY_CODE, UPLOAD_JOB_BUSY_MESSAGE, UPLOAD_JOB_CANCEL_REFUSED_MESSAGE, type UploadJobFailureContext } from '@/lib/background-jobs/types';
 
 export const JOB_POLL_INTERVAL_MS = 10_000;
 const TERMINAL_JOB_VISIBILITY_MS = 24 * 60 * 60 * 1000;
@@ -34,6 +37,9 @@ export interface UploadJobSummary {
   retryCount?: number;
   maxRetries?: number;
   sourceFormat?: string | null;
+  uploadMode?: string | null;
+  /** True once the worker recorded the start of the census replacement. Display only: the server decides every cancel. */
+  censusReplacementStarted?: boolean;
   updatedAt: string;
 }
 
@@ -65,6 +71,64 @@ export function summarizeJobs(jobs: UploadJobSummary[]): { primaryJob: UploadJob
   };
 }
 
+/** Cancel is shown disabled, with the reason, once the old census is being replaced. */
+function isCancelRefused(job: UploadJobSummary): boolean {
+  return CANCELLABLE_JOB_STATUSES.has(job.status) && job.censusReplacementStarted === true;
+}
+
+/** What a busy answer was given for. It stops applying when the job changes status or gets the flag, not on a progress poll. */
+function cancelSignature(job: UploadJobSummary): string {
+  return `${job.status}:${job.censusReplacementStarted === true}`;
+}
+
+/** Per job, a number that is new each time a poll shows a different signature or no longer shows the job, and never repeats. */
+interface CancelGenerations {
+  last: number;
+  byJob: Map<number, { signature: string; generation: number }>;
+}
+
+/** Records what a poll showed and returns the jobs that moved to a new generation, which includes the jobs it no longer shows. */
+function recordCancelGenerations(generations: CancelGenerations, polledJobs: UploadJobSummary[]): number[] {
+  const moved: number[] = [];
+  const polledJobIDs = new Set<number>();
+  for (const job of polledJobs) {
+    polledJobIDs.add(job.jobID);
+    const signature = cancelSignature(job);
+    if (generations.byJob.get(job.jobID)?.signature === signature) continue;
+    generations.last += 1;
+    generations.byJob.set(job.jobID, { signature, generation: generations.last });
+    moved.push(job.jobID);
+  }
+  for (const jobID of [...generations.byJob.keys()]) {
+    if (polledJobIDs.has(jobID)) continue;
+    generations.byJob.delete(jobID);
+    moved.push(jobID);
+  }
+  return moved;
+}
+
+function withoutJobs(jobIDs: Set<number>, removed: number[]): Set<number> {
+  if (!removed.some(jobID => jobIDs.has(jobID))) return jobIDs;
+  const next = new Set(jobIDs);
+  for (const jobID of removed) next.delete(jobID);
+  return next;
+}
+
+function consequenceOfStopping(job: UploadJobSummary): UploadCloseConsequence {
+  return normalizeUploadMode(job.uploadMode) === UploadMode.CLEAN_REUPLOAD
+    ? UploadCloseConsequence.REPLACED_DATA_NOT_RESTORED
+    : UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED;
+}
+
+async function errorCodeOf(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.json()) as { code?: unknown };
+    return typeof body.code === 'string' ? body.code : null;
+  } catch {
+    return null;
+  }
+}
+
 function formatPhase(phase: string): string {
   return phase
     .split('_')
@@ -79,7 +143,18 @@ function describeJobStatus(status: string): string | null {
   return null;
 }
 
-export default function UploadJobStatusBadge({ schema, plotID, censusID }: { schema?: string; plotID?: number; censusID?: number }) {
+interface UploadJobStatusBadgeProps {
+  schema?: string;
+  plotID?: number;
+  censusID?: number;
+}
+
+/** Everything the badge holds (jobs, open details, confirmation, cancels in flight) belongs to one site, plot and census, so a new scope starts from nothing. */
+export default function UploadJobStatusBadge(props: UploadJobStatusBadgeProps) {
+  return <UploadJobStatusBadgeForScope key={`${props.schema}:${props.plotID}:${props.censusID}`} {...props} />;
+}
+
+function UploadJobStatusBadgeForScope({ schema, plotID, censusID }: UploadJobStatusBadgeProps) {
   const { triggerRefresh } = useDataValidityContext();
   const [jobs, setJobs] = useState<UploadJobSummary[]>([]);
   const [detailOpen, setDetailOpen] = useState(false);
@@ -87,7 +162,12 @@ export default function UploadJobStatusBadge({ schema, plotID, censusID }: { sch
   // Bumped to force an immediate refetch outside the poll cadence (e.g. after
   // a cancel request was rejected, so stale local state resyncs right away).
   const [refetchNonce, setRefetchNonce] = useState(0);
+  const [confirmJobID, setConfirmJobID] = useState<number | null>(null);
+  // Jobs whose last cancel was answered busy: it was not applied. Cleared when the job moves to a new generation and on the next Cancel click.
+  const [busyJobs, setBusyJobs] = useState<Set<number>>(new Set());
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Written when a poll result is applied, not in an effect, so two polls applied before one render both count.
+  const cancelGenerationsRef = useRef<CancelGenerations>({ last: 0, byJob: new Map() });
   const announcedStateRef = useRef('');
   const [announcement, setAnnouncement] = useState('');
 
@@ -99,7 +179,19 @@ export default function UploadJobStatusBadge({ schema, plotID, censusID }: { sch
     }
   }, [jobs]);
 
+  // The dialog follows the polled job: once it can no longer be cancelled, or the replacement started, it closes.
+  const confirmJob = jobs.find(job => job.jobID === confirmJobID && CANCELLABLE_JOB_STATUSES.has(job.status) && !isCancelRefused(job)) ?? null;
+  useEffect(() => {
+    if (confirmJobID !== null && confirmJob === null) setConfirmJobID(null);
+  }, [confirmJobID, confirmJob]);
+
+  function askToStop(jobID: number) {
+    setBusyJobs(prev => withoutJobs(prev, [jobID]));
+    setConfirmJobID(jobID);
+  }
+
   async function handleCancelJob(jobID: number) {
+    const generationWhenSent = cancelGenerationsRef.current.byJob.get(jobID)?.generation;
     if (!schema) {
       ailogger.warn(`[UploadJobStatusBadge] Cannot cancel job ${jobID}: no schema in scope`);
       return;
@@ -114,6 +206,13 @@ export default function UploadJobStatusBadge({ schema, plotID, censusID }: { sch
       });
       if (!response.ok) {
         ailogger.warn(`[UploadJobStatusBadge] Cancel request for job ${jobID} returned HTTP ${response.status}`);
+        // Busy: this cancel was not applied, and the replacement may have committed since. Never resent here; the user presses Cancel again.
+        // A poll that moved the job to a new generation while the answer was on its way makes the answer stale, even if the job is back in the status it was sent under.
+        if (response.status === 423 && (await errorCodeOf(response)) === UPLOAD_JOB_BUSY_CODE) {
+          if (cancelGenerationsRef.current.byJob.get(jobID)?.generation === generationWhenSent) {
+            setBusyJobs(prev => new Set(prev).add(jobID));
+          }
+        }
         // The job may have changed state since the last poll (e.g. finished or
         // already cancelled); refetch immediately so the UI resyncs instead of
         // showing a stale cancellable job until the next poll tick.
@@ -139,8 +238,14 @@ export default function UploadJobStatusBadge({ schema, plotID, censusID }: { sch
   }
 
   useEffect(() => {
+    function showJobs(visibleJobs: UploadJobSummary[]) {
+      const movedJobIDs = recordCancelGenerations(cancelGenerationsRef.current, visibleJobs);
+      setBusyJobs(prev => withoutJobs(prev, movedJobIDs));
+      setJobs(visibleJobs);
+    }
+
     if (!schema || !plotID || !censusID) {
-      setJobs([]);
+      showJobs([]);
       return;
     }
 
@@ -180,7 +285,7 @@ export default function UploadJobStatusBadge({ schema, plotID, censusID }: { sch
         // it; its jobs stay pending and are handled when that scope is polled again.
         if (cancelled) return;
         const polledJobs = payload.jobs ?? [];
-        setJobs(selectVisibleJobs(polledJobs));
+        showJobs(selectVisibleJobs(polledJobs));
         refreshAfterFinishedUploadJobs(polledJobs);
       } catch (error) {
         ailogger.warn('[UploadJobStatusBadge] Failed to poll upload jobs:', error instanceof Error ? error : new Error(String(error)));
@@ -323,22 +428,45 @@ export default function UploadJobStatusBadge({ schema, plotID, censusID }: { sch
                   </Typography>
                 )}
                 {CANCELLABLE_JOB_STATUSES.has(job.status) && (
-                  <Button
-                    size="sm"
-                    variant="soft"
-                    color="danger"
-                    loading={cancellingJobIDs.has(job.jobID)}
-                    onClick={() => handleCancelJob(job.jobID)}
-                    sx={{ alignSelf: 'flex-start' }}
-                  >
-                    Cancel
-                  </Button>
+                  <>
+                    <Button
+                      size="sm"
+                      variant="soft"
+                      color="danger"
+                      loading={cancellingJobIDs.has(job.jobID)}
+                      disabled={isCancelRefused(job)}
+                      aria-describedby={isCancelRefused(job) ? `upload-job-${job.jobID}-cancel-refused` : undefined}
+                      onClick={() => askToStop(job.jobID)}
+                      sx={{ alignSelf: 'flex-start' }}
+                    >
+                      Cancel
+                    </Button>
+                    {isCancelRefused(job) && (
+                      <Typography id={`upload-job-${job.jobID}-cancel-refused`} level="body-xs">
+                        {UPLOAD_JOB_CANCEL_REFUSED_MESSAGE}
+                      </Typography>
+                    )}
+                    {busyJobs.has(job.jobID) && (
+                      <Typography level="body-xs" color="warning" role="status">
+                        {UPLOAD_JOB_BUSY_MESSAGE}
+                      </Typography>
+                    )}
+                  </>
                 )}
               </Stack>
             ))}
           </Stack>
         </Sheet>
       </Modal>
+      <StopUploadConfirmDialog
+        consequence={confirmJob ? consequenceOfStopping(confirmJob) : null}
+        onKeepUploading={() => setConfirmJobID(null)}
+        onStopUpload={() => {
+          const stopping = confirmJob;
+          setConfirmJobID(null);
+          if (stopping) void handleCancelJob(stopping.jobID);
+        }}
+      />
     </>
   );
 }

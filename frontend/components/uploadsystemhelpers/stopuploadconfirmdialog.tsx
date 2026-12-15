@@ -8,12 +8,16 @@ export const STOP_UPLOAD_DIALOG_TITLE = 'Stop this upload?';
 export const KEEP_UPLOADING_LABEL = 'Keep uploading';
 export const STOP_UPLOAD_LABEL = 'Stop upload';
 
+/** Said by the upload job badge for a Clean Re-Upload. It promises nothing about data that is still in place. */
+export const REPLACED_DATA_NOT_RESTORED_TEXT = 'The upload has not finished. Stopping it will not bring back any data that has already been replaced.';
+
 export const STOP_UPLOAD_CONSEQUENCE_TEXT: Record<UploadCloseConsequence, string> = {
   [UploadCloseConsequence.EXISTING_DATA_UNCHANGED]:
     'The upload has not finished. Your existing data has not been changed, and it will stay as it is if you stop now.',
   [UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE]:
     'The upload has not finished and the old data may already have been removed. If you stop now this census may be incomplete, and you will need to upload the file again.',
-  [UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED]: 'The upload has not finished. Changes already saved will be kept, and the rest may not be saved.'
+  [UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED]: 'The upload has not finished. Changes already saved will be kept, and the rest may not be saved.',
+  [UploadCloseConsequence.REPLACED_DATA_NOT_RESTORED]: REPLACED_DATA_NOT_RESTORED_TEXT
 };
 
 interface StopUploadConfirmDialogProps {

@@ -1,9 +1,10 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, IconButton } from '@mui/joy';
 import CloseRoundedIcon from '@mui/icons-material/CloseRounded';
 import ailogger from '@/ailogger';
+import { useReloadOnFinishedUploadJob } from '@/components/datagrids/hooks/usereloadonfinisheduploadjob';
 import { INTERRUPTED_UPLOAD_ENDPOINT, INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 
 export const INTERRUPTED_UPLOAD_NOTICE_TEXT = {
@@ -12,9 +13,12 @@ export const INTERRUPTED_UPLOAD_NOTICE_TEXT = {
 } as const;
 
 const POLL_INTERVAL_MS = 15_000;
-const GATEWAY_FAILURE_STATUSES: readonly number[] = [502, 503, 504];
+/** 500 is the lookup route's "could not decide" answer (a catalog read failed): keep a shown notice and keep asking. */
+const RETRYABLE_LOOKUP_FAILURE_STATUSES: readonly number[] = [500, 502, 503, 504];
 const DISMISSED_SESSION_STORAGE_KEY_PREFIX = 'forestgeo:dismissed-interrupted-upload:';
 const DISMISSED_MARKER = '1';
+const DISMISSED_WARNING_MARKER = 'warning';
+type DismissalMarker = typeof DISMISSED_MARKER | typeof DISMISSED_WARNING_MARKER;
 
 export interface InterruptedUploadNoticeProps {
   schema: string | undefined;
@@ -46,81 +50,106 @@ function parseInterruptedUploadAnswer(body: unknown): InterruptedUploadResult {
   throw new UnrecognizedInterruptedUploadAnswerError(body);
 }
 
-/** The connection that interrupted the upload may still be down: keep a notice already shown, and keep asking either way. */
-function answerWhileDisconnected(previous: ScopedAnswer | null, scope: string): ScopedAnswer {
-  if (previous?.scope === scope && previous.result.status === INTERRUPTED_UPLOAD_STATUS.interrupted) return { ...previous };
-  return { scope, result: { status: INTERRUPTED_UPLOAD_STATUS.inProgress } };
+function dismissesNotice(marker: string | null | undefined, censusMayBeIncomplete: boolean): boolean {
+  return marker === DISMISSED_MARKER || (!censusMayBeIncomplete && marker === DISMISSED_WARNING_MARKER);
 }
 
-function isDismissedInThisBrowser(sessionID: string): boolean {
+function isDismissedInThisBrowser(sessionID: string, censusMayBeIncomplete: boolean): boolean {
   try {
-    return window.localStorage.getItem(`${DISMISSED_SESSION_STORAGE_KEY_PREFIX}${sessionID}`) === DISMISSED_MARKER;
+    return dismissesNotice(window.localStorage.getItem(`${DISMISSED_SESSION_STORAGE_KEY_PREFIX}${sessionID}`), censusMayBeIncomplete);
   } catch {
     return false;
   }
 }
 
-function rememberDismissalInThisBrowser(sessionID: string): void {
+function rememberDismissalInThisBrowser(sessionID: string, marker: DismissalMarker): DismissalMarker {
   try {
-    window.localStorage.setItem(`${DISMISSED_SESSION_STORAGE_KEY_PREFIX}${sessionID}`, DISMISSED_MARKER);
+    const key = `${DISMISSED_SESSION_STORAGE_KEY_PREFIX}${sessionID}`;
+    if (marker === DISMISSED_WARNING_MARKER && window.localStorage.getItem(key) === DISMISSED_MARKER) return DISMISSED_MARKER;
+    window.localStorage.setItem(key, marker);
   } catch {
     // localStorage can be unavailable (private mode, blocked storage); the notice then stays dismissed for this page only.
   }
+  return marker;
 }
 
 export default function InterruptedUploadNotice({ schema, plotID, censusID, isUploadDialogOpen }: InterruptedUploadNoticeProps) {
   const scope = schema && plotID && censusID ? `${schema}:${plotID}:${censusID}` : '';
   const [answer, setAnswer] = useState<ScopedAnswer | null>(null);
-  const [dismissedSessionIDs, setDismissedSessionIDs] = useState<ReadonlySet<string>>(new Set());
-  const [pollCount, setPollCount] = useState(0);
+  const [dismissals, setDismissals] = useState<ReadonlyMap<string, DismissalMarker>>(new Map());
+  const [finishCount, setFinishCount] = useState(0);
+  const lookup = useRef({ scope, terminal: false });
+  const noticeScope = useMemo(() => ({ siteSchema: schema, plotID, censusID }), [schema, plotID, censusID]);
+  const askAgain = useCallback(async () => setFinishCount(count => count + 1), []);
+  useReloadOnFinishedUploadJob(noticeScope, scope !== '', askAgain);
 
   const currentResult = answer?.scope === scope ? answer.result : null;
   const shownSessionID =
     currentResult?.status === INTERRUPTED_UPLOAD_STATUS.interrupted &&
-    !dismissedSessionIDs.has(currentResult.sessionID) &&
-    !isDismissedInThisBrowser(currentResult.sessionID)
+    !dismissesNotice(dismissals.get(currentResult.sessionID), currentResult.censusMayBeIncomplete) &&
+    !isDismissedInThisBrowser(currentResult.sessionID, currentResult.censusMayBeIncomplete)
       ? currentResult.sessionID
       : null;
-  const shouldPoll = currentResult?.status === INTERRUPTED_UPLOAD_STATUS.inProgress || shownSessionID !== null;
 
   useEffect(() => {
-    if (!scope || isUploadDialogOpen) return;
+    if (lookup.current.scope !== scope) {
+      lookup.current = { scope, terminal: false };
+      setAnswer(null);
+    }
+    const lookupState = lookup.current;
+    if (!scope || !schema || isUploadDialogOpen || lookupState.terminal) return;
 
-    const controller = new AbortController();
-    const requestScope = scope;
-    const query = new URLSearchParams({ schema: schema as string, plotID: String(plotID), censusID: String(censusID) });
+    const query = new URLSearchParams({ schema, plotID: String(plotID), censusID: String(censusID) });
+    let pendingRequest: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    function cancelLookup() {
+      clearTimeout(timer);
+      pendingRequest?.abort();
+    }
 
     async function readAnswer() {
-      let gatewayFailed = false;
+      const controller = new AbortController();
+      pendingRequest = controller;
+      let response: Response | undefined;
       try {
-        const response = await fetch(`${INTERRUPTED_UPLOAD_ENDPOINT}?${query}`, { signal: controller.signal });
-        gatewayFailed = GATEWAY_FAILURE_STATUSES.includes(response.status);
+        response = await fetch(`${INTERRUPTED_UPLOAD_ENDPOINT}?${query}`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
         if (!response.ok) throw new Error(`Interrupted-upload request returned ${response.status}`);
         const result = parseInterruptedUploadAnswer(await response.json());
-        if (!controller.signal.aborted) setAnswer({ scope: requestScope, result });
+        if (controller.signal.aborted) return;
+        setAnswer({ scope, result });
       } catch (error: unknown) {
         if (controller.signal.aborted) return;
-        ailogger.error(`Failed to read the interrupted-upload state for ${requestScope}:`, error instanceof Error ? error : new Error(String(error)));
-        const connectionLost = gatewayFailed || error instanceof TypeError;
-        setAnswer(previous =>
-          connectionLost ? answerWhileDisconnected(previous, requestScope) : { scope: requestScope, result: { status: INTERRUPTED_UPLOAD_STATUS.none } }
-        );
+        ailogger.error(`Failed to read the interrupted-upload state for ${scope}:`, error instanceof Error ? error : new Error(String(error)));
+        const retryable = error instanceof TypeError || (response && RETRYABLE_LOOKUP_FAILURE_STATUSES.includes(response.status));
+        if (!retryable) {
+          lookupState.terminal = true;
+          document.removeEventListener('visibilitychange', refreshWhenVisible);
+          setAnswer(null);
+          return;
+        }
       }
+      pendingRequest = undefined;
+      timer = setTimeout(() => void readAnswer(), POLL_INTERVAL_MS);
     }
-    void readAnswer();
 
-    return () => controller.abort();
-  }, [scope, schema, plotID, censusID, isUploadDialogOpen, pollCount]);
+    function refreshWhenVisible() {
+      cancelLookup();
+      if (document.visibilityState === 'visible') void readAnswer();
+    }
 
-  useEffect(() => {
-    if (!shouldPoll || isUploadDialogOpen) return;
-    const timer = setTimeout(() => setPollCount(count => count + 1), POLL_INTERVAL_MS);
-    return () => clearTimeout(timer);
-  }, [shouldPoll, isUploadDialogOpen, answer]);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    refreshWhenVisible();
+    return () => {
+      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      cancelLookup();
+    };
+  }, [scope, schema, plotID, censusID, isUploadDialogOpen, finishCount]);
 
-  const dismiss = useCallback((sessionID: string) => {
-    rememberDismissalInThisBrowser(sessionID);
-    setDismissedSessionIDs(previous => new Set(previous).add(sessionID));
+  const dismiss = useCallback((sessionID: string, censusMayBeIncomplete: boolean) => {
+    const marker = rememberDismissalInThisBrowser(sessionID, censusMayBeIncomplete ? DISMISSED_MARKER : DISMISSED_WARNING_MARKER);
+    setDismissals(previous => new Map(previous).set(sessionID, marker));
   }, []);
 
   if (currentResult?.status !== INTERRUPTED_UPLOAD_STATUS.interrupted || shownSessionID === null) return null;
@@ -136,7 +165,7 @@ export default function InterruptedUploadNotice({ schema, plotID, censusID, isUp
           variant="plain"
           color={currentResult.censusMayBeIncomplete ? 'danger' : 'warning'}
           aria-label="Dismiss this notice"
-          onClick={() => dismiss(shownSessionID)}
+          onClick={() => dismiss(shownSessionID, currentResult.censusMayBeIncomplete)}
         >
           <CloseRoundedIcon />
         </IconButton>

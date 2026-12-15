@@ -58,6 +58,7 @@ import {
   NothingStoredForReplacementError,
   replaceCensusForCleanReupload,
   stageMeasurementChunk,
+  type CensusReplacementGuard,
   type StageChunkInput
 } from '@/lib/uploads/stage-measurements';
 import { runCensusValidations } from '@/lib/uploads/validation-orchestrator';
@@ -73,6 +74,8 @@ import {
   markBackgroundJobWaitingRetryAsWorker,
   PIPELINE_RETURNED_EVENT_TYPE,
   setBackgroundJobStatus,
+  lockJobForCensusReplacement,
+  recordCensusReplacementStarted,
   updateBackgroundJobFileStatus,
   updateBackgroundJobFileExpectedRows,
   recordSetupDiagnostic
@@ -937,6 +940,15 @@ async function anyJobFamilyHasMetrics(ctx: WorkerRunContext, batchIDs: string[])
   return Array.isArray(rows) && rows.length > 0;
 }
 
+function censusReplacementGuardFor(ctx: WorkerRunContext): CensusReplacementGuard {
+  const uploadSessionID = ctx.sessionID;
+  if (!uploadSessionID) throw new Error(`Upload session was not registered before guarding the census replacement of job ${ctx.job.jobID}`);
+  return {
+    checkBeforeUnit: tx => lockJobForCensusReplacement(tx, ctx.job.jobID, ctx.workerID),
+    markStarted: tx => recordCensusReplacementStarted(tx, ctx.job.jobID, { attemptID: ctx.workerID, uploadSessionID })
+  };
+}
+
 /**
  * Between storing every file and ingesting the first. Renewing the lease keeps the sweeper from handing the job to
  * another worker as the first delete starts. The cancellation check comes last: the renewal accepts a cancel request.
@@ -964,7 +976,8 @@ async function replaceCensusOnceEveryFileIsStored(ctx: WorkerRunContext, stagedF
       ...scope,
       incomingBatches: stagedFiles.map(staged => ({ fileName: staged.file.fileName, batchID: staged.batchID, expectedRows: staged.insertedRows })),
       changedBy: job.createdBy?.trim().slice(0, CHANGED_BY_MAX_LENGTH) ?? null,
-      summaryRecordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.backgroundJobFile, job.files[0].jobFileID)
+      summaryRecordID: buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.backgroundJobFile, job.files[0].jobFileID),
+      censusReplacementGuard: censusReplacementGuardFor(ctx)
     });
   } catch (error) {
     if (error instanceof NothingStoredForReplacementError) throw new NonRetryableJobError(error.message, { cause: error });
@@ -1362,7 +1375,8 @@ async function runArcgisPipeline(ctx: WorkerRunContext): Promise<void> {
         uploadMode,
         // MUST equal the pre-flight user or the session claim throws FORBIDDEN.
         userId: job.createdBy,
-        uploadSessionID: sessionID
+        uploadSessionID: sessionID,
+        censusReplacementGuard: censusReplacementGuardFor(ctx)
       });
     } catch (error) {
       if (error instanceof ArcgisCommitSupersededError) {

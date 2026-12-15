@@ -255,7 +255,7 @@ vi.mock('@/lib/background-jobs/repository', async importOriginal => {
 import { applyCatalogMigrationsForTests } from '../setup/catalog-migrations';
 import { seedCatalogTables } from './admin-provision/_shared';
 import {
-  cancelBackgroundJob,
+  cancelUploadBackgroundJob,
   claimBackgroundJobForWorker,
   createUploadBackgroundJob,
   finalizeJobAsSystem,
@@ -3546,13 +3546,20 @@ describe('runJobIfClaimable — integration', () => {
     }, 240000);
 
     it('cancelling a loaded job that waits to retry keeps its ingested rows and never runs it again', async () => {
-      const jobID = await createThreeFileJob();
+      const jobID = await createCsvJob(
+        [
+          { fileName: FILE1_NAME, expectedRows: 6 },
+          { fileName: FILE2_NAME, expectedRows: 5 },
+          { fileName: FILE3_NAME, expectedRows: FILE3_REJECT_TAGS.length }
+        ],
+        UploadMode.REVISIONS
+      );
       await parkOnBusyValidation(jobID, fixtureDeps(THREE_FILE_TEXTS));
       const tagsWhenParked = await censusTags();
       const rejectsWhenParked = await censusRejectTags();
       const waitingJob = await getBackgroundJobWithDetails(catalogPool, jobID);
 
-      expect(await cancelBackgroundJob(catalogPool, jobID, TEST_USER)).toBe(true);
+      expect(await cancelUploadBackgroundJob(catalogPool, jobID, TEST_USER)).toBe('cancelled');
       await cleanupCancelledUnclaimedJobArtifacts(ConnectionManager.getInstance(), waitingJob!);
       const cancelled = await getBackgroundJob(catalogPool, jobID);
       const eventsAfterCancel = await jobEventTypes(jobID);

@@ -6,6 +6,7 @@ import { FormType, SourceFormat } from '@/config/macros/formdetails';
 import { UploadMode } from '@/config/uploadmodes';
 import { UploadCloseConsequence } from '@/config/macros/uploadsystemmacros';
 import UploadParentModal from './uploadparentmodal';
+import { REPLACED_DATA_NOT_RESTORED_TEXT } from './stopuploadconfirmdialog';
 
 // UploadParent pulls in the full upload pipeline (contexts, segments, SQL writers); this test is
 // only about the mode-chooser screen UploadParentModal renders BEFORE UploadParent ever mounts, so
@@ -163,7 +164,8 @@ describe('UploadParentModal closing while an upload is running', () => {
       'The upload has not finished. Your existing data has not been changed, and it will stay as it is if you stop now.',
     [UploadCloseConsequence.CENSUS_MAY_BE_INCOMPLETE]:
       'The upload has not finished and the old data may already have been removed. If you stop now this census may be incomplete, and you will need to upload the file again.',
-    [UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED]: 'The upload has not finished. Changes already saved will be kept, and the rest may not be saved.'
+    [UploadCloseConsequence.CHANGES_MAY_BE_PARTLY_SAVED]: 'The upload has not finished. Changes already saved will be kept, and the rest may not be saved.',
+    [UploadCloseConsequence.REPLACED_DATA_NOT_RESTORED]: REPLACED_DATA_NOT_RESTORED_TEXT
   };
   const CLOSE_BUTTON_LABEL = 'Close measurements upload dialog';
 

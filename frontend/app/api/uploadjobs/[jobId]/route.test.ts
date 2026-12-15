@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
 import { GET, POST } from './route';
+import { UploadJobBusyError, UploadJobCancelRefusedError } from '@/lib/background-jobs/errors';
 
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(),
@@ -8,8 +10,7 @@ const mocks = vi.hoisted(() => ({
   getPoolMonitorInstance: vi.fn(() => ({ getUsablePool: vi.fn(async () => 'catalog-pool') })),
   getBackgroundJobWithDetails: vi.fn(),
   selectFailureContext: vi.fn(() => undefined),
-  cancelBackgroundJob: vi.fn(),
-  requestBackgroundJobCancel: vi.fn(),
+  cancelUploadBackgroundJob: vi.fn(),
   executeQuery: vi.fn(),
   loggerError: vi.fn()
 }));
@@ -36,8 +37,7 @@ vi.mock('@/lib/db/connectionmanager', () => ({
 vi.mock('@/lib/background-jobs/repository', () => ({
   getBackgroundJobWithDetails: mocks.getBackgroundJobWithDetails,
   selectFailureContext: mocks.selectFailureContext,
-  cancelBackgroundJob: mocks.cancelBackgroundJob,
-  requestBackgroundJobCancel: mocks.requestBackgroundJobCancel
+  cancelUploadBackgroundJob: mocks.cancelUploadBackgroundJob
 }));
 
 vi.mock('@/ailogger', () => ({
@@ -210,8 +210,7 @@ describe('POST /api/uploadjobs/[jobId]', () => {
     vi.clearAllMocks();
     mocks.auth.mockResolvedValue(session);
     mocks.getBackgroundJobWithDetails.mockResolvedValue(ownedJob);
-    mocks.cancelBackgroundJob.mockResolvedValue(true);
-    mocks.requestBackgroundJobCancel.mockResolvedValue(false);
+    mocks.cancelUploadBackgroundJob.mockResolvedValue('cancelled');
   });
 
   function makeCancelRequest(action: string = 'cancel', query: string = `?schema=${AUTHORIZED_SCHEMA}`) {
@@ -224,56 +223,11 @@ describe('POST /api/uploadjobs/[jobId]', () => {
     return req;
   }
 
-  it('cancels an owned queued job directly', async () => {
-    const response = await POST(makeCancelRequest(), jobProps());
-
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({ success: true });
-    expect(mocks.cancelBackgroundJob).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
-    expect(mocks.requestBackgroundJobCancel).not.toHaveBeenCalled();
-  });
-
-  it('flips a running job to cancel_requested and reports the cancellation as pending', async () => {
-    mocks.getBackgroundJobWithDetails.mockResolvedValueOnce({ ...ownedJob, status: 'running' });
-    mocks.cancelBackgroundJob.mockResolvedValueOnce(false);
-    mocks.requestBackgroundJobCancel.mockResolvedValueOnce(true);
-
-    const response = await POST(makeCancelRequest(), jobProps());
-
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({ success: true, pending: true });
-    expect(mocks.cancelBackgroundJob).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
-    expect(mocks.requestBackgroundJobCancel).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
-  });
-
-  it('treats a repeat cancel of a cancel_requested job as idempotent pending success', async () => {
-    mocks.getBackgroundJobWithDetails.mockResolvedValueOnce({ ...ownedJob, status: 'cancel_requested' });
-
-    const response = await POST(makeCancelRequest(), jobProps());
-
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({ success: true, pending: true });
-    expect(mocks.cancelBackgroundJob).not.toHaveBeenCalled();
-    expect(mocks.requestBackgroundJobCancel).not.toHaveBeenCalled();
-  });
-
-  it('returns 409 when the job is already terminal', async () => {
-    mocks.getBackgroundJobWithDetails.mockResolvedValueOnce({ ...ownedJob, status: 'completed' });
-    mocks.cancelBackgroundJob.mockResolvedValueOnce(false);
-    mocks.requestBackgroundJobCancel.mockResolvedValueOnce(false);
-
-    const response = await POST(makeCancelRequest(), jobProps());
-
-    expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toEqual({ error: 'Upload job cannot be cancelled from its current state' });
-  });
-
   it('rejects unsupported actions', async () => {
     const response = await POST(makeCancelRequest('retry'), jobProps());
 
     expect(response.status).toBe(400);
-    expect(mocks.cancelBackgroundJob).not.toHaveBeenCalled();
-    expect(mocks.requestBackgroundJobCancel).not.toHaveBeenCalled();
+    expect(mocks.cancelUploadBackgroundJob).not.toHaveBeenCalled();
   });
 
   it('rejects a cancel request with a missing schema with 400 before any catalog read or mutation', async () => {
@@ -282,8 +236,7 @@ describe('POST /api/uploadjobs/[jobId]', () => {
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toMatchObject({ code: 'INVALID_SCHEMA' });
     expect(mocks.getBackgroundJobWithDetails).not.toHaveBeenCalled();
-    expect(mocks.cancelBackgroundJob).not.toHaveBeenCalled();
-    expect(mocks.requestBackgroundJobCancel).not.toHaveBeenCalled();
+    expect(mocks.cancelUploadBackgroundJob).not.toHaveBeenCalled();
     expect(mocks.executeQuery).not.toHaveBeenCalled();
   });
 
@@ -292,8 +245,7 @@ describe('POST /api/uploadjobs/[jobId]', () => {
 
     expect(response.status).toBe(403);
     expect(mocks.getBackgroundJobWithDetails).not.toHaveBeenCalled();
-    expect(mocks.cancelBackgroundJob).not.toHaveBeenCalled();
-    expect(mocks.requestBackgroundJobCancel).not.toHaveBeenCalled();
+    expect(mocks.cancelUploadBackgroundJob).not.toHaveBeenCalled();
     expect(mocks.executeQuery).not.toHaveBeenCalled();
   });
 
@@ -304,8 +256,7 @@ describe('POST /api/uploadjobs/[jobId]', () => {
     const response = await POST(makeCancelRequest('cancel', '?schema=forestgeo_other'), jobProps());
 
     expect(response.status).toBe(404);
-    expect(mocks.cancelBackgroundJob).not.toHaveBeenCalled();
-    expect(mocks.requestBackgroundJobCancel).not.toHaveBeenCalled();
+    expect(mocks.cancelUploadBackgroundJob).not.toHaveBeenCalled();
   });
 
   it('rejects a same-schema non-owner cancel with 403 after a single catalog read and no mutation', async () => {
@@ -315,8 +266,7 @@ describe('POST /api/uploadjobs/[jobId]', () => {
 
     expect(response.status).toBe(403);
     expect(mocks.getBackgroundJobWithDetails).toHaveBeenCalledTimes(1);
-    expect(mocks.cancelBackgroundJob).not.toHaveBeenCalled();
-    expect(mocks.requestBackgroundJobCancel).not.toHaveBeenCalled();
+    expect(mocks.cancelUploadBackgroundJob).not.toHaveBeenCalled();
   });
 
   // Isolates requireJobAccess's OWNERSHIP bypass (distinct from
@@ -332,7 +282,7 @@ describe('POST /api/uploadjobs/[jobId]', () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ success: true });
-    expect(mocks.cancelBackgroundJob).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
+    expect(mocks.cancelUploadBackgroundJob).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
   });
 
   it('allows a db-admin-status caller to cancel a job owned by a different user (ownership bypass)', async () => {
@@ -343,6 +293,102 @@ describe('POST /api/uploadjobs/[jobId]', () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ success: true });
-    expect(mocks.cancelBackgroundJob).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
+    expect(mocks.cancelUploadBackgroundJob).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
+  });
+});
+
+describe('POST /api/uploadjobs/[jobId] cancel decision (#641)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.auth.mockResolvedValue(session);
+    mocks.getBackgroundJobWithDetails.mockResolvedValue(ownedJob);
+    mocks.cancelUploadBackgroundJob.mockResolvedValue('cancelled');
+  });
+
+  function makeCancelRequest() {
+    return new NextRequest(`http://localhost/api/uploadjobs/42?schema=${AUTHORIZED_SCHEMA}`, { method: 'POST', body: JSON.stringify({ action: 'cancel' }) });
+  }
+
+  it('cancels a job that has no worker through the one locked repository call, then answers success', async () => {
+    const response = await POST(makeCancelRequest(), jobProps());
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ success: true });
+    expect(mocks.cancelUploadBackgroundJob).toHaveBeenCalledTimes(1);
+    expect(mocks.cancelUploadBackgroundJob).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
+  });
+
+  it('reports a running job whose cancellation was requested as pending', async () => {
+    mocks.getBackgroundJobWithDetails.mockResolvedValueOnce({ ...ownedJob, status: 'running' });
+    mocks.cancelUploadBackgroundJob.mockResolvedValueOnce('cancel_requested');
+
+    const response = await POST(makeCancelRequest(), jobProps());
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ success: true, pending: true });
+    expect(mocks.cancelUploadBackgroundJob).toHaveBeenCalledWith('catalog-pool', 42, 'mason@example.com');
+  });
+
+  it('leaves the decision for a cancel_requested job to the locked repository call, not to an unlocked status read', async () => {
+    mocks.getBackgroundJobWithDetails.mockResolvedValueOnce({ ...ownedJob, status: 'cancel_requested' });
+    mocks.cancelUploadBackgroundJob.mockResolvedValueOnce('cancel_requested');
+
+    const response = await POST(makeCancelRequest(), jobProps());
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ success: true, pending: true });
+    expect(mocks.cancelUploadBackgroundJob, 'the route no longer answers from the status it read before the lock').toHaveBeenCalledTimes(1);
+  });
+
+  it('returns 409 when the job cannot be cancelled from its current state', async () => {
+    mocks.getBackgroundJobWithDetails.mockResolvedValueOnce({ ...ownedJob, status: 'completed' });
+    mocks.cancelUploadBackgroundJob.mockResolvedValueOnce('not_cancellable');
+
+    const response = await POST(makeCancelRequest(), jobProps());
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({ error: 'Upload job cannot be cancelled from its current state' });
+    expect(mocks.cancelUploadBackgroundJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses with 409 and the replacement-started code once the census replacement has started', async () => {
+    mocks.cancelUploadBackgroundJob.mockRejectedValueOnce(new UploadJobCancelRefusedError(42));
+
+    const response = await POST(makeCancelRequest(), jobProps());
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({
+      error: 'The old census is being replaced, so this upload can no longer be cancelled. It must finish.',
+      code: 'CENSUS_REPLACEMENT_STARTED'
+    });
+  });
+
+  it('answers 423 with the busy code and text when the cancel was not applied because the job was being written', async () => {
+    mocks.cancelUploadBackgroundJob.mockRejectedValueOnce(new UploadJobBusyError(42));
+
+    const response = await POST(makeCancelRequest(), jobProps());
+
+    expect(response.status).toBe(423);
+    await expect(response.json()).resolves.toEqual({
+      error: "Your cancellation request wasn't applied. Try Cancel again in a few seconds.",
+      code: 'UPLOAD_JOB_BUSY'
+    });
+    expect(response.headers.get('Retry-After'), 'no route in this codebase sends Retry-After and nothing reads it').toBeNull();
+  });
+
+  it('lets an unexpected repository error reach the framework instead of answering 4xx', async () => {
+    mocks.cancelUploadBackgroundJob.mockRejectedValueOnce(new Error('catalog is down'));
+
+    await expect(POST(makeCancelRequest(), jobProps())).rejects.toThrow('catalog is down');
+  });
+
+  it('answers 404 for a job that is missing when access is checked, and never reaches the cancel', async () => {
+    mocks.getBackgroundJobWithDetails.mockResolvedValueOnce(null);
+
+    const response = await POST(makeCancelRequest(), jobProps());
+
+    expect(response.status).toBe(404);
+    await expect(response.json()).resolves.toEqual({ error: 'Upload job not found' });
+    expect(mocks.cancelUploadBackgroundJob).not.toHaveBeenCalled();
   });
 });

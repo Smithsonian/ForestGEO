@@ -1,8 +1,17 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { ensureBackgroundJobCatalogTables } from './catalog';
-import { BackgroundJobScopeUnavailableError, IdempotencyKeyConflictError, JobFileNotFoundError, WorkerLeaseLostError } from './errors';
+import {
+  BackgroundJobScopeUnavailableError,
+  CancelRequestedBeforeReplacementError,
+  IdempotencyKeyConflictError,
+  JobFileNotFoundError,
+  UploadJobBusyError,
+  UploadJobCancelRefusedError,
+  WorkerLeaseLostError
+} from './errors';
 import { releaseSchemaOperationLock, tryAcquireSchemaOperationLock } from '@/lib/provisioning/schema-operation-lock';
 import { buildInPlaceholders } from '@/lib/db/sqlsecurity';
+import type { TxExecutor } from '@/lib/db/connectionmanager';
 import type {
   BackgroundJobEventRecord,
   BackgroundJobFileRecord,
@@ -14,7 +23,7 @@ import type {
   UploadJobPhase,
   UploadJobFailureContext
 } from './types';
-import { UPLOAD_JOB_MAX_RETRIES, UPLOAD_JOB_PHASE_PROGRESS } from './types';
+import { CENSUS_REPLACEMENT_STARTED_JOB_EVENT, UPLOAD_JOB_MAX_RETRIES, UPLOAD_JOB_PHASE_PROGRESS, type CancelUploadJobOutcome } from './types';
 
 // Statuses in which a worker lease is considered active. cancel_requested is
 // included so the owning worker can still write cleanup progress and the
@@ -33,6 +42,7 @@ const MYSQL_ERRNO_DUPLICATE_ENTRY = 1062;
 type SqlTimestamp = Date | string | null;
 
 interface BackgroundJobRow extends RowDataPacket {
+  CensusReplacementStarted?: number | boolean | null;
   JobID: number;
   JobType: BackgroundJobType;
   Status: BackgroundJobStatus;
@@ -181,6 +191,13 @@ function toDate(value: unknown): Date | null {
   return value instanceof Date ? value : new Date(String(value));
 }
 
+/**
+ * Every read that feeds mapJob selects this, so the badge flag is never missing. It is an EXISTS, not a read of the newest
+ * 100 events (getBackgroundJobWithDetails), and it is a plain read: display only, the cancel decides under its own locks.
+ */
+const BACKGROUND_JOB_SELECT_COLUMNS = `background_jobs.*,
+  EXISTS (SELECT 1 FROM catalog.background_job_events e WHERE e.JobID = background_jobs.JobID AND e.EventType = '${CENSUS_REPLACEMENT_STARTED_JOB_EVENT}') AS CensusReplacementStarted`;
+
 function mapJob(row: BackgroundJobRow): BackgroundJobRecord {
   return {
     jobID: Number(row.JobID),
@@ -210,7 +227,8 @@ function mapJob(row: BackgroundJobRow): BackgroundJobRecord {
     createdAt: toDate(row.CreatedAt) ?? new Date(0),
     updatedAt: toDate(row.UpdatedAt) ?? new Date(0),
     startedAt: toDate(row.StartedAt),
-    finishedAt: toDate(row.FinishedAt)
+    finishedAt: toDate(row.FinishedAt),
+    censusReplacementStarted: Boolean(Number(row.CensusReplacementStarted ?? 0))
   };
 }
 
@@ -248,7 +266,12 @@ function mapEvent(row: BackgroundJobEventRow): BackgroundJobEventRecord {
   };
 }
 
-async function addJobEvent(conn: Pool | PoolConnection, jobID: number, eventType: string, message?: string, details?: Record<string, unknown>): Promise<void> {
+/** Accepts a pool, a pooled connection, or a site transaction's tx.query: the event is written in whichever transaction the caller is in. */
+interface JobEventExecutor {
+  query(sql: string, params?: unknown[]): Promise<unknown>;
+}
+
+async function addJobEvent(conn: JobEventExecutor, jobID: number, eventType: string, message?: string, details?: Record<string, unknown>): Promise<void> {
   await conn.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, ?, ?)`, [
     jobID,
     eventType,
@@ -448,7 +471,7 @@ export async function createUploadBackgroundJob(catalogPool: Pool, input: Create
       if (isDuplicateEntryError(err) && input.idempotencyKey) {
         await conn.rollback();
         const [existingRows] = await conn.query<BackgroundJobRow[]>(
-          `SELECT * FROM catalog.background_jobs WHERE CreatedBy = ? AND IdempotencyKey = ? LIMIT 1`,
+          `SELECT ${BACKGROUND_JOB_SELECT_COLUMNS} FROM catalog.background_jobs WHERE CreatedBy = ? AND IdempotencyKey = ? LIMIT 1`,
           [createdBy, input.idempotencyKey]
         );
         if (existingRows.length > 0) {
@@ -506,7 +529,7 @@ export async function createUploadBackgroundJob(catalogPool: Pool, input: Create
 
 export async function getBackgroundJob(catalogPool: Pool, jobID: number): Promise<BackgroundJobRecord | null> {
   await ensureBackgroundJobCatalogTables(catalogPool);
-  const [rows] = await catalogPool.query<BackgroundJobRow[]>(`SELECT * FROM catalog.background_jobs WHERE JobID = ?`, [jobID]);
+  const [rows] = await catalogPool.query<BackgroundJobRow[]>(`SELECT ${BACKGROUND_JOB_SELECT_COLUMNS} FROM catalog.background_jobs WHERE JobID = ?`, [jobID]);
   return rows.length > 0 ? mapJob(rows[0]) : null;
 }
 
@@ -656,7 +679,7 @@ export async function listBackgroundJobs(catalogPool: Pool, options: ListBackgro
   params.push(limit);
 
   const [rows] = await catalogPool.query<BackgroundJobRow[]>(
-    `SELECT * FROM catalog.background_jobs
+    `SELECT ${BACKGROUND_JOB_SELECT_COLUMNS} FROM catalog.background_jobs
      ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
      ORDER BY UpdatedAt DESC, JobID DESC
      LIMIT ?`,
@@ -666,39 +689,97 @@ export async function listBackgroundJobs(catalogPool: Pool, options: ListBackgro
   return rows.map(mapJob);
 }
 
-export async function cancelBackgroundJob(catalogPool: Pool, jobID: number, cancelledBy: string): Promise<boolean> {
-  await ensureBackgroundJobCatalogTables(catalogPool);
-  return withCatalogTransition(catalogPool, async conn => {
-    const [result] = await conn.query<ResultSetHeader>(
-      `UPDATE catalog.background_jobs
-       SET Status = 'cancelled', Phase = 'cancelled', FinishedAt = NOW(), LastError = NULL
-       WHERE JobID = ? AND Status IN ('queued', 'waiting_retry')`,
-      [jobID]
-    );
-    if (result.affectedRows === 0) return false;
-    await addJobEvent(conn, jobID, 'cancelled', 'Upload job cancelled', { cancelledBy });
-    return true;
-  });
+const CANCELLABLE_UPLOAD_JOB_STATUSES = ['queued', 'running', 'waiting_retry'] as const;
+/** ER_LOCK_NOWAIT: the job row or its events are locked at this moment, usually by the worker's progress write or heartbeat, for milliseconds. */
+const ER_LOCK_NOWAIT = 3572;
+const ER_LOCK_WAIT_TIMEOUT = 1205;
+const ER_LOCK_DEADLOCK = 1213;
+/** ER_LOCK_NOWAIT, ER_LOCK_WAIT_TIMEOUT, ER_LOCK_DEADLOCK: the cancel transaction changed nothing. Only the first is tried again. */
+const CANCEL_LOCK_BUSY_ERRNOS: readonly number[] = [ER_LOCK_NOWAIT, ER_LOCK_WAIT_TIMEOUT, ER_LOCK_DEADLOCK];
+/** The approximate time Cancel keeps starting over on ER_LOCK_NOWAIT before it answers busy, and the pause between starts (no lock, no connection held). */
+const CANCEL_LOCK_RETRY_BUDGET_MS = 1_000;
+const CANCEL_LOCK_RETRY_PAUSE_MS = 25;
+
+/** One locked decision. Both reads use NOWAIT: Cancel never waits for the row or the evidence while it holds the job row. */
+async function decideUploadJobCancel(conn: PoolConnection, jobID: number, userID: string): Promise<CancelUploadJobOutcome> {
+  const [jobs] = await conn.query<RowDataPacket[]>(`SELECT Status FROM catalog.background_jobs WHERE JobID = ? FOR UPDATE NOWAIT`, [jobID]);
+  if (jobs.length === 0) return 'not_cancellable';
+  const status = String(jobs[0].Status);
+  if (status === 'cancel_requested') return 'cancel_requested';
+  if (!(CANCELLABLE_UPLOAD_JOB_STATUSES as readonly string[]).includes(status)) return 'not_cancellable';
+  const [evidence] = await conn.query<RowDataPacket[]>(
+    `SELECT 1 FROM catalog.background_job_events WHERE JobID = ? AND EventType = ? LIMIT 1 FOR SHARE NOWAIT`,
+    [jobID, CENSUS_REPLACEMENT_STARTED_JOB_EVENT]
+  );
+  if (evidence.length > 0) throw new UploadJobCancelRefusedError(jobID);
+  if (status === 'running') {
+    await conn.query(`UPDATE catalog.background_jobs SET Status = 'cancel_requested' WHERE JobID = ?`, [jobID]);
+    await addJobEvent(conn, jobID, 'cancel_requested', 'Upload job cancellation requested', { requestedBy: userID });
+    return 'cancel_requested';
+  }
+  await conn.query(`UPDATE catalog.background_jobs SET Status = 'cancelled', Phase = 'cancelled', FinishedAt = NOW(), LastError = NULL WHERE JobID = ?`, [
+    jobID
+  ]);
+  await addJobEvent(conn, jobID, 'cancelled', 'Upload job cancelled', { cancelledBy: userID });
+  return 'cancelled';
 }
 
 /**
- * Requests cancellation of a RUNNING job. The owning worker observes the
- * cancel_requested status at its next stage boundary (or heartbeat), cleans
- * non-completed batches, and writes the terminal 'cancelled' state itself.
- * Returns false when the job is not running (use cancelBackgroundJob for
- * queued/waiting_retry jobs, which have no worker to cooperate with).
+ * Cancel decides in one transaction, so a busy lock rolls it back whole. On ER_LOCK_NOWAIT the whole transaction runs again after a pause,
+ * and each run reads the status and the evidence afresh. The retry budget is approximate: no new try starts once CANCEL_LOCK_RETRY_BUDGET_MS
+ * (a monotonic clock) is used up, checked again after the pause and, for a retry, once its connection is held and before it reads or writes
+ * anything; a try already running, or a slow checkout, can still end after the budget. The first try is never refused for time.
  */
-export async function requestBackgroundJobCancel(catalogPool: Pool, jobID: number, requestedBy: string): Promise<boolean> {
+export async function cancelUploadBackgroundJob(catalogPool: Pool, jobID: number, userID: string): Promise<CancelUploadJobOutcome> {
   await ensureBackgroundJobCatalogTables(catalogPool);
-  return withCatalogTransition(catalogPool, async conn => {
-    const [result] = await conn.query<ResultSetHeader>(
-      `UPDATE catalog.background_jobs SET Status = 'cancel_requested' WHERE JobID = ? AND Status = 'running'`,
-      [jobID]
-    );
-    if (result.affectedRows === 0) return false;
-    await addJobEvent(conn, jobID, 'cancel_requested', 'Upload job cancellation requested', { requestedBy });
-    return true;
-  });
+  const startedAt = performance.now();
+  const budgetLeftMs = () => CANCEL_LOCK_RETRY_BUDGET_MS - (performance.now() - startedAt);
+  let lockError: unknown;
+  for (;;) {
+    try {
+      return await withCatalogTransition(catalogPool, conn => {
+        if (lockError !== undefined && budgetLeftMs() <= 0) throw new UploadJobBusyError(jobID, { cause: lockError });
+        return decideUploadJobCancel(conn, jobID, userID);
+      });
+    } catch (error: unknown) {
+      const errno = (error as { errno?: unknown } | null)?.errno;
+      if (errno === ER_LOCK_NOWAIT && budgetLeftMs() > CANCEL_LOCK_RETRY_PAUSE_MS) {
+        lockError = error;
+        await new Promise(resolve => setTimeout(resolve, CANCEL_LOCK_RETRY_PAUSE_MS));
+        if (budgetLeftMs() > 0) continue;
+      }
+      if (typeof errno === 'number' && CANCEL_LOCK_BUSY_ERRNOS.includes(errno)) throw new UploadJobBusyError(jobID, { cause: error });
+      throw error;
+    }
+  }
+}
+
+/**
+ * Runs in every census-replacement transaction until this attempt is marked, after the transaction has locked its upload session
+ * row. The lock order of a unit is: upload session row, job row, census rows. The UPDATE renews the lease and takes the job row's
+ * X lock, so the stale-lease clock restarts when the window starts; the locked read then decides.
+ * A Cancel accepted before this transaction commits stops this job's replacement from starting; nothing wider is promised.
+ */
+export async function lockJobForCensusReplacement(tx: Pick<TxExecutor, 'query'>, jobID: number, workerID: string): Promise<void> {
+  await tx.query(
+    `UPDATE catalog.background_jobs SET WorkerHeartbeatAt = NOW()
+     WHERE JobID = ? AND WorkerID = ? AND Status IN (${FENCED_WRITE_STATUSES.map(() => '?').join(', ')})`,
+    [jobID, workerID, ...FENCED_WRITE_STATUSES]
+  );
+  const rows = (await tx.query(`SELECT Status, WorkerID FROM catalog.background_jobs WHERE JobID = ? FOR UPDATE`, [jobID])) as RowDataPacket[];
+  const status = rows[0]?.Status;
+  if (rows.length === 0 || rows[0].WorkerID !== workerID || !(FENCED_WRITE_STATUSES as readonly string[]).includes(String(status))) {
+    throw new WorkerLeaseLostError(jobID, workerID);
+  }
+  if (status === 'cancel_requested') throw new CancelRequestedBeforeReplacementError(jobID);
+}
+
+export async function recordCensusReplacementStarted(
+  tx: Pick<TxExecutor, 'query'>,
+  jobID: number,
+  details: { attemptID: string; uploadSessionID: string }
+): Promise<void> {
+  await addJobEvent(tx, jobID, CENSUS_REPLACEMENT_STARTED_JOB_EVENT, 'The census replacement started; the job can no longer be cancelled', details);
 }
 
 export async function setBackgroundJobStatus(
@@ -891,7 +972,7 @@ export async function markBackgroundJobWaitingRetryAsWorker(
 
     affectedRows = result.affectedRows;
     if (affectedRows > 0) {
-      const [rows] = await conn.query<BackgroundJobRow[]>(`SELECT * FROM catalog.background_jobs WHERE JobID = ?`, [jobID]);
+      const [rows] = await conn.query<BackgroundJobRow[]>(`SELECT ${BACKGROUND_JOB_SELECT_COLUMNS} FROM catalog.background_jobs WHERE JobID = ?`, [jobID]);
       transitionedJob = rows.length ? mapJob(rows[0]) : null;
       const eventType = transitionedJob?.status === 'failed' ? 'failed' : transitionedJob?.status === 'cancelled' ? 'cancelled' : 'waiting_retry';
       await addJobEvent(conn, jobID, eventType, error.message, {

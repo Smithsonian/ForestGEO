@@ -47,6 +47,7 @@ import {
   CENSUS_REPLACEMENT_STARTED_EVENT,
   CENSUS_REPLACEMENT_TRANSACTION_TIMEOUT_MS,
   runCensusReplacementUnits,
+  type CensusReplacementGuard,
   type CensusReplacementOwner
 } from '@/lib/uploads/stage-measurements';
 import { CENSUS_REPLACEMENT_MARKER_COLUMN, ensureUploadSessionReplacementMarkerColumn } from '@/lib/uploads/upload-session-replacement-marker';
@@ -80,6 +81,8 @@ export interface CommitArcgisImportParams {
   uploadMode: UploadMode;
   userId: string;
   uploadSessionID: string;
+  /** #641: the background job's guard. */
+  censusReplacementGuard?: CensusReplacementGuard;
 }
 
 export interface CommitArcgisImportResult {
@@ -235,7 +238,8 @@ async function replaceCensus(
   connectionManager: ConnectionManager,
   attempt: ArcgisCommitAttempt,
   fileName: string,
-  progress: ArcgisCommitProgress
+  progress: ArcgisCommitProgress,
+  guard?: CensusReplacementGuard
 ): Promise<void> {
   progress.unit = ARCGIS_COMMIT_UNIT.REPLACEMENT;
   progress.phase = null;
@@ -264,7 +268,8 @@ async function replaceCensus(
         changedBy: attempt.changedBy
       }
     },
-    arcgisCensusReplacementOwner(connectionManager, attempt, progress)
+    arcgisCensusReplacementOwner(connectionManager, attempt, progress),
+    guard
   );
   progress.slowestTransactionMs = Math.max(progress.slowestTransactionMs, run.slowestWindowMs);
   ailogger.info(CENSUS_REPLACEMENT_COMPLETED_EVENT, { ...logKeys, ...run, elapsedMs: Date.now() - startedAt });
@@ -373,7 +378,8 @@ export async function commitArcgisImport(connectionManager: ConnectionManager, p
       (await stageImportRows(connectionManager, attempt, claim.rowCount, progress));
     if (finishedByPeer) return complete(finishedByPeer.committedRowCount, true);
 
-    if (params.uploadMode === UploadMode.CLEAN_REUPLOAD) await replaceCensus(connectionManager, attempt, claim.fileName, progress);
+    if (params.uploadMode === UploadMode.CLEAN_REUPLOAD)
+      await replaceCensus(connectionManager, attempt, claim.fileName, progress, params.censusReplacementGuard);
 
     progress.unit = ARCGIS_COMMIT_UNIT.FINALIZE;
     progress.phase = null;
