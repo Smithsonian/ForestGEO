@@ -348,6 +348,7 @@ describe('Quadrats grid writes require a valid plot and name', () => {
 
   it('requires a blank legacy name to be repaired in newRow before saving', async () => {
     const legacyRow = await seedEditRow('');
+    const before = await storedQuadrat(legacyRow.quadratID);
     const { quadratName: _omittedName, ...rowWithoutName } = legacyRow;
     await expectRefusal('PATCH', 'blank persisted name omitted by the grid', { oldRow: rowWithoutName, newRow: { ...rowWithoutName, startX: 11 } });
     await expectRefusal('PATCH', 'blank persisted name with a valid name claimed in oldRow', {
@@ -363,10 +364,12 @@ describe('Quadrats grid writes require a valid plot and name', () => {
     const repaired = await storedQuadrat(legacyRow.quadratID);
     expect(repaired).toMatchObject({ PlotID: newPlotID, QuadratName: '007  Repaired' });
     expect(Number(repaired.StartX)).toBe(13);
+    expect({ ...repaired, StartX: before.StartX, QuadratName: before.QuadratName }).toEqual(before);
   });
 
   it('keeps both persisted identity fields on a valid coordinate-only PATCH', async () => {
     const row = await seedEditRow();
+    const before = await storedQuadrat(row.quadratID);
     const { status } = await write('PATCH', newPlotID, {
       oldRow: { ...row, plotID: busyPlotID, quadratName: 'MISLEADING NAME' },
       newRow: { startX: 1.25 }
@@ -375,6 +378,7 @@ describe('Quadrats grid writes require a valid plot and name', () => {
     const edited = await storedQuadrat(row.quadratID);
     expect(edited).toMatchObject({ PlotID: newPlotID, QuadratName: EDIT_NAME });
     expect(Number(edited.StartX)).toBe(1.25);
+    expect({ ...edited, StartX: before.StartX }).toEqual(before);
   });
 
   it('accepts a decimal-string plot ID and identical quadrats across plots, with a same-plot conflict', async () => {
