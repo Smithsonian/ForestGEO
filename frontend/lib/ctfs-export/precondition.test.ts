@@ -164,16 +164,14 @@ describe('checkFinishedCensus', () => {
       { name: 'repeated valid tokens and empty parts', raw: ';A;; A ;A;', linked: 'A' },
       { name: 'quoted and backslash token', raw: 'A;Q"Q\\Z', linked: 'A', omitted: true },
       { name: '255-character token with a known ten-character prefix', raw: wideCode.padEnd(255, 'Z'), linked: wideCode, omitted: true },
-      { name: 'standalone zero-width space', raw: '\u200B', omitted: true },
       { name: 'inactive measurement', raw: 'QQ', isActive: 0 },
       { name: 'unvalidated measurement', raw: 'QQ', isValidated: false },
       { name: 'missing tree', raw: 'QQ', stemGUID: 2 },
       { name: 'inactive stem', raw: 'QQ', stemGUID: 3 },
       ...JS_TRIM_CHARACTERS.map(char => ({ name: `trim U+${char.charCodeAt(0).toString(16)}`, raw: `${char}A${char}`, linked: 'A' })),
       ...NON_TRIM_CONTROLS.map(char => ({
-        name: `unlinked token with U+${char.charCodeAt(0).toString(16)}`,
-        raw: `A;${char}QQ${char}`,
-        linked: 'A',
+        name: `standalone U+${char.charCodeAt(0).toString(16)}`,
+        raw: char,
         omitted: true
       }))
     ];
