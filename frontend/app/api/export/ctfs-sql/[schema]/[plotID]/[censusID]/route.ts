@@ -7,6 +7,7 @@ import { getSessionUserId } from '@/lib/auth-helpers';
 import { fromPath, withRouteAuthz, type RouteContext } from '@/lib/route-authz';
 import ailogger from '@/ailogger';
 import { checkFinishedCensus, partitionPreconditionFailures, selectMeasurements, renderArtifact, type PreconditionFailure } from '@/lib/ctfs-export';
+import type { PublishWarningEntry } from '@/lib/ctfs-export/precondition';
 import { userCanExportSchema, userIsAdmin } from '@/lib/ctfs-export/export-permissions';
 import {
   SHORTFALL_ACKNOWLEDGED_PARAM,
@@ -142,6 +143,7 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
     // (including would-be blockers) is surfaced as a warning preview.
     const precondition = await checkFinishedCensus(conn, { schema, plotId: appPlotId, censusId: appCensusId });
     let preconditionWarnings: PreconditionFailure[] = [];
+    const dryRunBlockingKinds = new Set<PreconditionFailure['kind']>();
     if (!precondition.ok) {
       const { blocking, warnings } = partitionPreconditionFailures(precondition.reasons);
       if (blocking.length > 0 && !reloadDryRun) {
@@ -189,6 +191,9 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
       // Non-dry real publish with only quality warnings → surface those warnings and
       // proceed. Dry run → surface every reason (blockers included) as a preview.
       preconditionWarnings = reloadDryRun ? precondition.reasons : warnings;
+      if (reloadDryRun) {
+        for (const reason of blocking) dryRunBlockingKinds.add(reason.kind);
+      }
     }
 
     // Fetch measurement + attribute rows from the app database.
@@ -251,9 +256,14 @@ async function handler(request: NextRequest, context: RouteContext): Promise<Nex
     if (preconditionWarnings.length > 0) {
       // JSON-encoded so the modal can render a non-blocking warning panel
       // without a second request. The ID lists are capped samples; a kind that
-      // needs an exact total (missing-link) carries it in its message.
+      // needs an exact total carries it in its message.
       responseHeaders['X-CTFS-Precondition-Warnings'] = JSON.stringify(
-        preconditionWarnings.map(w => ({ kind: w.kind, message: w.message, coreMeasurementIds: w.coreMeasurementIds }))
+        preconditionWarnings.map<PublishWarningEntry>(w => ({
+          kind: w.kind,
+          message: w.message,
+          coreMeasurementIds: w.coreMeasurementIds,
+          ...(dryRunBlockingKinds.has(w.kind) && { blocking: true })
+        }))
       );
     }
 

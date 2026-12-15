@@ -35,8 +35,10 @@ import {
   shortfallConfirmationLabel,
   type ShortfallConfirmationBody
 } from '@/config/publishcensus';
+import type { PreconditionFailure, PublishWarningEntry } from '@/lib/ctfs-export/precondition';
 
 const DEFAULT_DESTINATION_PLOT_ID = '1';
+const MAX_VISIBLE_WARNING_IDS = 20;
 
 interface PublishCensusButtonProps {
   schema: string;
@@ -47,12 +49,6 @@ interface PublishCensusButtonProps {
   canReload?: boolean;
   /** Disable the button when census/plot context is missing. */
   disabled?: boolean;
-}
-
-interface PreconditionFailure {
-  kind: string;
-  message: string;
-  coreMeasurementIds: number[];
 }
 
 interface PreconditionErrorBody {
@@ -72,7 +68,7 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
   const [status, setStatus] = useState<PublishStatus>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reasons, setReasons] = useState<PreconditionFailure[]>([]);
-  const [warnings, setWarnings] = useState<PreconditionFailure[]>([]);
+  const [downloadWarnings, setDownloadWarnings] = useState<{ entries: PublishWarningEntry[]; dryRun: boolean } | null>(null);
   const [shortfall, setShortfall] = useState<ShortfallConfirmationBody | null>(null);
   const [shortfallConfirmed, setShortfallConfirmed] = useState(false);
 
@@ -80,7 +76,7 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
     setStatus('idle');
     setErrorMessage(null);
     setReasons([]);
-    setWarnings([]);
+    setDownloadWarnings(null);
     setShortfall(null);
     setShortfallConfirmed(false);
   }, []);
@@ -95,7 +91,7 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
     setStatus('pending');
     setErrorMessage(null);
     setReasons([]);
-    setWarnings([]);
+    setDownloadWarnings(null);
 
     const parsed = Number.parseInt(destinationPlotId, 10);
     if (!Number.isInteger(parsed) || parsed < 0 || String(parsed) !== destinationPlotId) {
@@ -104,9 +100,10 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
       return;
     }
 
+    const submittedDryRun = canReload && reloadDryRun;
     const query = new URLSearchParams({ destinationPlotID: String(parsed) });
     if (canReload && allowReload) query.set('allowReload', 'true');
-    if (canReload && reloadDryRun) query.set('reloadDryRun', 'true');
+    if (submittedDryRun) query.set('reloadDryRun', 'true');
     if (shortfall && shortfallConfirmed) query.set(SHORTFALL_ACKNOWLEDGED_PARAM, SHORTFALL_ACKNOWLEDGED_VALUE);
 
     const url = `/api/export/ctfs-sql/${encodeURIComponent(schema)}/${appPlotId}/${appCensusId}?${query.toString()}`;
@@ -132,17 +129,6 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
         return;
       }
 
-      // D6: a dry run can succeed (200) while carrying non-blocking precondition
-      // warnings — the failures that WOULD block a real publish.
-      const warnHeader = response.headers.get('X-CTFS-Precondition-Warnings');
-      if (warnHeader) {
-        try {
-          setWarnings(orderShortfallFirst(JSON.parse(warnHeader) as PreconditionFailure[]));
-        } catch {
-          // Malformed header — surface nothing rather than crash the download.
-        }
-      }
-
       // Successful artifact — pull filename from Content-Disposition, fall back
       // to a deterministic name. The endpoint always sets attachment;filename=
       // for downloads.
@@ -163,6 +149,15 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
         // Always revoke — even if click() throws.
         URL.revokeObjectURL(objectUrl);
       }
+
+      const warnHeader = response.headers.get('X-CTFS-Precondition-Warnings');
+      if (warnHeader) {
+        try {
+          setDownloadWarnings({ entries: orderShortfallFirst(JSON.parse(warnHeader) as PublishWarningEntry[]), dryRun: submittedDryRun });
+        } catch {
+          // Malformed header — surface nothing rather than crash the download.
+        }
+      }
       setStatus('success');
     } catch (err: unknown) {
       const error = err instanceof Error ? err : new Error(String(err));
@@ -173,6 +168,18 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
   }, [destinationPlotId, allowReload, reloadDryRun, canReload, shortfall, shortfallConfirmed, schema, appPlotId, appCensusId, plotCensusNumber]);
 
   const awaitingShortfallConfirmation = status === 'awaiting-confirmation' && !shortfallConfirmed;
+  const warningGroups = downloadWarnings
+    ? [
+        {
+          heading: downloadWarnings.dryRun ? 'Dry run: warnings' : 'Published with these warnings',
+          entries: downloadWarnings.entries.filter(warning => !downloadWarnings.dryRun || warning.blocking !== true)
+        },
+        {
+          heading: 'Dry run: these would block a real publish',
+          entries: downloadWarnings.entries.filter(warning => downloadWarnings.dryRun && warning.blocking === true)
+        }
+      ].filter(({ entries }) => entries.length > 0)
+    : [];
 
   return (
     <>
@@ -293,28 +300,34 @@ export default function PublishCensusButton(props: PublishCensusButtonProps) {
                 </Alert>
               )}
 
-              {warnings.length > 0 && (
-                <Alert color="warning" variant="soft" startDecorator={<WarningIcon />}>
+              {warningGroups.map(({ heading, entries }) => (
+                <Alert key={heading} color="warning" variant="soft" startDecorator={<WarningIcon />}>
                   <Box>
-                    <Typography level="title-sm">{reloadDryRun ? 'Dry run: these would block a real publish' : 'Published with these warnings'}</Typography>
+                    <Typography level="title-sm">{heading}</Typography>
                     <Box sx={{ mt: 1 }}>
-                      {warnings.map(warning => (
-                        <Box key={warning.kind} sx={{ mt: 1 }}>
-                          <Typography level="body-sm" sx={{ fontWeight: 600 }}>
-                            {warning.kind}: {warning.message}
-                          </Typography>
-                          {warning.coreMeasurementIds.length > 0 && (
-                            <Typography level="body-xs" sx={{ ml: 1, color: 'neutral.500' }}>
-                              CoreMeasurementIDs: {warning.coreMeasurementIds.slice(0, 20).join(', ')}
-                              {warning.coreMeasurementIds.length > 20 && ` (+${warning.coreMeasurementIds.length - 20} more)`}
+                      {entries.map(warning => {
+                        const examplesOnly = warning.kind === 'omitted-stem-codes';
+                        return (
+                          <Box key={warning.kind} sx={{ mt: 1 }}>
+                            <Typography level="body-sm" sx={{ fontWeight: 600 }}>
+                              {warning.kind}: {warning.message}
                             </Typography>
-                          )}
-                        </Box>
-                      ))}
+                            {warning.coreMeasurementIds.length > 0 && (
+                              <Typography level="body-xs" sx={{ ml: 1, color: 'neutral.500' }}>
+                                {examplesOnly ? 'Example CoreMeasurementIDs' : 'CoreMeasurementIDs'}:{' '}
+                                {warning.coreMeasurementIds.slice(0, MAX_VISIBLE_WARNING_IDS).join(', ')}
+                                {!examplesOnly &&
+                                  warning.coreMeasurementIds.length > MAX_VISIBLE_WARNING_IDS &&
+                                  ` (+${warning.coreMeasurementIds.length - MAX_VISIBLE_WARNING_IDS} more)`}
+                              </Typography>
+                            )}
+                          </Box>
+                        );
+                      })}
                     </Box>
                   </Box>
                 </Alert>
-              )}
+              ))}
             </Stack>
           </DialogContent>
           <DialogActions>
