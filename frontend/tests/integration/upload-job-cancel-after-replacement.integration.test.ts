@@ -658,7 +658,7 @@ describe('cancel after the census replacement started (#641)', () => {
       expect(cancelResponse!.body.code).toBe(CANCEL_REFUSED_CODE);
       expect((await getBackgroundJob(catalogPool, jobID))!.status).toBe('completed');
     }, 180000);
-    it('F7: s1 replaces and parks, a revisions upload C completes, the s2 retry (alreadyIngesting) fails: s2 inherits no evidence and C settles the census', async () => {
+    it('F7: revisions leave the census incomplete when a replacement parks and its retry fails', async () => {
       const jobID = await createJob([FILE1_NAME, FILE2_NAME]);
       sharedState.onJobStatusWrite = update => {
         if (update.eventMessage === `Ingesting ${FILE2_NAME}`) throw new Error('injected fault while ingesting file two (s1)');
@@ -670,6 +670,7 @@ describe('cancel after the census replacement started (#641)', () => {
         sessions: await jobSessions(jobID),
         events: await replacementEventSessions(jobID)
       };
+      expect(await notice(), 'the replacement job is still waiting to retry').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
       await sleep(SESSION_ORDER_GAP_MS);
 
       const revisionsJobID = await createJob([FILE3_NAME], UploadMode.REVISIONS);
@@ -694,7 +695,16 @@ describe('cancel after the census replacement started (#641)', () => {
       expect(sessions.length).toBe(2);
       expect(s2.markerSet, 's2 ran the alreadyIngesting completion (Unit D) without deleting').toBe(1);
       expect(await replacementEventSessions(jobID), 's2 inherited the replacement and recorded none of its own').toEqual([s1.sessionID]);
-      expect(await notice(), "C's completed upload is newer than the only session that replaced").toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      const old = await oldRowsLeft();
+      const rowsByFile = await newRowsByFile();
+      const fileTwoRows = rowsByFile[FILE2_NAME] ?? 0;
+      const actual = await notice();
+      const expected = { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: s1.sessionID, censusMayBeIncomplete: true };
+      console.log('[F7]', { old, rowsByFile, fileTwoRows, expected, actual });
+      expect(old, 'the replacement deleted the old census rows').toBe(0);
+      expect(rowsByFile[FILE1_NAME], 'the first replacement file loaded').toBe(FILE1_VALID_ROW_COUNT);
+      expect(fileTwoRows, `all ${FILE2_VALID_ROW_COUNT} rows from the second replacement file are missing`).toBe(0);
+      expect(actual, 'revisions did not repair the incomplete replacement started by s1').toEqual(expected);
     }, 300000);
   });
 

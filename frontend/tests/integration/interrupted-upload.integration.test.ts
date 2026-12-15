@@ -25,13 +25,14 @@ import { findInterruptedUpload } from '@/lib/uploads/interrupted-upload';
 import { INTERRUPTED_UPLOAD_STATUS, type InterruptedUploadResult } from '@/lib/uploads/interrupted-upload-result';
 import { BACKGROUND_JOB_FILE_ID_PREFIX } from '@/lib/background-jobs/worker';
 import { createUploadBackgroundJob } from '@/lib/background-jobs/repository';
-import { CENSUS_REPLACEMENT_STARTED_JOB_EVENT } from '@/lib/background-jobs/types';
+import { CENSUS_REPLACEMENT_STARTED_JOB_EVENT, type CreateUploadJobInput } from '@/lib/background-jobs/types';
 import { getPoolMonitorInstance } from '@/lib/db/poolmonitorsingleton';
 import { applyCatalogMigrationsForTests } from '../setup/catalog-migrations';
 import { seedCatalogTables } from './admin-provision/_shared';
 import { UploadMode } from '@/config/uploadmodes';
 import { addToCensusReplacementSummary, buildCensusReplacementSummaryRecordID, CENSUS_REPLACEMENT_UPLOAD_SCOPE } from '@/lib/changelog/deletion-summary';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
+import { buildFileUploadChangelogRecordID } from '@/lib/uploads/file-names';
 
 const LOCAL_SQL_HOSTS = ['localhost', '127.0.0.1'];
 const TEST_USER = 'interrupted-upload@forestgeo.test';
@@ -54,6 +55,7 @@ interface SeedSession {
   state: UploadSessionState;
   createdSecondsAgo: number;
   keyFormat?: KeyFormat;
+  mode?: UploadMode;
   fileID?: string;
   heartbeatSecondsAgo?: number;
   replacementMarker?: boolean;
@@ -115,8 +117,8 @@ describe('findInterruptedUpload', () => {
     const sessionID = `upload_${createdAtMillis.toString(36)}_${session.sessionIDSuffix ?? session.label}`;
     await connection.query(
       `INSERT INTO upload_sessions
-         (session_id, schema_name, plot_id, census_id, user_id, state, file_id, idempotency_key, created_at, last_heartbeat, census_replacement_completed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, DATE_SUB(NOW(), INTERVAL ? SECOND), DATE_SUB(NOW(), INTERVAL ? SECOND), IF(?, DATE_SUB(NOW(), INTERVAL ? SECOND), NULL))`,
+         (session_id, schema_name, plot_id, census_id, user_id, state, file_id, idempotency_key, mode, created_at, last_heartbeat, census_replacement_completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_SUB(NOW(), INTERVAL ? SECOND), DATE_SUB(NOW(), INTERVAL ? SECOND), IF(?, DATE_SUB(NOW(), INTERVAL ? SECOND), NULL))`,
       [
         sessionID,
         schema,
@@ -126,6 +128,7 @@ describe('findInterruptedUpload', () => {
         session.state,
         session.fileID ?? `${session.label}.csv`,
         idempotencyKeyFor(session.label, keyFormat),
+        session.mode ?? null,
         session.createdSecondsAgo,
         session.heartbeatSecondsAgo ?? session.createdSecondsAgo,
         session.replacementMarker ? 1 : 0,
@@ -133,6 +136,14 @@ describe('findInterruptedUpload', () => {
       ]
     );
     return sessionID;
+  }
+
+  function seedRevisions(): Promise<string> {
+    return seed({ label: 'revisions', state: UploadSessionState.COMPLETED, createdSecondsAgo: 3600, mode: UploadMode.REVISIONS });
+  }
+
+  function seedIncompleteReplacement(label: string, createdSecondsAgo: number): Promise<string> {
+    return seed({ label, state: UploadSessionState.ABANDONED, createdSecondsAgo, replacementMarker: true });
   }
 
   async function snapshotSessions(): Promise<RowDataPacket[]> {
@@ -164,7 +175,7 @@ describe('findInterruptedUpload', () => {
     return result;
   }
 
-  async function recordCensusReplacementSummary(recordID: string): Promise<void> {
+  async function recordCensusReplacementSummary(recordID: string, secondsAgo = 0): Promise<void> {
     await connectionManager.withTransaction(tx =>
       addToCensusReplacementSummary({
         tx,
@@ -175,15 +186,30 @@ describe('findInterruptedUpload', () => {
         censusID
       })
     );
+    if (secondsAgo > 0) {
+      await connection.query(`UPDATE unifiedchangelog SET ChangeTimestamp = DATE_SUB(NOW(), INTERVAL ? SECOND) WHERE RecordID = ?`, [secondsAgo, recordID]);
+    }
   }
 
-  async function seedArcgisImport(importSessionID: string, committedUploadSessionID: string, options: { replacementMarker?: boolean } = {}): Promise<void> {
+  async function seedArcgisImport(
+    importSessionID: string,
+    committedUploadSessionID: string,
+    options: { replacementMarker?: boolean; completed?: boolean } = {}
+  ): Promise<void> {
     await connection.query(
       `INSERT INTO arcgis_import_sessions
          (import_session_id, plot_id, census_id, user_id, file_id, row_count, warning_count, summary_json, warnings_json, state,
           committed_upload_session_id, census_replacement_completed_at)
-       VALUES (?, ?, ?, ?, 'arcgis.xlsx', 1, 0, JSON_OBJECT(), JSON_ARRAY(), 'committing', ?, IF(?, NOW(), NULL))`,
-      [importSessionID, plotID, censusID, TEST_USER, committedUploadSessionID, options.replacementMarker ? 1 : 0]
+       VALUES (?, ?, ?, ?, 'arcgis.xlsx', 1, 0, JSON_OBJECT(), JSON_ARRAY(), ?, ?, IF(?, NOW(), NULL))`,
+      [
+        importSessionID,
+        plotID,
+        censusID,
+        TEST_USER,
+        options.completed ? 'committed' : 'committing',
+        committedUploadSessionID,
+        options.replacementMarker ? 1 : 0
+      ]
     );
   }
 
@@ -255,7 +281,7 @@ describe('findInterruptedUpload', () => {
 
   it('reports an upload interrupted after a completed one, and ignores what the completed one settled', async () => {
     await seed({ label: 'interrupted-before', state: UploadSessionState.ABANDONED, createdSecondsAgo: 9000, replacementMarker: true });
-    await seed({ label: 'finished', state: UploadSessionState.COMPLETED, createdSecondsAgo: 7200 });
+    await seed({ label: 'finished', state: UploadSessionState.COMPLETED, createdSecondsAgo: 7200, replacementMarker: true });
     const sessionID = await seed({ label: 'interrupted-after', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
     expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
   });
@@ -310,40 +336,56 @@ describe('findInterruptedUpload', () => {
     });
 
     describe('a job that stopped after its census replacement started (#641)', () => {
+      const completedReplacement = { state: UploadSessionState.COMPLETED, mode: UploadMode.CLEAN_REUPLOAD, replacementMarker: true };
+
       /** A real job row, so the lookup reads what the worker and the repository wrote. */
-      async function seedJob(status: string, eventForSession: string | null, overrides: { plotID?: number; censusID?: number } = {}): Promise<number> {
+      async function seedJob(
+        status: string,
+        eventForSession: string | null,
+        overrides: Partial<Pick<CreateUploadJobInput, 'plotID' | 'censusID' | 'sourceFormat' | 'payload' | 'files'>> = {}
+      ): Promise<number> {
         const job = await createUploadBackgroundJob(
           catalogPool,
           {
             schema,
-            plotID: overrides.plotID ?? plotID,
-            censusID: overrides.censusID ?? censusID,
+            plotID,
+            censusID,
             uploadMode: UploadMode.CLEAN_REUPLOAD,
             sourceFormat: SourceFormat.csv,
             formType: FormType.measurements,
             payload: { selectedDelimiters: { 'job.csv': ',' } },
-            files: [{ fileName: 'job.csv', blobContainer: 'issue-641-container', blobName: 'uploads/job.csv', expectedRows: null }]
+            files: [{ fileName: 'job.csv', blobContainer: 'issue-641-container', blobName: 'uploads/job.csv', expectedRows: null }],
+            ...overrides
           },
           TEST_USER
         );
         await catalogPool.query(`UPDATE catalog.background_jobs SET Status = ? WHERE JobID = ?`, [status, job.jobID]);
-        if (eventForSession !== null) {
-          await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
-            job.jobID,
-            CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
-            JSON.stringify({ attemptID: 'worker-1', uploadSessionID: eventForSession })
-          ]);
-        }
+        if (eventForSession !== null) await recordReplacementEvent(job.jobID, eventForSession);
         return job.jobID;
+      }
+
+      async function recordReplacementEvent(jobID: number, sessionID: string): Promise<void> {
+        await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
+          jobID,
+          CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
+          JSON.stringify({ attemptID: sessionID, uploadSessionID: sessionID })
+        ]);
       }
 
       async function seedJobSession(
         jobID: number,
         label: string,
         createdSecondsAgo: number,
-        fileID = `${BACKGROUND_JOB_FILE_ID_PREFIX}${jobID}`
+        overrides: Pick<Partial<SeedSession>, 'fileID' | 'mode' | 'state' | 'replacementMarker'> = {}
       ): Promise<string> {
-        return seed({ label, state: UploadSessionState.ABANDONED, createdSecondsAgo, keyFormat: 'none', fileID });
+        return seed({
+          label,
+          state: UploadSessionState.ABANDONED,
+          createdSecondsAgo,
+          keyFormat: 'none',
+          fileID: `${BACKGROUND_JOB_FILE_ID_PREFIX}${jobID}`,
+          ...overrides
+        });
       }
 
       beforeAll(async () => {
@@ -375,11 +417,7 @@ describe('findInterruptedUpload', () => {
       async function stoppedJob(status: string, createdSecondsAgo = 3600): Promise<{ jobID: number; sessionID: string }> {
         const placeholder = await seedJob(status, null);
         const sessionID = await seedJobSession(placeholder, `job-${status}`, createdSecondsAgo);
-        await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
-          placeholder,
-          CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
-          JSON.stringify({ attemptID: 'worker-1', uploadSessionID: sessionID })
-        ]);
+        await recordReplacementEvent(placeholder, sessionID);
         return { jobID: placeholder, sessionID };
       }
 
@@ -408,11 +446,7 @@ describe('findInterruptedUpload', () => {
       it('does not report a job of another census', async () => {
         const jobID = await seedJob('failed', null, { censusID: censusID + OTHER_CENSUS_OFFSET });
         const sessionID = await seedJobSession(jobID, 'job-other-census', 3600);
-        await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
-          jobID,
-          CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
-          JSON.stringify({ attemptID: 'worker-1', uploadSessionID: sessionID })
-        ]);
+        await recordReplacementEvent(jobID, sessionID);
         expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
       });
 
@@ -421,12 +455,8 @@ describe('findInterruptedUpload', () => {
         ['a trailing letter', (jobID: number) => `${BACKGROUND_JOB_FILE_ID_PREFIX}${jobID}x`]
       ])('skips a session whose file id is not a plain job id (%s), even when that job qualifies', async (_label, fileIDFor) => {
         const jobID = await seedJob('failed', null);
-        const sessionID = await seedJobSession(jobID, 'job-odd-file-id', 3600, fileIDFor(jobID));
-        await catalogPool.query(`INSERT INTO catalog.background_job_events (JobID, EventType, Message, Details) VALUES (?, ?, 'started', ?)`, [
-          jobID,
-          CENSUS_REPLACEMENT_STARTED_JOB_EVENT,
-          JSON.stringify({ attemptID: 'worker-1', uploadSessionID: sessionID })
-        ]);
+        const sessionID = await seedJobSession(jobID, 'job-odd-file-id', 3600, { fileID: fileIDFor(jobID) });
+        await recordReplacementEvent(jobID, sessionID);
         expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
       });
 
@@ -434,6 +464,76 @@ describe('findInterruptedUpload', () => {
         await stoppedJob('failed', 7200);
         const browserSessionID = await seed({ label: 'browser-newer', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
         expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: browserSessionID, censusMayBeIncomplete: true });
+      });
+
+      it('keeps waiting jobs silent alone and attributes their deletes only to a current untouched interruption', async () => {
+        const jobID = await seedJob('waiting_retry', null);
+        const load = await seedJobSession(jobID, 'waiting-load', 5400);
+        await recordReplacementEvent(jobID, load);
+        const [[file]] = await catalogPool.query<RowDataPacket[]>('SELECT JobFileID FROM catalog.background_job_files WHERE JobID = ?', [jobID]);
+        await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.backgroundJobFile, file.JobFileID), 4500);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+
+        const sessionID = await seed({ label: 'untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+        await seedRevisions();
+        expect(await ask(), 'the waiting job summary cannot revive the settled browser interruption').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      });
+
+      it('does not attribute a waiting ArcGIS job’s expired import summary to an older untouched browser upload', async () => {
+        const sessionID = await seed({ label: 'browser-untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
+        const importSessionId = 'waiting-job-import';
+        const fileName = 'arcgis.xlsx';
+        const jobID = await seedJob('waiting_retry', null, {
+          sourceFormat: SourceFormat.arcgis_xlsx,
+          payload: { arcgisImportSession: { importSessionId, fileName, rowCount: 1 } },
+          files: [{ fileName, blobContainer: 'issue-641-container', blobName: 'uploads/arcgis.xlsx', expectedRows: 1 }]
+        });
+        const load = await seedJobSession(jobID, 'arcgis-waiting-load', 5400);
+        await seedArcgisImport(importSessionId, load);
+        await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, importSessionId), 4500);
+        await connection.query('DELETE FROM arcgis_import_sessions WHERE import_session_id = ?', [importSessionId]);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+        await seedRevisions();
+        expect(await ask(), 'the job owns this expired import even without a replacement event').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      });
+
+      it.each([false, true])('settles at the completed job’s replacement event, with an inherited-marker retry: %s', async retried => {
+        await seedIncompleteReplacement('older-incomplete', 9000);
+        const jobID = await seedJob('completed', null);
+        const load = await seedJobSession(jobID, 'load', 7200, {
+          ...completedReplacement,
+          state: retried ? UploadSessionState.ABANDONED : UploadSessionState.COMPLETED
+        });
+        await recordReplacementEvent(jobID, load);
+        if (retried) await seedJobSession(jobID, 'retry', 1800, completedReplacement);
+        expect(await ask(), 'the job repaired the interruption before its load').toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+
+        const sessionID = await seedIncompleteReplacement('independent-incomplete', 3600);
+        expect(await ask(), 'the job never replaced after the independent interruption').toEqual({
+          status: INTERRUPTED_UPLOAD_STATUS.interrupted,
+          sessionID,
+          censusMayBeIncomplete: true
+        });
+      });
+
+      it('lets the newest of two replacement events of a completed job settle an interruption between them', async () => {
+        const jobID = await seedJob('completed', null);
+        const firstLoad = await seedJobSession(jobID, 'first-load', 7200, { mode: UploadMode.CLEAN_REUPLOAD, replacementMarker: true });
+        await recordReplacementEvent(jobID, firstLoad);
+        await seedIncompleteReplacement('independent-incomplete', 5400);
+        const secondLoad = await seedJobSession(jobID, 'second-load', 3600, completedReplacement);
+        await recordReplacementEvent(jobID, secondLoad);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+      });
+
+      it('does not move an expired replacement event to a successful retry with an inherited marker', async () => {
+        const jobID = await seedJob('completed', null);
+        const load = await seedJobSession(jobID, 'expired-load', THIRTY_ONE_DAYS_SECONDS, { mode: UploadMode.CLEAN_REUPLOAD, replacementMarker: true });
+        await recordReplacementEvent(jobID, load);
+        const sessionID = await seedIncompleteReplacement('independent-incomplete', 5400);
+        await seedJobSession(jobID, 'retry', 3600, completedReplacement);
+        expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
       });
 
       it('lets a lookup failure through instead of answering none', async () => {
@@ -481,6 +581,22 @@ describe('findInterruptedUpload', () => {
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
     });
 
+    it.each(['marker', 'summary'])('keeps an interrupted browser replacement with a %s across revisions until recovery', async evidence => {
+      const sessionID = await seed({
+        label: 'incomplete',
+        state: UploadSessionState.ABANDONED,
+        createdSecondsAgo: 7200,
+        replacementMarker: evidence === 'marker'
+      });
+      if (evidence === 'summary') {
+        await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, sessionID), 5400);
+      }
+      await seedRevisions();
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+      await seed({ label: 'recovery', state: UploadSessionState.COMPLETED, createdSecondsAgo: 1800, replacementMarker: true });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.none });
+    });
+
     it('ignores a replacement recorded before the interrupted upload began', async () => {
       const sessionID = await seed({ label: 'untouched', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
       await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.uploadSession, 'upload_earlier'));
@@ -499,9 +615,11 @@ describe('findInterruptedUpload', () => {
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
     });
 
-    it('is true for an interrupted ArcGIS import whose own replacement marker is set', async () => {
-      const sessionID = await seed({ label: 'arcgis-marker', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+    it('keeps an interrupted ArcGIS import with a linked replacement marker across revisions', async () => {
+      const sessionID = await seed({ label: 'arcgis-marker', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
       await seedArcgisImport('import-marker', sessionID, { replacementMarker: true });
+      expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+      await seedRevisions();
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
     });
 
@@ -512,12 +630,45 @@ describe('findInterruptedUpload', () => {
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
     });
 
-    it('is still true after the ArcGIS import row has been deleted by its own cleanup', async () => {
-      const sessionID = await seed({ label: 'arcgis-expired', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
+    it.each([
+      { timing: 'before revisions', summaryAge: 5400, incomplete: true },
+      { timing: 'after revisions', summaryAge: 1800, incomplete: false }
+    ])('checks an expired ArcGIS import summary recorded $timing', async ({ summaryAge, incomplete }) => {
+      const sessionID = await seed({ label: 'arcgis-expired', state: UploadSessionState.ABANDONED, createdSecondsAgo: 7200 });
       await seedArcgisImport('import-expired', sessionID, { replacementMarker: true });
-      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, 'import-expired'));
+      await recordCensusReplacementSummary(buildCensusReplacementSummaryRecordID(CENSUS_REPLACEMENT_UPLOAD_SCOPE.arcgisImport, 'import-expired'), summaryAge);
       await connection.query(`DELETE FROM arcgis_import_sessions WHERE import_session_id = 'import-expired'`);
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true });
+      await seedRevisions();
+      expect(await ask()).toEqual(
+        incomplete ? { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true } : { status: INTERRUPTED_UPLOAD_STATUS.none }
+      );
+    });
+
+    it.each([
+      { evidence: 'linked marker', mode: UploadMode.CLEAN_REUPLOAD, linked: true },
+      { evidence: 'clean metadata after cleanup', mode: UploadMode.CLEAN_REUPLOAD, linked: false },
+      { evidence: 'revisions metadata after cleanup', mode: UploadMode.REVISIONS, linked: false }
+    ])('checks recovery by a completed ArcGIS import with $evidence', async ({ mode, linked }) => {
+      const sessionID = await seedIncompleteReplacement('incomplete', 7200);
+      const uploadSessionID = await seed({ label: 'arcgis-completed', state: UploadSessionState.COMPLETED, createdSecondsAgo: 3600 });
+      const importSessionID = 'import-completed';
+      await seedArcgisImport(importSessionID, uploadSessionID, { completed: true, replacementMarker: mode === UploadMode.CLEAN_REUPLOAD });
+      if (!linked) {
+        const fileName = 'arcgis.xlsx';
+        const metadata = { fileName, uploadSessionID, formType: FormType.measurements, sourceFormat: SourceFormat.arcgis_xlsx, uploadMode: mode };
+        await connection.query(
+          `INSERT INTO unifiedchangelog (TableName, RecordID, Operation, NewRowState, ChangeTimestamp, ChangedBy, PlotID, CensusID)
+           VALUES ('file_upload', ?, 'INSERT', ?, NOW(), ?, ?, ?)`,
+          [buildFileUploadChangelogRecordID(fileName, uploadSessionID), JSON.stringify(metadata), TEST_USER, plotID, censusID]
+        );
+        await connection.query('DELETE FROM arcgis_import_sessions WHERE import_session_id = ?', [importSessionID]);
+      }
+      expect(await ask()).toEqual(
+        mode === UploadMode.CLEAN_REUPLOAD
+          ? { status: INTERRUPTED_UPLOAD_STATUS.none }
+          : { status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: true }
+      );
     });
 
     it('is false for an interrupted ArcGIS import that never started deleting', async () => {
@@ -534,7 +685,7 @@ describe('findInterruptedUpload', () => {
 
     it('ignores replacement evidence of sessions older than the last completed upload', async () => {
       await seed({ label: 'broken-long-ago', state: UploadSessionState.ABANDONED, createdSecondsAgo: 9000, replacementMarker: true });
-      await seed({ label: 'finished', state: UploadSessionState.COMPLETED, createdSecondsAgo: 7200 });
+      await seed({ label: 'finished', state: UploadSessionState.COMPLETED, createdSecondsAgo: 7200, replacementMarker: true });
       const sessionID = await seed({ label: 'later-interrupted', state: UploadSessionState.ABANDONED, createdSecondsAgo: 3600 });
       expect(await ask()).toEqual({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID, censusMayBeIncomplete: false });
     });

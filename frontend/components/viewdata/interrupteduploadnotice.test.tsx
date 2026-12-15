@@ -6,6 +6,7 @@ import { INTERRUPTED_UPLOAD_ENDPOINT, INTERRUPTED_UPLOAD_STATUS, type Interrupte
 import ailogger from '@/ailogger';
 import UploadJobStatusBadge, { JOB_POLL_INTERVAL_MS } from '@/components/client/uploadjobstatusbadge';
 import { announceFinishedUploadJobs, resetUploadJobCompletionTrackerForTests } from '@/components/uploadsystemhelpers/uploadjobcompletiontracker';
+import { HTTPResponses } from '@/config/macros';
 
 vi.mock('@/ailogger', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
@@ -23,7 +24,6 @@ const POLL_INTERVAL_MS = 15_000;
 const SESSION_ID = 'upload_mj3k2_first';
 const NEXT_SESSION_ID = 'upload_mj3k9_second';
 const HTTP_OK = 200;
-const HTTP_FORBIDDEN = 403;
 const HTTP_SERVER_ERROR = 500;
 
 const NONE: InterruptedUploadResult = { status: INTERRUPTED_UPLOAD_STATUS.none };
@@ -50,6 +50,18 @@ function requestedUrls(): string[] {
 }
 
 const defaultProps: InterruptedUploadNoticeProps = { schema: SCHEMA, plotID: PLOT_ID, censusID: CENSUS_ID, isUploadDialogOpen: false };
+const thisScope = { siteSchema: SCHEMA, plotID: PLOT_ID, censusID: CENSUS_ID };
+const jobWithStatus = (status: string) => ({
+  jobID: 31,
+  status,
+  phase: status,
+  percentComplete: 0,
+  totalFiles: 1,
+  processedRows: 0,
+  failedRows: 0,
+  lastError: null,
+  updatedAt: new Date().toISOString()
+});
 
 async function renderNotice(props: Partial<InterruptedUploadNoticeProps> = {}) {
   const view = render(<InterruptedUploadNotice {...defaultProps} {...props} />);
@@ -70,14 +82,33 @@ async function advance(ms: number) {
 }
 
 describe('InterruptedUploadNotice', () => {
+  let visibility: DocumentVisibilityState;
+
+  async function setVisibility(state: DocumentVisibilityState) {
+    visibility = state;
+    fireEvent(document, new Event('visibilitychange'));
+    await settle();
+  }
+
+  async function announce(scope: typeof thisScope) {
+    await act(async () => {
+      announceFinishedUploadJobs(scope);
+    });
+    await settle();
+  }
+
   beforeEach(() => {
     vi.useFakeTimers();
+    visibility = 'visible';
+    vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility);
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => visibility === 'hidden');
     vi.stubGlobal('fetch', fetchMock);
     window.localStorage.clear();
     resetUploadJobCompletionTrackerForTests();
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -189,29 +220,57 @@ describe('InterruptedUploadNotice', () => {
       expect(screen.queryByRole('status')).not.toBeNull();
     });
 
-    it('still hides the notice for the page when localStorage is unavailable', async () => {
-      vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
-        throw new DOMException('denied', 'SecurityError');
-      });
-      vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
-        throw new DOMException('denied', 'SecurityError');
-      });
-      answerEveryRequestWith(interrupted(SESSION_ID, false));
-      await renderNotice();
-      expect(screen.queryByRole('status')).not.toBeNull();
-
+    it.each([true, false])('shows danger after dismissing an untouched warning, with browser storage available: %s', async storageAvailable => {
+      if (!storageAvailable) {
+        const denyStorage = () => {
+          throw new DOMException('denied', 'SecurityError');
+        };
+        vi.spyOn(Storage.prototype, 'getItem').mockImplementation(denyStorage);
+        vi.spyOn(Storage.prototype, 'setItem').mockImplementation(denyStorage);
+      }
+      answerEveryRequestWith(interrupted(SESSION_ID, false), interrupted(SESSION_ID, false), interrupted(SESSION_ID, true));
+      const view = await renderNotice();
       fireEvent.click(screen.getByRole('button', { name: /dismiss/i }));
+      await announce(thisScope);
+      expect(screen.queryByRole('status'), 'the repeated untouched answer stays dismissed').toBeNull();
+
+      await announce(thisScope);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(screen.queryByText(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete), 'the same ID has escalated to danger').not.toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: /dismiss/i }));
+      await announce(thisScope);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      expect(screen.queryByRole('status')).toBeNull();
+      if (storageAvailable) {
+        view.unmount();
+        await renderNotice();
+        expect(fetchMock).toHaveBeenCalledTimes(5);
+        expect(screen.queryByRole('status')).toBeNull();
+      }
+    });
+
+    it.each([false, true])('honors a legacy dismissal with an incomplete census: %s', async incomplete => {
+      window.localStorage.setItem(`forestgeo:dismissed-interrupted-upload:${SESSION_ID}`, '1');
+      answerEveryRequestWith(interrupted(SESSION_ID, incomplete));
+      await renderNotice();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(screen.queryByRole('status')).toBeNull();
     });
 
-    it('stops polling once the notice is dismissed', async () => {
-      answerEveryRequestWith(interrupted(SESSION_ID, false));
+    it('polls after dismissal, keeps the same session hidden and shows a new interruption', async () => {
+      answerEveryRequestWith(interrupted(SESSION_ID, true), interrupted(SESSION_ID, true), interrupted(NEXT_SESSION_ID, false));
       await renderNotice();
       expect(fetchMock).toHaveBeenCalledTimes(1);
 
       fireEvent.click(screen.getByRole('button', { name: /dismiss/i }));
-      await advance(POLL_INTERVAL_MS * 3);
+      await advance(POLL_INTERVAL_MS - 1);
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      await advance(1);
+      expect(fetchMock, 'dismissing the notice leaves the next lookup scheduled').toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('status')).toBeNull();
+      await advance(POLL_INTERVAL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(screen.getByRole('status').textContent).toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusUntouched);
     });
   });
 
@@ -246,11 +305,49 @@ describe('InterruptedUploadNotice', () => {
       expect(screen.queryByRole('status')).toBeNull();
     });
 
-    it('does not poll when the answer is none', async () => {
-      answerEveryRequestWith(NONE);
+    it.each([false, true])('discovers danger 15 seconds after a clean answer, with a first-seen failed job in the badge: %s', async listed => {
+      let badgeRequests = 0;
+      let noticeRequests = 0;
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.startsWith('/api/uploadjobs?')) {
+          badgeRequests++;
+          return jsonResponse({ jobs: listed && badgeRequests > 1 ? [jobWithStatus('failed')] : [] });
+        }
+        noticeRequests++;
+        return jsonResponse(noticeRequests === 1 ? NONE : interrupted(SESSION_ID, true));
+      });
+      render(
+        <>
+          <UploadJobStatusBadge schema={SCHEMA} plotID={PLOT_ID} censusID={CENSUS_ID} />
+          <InterruptedUploadNotice {...defaultProps} />
+        </>
+      );
+      await settle();
+      expect([noticeRequests, badgeRequests]).toEqual([1, 1]);
+      await advance(POLL_INTERVAL_MS - 1);
+      expect([noticeRequests, badgeRequests]).toEqual([1, 2]);
+      expect(screen.queryByText(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete)).toBeNull();
+      await advance(1);
+      expect(badgeRequests).toBe(2);
+      expect.soft(noticeRequests, 'the visible notice refreshes at 15 seconds without a job-finished event').toBe(2);
+      expect(screen.queryByText(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete), 'the second lookup shows danger').not.toBeNull();
+    });
+
+    it('pauses while hidden, refreshes immediately on return and restarts the interval', async () => {
+      answerEveryRequestWith(NONE, interrupted(SESSION_ID, true), NONE);
       await renderNotice();
+      await advance(POLL_INTERVAL_MS - 1);
+      await setVisibility('hidden');
       await advance(POLL_INTERVAL_MS * 4);
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      await setVisibility('visible');
+      expect(fetchMock, 'returning to the page triggers a lookup immediately').toHaveBeenCalledTimes(2);
+      expect(screen.getByText(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete)).toBeTruthy();
+      await advance(POLL_INTERVAL_MS - 1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await advance(1);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(screen.queryByRole('status')).toBeNull();
     });
 
     it('stops asking when the component unmounts', async () => {
@@ -275,15 +372,6 @@ describe('InterruptedUploadNotice', () => {
   });
 
   describe('a background upload that finishes while the notice is mounted', () => {
-    const thisScope = { siteSchema: SCHEMA, plotID: PLOT_ID, censusID: CENSUS_ID };
-
-    async function announce(scope: typeof thisScope) {
-      await act(async () => {
-        announceFinishedUploadJobs(scope);
-      });
-      await settle();
-    }
-
     it('asks once more after a finished-job announcement for this census, and shows the notice the answer reports', async () => {
       answerEveryRequestWith(NONE, interrupted(SESSION_ID, true));
       await renderNotice();
@@ -329,18 +417,6 @@ describe('InterruptedUploadNotice', () => {
     });
 
     it('shows the notice when the badge sees the running upload fail for good', async () => {
-      const BACKGROUND_JOB_ID = 31;
-      const jobWithStatus = (status: string) => ({
-        jobID: BACKGROUND_JOB_ID,
-        status,
-        phase: status,
-        percentComplete: 0,
-        totalFiles: 1,
-        processedRows: 0,
-        failedRows: 0,
-        lastError: null,
-        updatedAt: new Date().toISOString()
-      });
       let jobStatus = 'running';
       const lookupAnswers = [NONE, interrupted(SESSION_ID, true)];
       fetchMock.mockImplementation(async (url: string) =>
@@ -414,19 +490,63 @@ describe('InterruptedUploadNotice', () => {
       await advance(POLL_INTERVAL_MS * 2);
       expect(fetchMock).not.toHaveBeenCalled();
     });
+
+    it('does not overlap a slow lookup and ignores its late answer after a dialog pause', async () => {
+      let answerPending!: (response: Response) => void;
+      answerEveryRequestWith(NONE);
+      fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => (answerPending = resolve)));
+      const view = await renderNotice();
+      await advance(POLL_INTERVAL_MS);
+      expect(fetchMock, 'the first request is still pending').toHaveBeenCalledTimes(1);
+
+      view.rerender(<InterruptedUploadNotice {...defaultProps} isUploadDialogOpen />);
+      await advance(POLL_INTERVAL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      view.rerender(<InterruptedUploadNotice {...defaultProps} />);
+      await settle();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        answerPending(jsonResponse(interrupted(SESSION_ID, true)));
+      });
+      expect(screen.queryByRole('status'), 'the request from before the pause cannot overwrite the fresh answer').toBeNull();
+    });
   });
 
   describe('failed requests', () => {
-    it('logs a refusal that will not pass, shows nothing, and stops asking', async () => {
-      fetchMock.mockImplementation(async () => jsonResponse({ error: 'forbidden' }, HTTP_FORBIDDEN));
-      await renderNotice();
+    it.each([
+      { failure: '400', response: () => jsonResponse({}, HTTPResponses.BAD_REQUEST) },
+      { failure: '401', response: () => jsonResponse({}, HTTPResponses.UNAUTHORIZED) },
+      { failure: '403', response: () => jsonResponse({}, HTTPResponses.FORBIDDEN) },
+      { failure: 'unknown status', response: () => jsonResponse({ status: 'surprise' }) },
+      { failure: 'invalid fields', response: () => jsonResponse({ status: INTERRUPTED_UPLOAD_STATUS.interrupted, sessionID: SESSION_ID }) },
+      { failure: 'invalid JSON', response: () => new Response('{') }
+    ])('clears and stops after $failure until the scope changes', async ({ response }) => {
+      answerEveryRequestWith(interrupted(SESSION_ID, true));
+      const view = await renderNotice();
+      expect(screen.getByText(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete)).toBeTruthy();
+      fetchMock.mockImplementation(async () => response());
+      await advance(POLL_INTERVAL_MS);
       expect(screen.queryByRole('status')).toBeNull();
       expect(vi.mocked(ailogger.error)).toHaveBeenCalled();
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-
+      expect(fetchMock).toHaveBeenCalledTimes(2);
       await advance(POLL_INTERVAL_MS * 2);
+      expect(fetchMock, 'the interval stops').toHaveBeenCalledTimes(2);
+      await setVisibility('hidden');
+      await setVisibility('visible');
+      expect.soft(fetchMock, 'returning to the page does not retry a terminal failure').toHaveBeenCalledTimes(2);
+      await announce(thisScope);
+      expect.soft(fetchMock, 'a matching finish does not retry a terminal failure').toHaveBeenCalledTimes(2);
+      view.rerender(<InterruptedUploadNotice {...defaultProps} isUploadDialogOpen />);
+      view.rerender(<InterruptedUploadNotice {...defaultProps} />);
+      await settle();
+      expect.soft(fetchMock, 'closing the dialog does not retry a terminal failure').toHaveBeenCalledTimes(2);
 
-      expect(fetchMock, 'a 403 will not pass by asking again, so the polling stops').toHaveBeenCalledTimes(1);
+      fetchMock.mockClear();
+      answerEveryRequestWith(interrupted(NEXT_SESSION_ID, true));
+      view.rerender(<InterruptedUploadNotice {...defaultProps} censusID={OTHER_CENSUS_ID} />);
+      await settle();
+      expect(requestedUrls()).toEqual([`${INTERRUPTED_UPLOAD_ENDPOINT}?schema=${SCHEMA}&plotID=${PLOT_ID}&censusID=${OTHER_CENSUS_ID}`]);
+      expect(screen.getByText(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusMayBeIncomplete)).toBeTruthy();
     });
 
     it('asks again after a lost connection, because the drop that ended the upload may still be there', async () => {
@@ -517,13 +637,6 @@ describe('InterruptedUploadNotice', () => {
 
       expect(fetchMock).toHaveBeenCalledTimes(3);
       expect(screen.getByRole('status').textContent, 'a later session with a new id is shown').toContain(INTERRUPTED_UPLOAD_NOTICE_TEXT.censusUntouched);
-    });
-
-    it('logs an answer of an unknown shape and shows nothing', async () => {
-      fetchMock.mockImplementation(async () => jsonResponse({ status: 'surprise' }));
-      await renderNotice();
-      expect(screen.queryByRole('status')).toBeNull();
-      expect(vi.mocked(ailogger.error)).toHaveBeenCalled();
     });
   });
 });
