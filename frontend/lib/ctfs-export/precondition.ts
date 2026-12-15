@@ -30,6 +30,7 @@ import type { Connection, RowDataPacket } from 'mysql2/promise';
 import {
   ALL_MEASUREMENT_LINK_ALIASES,
   EXPORTABLE_IN_MEASUREMENT_GRAPH,
+  EXPORTABLE_ROW_CONDITION,
   exportableMeasurementIdSelect,
   joinMeasurementLinks,
   measurementLinksMatched,
@@ -84,6 +85,7 @@ export type PreconditionFailureKind =
   | 'inactive-join'
   | 'missing-link'
   | 'unknown-attribute-code'
+  | 'omitted-stem-codes'
   | 'missing-taxonomy-fields'
   | 'string-too-long'
   | 'zero-exportable-rows'
@@ -96,6 +98,7 @@ const WARNING_PRECONDITION_KIND_LIST = [
   'no-stem-guid',
   'inactive-join',
   'missing-link',
+  'omitted-stem-codes',
   'insufficient-exportable-rows'
 ] as const;
 
@@ -124,6 +127,8 @@ export interface PreconditionFailure {
   /** CoreMeasurementIDs of disqualifying rows, capped at MAX_DISPLAY_FAILURES. */
   coreMeasurementIds: number[];
 }
+
+export type PublishWarningEntry = PreconditionFailure & { blocking?: true };
 
 export interface PreconditionInput {
   schema: string;
@@ -167,6 +172,7 @@ export interface PublishBlockerCount {
  *        message, because the ID list is capped;
  *      • exported-with-unresolved-error — the opposite case: rows the export DOES ship
  *        although they still carry an open measurement_error_log entry;
+ *      • omitted-stem-codes — exportable rows with raw codes that lack active links;
  *      • insufficient-exportable-rows — less than MIN_EXPORTABLE_FRACTION of the census's
  *        active rows is exportable. The artifact still loads; the export route makes a
  *        real publish acknowledge the shortfall instead of blocking it (#545).
@@ -257,13 +263,26 @@ function missingLinkMessage(flaggedCount: number): string {
   return `${flaggedCount} ${noun} left out because ${possessive} tree, quadrat, species, genus or family link is missing`;
 }
 
+// Match String.prototype.trim, including whitespace that MySQL TRIM leaves intact.
+const STEM_CODE_TRIM_CHARACTERS = '\u0009-\u000D\u0020\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF';
+// Unix line endings keep $ from matching before a final U+0085, which JS trim preserves.
+const TRIMMED_STEM_CODE = `REGEXP_REPLACE(raw_codes.token, '^[${STEM_CODE_TRIM_CHARACTERS}]+|[${STEM_CODE_TRIM_CHARACTERS}]+$', '', 1, 0, 'u')`;
+
+function omittedStemCodesMessage(flaggedCount: number): string {
+  const measurements = flaggedCount === 1 ? 'measurement is' : 'measurements are';
+  return (
+    `Unrecognized stem codes are omitted. ${flaggedCount} ${measurements} published without codes that lack a matching link. ` +
+    'Valid linked codes are retained.'
+  );
+}
+
 /** The census's measurements every row check starts from; the WHERE is bound [plotId, censusId]. */
 export const MEASUREMENT_SCOPE_FROM = `FROM ??.coremeasurements cm
        JOIN ??.census c ON c.CensusID = cm.CensusID`;
 export const MEASUREMENT_SCOPE_WHERE = 'c.PlotID = ? AND cm.CensusID = ? AND cm.IsActive = 1';
 
 /**
- * Row-level precondition checks 1-7b, one declaration each. checkFinishedCensus
+ * Row-level precondition checks, one declaration each. checkFinishedCensus
  * renders each through rowCheckFromWhere as a capped ID query. The overview
  * (countPublishPreconditions, export-preview.ts) counts the measurement-graph
  * checks in one LEFT JOIN pass and each related-rows check through
@@ -375,6 +394,30 @@ export const PRECONDITION_ROW_CHECKS: readonly PreconditionRowCheck[] = [
     joinShape: 'related-rows',
     relatedRowsJoin: joinMeasurementLinks(ALL_MEASUREMENT_LINK_ALIASES, 'LEFT JOIN'),
     condition: MISSING_LINK_CONDITION
+  },
+  {
+    kind: 'omitted-stem-codes',
+    message: omittedStemCodesMessage,
+    joinShape: 'related-rows',
+    relatedRowsJoin: joinMeasurementLinks(ALL_MEASUREMENT_LINK_ALIASES, 'JOIN'),
+    condition: `${EXPORTABLE_ROW_CONDITION}
+          AND cm.RawCodes IS NOT NULL
+          AND CHAR_LENGTH(cm.RawCodes) > 0
+          AND EXISTS (
+            SELECT 1
+              FROM JSON_TABLE(
+                CONCAT('[', REPLACE(JSON_QUOTE(COALESCE(cm.RawCodes, '')), ';', '","'), ']'),
+                '$[*]' COLUMNS (token VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$')
+              ) AS raw_codes
+             WHERE CHAR_LENGTH(${TRIMMED_STEM_CODE}) > 0
+               AND NOT EXISTS (
+                 SELECT 1
+                   FROM ??.cmattributes cma
+                   JOIN ??.attributes a ON a.Code = cma.Code AND a.IsActive = 1
+                  WHERE cma.CoreMeasurementID = cm.CoreMeasurementID
+                    AND a.Code = ${TRIMMED_STEM_CODE} COLLATE utf8mb4_0900_ai_ci
+               )
+          )`
   }
 ];
 

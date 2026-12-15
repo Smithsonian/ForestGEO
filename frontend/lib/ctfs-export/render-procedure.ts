@@ -21,7 +21,7 @@ import {
   renderPostLoadViewFullTableCall
 } from '../csv-to-sql-v2';
 import type { MeasurementStagingRow, AttributeStagingRow } from '../csv-to-sql-shared';
-import type { PreconditionFailure } from './precondition';
+import { partitionPreconditionFailures, type PreconditionFailure } from './precondition';
 import { buildProcedureName, buildLockName } from './identifier-safety';
 
 const MEASUREMENTS_TABLE = 'staging_measurements';
@@ -43,9 +43,9 @@ export interface RenderArtifactInput {
   measurementRows: MeasurementStagingRow[];
   attributeRows: AttributeStagingRow[];
   /**
-   * Precondition failures to surface as NON-BLOCKING warnings in a dry-run
-   * artifact header (D6). Ignored for non-dry-run renders. Each line names the
-   * kind, message, and the sampled CoreMeasurementIDs (capped upstream).
+   * Precondition failures to group as warnings and blockers in the dry-run
+   * artifact header. Each line names the kind, message, and sampled
+   * CoreMeasurementIDs (capped upstream).
    */
   preconditionWarnings?: PreconditionFailure[];
 }
@@ -90,14 +90,21 @@ export function renderArtifact(input: RenderArtifactInput): RenderArtifactResult
     plotCensusNumber: input.plotCensusNumber
   });
 
-  // Header carries generation metadata between BEGIN HEADER and END HEADER markers
-  const warningLines =
-    input.reloadDryRun && input.preconditionWarnings && input.preconditionWarnings.length > 0
-      ? [
-          '-- DRY-RUN PRECONDITION WARNINGS (would block a real publish):',
-          ...input.preconditionWarnings.map(w => `--   ${w.kind} - ${w.message} - listed CoreMeasurementIDs: ${w.coreMeasurementIds.join(', ')}`)
-        ]
-      : [];
+  const preconditionLines: string[] = [];
+  if (input.reloadDryRun && input.preconditionWarnings) {
+    const { warnings, blocking } = partitionPreconditionFailures(input.preconditionWarnings);
+    const groups = [
+      { heading: '-- DRY-RUN PRECONDITION WARNINGS:', reasons: warnings },
+      { heading: '-- DRY-RUN PRECONDITION BLOCKERS (would block a real publish):', reasons: blocking }
+    ];
+    for (const { heading, reasons } of groups) {
+      if (reasons.length === 0) continue;
+      preconditionLines.push(
+        heading,
+        ...reasons.map(reason => `--   ${reason.kind} - ${reason.message} - listed CoreMeasurementIDs: ${reason.coreMeasurementIds.join(', ')}`)
+      );
+    }
+  }
 
   const header = [
     '-- BEGIN HEADER',
@@ -110,7 +117,7 @@ export function renderArtifact(input: RenderArtifactInput): RenderArtifactResult
     `-- Measurement rows: ${input.measurementRows.length}`,
     `-- Attribute rows: ${input.attributeRows.length}`,
     `-- Options: allowReload=${input.allowReload} reloadDryRun=${input.reloadDryRun}`,
-    ...warningLines,
+    ...preconditionLines,
     '-- END HEADER',
     ''
   ].join('\n');

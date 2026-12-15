@@ -22,6 +22,7 @@ import {
   MIN_EXPORTABLE_FRACTION,
   partitionPreconditionFailures,
   isBlockingPreconditionKind,
+  WARNING_PRECONDITION_KINDS,
   type BlockingKindClassifier,
   type BlockingPreconditionKind,
   type PreconditionFailure
@@ -41,6 +42,35 @@ const SEED_PATH = path.resolve(__dirname, '../../tests/fixtures/ctfs-export/app-
 
 const CENSUS_ID = 1;
 const PLOT_ID = 1;
+const OMITTED_CODES_KIND = 'omitted-stem-codes';
+const JS_TRIM_CHARACTERS = [
+  '\u0009',
+  '\u000A',
+  '\u000B',
+  '\u000C',
+  '\u000D',
+  '\u0020',
+  '\u00A0',
+  '\u1680',
+  '\u2000',
+  '\u2001',
+  '\u2002',
+  '\u2003',
+  '\u2004',
+  '\u2005',
+  '\u2006',
+  '\u2007',
+  '\u2008',
+  '\u2009',
+  '\u200A',
+  '\u2028',
+  '\u2029',
+  '\u202F',
+  '\u205F',
+  '\u3000',
+  '\uFEFF'
+];
+const NON_TRIM_CONTROLS = ['\u0085', '\u200B', '\u180E'];
 
 // Unique DB name per test process to avoid cross-run collisions.
 const DB_NAME = `forestgeo_precondition_${process.pid}_${Date.now()}`;
@@ -96,6 +126,74 @@ describe('checkFinishedCensus', () => {
       expect(result.count, 'count should reflect the single exportable row').toBe(1);
       expect(result.totalActiveCount, 'the single seed row is the only active measurement').toBe(1);
     }
+  });
+
+  it('keeps a census with only matching and empty raw tokens clean', async () => {
+    await conn.query('UPDATE coremeasurements SET RawCodes = ? WHERE CoreMeasurementID = 1', [' ;\tli\u00A0;\u3000;']);
+
+    const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
+
+    expect(result, 'case, padding and empty parts do not omit a linked code').toEqual({ ok: true, count: 1, totalActiveCount: 1 });
+  });
+
+  it('warns once per eligible measurement whose nonblank raw tokens lack active links', async () => {
+    const wideCode = 'ABCDEFGHIJ';
+    await conn.query("INSERT INTO attributes (Code, Description, IsActive) VALUES ('A', 'linked', 1), ('D', 'unlinked', 1), (?, 'full width', 1)", [wideCode]);
+    await conn.query(`INSERT INTO stems (StemGUID, TreeID, QuadratID, CensusID, StemTag, LocalX, LocalY, IsActive)
+      VALUES (2, NULL, 1, 1, 'no tree', 1, 1, 1), (3, 1, 1, 1, 'inactive', 1, 1, 0)`);
+
+    interface CodeCase {
+      name: string;
+      raw: string | null;
+      linked?: string;
+      omitted?: boolean;
+      isActive?: number;
+      isValidated?: boolean;
+      stemGUID?: number;
+    }
+    const cases: CodeCase[] = [
+      { name: 'mixed', raw: 'A;QQ', linked: 'A', omitted: true },
+      { name: 'several missing tokens on one row', raw: 'QQ;ZZ;QQ;;', omitted: true },
+      { name: 'known code without a link', raw: 'D', omitted: true },
+      { name: 'comma stays within one token even when each half is linked', raw: 'A,A', linked: 'A', omitted: true },
+      { name: 'empty', raw: '' },
+      { name: 'blank parts', raw: ' \t;\r\n;\u00A0;' },
+      { name: 'NULL', raw: null },
+      { name: 'lowercase', raw: 'a', linked: 'A' },
+      { name: 'padded unknown', raw: 'A; \t\r\n\u00A0QQ\u3000 ', linked: 'A', omitted: true },
+      { name: 'repeated valid tokens and empty parts', raw: ';A;; A ;A;', linked: 'A' },
+      { name: 'quoted and backslash token', raw: 'A;Q"Q\\Z', linked: 'A', omitted: true },
+      { name: '255-character token with a known ten-character prefix', raw: wideCode.padEnd(255, 'Z'), linked: wideCode, omitted: true },
+      { name: 'inactive measurement', raw: 'QQ', isActive: 0 },
+      { name: 'unvalidated measurement', raw: 'QQ', isValidated: false },
+      { name: 'missing tree', raw: 'QQ', stemGUID: 2 },
+      { name: 'inactive stem', raw: 'QQ', stemGUID: 3 },
+      ...JS_TRIM_CHARACTERS.map(char => ({ name: `trim U+${char.charCodeAt(0).toString(16)}`, raw: `${char}A${char}`, linked: 'A' })),
+      ...NON_TRIM_CONTROLS.map(char => ({
+        name: `standalone U+${char.charCodeAt(0).toString(16)}`,
+        raw: char,
+        omitted: true
+      }))
+    ];
+    const rows = cases.map((fixture, index) => ({ ...fixture, id: 201 + index }));
+    await conn.query(
+      `INSERT INTO coremeasurements (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive, RawCodes)
+       VALUES ?`,
+      [rows.map(row => [row.id, CENSUS_ID, row.stemGUID ?? 1, row.isValidated ?? true, '2024-07-01', row.id, 1.3, row.isActive ?? 1, row.raw])]
+    );
+    await conn.query('INSERT INTO cmattributes (CoreMeasurementID, Code) VALUES ?', [rows.flatMap(row => (row.linked ? [[row.id, row.linked]] : []))]);
+
+    const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
+    const reasons = result.ok ? [] : result.reasons;
+    const warning = reasons.find(({ kind }: { kind: string }) => kind === OMITTED_CODES_KIND);
+    const expected = rows.filter(row => row.omitted);
+    expect(warning, 'eligible rows with missing tokens should report omitted-stem-codes').toBeDefined();
+    expect(
+      warning?.coreMeasurementIds.slice().sort((a, b) => a - b),
+      expected.map(row => `${row.id} ${row.name}`).join(', ')
+    ).toEqual(expected.map(row => row.id));
+    expect(warning?.message).toMatch(new RegExp(`\\b${expected.length} measurements\\b`));
+    expect(partitionPreconditionFailures(reasons).blocking).toEqual([]);
   });
 
   it('treats the route plotId as part of the export scope', async () => {
@@ -697,6 +795,7 @@ describe('checkFinishedCensus', () => {
     ] as const) {
       expect(isBlockingPreconditionKind(kind), `${kind} should be a WARNING`).toBe(false);
     }
+    expect([...WARNING_PRECONDITION_KINDS], `${OMITTED_CODES_KIND} should be a WARNING`).toContain(OMITTED_CODES_KIND);
     // Destination-integrity: an artifact violating these breaks the CTFS load → block.
     for (const kind of ['unknown-attribute-code', 'missing-taxonomy-fields', 'string-too-long', 'zero-exportable-rows'] as const) {
       expect(isBlockingPreconditionKind(kind), `${kind} should be BLOCKING`).toBe(true);
