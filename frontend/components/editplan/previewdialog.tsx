@@ -23,7 +23,7 @@ import {
 import { EditPlan, Effect, SEVERITY_RANK, Severity } from '@/config/editplan/types';
 import EditEffectRow from './editeffectrow';
 import type { EditTimingObserver } from '@/app/hooks/useEditPreviewFlow';
-import { isTimingElementVisible, observeTimingFrame } from '@/components/datagrids/useSpeciesTiming';
+import { isTimingElementVisible, observeTimingFrame } from '@/lib/telemetry/interaction-frame';
 
 interface PreviewDialogProps {
   plan: EditPlan;
