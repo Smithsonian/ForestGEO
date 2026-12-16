@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -22,6 +22,8 @@ import {
 } from '@mui/joy';
 import { EditPlan, Effect, SEVERITY_RANK, Severity } from '@/config/editplan/types';
 import EditEffectRow from './editeffectrow';
+import type { EditTimingObserver } from '@/app/hooks/useEditPreviewFlow';
+import { isTimingElementVisible, observeTimingFrame } from '@/lib/telemetry/interaction-frame';
 
 interface PreviewDialogProps {
   plan: EditPlan;
@@ -32,6 +34,7 @@ interface PreviewDialogProps {
   // returned a 409 plan-hash drift. Triggers a banner + resets the typed-
   // confirm input so the user can't re-Apply without re-reading.
   wasRefreshed?: boolean;
+  timing?: EditTimingObserver;
 }
 
 const SEVERITY_GROUP_ORDER: Severity[] = ['destructive', 'warn', 'info'];
@@ -73,7 +76,7 @@ function formatValue(value: unknown): string {
   }
 }
 
-export default function PreviewDialog({ plan, onConfirm, onCancel, busy, wasRefreshed }: PreviewDialogProps) {
+export default function PreviewDialog({ plan, onConfirm, onCancel, busy, wasRefreshed, timing }: PreviewDialogProps) {
   const orderedEffects = sortEffectsBySeverity(plan.effects);
   const isBlocked = plan.canApply === false || (plan.errors ?? []).some(error => error.blocking);
   const isDestructive = plan.maxSeverity === 'destructive' && !isBlocked;
@@ -89,6 +92,21 @@ export default function PreviewDialog({ plan, onConfirm, onCancel, busy, wasRefr
   const confirmText = typedConfirmMatchesCurrentDelivery ? typedConfirm.text : '';
 
   const typedConfirmSatisfied = !isDestructive || confirmText.trim().toUpperCase() === DESTRUCTIVE_CONFIRM_TOKEN;
+
+  const applyRef = useRef<HTMLButtonElement>(null);
+  const applyDisabled = busy || isBlocked || !typedConfirmSatisfied;
+  useEffect(() => {
+    const handle = timing?.handle();
+    if (!handle || busy) return;
+    handle.pauseInactivity();
+    return observeTimingFrame(handle, () => {
+      const button = applyRef.current;
+      const dialog = button?.closest<HTMLElement>('[role="dialog"]');
+      if (!dialog || !isTimingElementVisible(dialog)) return;
+      handle.mark('reviewVisible');
+      if (button && !button.disabled && isTimingElementVisible(button)) handle.mark('applyUsable');
+    });
+  }, [applyDisabled, busy, plan, timing]);
 
   return (
     <Modal open={true} onClose={busy ? undefined : onCancel}>
@@ -214,7 +232,8 @@ export default function PreviewDialog({ plan, onConfirm, onCancel, busy, wasRefr
               variant="solid"
               color={isDestructive ? 'danger' : 'primary'}
               onClick={onConfirm}
-              disabled={busy || isBlocked || !typedConfirmSatisfied}
+              ref={timing ? applyRef : undefined}
+              disabled={applyDisabled}
               loading={busy}
               data-testid="edit-preview-apply"
             >

@@ -16,6 +16,7 @@ import { assertCanEditMeasurementScope, assertNoActiveMeasurementScopeConflict, 
 import { InvalidClearError, InvalidFieldValueError } from '@/config/editplan/fieldpolicy';
 import { assertSessionMayEdit, PendingUserEditForbiddenError } from '@/config/editplan/authorization';
 import { requireSession } from '@/lib/auth-helpers';
+import { formatEditServerTiming, isLocalEditTimingRequest } from '@/lib/telemetry/edit-server-timing';
 
 export const runtime = 'nodejs';
 
@@ -93,7 +94,12 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
       analyzeEditMs: Math.round(tAnalyze - tScopeProbe),
       totalMs: Math.round(tAnalyze - tEntry)
     });
-    return NextResponse.json(plan, { status: HTTPResponses.OK });
+    const response = NextResponse.json(plan, { status: HTTPResponses.OK });
+    if (process.env.FORESTGEO_LOCAL_TIMING === '1' && isLocalEditTimingRequest(request)) {
+      const timing = formatEditServerTiming({ auth: tAuth - tEntry, scope: tScopeProbe - t0, analyze: tAnalyze - tScopeProbe });
+      if (timing) response.headers.set('Server-Timing', timing);
+    }
+    return response;
   } catch (err) {
     if (err instanceof ScopeAccessError) {
       return NextResponse.json({ error: 'scope forbidden' }, { status: HTTPResponses.FORBIDDEN });

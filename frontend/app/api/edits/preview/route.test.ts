@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
 import { POST } from './route';
 
 const mocks = vi.hoisted(() => {
@@ -264,5 +265,87 @@ describe('POST /api/edits/preview', () => {
       role: 'field crew'
     });
     expect(mocks.closeConnection).toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/edits/preview local Server-Timing', () => {
+  const local = 'http://localhost:3000';
+  const optIn = { host: 'localhost:3000', 'X-ForestGeo-Local-Timing': '1' };
+
+  function request(origin: string, headers: HeadersInit) {
+    return new NextRequest(origin + '/api/edits/preview', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(VALID_BODY)
+    });
+  }
+
+  afterEach(() => vi.unstubAllEnvs());
+
+  it.each<{ name: string; flag: string | undefined; origin: string; headers: HeadersInit; enabled?: boolean }>([
+    { name: 'fully opted in', flag: '1', origin: local, headers: optIn, enabled: true },
+    { name: 'runtime flag unset', flag: undefined, origin: local, headers: optIn },
+    { name: 'runtime flag malformed', flag: 'true', origin: local, headers: optIn },
+    { name: 'missing Host', flag: '1', origin: local, headers: { 'X-ForestGeo-Local-Timing': '1' } },
+    { name: 'mismatched authority', flag: '1', origin: local, headers: { ...optIn, host: 'localhost:3001' } },
+    { name: 'case variant Host', flag: '1', origin: local, headers: { ...optIn, host: 'LOCALHOST:3000' } },
+    { name: 'external Host', flag: '1', origin: local, headers: { ...optIn, host: 'example.invalid' } },
+    { name: 'external URL', flag: '1', origin: 'http://example.invalid', headers: optIn },
+    { name: 'HTTPS URL', flag: '1', origin: 'https://localhost:3000', headers: optIn },
+    { name: 'missing opt-in', flag: '1', origin: local, headers: { host: 'localhost:3000' } },
+    { name: 'duplicate opt-in', flag: '1', origin: local, headers: { ...optIn, 'X-ForestGeo-Local-Timing': '1, 1' } },
+    { name: 'forwarded from a proxy', flag: '1', origin: local, headers: { ...optIn, forwarded: 'host=example.invalid' } },
+    { name: 'conflicting forwarded host', flag: '1', origin: local, headers: { ...optIn, 'x-forwarded-host': 'example.invalid' } }
+  ])('keeps the successful response and cleanup with $name', async ({ flag, origin, headers, enabled }) => {
+    vi.stubEnv('FORESTGEO_LOCAL_TIMING', flag);
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    mocks.auth.mockImplementation(async () => {
+      now += 2;
+      return { user: { email: 'local@example.invalid', userStatus: 'field crew', sites: [] } };
+    });
+    mocks.isValidSchema.mockReturnValue(true);
+    mocks.assertCanEditMeasurementScope.mockImplementation(async () => {
+      now += 3;
+    });
+    mocks.assertNoActiveMeasurementScopeConflict.mockImplementation(async () => {
+      now += 4;
+    });
+    const body = { synthetic: 'preview' };
+    mocks.analyzeEdit.mockImplementation(async () => {
+      now += 11;
+      return body;
+    });
+
+    const response = await POST(request(origin, headers));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual(body);
+    expect(mocks.assertCanEditMeasurementScope).toHaveBeenCalledTimes(1);
+    expect(mocks.analyzeEdit).toHaveBeenCalledTimes(1);
+    expect(mocks.closeConnection).toHaveBeenCalledTimes(1);
+    expect(response.headers.get('Server-Timing')).toBe(enabled ? 'auth;dur=2, scope;dur=7, analyze;dur=11' : null);
+  });
+
+  it.each([undefined, '1'])('keeps authorization and downstream failure behavior with runtime flag %s', async flag => {
+    vi.stubEnv('FORESTGEO_LOCAL_TIMING', flag);
+    mocks.isValidSchema.mockReturnValue(true);
+    mocks.auth.mockResolvedValueOnce(null);
+    const unauthorized = await POST(request(local, optIn));
+    expect(unauthorized.status).toBe(401);
+    await expect(unauthorized.json()).resolves.toEqual({ error: 'unauthorized' });
+    expect(unauthorized.headers.has('Server-Timing')).toBe(false);
+    expect(mocks.assertCanEditMeasurementScope).not.toHaveBeenCalled();
+    expect(mocks.closeConnection).not.toHaveBeenCalled();
+
+    mocks.auth.mockResolvedValue({ user: { userStatus: 'field crew', sites: [] } });
+    mocks.assertCanEditMeasurementScope.mockResolvedValue(undefined);
+    mocks.assertNoActiveMeasurementScopeConflict.mockResolvedValue(undefined);
+    mocks.analyzeEdit.mockRejectedValue(new mocks.MockTargetNotFoundError(42));
+    const missing = await POST(request(local, optIn));
+    expect(missing.status).toBe(404);
+    await expect(missing.json()).resolves.toEqual({ error: 'target not found' });
+    expect(missing.headers.has('Server-Timing')).toBe(false);
+    expect(mocks.closeConnection).toHaveBeenCalledTimes(1);
   });
 });
