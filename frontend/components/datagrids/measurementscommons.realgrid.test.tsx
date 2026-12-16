@@ -119,12 +119,14 @@ const focusedField = () => (document.activeElement?.closest('[data-field]') as H
 
 async function renderRealGrid(userStatus: string, rows: Array<Record<string, unknown>> = [ROW]) {
   ctx.session.data.user.userStatus = userStatus;
-  render(
+  const grid = () => (
     <div style={{ width: 2400, height: 600 }}>
       <MeasurementsGridHarness initialRows={rows} gridColumns={MeasurementsSummaryViewGridColumns} />
     </div>
   );
+  const { rerender } = render(grid());
   await waitFor(() => expect(document.querySelector('.MuiDataGrid-row')).not.toBeNull());
+  return () => rerender(grid());
 }
 
 let currentRows: Array<Record<string, unknown>> = [ROW];
@@ -242,6 +244,15 @@ describe('MeasurementsCommons on the real DataGrid', () => {
     expect(screen.queryByRole(ACTION_ITEM_ROLE, { name: VIEW_DATA_TEXT.editRow })).not.toBeInTheDocument();
     await user.dblClick(cell('treeTag'));
     expect(cell('treeTag').querySelector('input')).toBeNull();
+  });
+
+  it('widens visible Actions from 64 to 92 px when a pending user becomes field crew', async () => {
+    const rerender = await renderRealGrid('pending');
+    expect(headerOf('actions')).toHaveStyle({ width: '64px' });
+    ctx.session.data.user.userStatus = 'field crew';
+    rerender();
+    expect(await screen.findByRole(ACTION_ITEM_ROLE, { name: VIEW_DATA_TEXT.editRow })).toBeVisible();
+    expect(headerOf('actions'), 'the Actions width should accommodate both row actions').toHaveStyle({ width: '92px' });
   });
 
   it('one-row lock (A23): while row 1 is edited, double-clicking or typing into row 2 opens no editor', async () => {

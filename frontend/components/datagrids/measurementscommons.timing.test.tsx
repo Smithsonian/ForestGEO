@@ -283,23 +283,36 @@ async function beginReview(user: User) {
   return screen.findByTestId('edit-preview-apply');
 }
 
-it.each(['partial', 'ambiguous', 'later addition'])('keeps a missing bound choice and its sibling draft when Save is blocked (%s)', async scenario => {
+it.each(['partial', 'keyboard partial', 'ambiguous', 'later addition'])('keeps unresolved drafts when Save is blocked (%s)', async scenario => {
   const user = userEvent.setup();
-  const draft = scenario === 'partial' ? 'QUR' : 'quru';
+  const keyboard = scenario === 'keyboard partial';
+  const partial = keyboard || scenario === 'partial';
+  const draft = partial ? 'QUR' : 'quru';
   let species = scenario === 'ambiguous' ? [...options, { SpeciesCode: 'QuRu' }] : [options[0]];
+  if (keyboard) stored = { ...ROW, attributes: '', measurementDate: '' };
   overrideResponses(url => (url.startsWith(SPECIES) ? json(species) : undefined));
   render(<Grid />);
   const input = await openSpeciesEditor(user);
   await replaceEditText(user, input, draft);
   const tag = within(cell('treeTag')).getByRole('combobox');
   await user.type(tag, 'X');
-  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  if (keyboard) {
+    await user.tab({ shift: true });
+    expect(document.activeElement?.closest('[data-field]')).toBe(cell('actions'));
+    await user.tab({ shift: true });
+    expect(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow })).toBeVisible();
+    expect(input).toHaveValue(draft);
+    expect(tag).toHaveValue(`${ROW.treeTag}X`);
+    await enterDbh(user, '13');
+    await user.tab();
+  } else await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
   expect(screen.queryByRole('button', { name: 'Save Changes' }), 'an unresolved code must block the whole row').not.toBeInTheDocument();
+  expect(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow })).toBeVisible();
   expect(input).toHaveValue(draft);
   expect(tag).toHaveValue(`${ROW.treeTag}X`);
   expect(posted(PREVIEW)).toHaveLength(0);
   expect(await screen.findByText('Choose a species from the list.')).toBeVisible();
-  if (scenario === 'partial') return;
+  if (partial) return;
 
   species = options;
   await user.click(screen.getByRole('button', { name: 'Retry species choices' }));
@@ -385,6 +398,53 @@ async function expectRecords(count: number) {
 }
 
 const cell = (field: string, id = ROW.id) => document.querySelector<HTMLElement>(`.MuiDataGrid-row[data-id="${id}"] [data-field="${field}"]`)!;
+
+it('keeps the first printable Tree Tag keystroke through Tab and preview', async () => {
+  const user = userEvent.setup();
+  render(<Grid />);
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  await user.click(cell('treeTag'));
+  await user.keyboard('7');
+  expect(await within(cell('treeTag')).findByRole('combobox')).toHaveValue('7');
+  await user.tab();
+  await saveChanges(user);
+  await waitFor(() => expect(posted(PREVIEW).map(({ init }) => JSON.parse(String(init?.body)).newRow)).toEqual([{ TreeTag: '7' }]));
+});
+
+it('keeps a dragged width through Codes publication and allows only removal after a failed refresh', async () => {
+  const user = userEvent.setup();
+  const codes = deferredResponse();
+  const attributes = '/api/fetchall/attributes/';
+  overrideResponses(url => (url.startsWith(attributes) ? codes.promise : undefined));
+  render(<Grid />);
+  try {
+    await openSpeciesEditor(user);
+    await user.click(within(cell('attributes')).getByRole('combobox'));
+    const treeHeader = () => document.querySelector<HTMLElement>('[role="columnheader"][data-field="treeTag"]')!;
+    const header = treeHeader();
+    const width = parseInt(header.style.width, 10);
+    vi.spyOn(header, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, width, 40));
+    fireEvent.mouseDown(header.querySelector('.MuiDataGrid-columnSeparator--sideRight')!, { clientX: width, buttons: 1 });
+    fireEvent.mouseMove(document, { clientX: width + 40, buttons: 1 });
+    fireEvent.mouseUp(document, { clientX: width + 40 });
+    expect(treeHeader()).toHaveStyle({ width: `${width + 40}px` });
+    expect(requests.filter(({ url }) => url.startsWith(attributes))).toHaveLength(1);
+    await act(async () => codes.resolve(json([{ Code: 'A' }, { Code: 'B' }])));
+    expect(await screen.findByRole('option', { name: 'B' })).toBeVisible();
+    expect(treeHeader()).toHaveStyle({ width: `${width + 40}px` });
+    overrideResponses(url => (url.startsWith(attributes) ? json([], 503) : undefined));
+    await act(async () => mutate(key => Array.isArray(key) && key[0] === 'select:attributes'));
+    expect(await screen.findByText('Could not load code choices.')).toBeVisible();
+    expect(requests.filter(({ url }) => url.startsWith(attributes))).toHaveLength(2);
+    await user.keyboard('{ArrowDown}');
+    expect(screen.queryByRole('option', { name: 'B' })).not.toBeInTheDocument();
+    expect(within(cell('attributes')).getByText('A')).toBeVisible();
+    await user.keyboard('{Backspace}');
+    expect(within(cell('attributes')).queryByText('A')).not.toBeInTheDocument();
+  } finally {
+    await act(async () => codes.resolve(json([])));
+  }
+});
 
 async function expectTagOptions(user: User, row: typeof ROW, absent?: typeof ROW) {
   for (const tag of tagFields) {
@@ -581,6 +641,7 @@ it.each([
     await user.click(input);
     await user.click(await screen.findByRole('option', { name: 'B' }));
   } else await replaceEditText(user, input, value);
+  if (field === 'measuredDBH') await user.tab();
   await saveChanges(user);
   expect(JSON.parse(String(posted(PREVIEW)[0].init?.body)).newRow).toEqual({ [canonical]: field === 'measuredDBH' ? Number(value) : value });
   await user.click(await screen.findByTestId('edit-preview-apply'));
@@ -1464,6 +1525,7 @@ it.each(['initial automatic', 'renewed 409'])('records already-current when the 
   render(<Grid />);
   await selectSpecies(user, await openSpeciesEditor(user));
   await enterDbh(user, '13');
+  await user.keyboard('{Enter}');
   await saveChanges(user);
   if (renewed) {
     await user.click(await screen.findByTestId('edit-preview-apply'));
