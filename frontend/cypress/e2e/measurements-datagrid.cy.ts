@@ -38,12 +38,20 @@ describe('Measurements Summary Grid', () => {
       ['treeTag', 'TREE101', 'TREE102'],
       ['stemTag', '001', '002']
     ]) {
-      cy.get(`${row} [data-field="${field}"] input[role="combobox"]`).click();
-      cy.contains('[role="option"]', present).should('be.visible');
-      cy.contains('[role="option"]', absent).should('not.exist');
+      const input = `${row} [data-field="${field}"] input[role="combobox"]`;
+      cy.get(input).click();
+      cy.get(`${input}[aria-expanded="true"][aria-controls]`).then($input => {
+        cy.get(`[role="listbox"][id="${$input.attr('aria-controls')}"]`)
+          .should('be.visible')
+          .within(() => {
+            cy.contains('[role="option"]', new RegExp(`^${present}$`)).should('be.visible');
+            cy.contains('[role="option"]', new RegExp(`^${absent}$`)).should('not.exist');
+          });
+      });
     }
     cy.get(`${row} button[aria-label="Cancel your changes"]`).click();
     cy.get(`${row} input[role="combobox"]`).should('not.exist');
+    cy.get(`${row} button[aria-label="Edit this row"]`).should('be.visible');
   });
 
   it('loads the View Data header, Show counts, search and grid rows', () => {

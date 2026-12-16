@@ -1514,6 +1514,10 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
 
   const editingRow = (gridRows as GridRowModel[]).find(row => rowModesModel[row.id]?.mode === GridRowModes.Edit);
   const blockedLists = editingRow && blocked?.id === editingRow.id ? resolveChoiceEdits(editingRow, choiceDrafts.get(editingRow.id), choices).missing : [];
+  useEffect(() => {
+    if (editingRow && blocked?.id === editingRow.id && !blockedLists.length) setBlocked(undefined);
+  }, [editingRow, blocked, blockedLists.length]);
+
   const toolbarCaption = editingRow
     ? VIEW_DATA_TEXT.captionEditing(String(editingRow.treeTag ?? EMPTY_CELL_DISPLAY), String(editingRow.stemTag ?? EMPTY_CELL_DISPLAY))
     : canEditRows
@@ -1694,16 +1698,31 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       >
         {renderAboveGrid?.(aboveGridControls)}
         {editingRow && (
-          <div role="alert">
-            {blockedLists.map(list => {
-              const label = list === 'species' ? 'species' : 'quadrat';
-              return (
-                <div key={list} role="status">
-                  {choiceIsReady(choices[list]) ? `Choose a ${label} from the list.` : `Keep your edit and try again when ${label} choices are available.`}
-                </div>
-              );
-            })}
-            <ChoiceNotices choices={choices} lists={editableChoiceLists} mismatchLists={blockedLists} />
+          <div>
+            <div role="alert">
+              {blockedLists.length > 0 && <div>Save blocked.</div>}
+              {blockedLists.map(list => {
+                const label = list === 'species' ? 'species' : 'quadrat';
+                const choice = choices[list];
+                return (
+                  <div key={list}>
+                    {!choice.enabled && <div>Could not load {label} choices without the required selection.</div>}
+                    {choice.status === 'loading' && <div>Loading {label} choices…</div>}
+                    {choice.status === 'empty' && <div>No {label} choices are available.</div>}
+                    {choice.status === 'failed' && <div>Could not load {label} choices.</div>}
+                    <div>
+                      {choiceIsReady(choice) ? `Choose a ${label} from the list.` : `Keep your edit and try again when ${label} choices are available.`}
+                    </div>
+                    {choice.enabled && (
+                      <button type="button" onClick={choice.retry} disabled={choice.pending} aria-busy={choice.pending}>
+                        Retry {label} choices
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <ChoiceNotices choices={choices} lists={editableChoiceLists.filter(list => !blockedLists.includes(list))} />
           </div>
         )}
         <Box sx={{ width: '100%', flexDirection: 'column', position: 'relative' }}>
