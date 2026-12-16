@@ -13,7 +13,7 @@ const ctx = vi.hoisted(() => {
   const noop = () => undefined;
   return {
     plot: { plotID: 1, plotName: 'Test Plot' },
-    census: { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] },
+    census: { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] },
     site: { schemaName: 'testschema', siteName: 'Test Site' },
     loading: { setLoading: noop },
     session: { data: { user: { userStatus: 'field crew' } }, status: 'authenticated' },
@@ -56,11 +56,6 @@ vi.mock('@/lib/db/definitions/taxonomies', async importOriginal => importOrigina
 vi.mock('@/lib/db/definitions/timekeeping', async importOriginal => importOriginal());
 vi.mock('@/lib/db/definitions/validations', async importOriginal => importOriginal());
 vi.mock('@/lib/db/definitions/admin', async importOriginal => importOriginal());
-vi.mock('@/components/client/clientmacros', async importOriginal => ({
-  ...(await importOriginal<typeof import('@/components/client/clientmacros')>()),
-  loadSelectableOptions: async () => undefined,
-  getSelectableOptionsForField: () => []
-}));
 vi.mock('@/app/hooks/useEditPreviewFlow', async importOriginal => ({
   ...(await importOriginal<typeof import('@/app/hooks/useEditPreviewFlow')>()),
   useEditPreviewFlow: () => ctx.editPreviewFlow
@@ -108,7 +103,7 @@ const ROW_HEIGHT_STYLE = '44px';
 const NEXT_MACROTASK_MS = 0;
 // One snapshot before the validation-error read lands and one after it replaces the faults.
 const FAULT_SNAPSHOTS_PER_ROW = 2;
-const ATTRIBUTES_QUERY_MARKER = '.attributes;';
+const ATTRIBUTES = '/api/fetchall/attributes/';
 const ATTRIBUTE_ROWS = [{ Code: 'A' }, { Code: 'B' }];
 // MUI's actions cell renders its items as menu items, not buttons.
 const ACTION_ITEM_ROLE = 'menuitem';
@@ -171,7 +166,9 @@ describe('MeasurementsCommons on the real DataGrid', () => {
           return isStemStateFiltered ? respond({ output: [], totalCount: 0 }) : respond({ output: currentRows, totalCount: currentRows.length });
         }
         if (url.startsWith('/api/validations/validationerrordisplay')) return respond({ failed: [] });
-        if (url === '/api/query') return respond(String(init?.body ?? '').includes(ATTRIBUTES_QUERY_MARKER) ? ATTRIBUTE_ROWS : [{ CountValid: 1 }]);
+        if (url === '/api/query') return respond([{ CountValid: 1 }]);
+        if (url.startsWith(ATTRIBUTES)) return respond(ATTRIBUTE_ROWS);
+        if (url.startsWith('/api/fetchall/')) return respond([]);
         return respond({});
       })
     );
@@ -179,7 +176,7 @@ describe('MeasurementsCommons on the real DataGrid', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    ctx.census = { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] };
+    ctx.census = { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] };
   });
 
   it('field crew: Actions first, Edit and Details per row, Tree Tag opens on double-click, Species does not', async () => {
@@ -214,11 +211,13 @@ describe('MeasurementsCommons on the real DataGrid', () => {
 
   it('stacks a notification above the details sheet, so a message raised while the sheet is open stays visible', async () => {
     const user = userEvent.setup();
-    const fetchWithPendingRows = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const fetchWithPendingRows = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.startsWith('/api/fixeddatafilter/')) return respond({ output: currentRows, totalCount: currentRows.length });
       if (url.startsWith('/api/validations/validationerrordisplay')) return respond({ failed: [] });
-      if (url === '/api/query') return respond(String(init?.body ?? '').includes(ATTRIBUTES_QUERY_MARKER) ? ATTRIBUTE_ROWS : [{ CountPending: 1 }]);
+      if (url === '/api/query') return respond([{ CountPending: 1 }]);
+      if (url.startsWith(ATTRIBUTES)) return respond(ATTRIBUTE_ROWS);
+      if (url.startsWith('/api/fetchall/')) return respond([]);
       return respond({});
     });
     vi.stubGlobal('fetch', fetchWithPendingRows);
@@ -349,7 +348,7 @@ describe('MeasurementsCommons on the real DataGrid', () => {
     await waitFor(() => expect(cell('treeTag').querySelector('input')).not.toBeNull());
     await user.click(screen.getByRole(ACTION_ITEM_ROLE, { name: VIEW_DATA_TEXT.saveRow }));
     expect(await screen.findByRole('dialog', { name: 'Save confirmation' })).toBeInTheDocument();
-    ctx.census = { plotCensusNumber: 2, dateRanges: [{ censusID: 2 }] };
+    ctx.census = { plotID: 1, plotCensusNumber: 2, censusIDs: [2], dateRanges: [{ censusID: 2 }] };
     rerender(grid());
     await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Save confirmation' })).not.toBeInTheDocument());
     // Let MUI's processRowUpdate continuation (useGridRowEditing.js:452-458) run before looking.

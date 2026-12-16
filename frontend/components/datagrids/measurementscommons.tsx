@@ -1,10 +1,10 @@
 // measurementcommons datagrid
 'use client';
-import React, { Dispatch, SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Dispatch, SetStateAction, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useDebouncedFilterModel } from '@/lib/datagrid/useDebouncedFilterModel';
 import { useIsMounted } from '@/app/hooks/useismounted';
 import { ErrorBoundary } from '@/components/errorboundary';
-import { isMuiRowEditCancelled } from '@/lib/muirowedit';
+import { isMuiRowEditCancelled, MUI_ROW_EDIT_CANCELLED_MESSAGE } from '@/lib/muirowedit';
 import {
   GridActionsCellItem,
   GridCellParams,
@@ -28,20 +28,7 @@ import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 import SaveIcon from '@mui/icons-material/Save';
 import CancelIcon from '@mui/icons-material/Close';
 import Box from '@mui/joy/Box';
-import {
-  Autocomplete,
-  Button,
-  CircularProgress,
-  DialogActions,
-  DialogContent,
-  DialogTitle,
-  Input,
-  Modal,
-  ModalDialog,
-  Stack,
-  Tooltip,
-  Typography
-} from '@mui/joy';
+import { Button, CircularProgress, DialogActions, DialogContent, DialogTitle, Input, Modal, ModalDialog, Stack, Tooltip, Typography } from '@mui/joy';
 import { designTokens } from '@/config/design-tokens';
 import { ALWAYS_VISIBLE_COLUMN_MENU_SX, StyledDataGrid } from '@/config/styleddatagrid';
 import { buildViewDataColumns, hideEmptyViewDataColumns } from '@/components/viewdata/viewdatacolumns';
@@ -75,8 +62,6 @@ import { getGridTypeLabel } from '@/config/macros/siteconfigs';
 import { applyFilterToColumns } from '@/components/datagrids/filtrationsystem';
 import { InputChip } from '@/components/client/datagridcolumns';
 import ValidationOverrideModal from '@/components/client/modals/validationoverridemodal';
-import MapperFactory from '@/config/datamapper';
-import { AttributesRDS, AttributesResult } from '@/lib/db/definitions/core';
 import ValidationCore from '@/components/client/validationcore';
 import SkipReEnterDataModal from '@/components/datagrids/skipreentrydatamodal';
 import CustomGridPagination, { DEFAULT_PAGE_SIZE_OPTIONS } from '@/components/datagrids/customgridpagination';
@@ -84,12 +69,21 @@ import InfiniteGridScrollBridge from '@/components/datagrids/infinitegridscrollb
 import { useInfiniteGridRows } from '@/components/datagrids/hooks/useinfinitegridrows';
 import { useReloadOnFinishedUploadJob } from '@/components/datagrids/hooks/usereloadonfinisheduploadjob';
 import { useDeleteAfterCancelGuard } from '@/components/datagrids/hooks/usedeleteaftercancelguard';
-import { getSelectableOptionsForField, loadSelectableOptions } from '@/components/client/clientmacros';
+import { ChoiceNotices } from '@/components/client/choicenotices';
+import { invalidateChoices, tagChoicesForDiff, type ChoiceList } from '@/lib/query/selectOptions';
+import { useSelectOptions, type ChoiceOptions, type SelectOptions } from '@/lib/query/useSelectOptions';
+import { FreeTextChoiceEditor } from './measurementchoiceeditor';
 import ailogger from '@/ailogger';
 import { EditOperationCancelledError, useEditPreviewFlow } from '@/app/hooks/useEditPreviewFlow';
 import PreviewDialog from '@/components/editplan/previewdialog';
 import UndoToast, { UndoRevertOutcome } from '@/components/editplan/undotoast';
-import { isFieldEditableByRole, isFieldEditableOnSurface } from '@/config/editplan/fieldpolicy';
+import {
+  FIELD_ALIASES_BY_SURFACE,
+  InvalidClearError,
+  isFieldEditableByRole,
+  isFieldEditableOnSurface,
+  normalizeFieldValue
+} from '@/config/editplan/fieldpolicy';
 import {
   buildMeasurementsFormCsv,
   buildMeasurementsTableCsv,
@@ -177,7 +171,7 @@ export function EditMeasurements({ params }: { params: GridRenderEditCellParams 
     }
   };
 
-  const handleBlur = () => {
+  const commitValue = () => {
     if (!isMountedRef.current) return;
     const parsed = parseFloat(value);
     // '', '-' and '.' are not numbers: leave the edit value alone rather than writing NaN.
@@ -194,7 +188,10 @@ export function EditMeasurements({ params }: { params: GridRenderEditCellParams 
       error={invalidMessage !== null}
       value={value}
       onChange={handleChange}
-      onBlur={handleBlur}
+      onBlur={commitValue}
+      onKeyDown={event => {
+        if (event.key === 'Tab' || event.key === 'Enter') commitValue();
+      }}
       size="sm"
       sx={{ width: '100%', height: '100%' }}
       type="text"
@@ -208,6 +205,100 @@ export type ViewDataMeasurementsCommonsProps = MeasurementsCommonsProps & {
   /** Shown in the empty-census overlay, e.g. the Add measurements menu. */
   emptyCensusAction?: React.ReactNode;
 };
+
+const choiceFields = { quadratName: 'quadrats', speciesCode: 'species', treeTag: 'trees', stemTag: 'stems' } as const;
+type ChoiceField = keyof typeof choiceFields;
+type ChoiceDraft = Partial<Record<ChoiceField, string>>;
+const editableChoiceLists: ChoiceList[] = ['attributes', ...Object.values(choiceFields)];
+const MeasurementChoicesContext = createContext<SelectOptions | null>(null);
+
+function MeasurementChoicesGrid({ choices, ...props }: React.ComponentProps<typeof StyledDataGrid> & { choices: SelectOptions }) {
+  return (
+    <MeasurementChoicesContext.Provider value={choices}>
+      <StyledDataGrid {...props} />
+    </MeasurementChoicesContext.Provider>
+  );
+}
+
+function isChoiceField(field: string): field is ChoiceField {
+  return Object.hasOwn(choiceFields, field);
+}
+
+function choiceIsReady(choice: ChoiceOptions) {
+  return choice.status === 'ready' && !choice.stale;
+}
+
+function resolveChoice(field: ChoiceField, text: string, original: unknown, choices: SelectOptions) {
+  if (text === String(original ?? '')) return original;
+  if (field === 'treeTag' || field === 'stemTag' || text === '') return text;
+  const choice = choices[choiceFields[field]];
+  if (!choiceIsReady(choice)) return undefined;
+  if (choice.options.includes(text)) return text;
+  const matches = choice.options.filter(option => option.toLowerCase() === text.toLowerCase());
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function resolveChoiceEdits(row: GridRowModel, draft: ChoiceDraft | undefined, choices: SelectOptions) {
+  const updates: GridRowModel = {};
+  const missing: ChoiceList[] = [];
+  for (const field of Object.keys(choiceFields)) {
+    if (!isChoiceField(field) || draft?.[field] === undefined) continue;
+    const text = draft[field];
+    const value = resolveChoice(field, text, row[field], choices);
+    if (value === undefined && text !== String(row[field] ?? '')) missing.push(choiceFields[field]);
+    else updates[field] = value;
+  }
+  return { updates, missing };
+}
+
+function MeasurementCodeCell({ params }: { params: GridRenderEditCellParams }) {
+  const { attributes } = useContext(MeasurementChoicesContext)!;
+  return <InputChip params={params} selectable={choiceIsReady(attributes) ? attributes.options : []} />;
+}
+
+function MeasurementChoiceCell({
+  params,
+  field,
+  drafts,
+  timing,
+  onDraftChange
+}: {
+  params: GridRenderEditCellParams;
+  field: ChoiceField;
+  drafts: Map<GridRowId, ChoiceDraft>;
+  timing: ReturnType<typeof useSpeciesTiming>;
+  onDraftChange: (id: GridRowId) => void;
+}) {
+  const choices = useContext(MeasurementChoicesContext)!;
+  const choice = choices[choiceFields[field]];
+  const { id, api } = params;
+  const [value] = useState(() => drafts.get(id)?.[field] ?? String(params.value ?? ''));
+  return (
+    <FreeTextChoiceEditor
+      value={value}
+      options={choiceIsReady(choice) ? choice.options : []}
+      onFocus={choice.focus}
+      forcePopupIcon={field === 'speciesCode' || field === 'quadratName'}
+      variant="soft"
+      sx={{ display: 'flex', flex: 1, width: '100%', height: '100%' }}
+      onIntent={(text, selected) => {
+        const previous = drafts.get(id);
+        drafts.set(id, { ...previous, [field]: text });
+        onDraftChange(id);
+        if (field !== 'speciesCode' || params.row.isNew) return;
+        const original = api.getRow(id)?.speciesCode;
+        const input = api.getCellElement(id, field)?.querySelector('input');
+        if (input) timing.input(id, original, text, selected, input, selected && previous?.speciesCode !== original ? 'select-retained' : undefined);
+      }}
+      onCommit={text => {
+        const row = api.getRow(id);
+        if (!row || api.getRowMode(id) !== GridRowModes.Edit) return;
+        const value = resolveChoice(field, text, row[field], choices);
+        if (value !== undefined) void api.setEditCellValue({ id, field, value });
+      }}
+    />
+  );
+}
 
 function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsProps>) {
   const {
@@ -251,6 +342,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     reject: (reason?: unknown) => void;
     newRow: GridRowModel;
     oldRow: GridRowModel;
+    scope: string;
     timing?: SpeciesSaveTiming;
   } | null>(null);
   const [isSaveHighlighted, setIsSaveHighlighted] = useState(false);
@@ -291,22 +383,17 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   );
   const [hasLoadedGrid, setHasLoadedGrid] = useState(false);
   const [sortModel, setSortModel] = useState<GridSortModel>([{ field: 'measurementDate', sort: 'asc' }]);
-  const [selectableAttributes, setSelectableAttributes] = useState<string[]>([]);
-  const [attributesMap, setAttributesMap] = useState<Map<string, AttributesRDS>>(new Map());
-  const [selectableOpts, setSelectableOpts] = useState<{ [optName: string]: string[] }>({
-    treeTag: [],
-    stemTag: [],
-    quadratName: [],
-    speciesCode: []
-  });
-  const [reloadAttrs, setReloadAttrs] = useState(true);
-
   // const [rowSelectionModel, setRowSelectionModel] = useState<GridRowSelectionModel>({ type: 'include', ids: new Set() });
 
   // context pulls and definitions
   const currentSite = useSiteContext();
   const currentPlot = usePlotContext();
   const currentCensus = useOrgCensusContext();
+  const choices = useSelectOptions(currentSite, currentPlot, currentCensus, 'all');
+  const latestChoices = useRef(choices);
+  useLayoutEffect(() => {
+    latestChoices.current = choices;
+  }, [choices]);
   const router = useRouter();
   const { setLoading } = useLoading();
   // use the session
@@ -319,7 +406,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const { markCancelled, isDeleteGuarded } = useDeleteAfterCancelGuard();
   const activeCensusID = currentCensus?.dateRanges?.[0]?.censusID;
 
-  const [undoToastScope, setUndoToastScope] = useState<{ editOperationID: number; censusID: number } | null>(null);
+  const [undoToastScope, setUndoToastScope] = useState<{ editOperationID: number; scope: QueryScope; tags: ChoiceList[]; editScope: string } | null>(null);
   const [sheetTarget, setSheetTarget] = useState<ViewDataSheetTarget | null>(null);
   /** Measurements (census + measurement) whose Clear re-read failed; kept here so closing the sheet does not lose it. */
   const [clearRefreshStates, setClearRefreshStates] = useState<ReadonlyMap<string, ClearRefreshState>>(new Map());
@@ -460,6 +547,15 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     [currentSite?.schemaName, currentPlot?.plotID, currentCensus?.dateRanges]
   );
 
+  const editScope = JSON.stringify([queryScope.siteSchema, queryScope.plotID, activeCensusID, currentCensus?.plotCensusNumber]);
+  const previousEditScope = useRef(editScope);
+  const { rows: choiceDrafts, scope: draftScope } = useMemo(() => ({ scope: editScope, rows: new Map<GridRowId, ChoiceDraft>() }), [editScope]);
+  const [blocked, setBlocked] = useState<{ id: GridRowId }>();
+  const onChoiceDraftChange = useCallback((id: GridRowId) => {
+    setBlocked(current => (current?.id === id ? { id } : current));
+  }, []);
+  const getChoiceEdits = useCallback((oldRow: GridRowModel) => resolveChoiceEdits(oldRow, choiceDrafts.get(oldRow.id), latestChoices.current), [choiceDrafts]);
+
   const gridQueryKey = fetchUrl
     ? queryKey(`grid:${gridType}` as QueryNamespace, queryScope, {
         page: paginationModel.page,
@@ -584,8 +680,8 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const isInfiniteOn = enableInfiniteScroll && infinite.mode === 'infinite';
   const speciesTiming = useSpeciesTiming({
     allowed: timingEnabled,
-    scope: JSON.stringify([queryScope.siteSchema, queryScope.plotID, activeCensusID, currentCensus?.plotCensusNumber]),
-    speciesOptions: selectableOpts.speciesCode,
+    scope: editScope,
+    speciesChoice: choices.species,
     gridKey: timedGridKey,
     strategy: isInfiniteOn ? 'infinite' : 'paginated',
     total: isInfiniteOn ? infinite.totalRows : gridData?.totalCount,
@@ -747,36 +843,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     previousValidationStatusRef.current = backgroundValidationStatus;
   }, [backgroundValidationStatus, setRefresh]);
 
-  useEffect(() => {
-    const observation = speciesTiming.beginOptionsLoad();
-    loadSelectableOptions(currentSite, currentPlot, currentCensus, setSelectableOpts, undefined, observation).catch(ailogger.error);
-  }, [currentSite, currentPlot, currentCensus, speciesTiming]);
-
-  const loadAttributes = useCallback(async () => {
-    if (!currentSite?.schemaName) return;
-    try {
-      const response = await fetch(`/api/query`, {
-        method: 'POST',
-        body: JSON.stringify(`SELECT * FROM ${currentSite.schemaName}.attributes;`)
-      });
-      const data = MapperFactory.getMapper<AttributesRDS, AttributesResult>('attributes').mapData(await response.json());
-      setSelectableAttributes(data.map(i => i.code).filter((code): code is string => code !== undefined));
-      const attrMap = new Map<string, AttributesRDS>();
-      data.forEach(attr => {
-        if (attr.code) attrMap.set(attr.code, attr);
-      });
-      setAttributesMap(attrMap);
-      setReloadAttrs(false);
-    } catch (e: unknown) {
-      const errorObj = e instanceof Error ? e : new Error(String(e));
-      ailogger.error('Failed to load attributes:', errorObj);
-    }
-  }, [currentSite?.schemaName]);
-
-  useEffect(() => {
-    loadAttributes();
-  }, [loadAttributes]);
-
   const handleSortModelChange = useCallback(
     (newModel: GridSortModel) => {
       // Defer state updates to avoid "Cannot update a component while rendering" error
@@ -851,6 +917,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         setSnackbar({ children: `Error: ${responseJSON.message}`, severity: 'error' });
         return Promise.reject(responseJSON.row);
       }
+      await invalidateChoices(queryScope, ['trees', 'stems']);
       setSnackbar({ children: NEW_ROW_ADDED_MESSAGE, severity: 'success' });
       setIsNewRowAdded(false);
       setShouldAddRowAfterFetch(false);
@@ -869,15 +936,21 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       setSnackbar({ children: 'Error: missing CoreMeasurementID for edit', severity: 'error' });
       return Promise.reject(new Error('missing CoreMeasurementID'));
     }
-    const saveCensusID = activeCensusID ?? 0;
+    const scope = queryScope;
+    let tags: ChoiceList[] = [];
     return runMeasurementEditSave({
       coreMeasurementID,
       newRow,
       oldRow,
-      beginEdit: timing ? (id, diff) => editFlow.beginEdit(id, diff, timing.handle ? { timing: timing.edit } : undefined) : editFlow.beginEdit,
+      beginEdit: async (id, diff) => {
+        tags = tagChoicesForDiff(diff);
+        const result = await editFlow.beginEdit(id, diff, timing?.handle ? { timing: timing.edit } : undefined);
+        await invalidateChoices(scope, tags);
+        return result;
+      },
       onDecision: timing?.decision,
       notify: (message, severity) => setSnackbar({ children: message, severity }),
-      onEditOperation: editOperationID => setUndoToastScope({ editOperationID, censusID: saveCensusID })
+      onEditOperation: editOperationID => setUndoToastScope({ editOperationID, scope, tags, editScope })
     });
   };
 
@@ -886,20 +959,26 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       // A cell editor flagged an invalid value (e.g. negative DBH). MUI refuses to leave edit mode
       // while any cell has an error, so don't open a confirmation that can never complete.
       const editingCells = Object.values(apiRef.current?.state?.editRows?.[actionId] ?? {});
-      const blocked = editingCells.some(cell => cell?.error);
-      if (timingEnabled) {
-        const current = apiRef.current?.getRow(actionId);
-        if (current && !current.isNew) {
-          const draft = apiRef.current?.state.editRows[actionId]?.speciesCode;
-          speciesTiming.save(actionId, blocked, !!draft && current.speciesCode !== draft.value);
-        }
+      const invalidCell = editingCells.some(cell => cell?.error);
+      const row = apiRef.current?.getRow?.(actionId) ?? rows.find(row => String(row.id) === String(actionId));
+      const edits = row && getChoiceEdits(row);
+      const unresolved = !!edits?.missing.length;
+      if (row && !row.isNew) {
+        const draft = choiceDrafts.get(actionId)?.speciesCode;
+        const retained = draft === undefined ? apiRef.current?.state.editRows[actionId]?.speciesCode?.value : draft;
+        speciesTiming.save(
+          actionId,
+          invalidCell || unresolved,
+          retained !== undefined && retained !== row.speciesCode,
+          Object.hasOwn(edits?.updates ?? {}, 'speciesCode') && edits?.updates.speciesCode === row.speciesCode
+        );
       }
-      if (blocked) {
+      setBlocked(unresolved ? { id: actionId } : undefined);
+      if (invalidCell) {
         setSnackbar({ children: 'Error: fix the highlighted invalid value before saving (DBH must be non-negative).', severity: 'error' });
-        return;
       }
+      if (invalidCell || unresolved) return;
       setPendingAction({ actionType, actionId });
-      const row = rows.find(row => String(row.id) === String(actionId));
       if (row) {
         setIsDialogOpen(true);
         setRowModesModel(oldModel => ({
@@ -908,8 +987,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         }));
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rows, speciesTiming, timingEnabled]
+    [apiRef, rows, speciesTiming, choiceDrafts, getChoiceEdits, setRowModesModel, setSnackbar]
   );
 
   useEffect(() => {
@@ -922,9 +1000,29 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     // Save Changes confirmation before the await returns: clear only the state this confirmation started with.
     const confirmedAction = pendingAction;
     const confirmedSave = promiseArguments;
-    if (confirmedAction.actionType === 'save' && confirmedAction.actionId !== null && confirmedSave) {
-      confirmedSave.timing?.confirm();
-      await performSaveAction(confirmedAction.actionId);
+    if (confirmedSave && (confirmedSave.scope !== editScope || confirmedSave.oldRow.id !== confirmedAction.actionId)) {
+      confirmedSave.resolve(confirmedSave.oldRow);
+    } else if (confirmedAction.actionType === 'save' && confirmedAction.actionId !== null && confirmedSave) {
+      const { updates, missing } = getChoiceEdits(confirmedSave.oldRow);
+      const newRow = { ...confirmedSave.newRow, ...updates };
+      let invalidClear: InvalidClearError | undefined;
+      try {
+        for (const [field, value] of Object.entries(updates)) {
+          if (value !== confirmedSave.oldRow[field]) normalizeFieldValue(FIELD_ALIASES_BY_SURFACE.measurementssummary[field], value);
+        }
+      } catch (error) {
+        if (!(error instanceof InvalidClearError)) throw error;
+        invalidClear = error;
+      }
+      if (missing.length || invalidClear) {
+        if (missing.length) setBlocked({ id: confirmedAction.actionId });
+        if (invalidClear) setSnackbar({ children: invalidClear.message, severity: 'error' });
+        confirmedSave.timing?.block();
+        confirmedSave.reject(new Error(MUI_ROW_EDIT_CANCELLED_MESSAGE));
+      } else {
+        confirmedSave.timing?.confirm();
+        await performSaveAction(confirmedAction.actionId, newRow);
+      }
     }
     setPendingAction(current => (current === confirmedAction ? { actionType: '', actionId: null } : current));
     setPromiseArguments(current => (current === confirmedSave ? null : current));
@@ -950,9 +1048,8 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     [setSnackbar]
   );
 
-  const performSaveAction = async (id: GridRowId) => {
+  const performSaveAction = async (id: GridRowId, newRow: GridRowModel) => {
     if (locked || !promiseArguments) return;
-    const saveCensusID = activeCensusID;
     // New-row path uses the blocking overlay; the edit path's own Modal busy
     // state would otherwise be blocked from its Apply/Cancel clicks by it.
     const isLegacyCreate = promiseArguments.oldRow.isNew;
@@ -962,15 +1059,16 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     }
     try {
       const updatedRow = isLegacyCreate
-        ? await createNewRowPost(gridType, currentSite?.schemaName, promiseArguments.newRow, promiseArguments.oldRow)
-        : await applyEditViaPreviewFlow(promiseArguments.newRow, promiseArguments.oldRow, timing);
+        ? await createNewRowPost(gridType, currentSite?.schemaName, newRow, promiseArguments.oldRow)
+        : await applyEditViaPreviewFlow(newRow, promiseArguments.oldRow, timing);
+      choiceDrafts.delete(id);
       timing?.reserveReads();
       promiseArguments.resolve(updatedRow);
     } catch (error: unknown) {
-      timing?.fail(previousCensusIDRef.current === saveCensusID && !(error instanceof EditOperationCancelledError));
+      timing?.fail(previousEditScope.current === editScope && !(error instanceof EditOperationCancelledError));
       promiseArguments.reject(error);
       // A census change settles the pending save itself (see the census effect), so this reject is then a no-op.
-      const censusChangedDuringSave = previousCensusIDRef.current !== saveCensusID;
+      const censusChangedDuringSave = previousEditScope.current !== editScope;
       if (error instanceof EditOperationCancelledError) {
         notifyEditNotSaved(promiseArguments.oldRow);
       } else if (censusChangedDuringSave && !isMuiRowEditCancelled(error)) {
@@ -986,7 +1084,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         }));
       }
     }
-    if (previousCensusIDRef.current !== saveCensusID) {
+    if (previousEditScope.current !== editScope) {
       // No read of the old scope after a census change (View Errors r4 P2-13); its cache entries are still invalidated.
       if (isLegacyCreate) setLoading(false, editPreviewLoadingMessage);
       await invalidateAfter('save-edit-plan', queryScope);
@@ -998,10 +1096,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       setShouldAddRowAfterFetch(false);
     }
     if (handleSelectQuadrat) handleSelectQuadrat(null);
-
-    if (reloadAttrs) {
-      await loadAttributes();
-    }
 
     try {
       await fetchValidationErrors(timing?.live && timing.handle ? { timing } : undefined);
@@ -1029,7 +1123,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       setSnackbar({ children: 'Error: The row to delete is no longer available', severity: 'error' });
       return;
     }
-    const deleteCensusID = activeCensusID;
     const deleteQuery = createDeleteQuery(currentSite.schemaName, gridType, getGridID(gridType), deletionID);
     let response: Response;
     setLoading(true, 'Deleting...');
@@ -1062,13 +1155,14 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         });
       }
     } else {
+      await invalidateChoices(queryScope, ['trees', 'stems']);
       if (handleSelectQuadrat) handleSelectQuadrat(null);
       setSnackbar({
         children: ROW_DELETED_MESSAGE,
         severity: 'success'
       });
       // The rows, counts and errors this closure holds belong to the census the delete started in.
-      const hasCensusChangedSinceDelete = () => previousCensusIDRef.current !== deleteCensusID;
+      const hasCensusChangedSinceDelete = () => previousEditScope.current !== editScope;
       if (!hasCensusChangedSinceDelete()) {
         setRows(rows.filter(row => String(row.id) !== String(id)));
         infinite.removeRow(deletionID);
@@ -1117,11 +1211,10 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
           return reject(new Error('Primary key id cannot be empty!'));
         }
 
-        setPromiseArguments({ resolve, reject, newRow, oldRow, timing });
+        setPromiseArguments({ resolve, reject, newRow, oldRow, scope: draftScope, timing });
         setLoading(false);
       }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
+    [draftScope, setLoading]
   );
 
   const handleRowModesModelChange = (newRowModesModel: GridRowModesModel) => {
@@ -1135,10 +1228,14 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const handleCloseSnackbar = () => setSnackbar(null);
 
   const handleRowEditStop: GridEventListener<'rowEditStop'> = (params, event) => {
-    if (params.reason === GridRowEditStopReasons.escapeKeyDown) speciesTiming.abandon(params.id);
-    if (params.reason === GridRowEditStopReasons.rowFocusOut) {
-      event.defaultMuiPrevented = true;
+    if (params.reason === GridRowEditStopReasons.escapeKeyDown) {
+      choiceDrafts.delete(params.id);
+      setBlocked(undefined);
+      speciesTiming.abandon(params.id);
+      return;
     }
+    event.defaultMuiPrevented = true;
+    if (params.reason !== GridRowEditStopReasons.rowFocusOut) openConfirmationDialog('save', params.id);
   };
 
   const handleEditClick = useCallback(
@@ -1156,6 +1253,8 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const handleCancelClick = useCallback(
     (id: GridRowId, event?: React.MouseEvent) => {
       if (locked) return;
+      choiceDrafts.delete(id);
+      setBlocked(undefined);
       speciesTiming.abandon(id);
       markCancelled(id);
       event?.preventDefault();
@@ -1187,6 +1286,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       setPaginationModel,
       setRowModesModel,
       markCancelled,
+      choiceDrafts,
       speciesTiming
     ]
   );
@@ -1255,8 +1355,10 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   }, [gridRows]);
 
   useEffect(() => {
-    if (previousCensusIDRef.current === activeCensusID) return;
+    if (previousEditScope.current === editScope) return;
+    previousEditScope.current = editScope;
     previousCensusIDRef.current = activeCensusID;
+    setBlocked(undefined);
     setRowModesModel(current => Object.fromEntries(Object.keys(current).map(id => [id, { mode: GridRowModes.View, ignoreModifications: true }])));
     const pendingSave = promiseArguments;
     if (pendingSave) {
@@ -1275,9 +1377,9 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     setSheetTarget(null);
     applyFilterChange({ items: [] });
     flushFilterChange();
-    // Runs only on a census change and reads the save state of that render.
+    // Runs only on a scope change and reads the save state of that render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCensusID]);
+  }, [editScope]);
 
   const findGridRow = useCallback(
     (coreMeasurementID: number) => (gridRows as GridRowModel[]).find(row => Number(row.coreMeasurementID) === coreMeasurementID),
@@ -1332,6 +1434,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     if (failedRead) throw failedRead.reason;
   }, [runFetchPaginated, refreshCounts, isInfiniteOn, infinite, activeCensusID]);
 
+  const attributesMap = choices.attributes.metadata;
   const attributeTooltips = useMemo(
     () =>
       new Map(
@@ -1351,7 +1454,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
           if (column.field === 'attributes') {
             column = {
               ...column,
-              renderEditCell: (params: GridRenderEditCellParams) => <InputChip params={params} selectable={selectableAttributes} reload={setReloadAttrs} />
+              renderEditCell: (params: GridRenderEditCellParams) => <MeasurementCodeCell params={params} />
             };
           }
           if (['measuredDBH', 'measuredHOM', 'stemLocalX', 'stemLocalY'].includes(column.field)) {
@@ -1360,108 +1463,30 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
               renderEditCell: (params: GridRenderEditCellParams) => <EditMeasurements params={params} />
             };
           }
-          if (['quadratName', 'speciesCode', 'treeTag', 'stemTag'].includes(column.field)) {
+          const field = column.field;
+          if (isChoiceField(field)) {
             column = {
               ...column,
-              renderEditCell: (params: GridRenderEditCellParams) => (
-                <Box
-                  sx={{ display: 'flex', flex: 1, flexDirection: 'column', width: '100%', height: '100%' }}
-                  onInputCapture={
-                    column.field === 'speciesCode' && !params.row.isNew
-                      ? event => {
-                          if (event.target instanceof HTMLInputElement && timingAvailable()) {
-                            speciesTiming.input(params.id, params.api.getRow(params.id)?.speciesCode, event.target.value, false, event.target);
-                          }
-                        }
-                      : undefined
-                  }
-                  onKeyDown={
-                    column.field === 'speciesCode' && !params.row.isNew
-                      ? event => {
-                          const node = event.target;
-                          if (
-                            event.key !== 'Enter' ||
-                            !event.defaultPrevented ||
-                            event.nativeEvent.isComposing ||
-                            !(node instanceof HTMLInputElement) ||
-                            typeof params.value !== 'string' ||
-                            !timingAvailable() ||
-                            node.getAttribute('aria-expanded') !== 'true'
-                          )
-                            return;
-                          // MUI consumes Enter before it bubbles here, but skips onChange for the selected option.
-                          const option = node.ownerDocument.getElementById(node.getAttribute('aria-activedescendant') ?? '');
-                          if (option?.getAttribute('aria-selected') === 'true') {
-                            speciesTiming.input(params.id, params.api.getRow(params.id)?.speciesCode, params.value, true, node);
-                          }
-                        }
-                      : undefined
-                  }
-                >
-                  <Autocomplete
-                    sx={{ display: 'flex', flex: 1, width: '100%', height: '100%' }}
-                    multiple={column.field === 'attributes'}
-                    variant={'soft'}
-                    autoSelect
-                    autoHighlight
-                    freeSolo={['treeTag', 'stemTag'].includes(column.field)}
-                    clearOnBlur={false}
-                    isOptionEqualToValue={(option, value) => option === value}
-                    options={[...getSelectableOptionsForField(selectableOpts, column.field)].sort((a, b) => a.localeCompare(b))}
-                    slotProps={
-                      column.field === 'speciesCode' && !params.row.isNew
-                        ? {
-                            option: {
-                              onClickCapture: event => {
-                                // MUI skips onChange when the clicked option is already selected.
-                                if (event.currentTarget.getAttribute('aria-selected') !== 'true' || !timingAvailable()) return;
-                                const original = params.api.getRow(params.id)?.speciesCode;
-                                const node = params.api.getCellElement(params.id, params.field)?.querySelector('input');
-                                if (node && typeof params.value === 'string') speciesTiming.input(params.id, original, params.value, true, node);
-                              }
-                            }
-                          }
-                        : undefined
-                    }
-                    value={
-                      column.field === 'attributes'
-                        ? params.value
-                          ? (params.value ?? '').split(';').filter((s: string | any[]) => s.length > 0)
-                          : []
-                        : (params.value ?? '')
-                    }
-                    onChange={(_event, value, reason) => {
-                      if (column.field === 'speciesCode' && !params.row.isNew && timingAvailable()) {
-                        const observed = reason === 'clear' ? '' : typeof value === 'string' ? value : undefined;
-                        const original = params.api.getRow(params.id)?.speciesCode;
-                        const node = params.api.getCellElement(params.id, params.field)?.querySelector('input');
-                        if (node && observed !== undefined && (reason !== 'blur' || observed !== original)) {
-                          const source = reason === 'selectOption' && (params.value ?? '') !== (original ?? '') ? 'select-retained' : undefined;
-                          speciesTiming.input(params.id, original, observed, reason !== 'clear', node, source);
-                        }
-                      }
-                      if (value) {
-                        params.api.setEditCellValue({
-                          id: params.id,
-                          field: params.field,
-                          value: column.field === 'attributes' && Array.isArray(value) ? value.join(';') : value
-                        });
-                      }
-                    }}
-                  />
-                </Box>
+              renderEditCell: params => (
+                <MeasurementChoiceCell params={params} field={field} drafts={choiceDrafts} timing={speciesTiming} onDraftChange={onChoiceDraftChange} />
               )
             };
           }
           return column;
         })
       ),
-    [gridColumns, selectableAttributes, selectableOpts, speciesTiming]
+    [gridColumns, choiceDrafts, speciesTiming, onChoiceDraftChange]
   );
 
   const columns = useMemo(
-    () => buildViewDataColumns({ dataColumns, actionsColumn: getGridActionsColumn(), canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips }),
-    [dataColumns, getGridActionsColumn, canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips]
+    () =>
+      buildViewDataColumns({ dataColumns, actionsColumn: getGridActionsColumn(), canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips }).map(
+        column => {
+          const previous = apiRef.current?.getColumn?.(column.field);
+          return previous?.hasBeenResized ? { ...column, width: previous.width } : column;
+        }
+      ),
+    [apiRef, dataColumns, getGridActionsColumn, canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips]
   );
 
   const filteredColumns = useMemo(
@@ -1488,6 +1513,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   );
 
   const editingRow = (gridRows as GridRowModel[]).find(row => rowModesModel[row.id]?.mode === GridRowModes.Edit);
+  const blockedLists = editingRow && blocked?.id === editingRow.id ? resolveChoiceEdits(editingRow, choiceDrafts.get(editingRow.id), choices).missing : [];
   const toolbarCaption = editingRow
     ? VIEW_DATA_TEXT.captionEditing(String(editingRow.treeTag ?? EMPTY_CELL_DISPLAY), String(editingRow.stemTag ?? EMPTY_CELL_DISPLAY))
     : canEditRows
@@ -1517,6 +1543,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     if (rowModesModel[params.id]?.mode !== GridRowModes.Edit) return;
     // Stops MUI's own Enter handler from ending the row edit (useGridRowEditing publishes rowEditStop).
     event.defaultMuiPrevented = true;
+    if (event.defaultPrevented) return;
     if (isSaveHighlighted) {
       setIsSaveHighlighted(false);
       openConfirmationDialog('save', params.id);
@@ -1666,13 +1693,27 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         }}
       >
         {renderAboveGrid?.(aboveGridControls)}
+        {editingRow && (
+          <div role="alert">
+            {blockedLists.map(list => {
+              const label = list === 'species' ? 'species' : 'quadrat';
+              return (
+                <div key={list} role="status">
+                  {choiceIsReady(choices[list]) ? `Choose a ${label} from the list.` : `Keep your edit and try again when ${label} choices are available.`}
+                </div>
+              );
+            })}
+            <ChoiceNotices choices={choices} lists={editableChoiceLists} mismatchLists={blockedLists} />
+          </div>
+        )}
         <Box sx={{ width: '100%', flexDirection: 'column', position: 'relative' }}>
           <LoadingBar active={isValidating && hasLoadedGrid} />
           {showInitialGridSkeleton ? (
             <ContentSkeleton kind="grid-rows" count={paginationModel.pageSize} />
           ) : (
             <>
-              <StyledDataGrid
+              <MeasurementChoicesGrid
+                choices={choices}
                 aria-label={getGridTypeLabel(gridType)}
                 apiRef={apiRef}
                 sx={{ width: '100%', ...ALWAYS_VISIBLE_COLUMN_MENU_SX }}
@@ -1682,21 +1723,23 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
                 editMode="row"
                 rowModesModel={rowModesModel}
                 onRowModesModelChange={handleRowModesModelChange}
-                onRowEditStart={
-                  timingEnabled
-                    ? ({ id, field, reason, row }) => {
-                        if (row.isNew || field !== 'speciesCode' || reason !== GridRowEditStartReasons.deleteKeyDown) return;
-                        const cell = apiRef.current?.getCellElement(id, field);
-                        if (cell) speciesTiming.input(id, row.speciesCode, '', false, cell, 'clear-edit-start');
-                      }
-                    : undefined
-                }
+                onRowEditStart={({ id, field, reason, row }, event) => {
+                  if (!field || !isChoiceField(field)) return;
+                  const typing = reason === GridRowEditStartReasons.printableKeyDown && 'key' in event && !event.metaKey && !event.ctrlKey;
+                  if (!typing && reason !== GridRowEditStartReasons.deleteKeyDown) return;
+                  const text = typing ? event.key : '';
+                  if (typing) event.preventDefault();
+                  choiceDrafts.set(id, { ...choiceDrafts.get(id), [field]: text });
+                  const cell = apiRef.current?.getCellElement(id, field);
+                  if (cell && field === 'speciesCode' && !row.isNew) speciesTiming.input(id, row.speciesCode, text, false, cell, 'edit-start');
+                }}
                 onRowEditStop={handleRowEditStop}
                 processRowUpdate={async (newRow, oldRow) => {
-                  const saveCensusID = activeCensusID;
-                  const timing = oldRow.isNew ? undefined : speciesTiming.bindSave(oldRow.id, newRow.speciesCode !== oldRow.speciesCode);
-                  const result = await processRowUpdate(newRow, oldRow, timing);
-                  const censusChangedDuringSave = previousCensusIDRef.current !== saveCensusID;
+                  const { updates } = getChoiceEdits(oldRow);
+                  const editedRow = { ...newRow, ...updates };
+                  const timing = oldRow.isNew ? undefined : speciesTiming.bindSave(oldRow.id, editedRow.speciesCode !== oldRow.speciesCode);
+                  const result = await processRowUpdate(editedRow, oldRow, timing);
+                  const censusChangedDuringSave = previousEditScope.current !== editScope;
                   if (isInfiniteOn && !censusChangedDuringSave) {
                     infinite.upsertRow(result);
                     // The saved row keeps the Stem status and Validation it was loaded with, and the edit may have changed other rows too.
@@ -1822,25 +1865,35 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         {undoToastScope !== null && (
           <UndoToast
             editOperationID={undoToastScope.editOperationID}
-            onUndo={(confirmedPlanHash?: string): Promise<UndoRevertOutcome> =>
-              revertMeasurementEdit(
+            onUndo={(confirmedPlanHash?: string): Promise<UndoRevertOutcome> => {
+              const sameScope = () => editScope === undoToastScope.editScope && previousEditScope.current === editScope;
+              return revertMeasurementEdit(
                 {
-                  schema: currentSite?.schemaName ?? '',
-                  plotID: currentPlot?.plotID ?? 0,
-                  censusID: undoToastScope.censusID,
+                  schema: undoToastScope.scope.siteSchema ?? '',
+                  plotID: undoToastScope.scope.plotID ?? 0,
+                  censusID: undoToastScope.scope.censusID ?? 0,
                   editOperationID: undoToastScope.editOperationID,
                   confirmedPlanHash
                 },
                 {
-                  invalidateQueries: () => invalidateAfter('save-edit-plan', queryScope),
-                  refreshPaginated: () => runFetchPaginated({ strict: true }),
-                  refreshCounts: () => refreshCounts({ strict: true }),
-                  refreshInfinite: isInfiniteOn ? () => infinite.refresh({ strict: true }) : null,
+                  invalidateQueries: async () => {
+                    await invalidateChoices(undoToastScope.scope, undoToastScope.tags);
+                    await invalidateAfter('save-edit-plan', undoToastScope.scope);
+                  },
+                  refreshPaginated: async () => {
+                    if (sameScope()) await runFetchPaginated({ strict: true });
+                  },
+                  refreshCounts: async () => {
+                    if (sameScope()) await refreshCounts({ strict: true });
+                  },
+                  refreshInfinite: async () => {
+                    if (isInfiniteOn && sameScope()) await infinite.refresh({ strict: true });
+                  },
                   notify: ({ message, severity }) => setSnackbar({ children: message, severity }),
                   logError: (message, error) => ailogger.error(message, error)
                 }
-              )
-            }
+              );
+            }}
             onDismiss={() => setUndoToastScope(null)}
           />
         )}

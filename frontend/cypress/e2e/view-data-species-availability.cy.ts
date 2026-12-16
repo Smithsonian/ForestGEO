@@ -191,7 +191,9 @@ describe('View Data species availability', () => {
       for (const endpoint of ['trees', 'stems'] as const) {
         cy.intercept('GET', `**/api/fetchall/${endpoint}/**`, req => {
           heldTagRequests[endpoint] += 1;
-          return tagReplies.then(() => req.reply({ statusCode: LOOKUP_OK, body: tagLookups[endpoint] }));
+          return tagReplies.then(() =>
+            req.reply({ statusCode: LOOKUP_OK, body: tagLookups[endpoint].map(row => ({ ...row, CensusID: Number(req.query.censusID) })) })
+          );
         });
       }
     }

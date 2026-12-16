@@ -16,7 +16,7 @@ import MeasurementsCommons from './measurementscommons';
 const scope = vi.hoisted(() => ({
   site: { schemaName: 'testschema', siteName: 'Test Site' },
   plot: { plotID: 1, plotName: 'Test Plot' },
-  census: { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] },
+  census: { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] },
   loading: { setLoading: () => undefined },
   session: { data: { user: { userStatus: 'db admin' } }, status: 'authenticated' },
   router: { push: () => undefined, replace: () => undefined }
@@ -103,7 +103,7 @@ const options = [{ SpeciesCode: 'ACRU' }, { SpeciesCode: 'QURU' }];
 
 let respond: (url: string) => Response | Promise<Response>;
 
-function Grid({ infinite = false, children }: { infinite?: boolean; children?: React.ReactNode }) {
+function Grid({ infinite = false, dedupingInterval = 0, children }: { infinite?: boolean; dedupingInterval?: number; children?: React.ReactNode }) {
   const [rows, setRows] = useState<GridRowsProp>([ROW]);
   const [rowCount, setRowCount] = useState(1);
   const [rowModesModel, setRowModesModel] = useState<GridRowModesModel>({});
@@ -113,7 +113,7 @@ function Grid({ infinite = false, children }: { infinite?: boolean; children?: R
   const [isNewRowAdded, setIsNewRowAdded] = useState(false);
   const [shouldAddRowAfterFetch, setShouldAddRowAfterFetch] = useState(false);
   return (
-    <SWRConfig value={{ revalidateOnFocus: false, dedupingInterval: 0, shouldRetryOnError: false }}>
+    <SWRConfig value={{ revalidateOnFocus: false, dedupingInterval, shouldRetryOnError: false }}>
       <div style={{ width: 2400, height: 600 }}>
         <MeasurementsCommons
           gridType="measurementssummary"
@@ -159,7 +159,7 @@ beforeEach(() => {
   stored = ROW;
   writes = 0;
   scope.site = { ...scope.site, schemaName: `testscope_${++testScope}` };
-  scope.census = { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] };
+  scope.census = { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] };
   requests.length = 0;
   vi.stubEnv('NEXT_PUBLIC_FORESTGEO_LOCAL_TIMING', '1');
   vi.stubGlobal('__forestGeoLocalTiming', { full: true, emit: (record: InteractionRecord) => records.push(record) });
@@ -184,34 +184,50 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   vi.useRealTimers();
+  await mutate(() => true, undefined, { revalidate: true });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
 });
 
-it('records one lost species attempt after a failed lookup without sending preview', async () => {
+it('blocks a failed species choice and keeps it through a failed retry and recovery', async () => {
   const user = userEvent.setup();
   const normal = respond;
-  respond = url => (url.startsWith(SPECIES) ? json([], 503) : normal(url));
+  let available = false;
+  respond = url => (url.startsWith(SPECIES) && !available ? json([], 503) : normal(url));
   render(<Grid />);
   const input = await openSpeciesEditor(user);
   await user.clear(input);
   await user.type(input, 'QURU');
-  expect(input).toHaveValue('QURU');
   await user.tab();
-  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
-  await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
-  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
-  expect(posted(PREVIEW)).toHaveLength(0);
-  await waitFor(() => expect(records, 'one rendered species attempt should reach the local sink').toHaveLength(1));
-  expect(records[0]).toMatchObject({
-    outcome: 'lost-input',
+  const save = () => user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  const retry = () => user.click(screen.getByRole('button', { name: 'Retry species choices' }));
+  await save();
+  expect(input).toHaveValue('QURU');
+  expect(await expectRecords(1)).toMatchObject({
+    outcome: 'blocked',
     write: 'none',
-    observations: { lookupAtIntent: 'failed', lookupAtSave: 'failed', speciesInDiff: false, lostInput: true }
+    observations: { lookupAtIntent: 'failed', lookupAtSave: 'failed' }
   });
+  expect(records[0].observations.lostInput).not.toBe(true);
+  await retry();
+  await screen.findByText('Could not load species choices.');
+  await save();
+  expect(await expectRecords(2)).toMatchObject({ outcome: 'blocked', marks: { save: 0 }, write: 'none' });
+  expect(posted(PREVIEW)).toHaveLength(0);
+
+  available = true;
+  await retry();
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry species choices' })).not.toBeInTheDocument());
+  expect(input).toHaveValue('QURU');
+  expect(posted(PREVIEW)).toHaveLength(0);
+  await saveChanges(user);
+  await user.click(await screen.findByTestId('edit-preview-apply'));
+  expect(await expectRecords(3)).toMatchObject({ outcome: 'success', write: 'confirmed', observations: { lookupAtSave: 'ready' } });
+  expect(writes).toBe(1);
 });
 
 type User = ReturnType<typeof userEvent.setup>;
@@ -250,19 +266,34 @@ async function beginReview(user: User) {
   return screen.findByTestId('edit-preview-apply');
 }
 
-it('keeps a missing bound choice and its sibling draft when Save is blocked', async () => {
+it.each(['partial', 'ambiguous', 'later addition'])('keeps a missing bound choice and its sibling draft when Save is blocked (%s)', async scenario => {
   const user = userEvent.setup();
+  const normal = respond;
+  const draft = scenario === 'partial' ? 'QUR' : 'quru';
+  let species = scenario === 'ambiguous' ? [...options, { SpeciesCode: 'QuRu' }] : [options[0]];
+  respond = url => (url.startsWith(SPECIES) ? json(species) : normal(url));
   render(<Grid />);
   const input = await openSpeciesEditor(user);
   await user.clear(input);
-  await user.type(input, 'QUR');
+  await user.type(input, draft);
   const tag = document.querySelector<HTMLInputElement>('.MuiDataGrid-row [data-field="treeTag"] input')!;
   await user.type(tag, 'X');
   await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
-  expect(screen.queryByRole('button', { name: 'Save Changes' }), 'a partial code must block the whole row').not.toBeInTheDocument();
-  expect(input).toHaveValue('QUR');
+  expect(screen.queryByRole('button', { name: 'Save Changes' }), 'an unresolved code must block the whole row').not.toBeInTheDocument();
+  expect(input).toHaveValue(draft);
   expect(tag).toHaveValue(`${ROW.treeTag}X`);
   expect(posted(PREVIEW)).toHaveLength(0);
+  expect(await screen.findByText('Choose a species from the list.')).toBeVisible();
+  if (scenario === 'partial') return;
+
+  species = options;
+  await user.click(screen.getByRole('button', { name: 'Retry species choices' }));
+  await waitFor(() => expect(screen.queryByText('Choose a species from the list.')).not.toBeInTheDocument());
+  expect(input).toHaveValue(draft);
+  expect(posted(PREVIEW)).toHaveLength(0);
+  await saveChanges(user);
+  expect(await screen.findByTestId('edit-preview-apply')).toBeVisible();
+  expect(posted(PREVIEW).map(({ init }) => JSON.parse(String(init?.body)).newRow)).toEqual([{ SpeciesCode: 'QURU', TreeTag: `${ROW.treeTag}X` }]);
 });
 
 describe('2a regression', () => {
@@ -359,7 +390,7 @@ async function enableInfiniteScroll(user: User) {
   await waitFor(() => expect(gridReads().some(read => infiniteRead(read.url))).toBe(true));
 }
 
-it.each(['tags held', 'empty'] as const)('records %s without preview and preserves the typed node through the input gesture', async scenario => {
+it.each(['tags held', 'empty'] as const)('reports actual species availability with %s', async scenario => {
   const user = userEvent.setup();
   const normal = respond;
   const tags = deferredResponse();
@@ -369,21 +400,72 @@ it.each(['tags held', 'empty'] as const)('records %s without preview and preserv
     return normal(url);
   };
   render(<Grid />);
+  try {
+    const input = await openSpeciesEditor(user);
+    await user.clear(input);
+    await user.type(input, 'QURU');
+    expect(document.activeElement).toBe(input);
+    expect(input).toHaveValue('QURU');
+    await user.tab();
+    if (scenario === 'empty') await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+    else {
+      await saveChanges(user);
+      await user.click(await screen.findByTestId('edit-preview-apply'));
+    }
+    expect(await expectRecords(1)).toMatchObject({
+      outcome: scenario === 'empty' ? 'blocked' : 'success',
+      write: scenario === 'empty' ? 'none' : 'confirmed',
+      observations: { lookupAtIntent: scenario === 'empty' ? 'empty' : 'ready', lookupProvenanceAtSave: 'current' }
+    });
+    expect(posted(PREVIEW)).toHaveLength(scenario === 'empty' ? 0 : 1);
+  } finally {
+    await act(async () => tags.resolve(json([])));
+  }
+  expect(records).toHaveLength(1);
+});
+
+it('rechecks a stale bound choice at confirmation and restores the whole row', async () => {
+  const user = userEvent.setup();
+  const update = deferredResponse();
+  const normal = respond;
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await selectSpecies(user, input);
+  await user.type(cell('treeTag').querySelector('input')!, 'X');
+  const confirm = await openSaveConfirmation(user);
+  respond = url => (url.startsWith(SPECIES) ? update.promise : normal(url));
+  try {
+    await act(async () => {
+      void mutate(key => Array.isArray(key) && key[0] === 'select:species');
+    });
+    expect(requests.filter(({ url }) => url.startsWith(SPECIES))).toHaveLength(2);
+    await user.click(confirm);
+    expect(await screen.findByText('Keep your edit and try again when species choices are available.')).toBeVisible();
+    expect(posted(PREVIEW)).toHaveLength(0);
+    expect(within(cell('speciesCode')).getByRole('combobox')).toHaveValue('QURU');
+    expect(within(cell('treeTag')).getByRole('combobox')).toHaveValue(`${ROW.treeTag}X`);
+    expect(await expectRecords(1)).toMatchObject({ outcome: 'blocked', write: 'none' });
+  } finally {
+    await act(async () => update.resolve(json(options)));
+  }
+  expect(posted(PREVIEW)).toHaveLength(0);
+  await saveChanges(user);
+  await screen.findByTestId('edit-preview-apply');
+  expect(JSON.parse(String(posted(PREVIEW)[0].init?.body)).newRow).toEqual({ SpeciesCode: 'QURU', TreeTag: `${ROW.treeTag}X` });
+});
+
+it('routes an explicit species clear through the invalid-clear policy without a sibling write', async () => {
+  const user = userEvent.setup();
+  render(<Grid />);
   const input = await openSpeciesEditor(user);
   await user.clear(input);
-  await user.type(input, 'QURU');
-  expect(document.activeElement).toBe(input);
-  expect(input).toHaveValue('QURU');
-  await user.tab();
+  await user.type(cell('treeTag').querySelector('input')!, 'X');
   await saveChanges(user);
-  expect(await expectRecords(1)).toMatchObject({
-    outcome: 'lost-input',
-    write: 'none',
-    observations: { lookupAtIntent: scenario === 'empty' ? 'empty' : 'loading', lostInput: true }
-  });
+  expect(await screen.findByText('Field "SpeciesCode" cannot be cleared')).toBeVisible();
+  expect(within(cell('speciesCode')).getByRole('combobox')).toHaveValue('');
+  expect(within(cell('treeTag')).getByRole('combobox')).toHaveValue(`${ROW.treeTag}X`);
   expect(posted(PREVIEW)).toHaveLength(0);
-  await act(async () => tags.resolve(json([])));
-  expect(records).toHaveLength(1);
+  expect(await expectRecords(1)).toMatchObject({ outcome: 'blocked', write: 'none' });
 });
 
 it.each(['full', 'off', 'throws', 'rejects'] as const)('keeps the actual editor and Apply behavior in %s mode', async mode => {
@@ -399,10 +481,10 @@ it.each(['full', 'off', 'throws', 'rejects'] as const)('keeps the actual editor 
   render(<Grid />);
   const input = await openSpeciesEditor(user);
   await user.clear(input);
-  await user.type(input, 'QU');
+  await user.type(input, 'quru');
   expect(document.activeElement).toBe(input);
-  expect(input).toHaveValue('QU');
-  await selectSpecies(user, input);
+  expect(input).toHaveValue('quru');
+  await user.tab();
   await saveChanges(user);
   await user.click(await screen.findByTestId('edit-preview-apply'));
   await waitFor(() => expect(gridReads().length).toBeGreaterThanOrEqual(2));
@@ -423,7 +505,7 @@ it.each(['full', 'off', 'throws', 'rejects'] as const)('keeps the actual editor 
     expect(await expectRecords(1)).toMatchObject({
       outcome: 'success',
       write: 'confirmed',
-      observations: { previewAffectedCount: 4, appliedAffectedCount: 4, returnedRowCount: 1, selected: true, speciesInDiff: true },
+      observations: { previewAffectedCount: 4, appliedAffectedCount: 4, returnedRowCount: 1, selected: false, speciesInDiff: true },
       requests: [
         { operation: 'preview', status: 200 },
         { operation: 'apply', status: 200 },
@@ -431,6 +513,122 @@ it.each(['full', 'off', 'throws', 'rejects'] as const)('keeps the actual editor 
         { operation: 'grid', status: 200 }
       ]
     });
+  }
+});
+
+it.each([
+  ['treeTag', 'TreeTag', '0179', 'trees'],
+  ['stemTag', 'StemTag', '179', 'stems'],
+  ['speciesCode', 'SpeciesCode', 'QURU', null],
+  ['measuredDBH', 'MeasuredDBH', '15', null],
+  ['attributes', 'Attributes', 'A;B', null]
+] as const)('refreshes only affected tag choices on demand after applying and undoing %s', async (field, canonical, value, affected) => {
+  const user = userEvent.setup();
+  const revert = '/api/edits/revert';
+  const normal = respond;
+  const listReads = () => ['trees', 'stems'].map(list => requests.filter(({ url }) => url.startsWith(`/api/fetchall/${list}/`)).length);
+  respond = url => {
+    if (url.startsWith('/api/fetchall/trees/')) return json([{ TreeTag: stored.treeTag, CensusID: ROW.censusID }]);
+    if (url.startsWith('/api/fetchall/stems/')) return json([{ StemTag: stored.stemTag, CensusID: ROW.censusID }]);
+    if (url.startsWith('/api/fetchall/attributes/')) return json([{ Code: 'A', Description: 'Example code', Status: 'active' }, { Code: 'B' }]);
+    if (url === APPLY) {
+      writes++;
+      stored = { ...stored, [field]: value };
+      return editResponse(APPLY, APPLIED);
+    }
+    if (url === revert) {
+      stored = ROW;
+      return editResponse(revert, APPLIED);
+    }
+    return normal(url);
+  };
+  render(<Grid dedupingInterval={1500} />);
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  expect(listReads()).toEqual([1, 1]);
+  const codes = cell('attributes');
+  await user.hover(within(codes).getByText('A'));
+  expect(await screen.findByRole('tooltip')).toHaveTextContent('Description: Example code');
+  expect(screen.getByRole('tooltip')).toHaveTextContent('Status: active');
+  await user.unhover(codes);
+
+  await user.dblClick(cell(field));
+  const input = cell(field).querySelector('input')!;
+  if (field === 'attributes') {
+    await user.click(input);
+    await user.click(await screen.findByRole('option', { name: 'B' }));
+  } else {
+    await user.clear(input);
+    await user.type(input, value);
+  }
+  await saveChanges(user);
+  expect(JSON.parse(String(posted(PREVIEW)[0].init?.body)).newRow).toEqual({ [canonical]: field === 'measuredDBH' ? Number(value) : value });
+  await user.click(await screen.findByTestId('edit-preview-apply'));
+  const undo = await screen.findByRole('button', { name: 'Undo' });
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  expect(listReads(), 'Apply must not download either tag list').toEqual([1, 1]);
+
+  async function inspectTagOptions(expected: typeof ROW, refreshed: number) {
+    await user.dblClick(cell('treeTag'));
+    for (const tag of ['treeTag', 'stemTag'] as const) {
+      await user.click(within(cell(tag)).getByRole('combobox'));
+      expect(await screen.findByRole('option', { name: expected[tag] })).toBeVisible();
+    }
+    await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.cancelRow }));
+    expect(listReads()).toEqual([affected === 'trees' ? refreshed : 1, affected === 'stems' ? refreshed : 1]);
+  }
+
+  await inspectTagOptions(stored, 2);
+  const readsBeforeUndo = listReads();
+  await user.click(undo);
+  await screen.findByText('Edit reverted');
+  expect(listReads(), 'Undo must not download either tag list').toEqual(readsBeforeUndo);
+  await inspectTagOptions(ROW, 3);
+  expect(posted(revert)).toHaveLength(1);
+  expect(requests.filter(({ url }) => url.startsWith('/api/fetchall/attributes/'))).toHaveLength(1);
+});
+
+it.each([200, 503])('reloads an evicted tag list once when focused during a held %i response', async status => {
+  const user = userEvent.setup();
+  const held = deferredResponse();
+  const normal = respond;
+  let treeReads = 0;
+  respond = url => {
+    if (url.startsWith('/api/fetchall/trees/')) {
+      if (++treeReads === 2) return held.promise;
+      return json([{ TreeTag: stored.treeTag, CensusID: ROW.censusID }]);
+    }
+    if (url === APPLY) {
+      stored = { ...stored, treeTag: '0179' };
+      return editResponse(APPLY, APPLIED);
+    }
+    return normal(url);
+  };
+  render(<Grid dedupingInterval={1500} />);
+  await user.click(await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow }));
+  expect(treeReads).toBe(1);
+  const input = await within(cell('treeTag')).findByRole('combobox');
+  await user.clear(input);
+  await user.type(input, '0179');
+  try {
+    await act(async () => {
+      void mutate(key => Array.isArray(key) && key[0] === 'select:trees');
+    });
+    expect(treeReads).toBe(2);
+    await saveChanges(user);
+    await user.click(await screen.findByTestId('edit-preview-apply'));
+    await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+    expect(treeReads).toBe(2);
+
+    await user.click(await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow }));
+    await user.click(await within(cell('treeTag')).findByRole('combobox'));
+    expect(treeReads).toBe(2);
+    await act(async () => held.resolve(json([{ TreeTag: 'obsolete', CensusID: ROW.censusID }], status)));
+    expect(await screen.findByRole('option', { name: '0179' })).toBeVisible();
+    expect(screen.queryByRole('option', { name: 'obsolete' })).not.toBeInTheDocument();
+    expect(screen.queryByText('Could not load tree tag choices.')).not.toBeInTheDocument();
+    expect(treeReads).toBe(3);
+  } finally {
+    await act(async () => held.resolve(json([])));
   }
 });
 
@@ -457,15 +655,15 @@ it('records manual reversal separately from an Esc abandonment without preview',
   expect(posted(PREVIEW)).toHaveLength(0);
 });
 
-it('retains mixed-field loss alongside a real write and a failed save validation read', async () => {
+it('records a confirmed mixed-field write with a failed save validation read', async () => {
   const user = userEvent.setup();
   const normal = respond;
   respond = url => {
-    if (url.startsWith(SPECIES) || (writes && url.startsWith(VALIDATION))) return json({}, 503);
-    if (url === PREVIEW) return editResponse(PREVIEW, { ...PLAN, speciesCorrection: undefined, maxSeverity: 'info' });
+    if (writes && url.startsWith(VALIDATION)) return json({}, 503);
+    if (url === PREVIEW) return editResponse(PREVIEW, { ...PLAN, maxSeverity: 'info' });
     if (url === APPLY) {
       writes++;
-      stored = { ...stored, treeTag: '010203X' };
+      stored = { ...stored, treeTag: '010203X', speciesCode: 'QURU' };
       return editResponse(APPLY, APPLIED);
     }
     return normal(url);
@@ -481,10 +679,11 @@ it('retains mixed-field loss alongside a real write and a failed save validation
   expect(record).toMatchObject({
     outcome: 'committed-read-failed',
     write: 'confirmed',
-    observations: { lostInput: true, speciesInDiff: false }
+    observations: { speciesInDiff: true }
   });
   expect(record.requests).toEqual(expect.arrayContaining([expect.objectContaining({ operation: 'validation', status: 503 })]));
-  expect(JSON.parse(String(posted(PREVIEW)[0].init?.body)).newRow).toEqual({ TreeTag: '010203X' });
+  expect(JSON.parse(String(posted(PREVIEW)[0].init?.body)).newRow).toEqual({ SpeciesCode: 'QURU', TreeTag: '010203X' });
+  expect(record.observations.lostInput).not.toBe(true);
   expect(writes).toBe(1);
 });
 
@@ -633,7 +832,7 @@ it.each(['Save Changes confirmation', 'open review', 'renewed 409 review'] as co
 );
 
 function switchCensus(censusID: number) {
-  scope.census = { plotCensusNumber: censusID, dateRanges: [{ censusID }] };
+  scope.census = { plotID: 1, plotCensusNumber: censusID, censusIDs: [censusID], dateRanges: [{ censusID: censusID }] };
 }
 
 it.each(['typing', 'confirmation', 'preview', 'review'] as const)('cancels with no write on a scope exit during %s', async stage => {
@@ -688,29 +887,40 @@ it('retains a detached Apply acknowledgement without assigning any new-scope rea
   expect(screen.queryByTestId('edit-preview-apply')).not.toBeInTheDocument();
 });
 
-it('retains scoped provenance when B publishes after A → B → A', async () => {
+it('keeps current site provenance when B publishes after A → B → A and reuses A across censuses', async () => {
   const user = userEvent.setup();
   const lateB = deferredResponse();
   const normal = respond;
-  respond = url => (url.startsWith(SPECIES) && url.includes('/1/2?') ? lateB.promise : normal(url));
+  const firstSite = scope.site;
+  const speciesReads = () => requests.filter(request => request.url.startsWith(SPECIES));
+  respond = url => (url.startsWith(SPECIES) && url.includes('schema=testscope_b') ? lateB.promise : normal(url));
   const { rerender } = render(<Grid />);
-  await waitFor(() => expect(requests.filter(request => request.url.startsWith(SPECIES))).toHaveLength(1));
-  switchCensus(2);
-  rerender(<Grid />);
-  await waitFor(() => expect(requests.filter(request => request.url.startsWith(SPECIES))).toHaveLength(2));
-  switchCensus(1);
-  rerender(<Grid />);
-  await waitFor(() => expect(requests.filter(request => request.url.startsWith(SPECIES))).toHaveLength(3));
-  const input = await openSpeciesEditor(user);
-  await user.type(input, 'X');
-  await act(async () => lateB.resolve(json(options)));
-  await saveChanges(user);
-  expect(await expectRecords(1)).toMatchObject({
-    outcome: 'lost-input',
-    write: 'none',
-    observations: { lookupProvenanceAtIntent: 'current', lookupProvenanceAtSave: 'stale', lookupAtSave: 'ready' }
-  });
-  expect(posted(PREVIEW)).toHaveLength(0);
+  try {
+    await waitFor(() => expect(speciesReads()).toHaveLength(1));
+    switchCensus(2);
+    rerender(<Grid />);
+    await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+    expect(speciesReads()).toHaveLength(1);
+    scope.site = { ...firstSite, schemaName: 'testscope_b' };
+    rerender(<Grid />);
+    await waitFor(() => expect(speciesReads()).toHaveLength(2));
+    scope.site = firstSite;
+    rerender(<Grid />);
+    const input = await openSpeciesEditor(user);
+    await user.type(input, 'X');
+    await act(async () => lateB.resolve(json([{ SpeciesCode: 'ACRUX' }])));
+    await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+    expect(await expectRecords(1)).toMatchObject({
+      outcome: 'blocked',
+      write: 'none',
+      observations: { lookupProvenanceAtIntent: 'current', lookupProvenanceAtSave: 'current', lookupAtSave: 'ready' }
+    });
+    expect(input).toHaveValue('ACRUX');
+    expect(speciesReads()).toHaveLength(2);
+    expect(posted(PREVIEW)).toHaveLength(0);
+  } finally {
+    await act(async () => lateB.resolve(json([])));
+  }
 });
 
 it('reports same-key SWR discard without counting a cached response as the owned read', async () => {
@@ -864,7 +1074,7 @@ it('settles the observed SWR read independently of a held sibling fan-out reques
   expect(records).toHaveLength(1);
 });
 
-it.each(['click', 'Enter'] as const)('records explicit restoration via %s when the original species option is still selected', async gesture => {
+it.each(['click', 'Enter'] as const)('records explicit restoration via %s after typing a different species', async gesture => {
   const user = userEvent.setup();
   render(<Grid />);
   const input = await openSpeciesEditor(user);
@@ -880,7 +1090,7 @@ it.each(['click', 'Enter'] as const)('records explicit restoration via %s when t
   if (gesture === 'Enter') {
     expect(input).toHaveFocus();
     expect(original).toBeVisible();
-    expect(original).toHaveAttribute('aria-selected', 'true');
+    await user.keyboard('{ArrowDown}');
     expect(input).toHaveAttribute('aria-activedescendant', original.id);
     await user.keyboard('{Enter}');
   } else {

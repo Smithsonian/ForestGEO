@@ -4,7 +4,7 @@ import { useLayoutEffect, useMemo, useRef } from 'react';
 import { useSWRConfig } from 'swr';
 import type { GridRowId } from '@mui/x-data-grid';
 import type { EditTimingObserver } from '@/app/hooks/useEditPreviewFlow';
-import type { SpeciesOptionsObserver, SpeciesOptionsStatus } from '@/components/client/clientmacros';
+import type { ChoiceOptions } from '@/lib/query/useSelectOptions';
 import { isLocalTimingOrigin } from '@/lib/telemetry/edit-server-timing';
 import {
   startInteraction,
@@ -51,6 +51,7 @@ export interface SpeciesSaveTiming {
   confirm(): void;
   decision(decision: MeasurementEditSaveDecision): void;
   cancel(): void;
+  block(): void;
   fail(followUpReads?: boolean): void;
   reserveReads(): void;
   validation(result: ReadResult): void;
@@ -59,7 +60,7 @@ export interface SpeciesSaveTiming {
 
 interface TimingContext {
   scope: string;
-  speciesOptions: string[];
+  speciesChoice: Pick<ChoiceOptions, 'status' | 'stale'>;
   gridKey?: string;
   strategy: Strategy;
   total: number | undefined;
@@ -91,15 +92,9 @@ function createSpeciesTiming(context: () => TimingContext) {
   let retry: GridRowId | undefined;
   let generation = 0;
   let attemptSequence = 0;
-  let loadGeneration = 0;
-  let loading = false;
-  const published = new WeakMap<string[], { generation: number; status: SpeciesOptionsStatus }>();
-
   function lookup(): [InteractionLookupAvailability, InteractionLookupProvenance] {
-    const options = published.get(context().speciesOptions);
-    if (!options) return [loading ? 'loading' : 'unknown', 'unknown'];
-    const isCurrent = options.generation === loadGeneration;
-    return [options.status, isCurrent ? 'current' : 'stale'];
+    const { status, stale } = context().speciesChoice;
+    return [status ?? 'unknown', stale ? 'stale' : status && status !== 'loading' ? 'current' : 'unknown'];
   }
 
   function start(id: GridRowId, origin: number | undefined) {
@@ -288,6 +283,10 @@ function createSpeciesTiming(context: () => TimingContext) {
           finish(attempt, 'blocked');
         }
       },
+      block() {
+        rememberRetry();
+        if (attempt) finish(attempt, 'blocked');
+      },
       cancel() {
         rememberRetry();
         if (attempt) finish(attempt, 'cancelled');
@@ -320,28 +319,13 @@ function createSpeciesTiming(context: () => TimingContext) {
   }
 
   return {
-    beginOptionsLoad(): SpeciesOptionsObserver | undefined {
-      const load = ++loadGeneration;
-      if (!context().allowed || !timingAvailable()) return;
-      loading = true;
-      let status: SpeciesOptionsStatus = 'failed';
-      return {
-        onStatus(value) {
-          status = value;
-        },
-        onPublish(options) {
-          published.set(options, { generation: load, status });
-          if (load === loadGeneration) loading = false;
-        }
-      };
-    },
-    input(id: GridRowId, original: unknown, value: string, selected: boolean, node: HTMLElement, source?: 'clear-edit-start' | 'select-retained') {
+    input(id: GridRowId, original: unknown, value: string, selected: boolean, node: HTMLElement, source?: 'edit-start' | 'select-retained') {
       if (!context().allowed || !timingAvailable()) return;
       const differs = value !== (original ?? '');
       const existing = current?.id === id && !current.bound ? current : undefined;
-      const clearOnEditStart = source === 'clear-edit-start';
+      const startedInView = source === 'edit-start';
       const restoresRetry = source === 'select-retained' && !differs && retry === id;
-      const attempt = existing ?? (differs || restoresRetry || clearOnEditStart ? start(id, timingNow()) : undefined);
+      const attempt = existing ?? (differs || restoresRetry || startedInView ? start(id, timingNow()) : undefined);
       if (!attempt) return;
       attempt.changed ||= differs || restoresRetry;
       attempt.restored = attempt.changed && !differs;
@@ -350,17 +334,21 @@ function createSpeciesTiming(context: () => TimingContext) {
       attempt.handle.touch();
       if (!existing)
         observeTimingFrame(attempt.handle, () => {
-          const editor = clearOnEditStart ? node.querySelector('input') : node;
+          const editor = startedInView ? node.querySelector('input') : node;
           if (editor && isTimingElementVisible(editor)) attempt.handle.mark('acknowledged');
         });
     },
-    save(id: GridRowId, blocked: boolean, retainedSpecies: boolean) {
+    save(id: GridRowId, blocked: boolean, retainedSpecies: boolean, resolvedOriginal = false) {
       if (!context().allowed || !timingAvailable()) return;
       const at = timingNow();
       if (at === undefined) return;
       gesture = { id, at };
       const attempt = current?.id === id && !current.bound ? current : retainedSpecies && retry === id ? start(id, at) : undefined;
       if (!attempt) return;
+      if (resolvedOriginal && attempt.changed) {
+        attempt.restored = true;
+        attempt.handle.update({ restoredOriginal: true });
+      }
       observeSave(attempt, at);
       if (blocked) {
         if (retainedSpecies) retry = id;
@@ -375,8 +363,6 @@ function createSpeciesTiming(context: () => TimingContext) {
     },
     exit(unmount: boolean) {
       generation++;
-      loadGeneration++;
-      loading = false;
       retry = undefined;
       gesture = undefined;
       for (const attempt of attempts) {

@@ -602,19 +602,21 @@ export function mockMeasurementsSummaryApi<Row extends GenericRow>({
     }))
   });
 
-  cy.intercept('GET', '**/api/fetchall/trees/**', {
-    statusCode: 200,
-    body: buildLookupRows(state.rows, 'treeTag', 'TreeTag')
-  });
+  for (const [list, field, key] of [
+    ['trees', 'treeTag', 'TreeTag'],
+    ['stems', 'stemTag', 'StemTag']
+  ]) {
+    cy.intercept('GET', `**/api/fetchall/${list}/**`, req => {
+      const plotID = Number(req.query.plotID);
+      if (plotID && req.query.censusID) req.alias = `scoped${list}`;
+      const rows = state.rows.filter(row => !plotID || row.plotID === plotID);
+      req.reply({ body: buildLookupRows(rows, field, key).map(row => ({ ...row, CensusID: Number(req.query.censusID) })) });
+    });
+  }
 
-  cy.intercept('GET', '**/api/fetchall/stems/**', {
-    statusCode: 200,
-    body: buildLookupRows(state.rows, 'stemTag', 'StemTag')
-  });
-
-  cy.intercept('GET', '**/api/fetchall/quadrats/**', {
-    statusCode: 200,
-    body: buildLookupRows(state.rows, 'quadratName', 'QuadratName')
+  cy.intercept('GET', '**/api/fetchall/quadrats/**', req => {
+    if (req.query.plotID) req.alias = 'scopedquadrats';
+    req.reply({ body: state.rows.map(row => ({ QuadratName: row.quadratName, PlotID: row.plotID, IsActive: 1 })) });
   });
 
   cy.intercept('GET', '**/api/fetchall/species/**', {

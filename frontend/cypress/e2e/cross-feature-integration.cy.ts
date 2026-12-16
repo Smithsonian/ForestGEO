@@ -189,6 +189,32 @@ describe('Cross-Feature Integration', () => {
     cy.mockCoreDataValidity();
   });
 
+  it('offers the seeded quadrat and tags for the selected plot and census', () => {
+    const healthy = buildMeasurementsSummaryRow({ coreMeasurementID: 101, censusID: 5, treeTag: 'TREE101', stemTag: '001' });
+    const otherPlot = buildMeasurementsSummaryRow({ coreMeasurementID: 102, censusID: 5, plotID: 2, quadratName: 'Q0202', treeTag: 'TREE102', stemTag: '002' });
+    mockMeasurementHubWorkflowApi({ summaryRows: [healthy, otherPlot] });
+    selectDefaultCensusContext();
+    cy.openCensusHubLink('View Data');
+
+    cy.wait('@scopedquadrats').its('request.url').should('include', '/quadrats/1/0?');
+    for (const list of ['trees', 'stems']) {
+      cy.wait(`@scoped${list}`).its('request.url').should('include', `/${list}/1/5?`).and('include', 'censusID=5');
+    }
+    const row = '[role="row"][data-id="101"]';
+    cy.get(`${row} [data-field="treeTag"]`).dblclick();
+    for (const [field, present, absent] of [
+      ['quadratName', 'Q0101', 'Q0202'],
+      ['treeTag', 'TREE101', 'TREE102'],
+      ['stemTag', '001', '002']
+    ]) {
+      cy.get(`${row} [data-field="${field}"] input[role="combobox"]`).click();
+      cy.contains('[role="option"]', present).should('be.visible');
+      cy.contains('[role="option"]', absent).should('not.exist');
+    }
+    cy.get(`${row} button[aria-label="Cancel your changes"]`).click();
+    cy.get(`${row} input[role="combobox"]`).should('not.exist');
+  });
+
   it('preserves the active census context across View Data, View Errors, and View All Historical Data', () => {
     const { summaryRow, fullRow, errorRow } = buildSharedRows();
 
