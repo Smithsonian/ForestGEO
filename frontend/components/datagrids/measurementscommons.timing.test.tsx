@@ -250,6 +250,21 @@ async function beginReview(user: User) {
   return screen.findByTestId('edit-preview-apply');
 }
 
+it('keeps a missing bound choice and its sibling draft when Save is blocked', async () => {
+  const user = userEvent.setup();
+  render(<Grid />);
+  const input = await openSpeciesEditor(user);
+  await user.clear(input);
+  await user.type(input, 'QUR');
+  const tag = document.querySelector<HTMLInputElement>('.MuiDataGrid-row [data-field="treeTag"] input')!;
+  await user.type(tag, 'X');
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+  expect(screen.queryByRole('button', { name: 'Save Changes' }), 'a partial code must block the whole row').not.toBeInTheDocument();
+  expect(input).toHaveValue('QUR');
+  expect(tag).toHaveValue(`${ROW.treeTag}X`);
+  expect(posted(PREVIEW)).toHaveLength(0);
+});
+
 describe('2a regression', () => {
   it.each(['ready', 'held'] as const)('reviews an exact typed species while tag responses are %s', async tagState => {
     const user = userEvent.setup();
