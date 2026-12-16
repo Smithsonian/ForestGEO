@@ -255,6 +255,27 @@ async function expectRecords(count: number) {
   return records[count - 1];
 }
 
+const cell = (field: string, id = ROW.id) => document.querySelector<HTMLElement>(`.MuiDataGrid-row[data-id="${id}"] [data-field="${field}"]`)!;
+
+async function enterDbh(user: User, value: string) {
+  const input = within(cell('measuredDBH')).getByRole('textbox', { name: 'edit measurements input' });
+  await user.clear(input);
+  await user.type(input, value);
+}
+
+async function enableInfiniteScroll(user: User) {
+  await screen.findByTestId('custom-grid-pagination');
+  await waitFor(() => expect(gridReads()).toHaveLength(1));
+  if (vi.isFakeTimers()) await advanceTime(TWO_FRAMES_MS);
+  else
+    await act(async () => {
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    });
+  fireEvent.keyDown(screen.getByRole('combobox', { name: /rows per page/i }), { key: 'ArrowDown' });
+  await user.click(await screen.findByRole('option', { name: 'Infinite scroll' }));
+  await waitFor(() => expect(gridReads().some(read => infiniteRead(read.url))).toBe(true));
+}
+
 it.each(['tags held', 'empty'] as const)('records %s without preview and preserves the typed node through the input gesture', async scenario => {
   const user = userEvent.setup();
   const normal = respond;
@@ -392,14 +413,7 @@ it.each([true, false])('attributes only the visible infinite read when it succee
     return normal(url);
   };
   render(<Grid infinite />);
-  await screen.findByTestId('custom-grid-pagination');
-  await waitFor(() => expect(gridReads()).toHaveLength(1));
-  await act(async () => {
-    await new Promise(resolve => requestAnimationFrame(resolve));
-  });
-  fireEvent.keyDown(screen.getByRole('combobox', { name: /rows per page/i }), { key: 'ArrowDown' });
-  await user.click(await screen.findByRole('option', { name: 'Infinite scroll' }));
-  await waitFor(() => expect(gridReads().some(read => infiniteRead(read.url))).toBe(true));
+  await enableInfiniteScroll(user);
   const apply = await beginReview(user);
   const readsBefore = gridReads().length;
   await user.click(apply);
@@ -1017,12 +1031,12 @@ it('starts keyboard cancellation, blocked and failed retries at their own Save g
   expect(records).toHaveLength(3);
   await advanceTime(TWO_FRAMES_MS);
   await act(async () => preview.resolve(editResponse(PREVIEW, { error: 'preview unavailable' }, 503)));
+  await expectRecords(4);
   expectSaveAt(3, retryAt);
   expect(records[3]).toMatchObject({
     outcome: 'failed',
     write: 'none',
-    marks: { confirm: confirmedAt - retryAt },
-    requests: [{ operation: 'preview', status: 503 }]
+    marks: { confirm: confirmedAt - retryAt }
   });
 
   await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow });
@@ -1040,4 +1054,275 @@ it('starts keyboard cancellation, blocked and failed retries at their own Save g
   expect(posted(PREVIEW)).toHaveLength(1);
   expect(posted(APPLY)).toHaveLength(0);
   expect(writes).toBe(0);
+  expect(records[3].requests).toMatchObject([
+    { operation: 'preview', status: 503 },
+    { operation: 'validation', status: 200 },
+    { operation: 'grid', status: 200 }
+  ]);
+});
+
+it.each(['initial automatic', 'renewed 409'])('records already-current when the %s applied plan changes DBH only', async path => {
+  const user = userEvent.setup();
+  const normal = respond;
+  const renewed = path === 'renewed 409';
+  const dbhChange = { field: 'MeasuredDBH', from: ROW.measuredDBH, to: 13 };
+  const dbhOnly = { ...PLAN, fieldChanges: [dbhChange], maxSeverity: 'info', speciesCorrection: undefined, planHash: 'b'.repeat(64) };
+  respond = url => {
+    if (url === PREVIEW) {
+      if (!renewed) stored = { ...stored, speciesCode: 'QURU' };
+      return editResponse(url, renewed ? { ...PLAN, fieldChanges: [...PLAN.fieldChanges, dbhChange] } : dbhOnly);
+    }
+    if (url === APPLY) {
+      if (renewed && posted(APPLY).length === 1) {
+        stored = { ...stored, speciesCode: 'QURU' };
+        return editResponse(url, { freshPlan: dbhOnly }, 409);
+      }
+      writes++;
+      stored = { ...stored, measuredDBH: dbhChange.to };
+      return editResponse(url, APPLIED);
+    }
+    return normal(url);
+  };
+  render(<Grid />);
+  await selectSpecies(user, await openSpeciesEditor(user));
+  await enterDbh(user, '13');
+  await saveChanges(user);
+  if (renewed) {
+    await user.click(await screen.findByTestId('edit-preview-apply'));
+    await screen.findByTestId('edit-preview-refreshed-banner');
+    await user.click(screen.getByTestId('edit-preview-apply'));
+  }
+  const record = await expectRecords(1);
+  expect(posted(PREVIEW).map(({ init }) => JSON.parse(String(init?.body)).newRow)).toEqual([{ SpeciesCode: 'QURU', MeasuredDBH: 13 }]);
+  expect(posted(APPLY).map(({ init }) => JSON.parse(String(init?.body)).planHash)).toEqual(renewed ? [PLAN.planHash, dbhOnly.planHash] : [dbhOnly.planHash]);
+  expect(record.requests.map(({ operation, status }) => [operation, status])).toEqual([
+    ['preview', 200],
+    ...(renewed ? [['apply', 409]] : []),
+    ['apply', 200],
+    ['validation', 200],
+    ['grid', 200]
+  ]);
+  expect(writes).toBe(1);
+  expect(record).toMatchObject({ write: 'confirmed', observations: { speciesInDiff: true } });
+  expect(record.outcome, 'a DBH-only acknowledged plan must never count as a species write').toBe('already-current');
+});
+
+it.each(['confirmation Cancel', 'negative DBH'])('records explicit restoration of a retained replacement after %s', async exit => {
+  const user = useTestClock();
+  render(<Grid />);
+  await selectSpecies(user, await openSpeciesEditor(user));
+  const blocked = exit === 'negative DBH';
+  if (blocked) {
+    await enterDbh(user, '-1');
+    await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+    await screen.findByText(/fix the highlighted invalid value/);
+  } else {
+    await openSaveConfirmation(user);
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+  }
+  const previous = await expectRecords(1);
+  expect(previous).toMatchObject({ outcome: blocked ? 'blocked' : 'cancelled', write: 'none' });
+  const snapshot = structuredClone(previous);
+  if (blocked) await enterDbh(user, String(ROW.measuredDBH));
+  const input = within(cell('speciesCode')).getByRole<HTMLInputElement>('combobox');
+  expect(input).toHaveValue('QURU');
+  await selectSpecies(user, input, ROW.speciesCode);
+  expect(input).toHaveValue(ROW.speciesCode);
+  await advanceTime(TWO_FRAMES_MS);
+  expect(records).toEqual([snapshot]);
+  await saveChanges(user);
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  await advanceTime(TWO_FRAMES_MS);
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expect(posted(APPLY)).toHaveLength(0);
+  expect(
+    records.map(record => record.outcome),
+    'selecting the original from a retained draft should produce one fresh attempt'
+  ).toEqual([snapshot.outcome, 'unchanged']);
+  expect(records[0]).toEqual(snapshot);
+  expect(records[1].id).not.toBe(snapshot.id);
+  expect(records[1]).toMatchObject({ write: 'none', observations: { restoredOriginal: true, speciesInDiff: false } });
+  expect(records[1].observations.lostInput).not.toBe(true);
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(records).toHaveLength(2);
+});
+
+it.each([
+  ['Delete', 'row Cancel'],
+  ['Backspace', 'blocked Save'],
+  ['Delete', 'confirmation Cancel'],
+  ['Backspace', 'row Cancel after typing']
+])('starts a species attempt on view-mode %s through %s', async (key, exit) => {
+  const user = useTestClock();
+  render(<Grid />);
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  const speciesCell = cell('speciesCode');
+  await user.click(speciesCell);
+  expect(speciesCell).toHaveFocus();
+  const keyAt = performance.now();
+  await user.keyboard(`{${key}}`);
+  const input = await within(speciesCell).findByRole('combobox');
+  expect(input).toHaveValue('');
+  await advanceTime(TWO_FRAMES_MS);
+  if (exit === 'row Cancel after typing') await user.type(input, 'Q');
+  expect(records).toHaveLength(0);
+  if (exit === 'blocked Save') {
+    await enterDbh(user, '-1');
+    await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+    await screen.findByText(/fix the highlighted invalid value/);
+  } else if (exit === 'confirmation Cancel') {
+    await openSaveConfirmation(user);
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow });
+  } else {
+    await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.cancelRow }));
+    await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  }
+  const settledAt = performance.now();
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expect(posted(APPLY)).toHaveLength(0);
+  expect(
+    records.map(record => record.outcome),
+    'the actual keyboard clear should produce one terminal record'
+  ).toEqual([exit === 'blocked Save' ? 'blocked' : 'cancelled']);
+  expect(records[0]).toMatchObject({ write: 'none', requests: [] });
+  expect(records[0].elapsedMs, 'the attempt must start at the view-mode key, even when typing follows').toBe(settledAt - keyAt);
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(records).toHaveLength(1);
+});
+
+it('ignores a keyboard clear of another field and a species clear refused while a different row is editing', async () => {
+  const user = useTestClock();
+  const normal = respond;
+  const other = { ...ROW, id: 2, coreMeasurementID: 502, treeTag: '010204' };
+  respond = url => (url.startsWith(FILTER) ? json({ output: [ROW, other], totalCount: 2 }) : normal(url));
+  render(<Grid />);
+  await screen.findAllByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  await user.click(cell('measuredDBH'));
+  await user.keyboard('{Delete}');
+  expect(await within(cell('measuredDBH')).findByRole('textbox', { name: 'edit measurements input' })).toBeVisible();
+  const refused = cell('speciesCode', other.id);
+  await user.click(refused);
+  expect(refused).toHaveFocus();
+  await user.keyboard('{Backspace}');
+  expect(within(refused).queryByRole('combobox')).not.toBeInTheDocument();
+  await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.cancelRow }));
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(records).toHaveLength(0);
+  expect(posted(PREVIEW)).toHaveLength(0);
+  expect(posted(APPLY)).toHaveLength(0);
+});
+
+it.each([
+  { endpoint: PREVIEW, infinite: false },
+  { endpoint: APPLY, infinite: false },
+  { endpoint: PREVIEW, infinite: true },
+  { endpoint: APPLY, infinite: true }
+])('settles a rejected $endpoint after owned reads (infinite=$infinite)', async ({ endpoint, infinite }) => {
+  const user = useTestClock();
+  const normal = respond;
+  const rejected = deferredResponse();
+  const validation = deferredResponse();
+  const grid = deferredResponse();
+  let rejecting = false;
+  respond = url => {
+    if (url === endpoint) return rejected.promise;
+    if (rejecting && url.startsWith(VALIDATION)) return validation.promise;
+    if (rejecting && url.startsWith(FILTER) && !infiniteRead(url)) return grid.promise;
+    return normal(url);
+  };
+  render(<Grid infinite={infinite} />);
+  if (infinite) await enableInfiniteScroll(user);
+  await selectSpecies(user, await openSpeciesEditor(user));
+  const priorGridReads = gridReads().length;
+  const validationReads = () => requests.filter(request => request.url.startsWith(VALIDATION));
+  const priorValidationReads = validationReads().length;
+  const save = await openSaveConfirmation(user);
+  const confirmAt = performance.now();
+  await user.click(save);
+  if (endpoint === APPLY) await user.click(await screen.findByTestId('edit-preview-apply'));
+  expect(posted(endpoint)).toHaveLength(1);
+  expect(records).toHaveLength(0);
+  await advanceTime(TWO_FRAMES_MS);
+  const failedAt = performance.now();
+  rejecting = true;
+  await act(async () => rejected.resolve(editResponse(endpoint, {}, 503)));
+  await waitFor(() => expect(validationReads()).toHaveLength(priorValidationReads + 1));
+  expect(await within(cell('speciesCode')).findByRole('combobox')).toHaveValue('QURU');
+  expect.soft(records, 'failure should stay pending while its validation is held').toHaveLength(0);
+  await advanceTime(TWO_FRAMES_MS);
+  const validationAt = performance.now();
+  await act(async () => validation.resolve(json({ failed: [] })));
+  await waitFor(() =>
+    expect(
+      gridReads()
+        .slice(priorGridReads)
+        .map(({ url }) => infiniteRead(url))
+    ).toEqual([false])
+  );
+  if (!infinite) expect.soft(records, 'the failed paginated save should also wait for its own SWR read').toHaveLength(0);
+  await advanceTime(TWO_FRAMES_MS);
+  const gridAt = performance.now();
+  const releaseGrid = () => act(async () => grid.resolve(json({ output: [stored], totalCount: 1 })));
+  if (!infinite) await releaseGrid();
+  const record = await expectRecords(1);
+  if (infinite) await releaseGrid();
+  expect(record).toMatchObject({ outcome: 'failed', write: endpoint === APPLY ? 'unknown' : 'none', refreshStrategy: infinite ? 'infinite' : 'paginated' });
+  const failureMark = record.marks.confirm! + failedAt - confirmAt;
+  expect.soft(record.marks, 'mark the actual failure time').toHaveProperty('failed', failureMark);
+  expect
+    .soft(record.marks.settled, 'settle after the last applicable owned read')
+    .toBeGreaterThanOrEqual(failureMark + (infinite ? validationAt : gridAt) - failedAt);
+  expect
+    .soft(record.requests)
+    .toMatchObject([
+      { operation: 'preview', status: endpoint === PREVIEW ? 503 : 200 },
+      ...(endpoint === APPLY ? [{ operation: 'apply', status: 503 }] : []),
+      { operation: 'validation', status: 200 },
+      ...(infinite ? [] : [{ operation: 'grid', status: 200 }])
+    ]);
+  expect(posted(PREVIEW)).toHaveLength(1);
+  expect(posted(APPLY)).toHaveLength(endpoint === APPLY ? 1 : 0);
+  expect(writes).toBe(0);
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(records).toHaveLength(1);
+  expect(validationReads()).toHaveLength(priorValidationReads + 1);
+  expect(gridReads()).toHaveLength(priorGridReads + 1);
+});
+
+it('settles a replaced SWR read and completes its replacement even when frame cancellation throws', async () => {
+  const user = useTestClock();
+  const normal = respond;
+  const owned = deferredResponse();
+  let postWriteReads = 0;
+  respond = url => {
+    if (writes && url.startsWith(FILTER) && ++postWriteReads === 1) return owned.promise;
+    return normal(url);
+  };
+  render(<Grid />);
+  await user.click(await beginReview(user));
+  await waitFor(() => expect(postWriteReads).toBe(1));
+  await advanceTime(TWO_FRAMES_MS);
+  await act(async () => owned.resolve(json({ output: [stored], totalCount: 1 })));
+  expect(records, 'the owned SWR result is awaiting frame observation').toHaveLength(0);
+  const cancelFrame = vi.spyOn(window, 'cancelAnimationFrame').mockImplementationOnce(() => {
+    throw new Error('injected grid frame cancellation fault');
+  });
+  try {
+    stored = { ...stored, measuredDBH: 14 };
+    await act(() => mutate(key => Array.isArray(key) && key[0] === 'grid:measurementssummary', undefined, { revalidate: true }));
+    expect(cancelFrame).toHaveBeenCalledTimes(1);
+  } finally {
+    cancelFrame.mockRestore();
+  }
+  await advanceTime(TWO_FRAMES_MS);
+  expect.soft(postWriteReads, 'replacement must reach HTTP despite the cancellation fault').toBe(2);
+  expect.soft(cell('measuredDBH'), 'replacement data must reach the real grid').toHaveTextContent('14');
+  expect.soft(records).toMatchObject([{ outcome: 'superseded', write: 'confirmed' }]);
+  await advanceTime(HUMAN_PAUSE_MS);
+  expect(
+    records.map(record => record.outcome),
+    'a stale read observer must not replace or duplicate settlement'
+  ).toEqual(['superseded']);
+  expect(writes).toBe(1);
 });

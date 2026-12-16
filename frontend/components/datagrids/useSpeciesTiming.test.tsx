@@ -1,6 +1,8 @@
-import { act, cleanup, renderHook } from '@testing-library/react';
+import React from 'react';
+import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useEditPreviewFlow } from '@/app/hooks/useEditPreviewFlow';
+import PreviewDialog from '@/components/editplan/previewdialog';
 import type { InteractionRecord } from '@/lib/telemetry/interaction';
 import { useSpeciesTiming } from './useSpeciesTiming';
 
@@ -131,6 +133,105 @@ it('suspends inactivity during both human pauses and a renewed review, without f
   });
   expect(records[0].elapsedMs).toBeGreaterThan(INACTIVITY * 3);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it.each(['automatic success', 'explicit conflict', 'automatic conflict'])('pairs Apply marks with the same request after %s', async path => {
+  const automatic = path !== 'explicit conflict';
+  const conflict = path !== 'automatic success';
+  const first = deferred();
+  const second = deferred();
+  fetchMock
+    .mockResolvedValueOnce(response(PREVIEW, 200, JSON.stringify({ ...PLAN, maxSeverity: automatic ? 'info' : 'warn' })))
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise);
+  const sut = harness();
+  const origin = performance.now();
+  const edit = sut.start();
+  await vi.advanceTimersByTimeAsync(30);
+  await act(async () => edit.confirm());
+  const firstGestureAt = performance.now();
+  if (!automatic) {
+    act(() => {
+      void sut.result.current.flow.confirmDialog();
+    });
+  }
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([PREVIEW, APPLY]);
+  await vi.advanceTimersByTimeAsync(40);
+  const firstResponseAt = performance.now();
+  await act(async () => {
+    first.resolve(
+      conflict ? response(APPLY, 409, JSON.stringify({ freshPlan: { ...PLAN, planHash: 'b'.repeat(64) } })) : response(APPLY, 200, JSON.stringify(APPLIED))
+    );
+  });
+  let secondGestureAt = 0;
+  let secondResponseAt = 0;
+  if (conflict) {
+    expect(sut.result.current.flow.dialogState.wasRefreshed).toBe(true);
+    expect(records).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(50);
+    secondGestureAt = performance.now();
+    act(() => {
+      void sut.result.current.flow.confirmDialog();
+    });
+    await vi.advanceTimersByTimeAsync(60);
+    secondResponseAt = performance.now();
+    await act(async () => second.resolve(response(APPLY, 200, JSON.stringify(APPLIED))));
+  }
+  await edit.work;
+  edit.save.validation('completed');
+  edit.save.grid('completed');
+  expect(records).toHaveLength(1);
+  expect(records[0]).toMatchObject({
+    outcome: 'success',
+    write: 'confirmed',
+    requests: [{ operation: 'preview', status: 200 }, ...(conflict ? [{ operation: 'apply', status: 409 }] : []), { operation: 'apply', status: 200 }]
+  });
+  expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(conflict ? [PREVIEW, APPLY, APPLY] : [PREVIEW, APPLY]);
+  if (!conflict) expect(records[0].marks).not.toHaveProperty('apply');
+  else expect(records[0].marks.apply).toBe((automatic ? secondGestureAt : firstGestureAt) - origin);
+  expect(records[0].marks.applyResponse, 'the response mark must belong to the Apply gesture when one exists').toBe(
+    (automatic && conflict ? secondResponseAt : firstResponseAt) - origin
+  );
+});
+
+it('continues a real review after a frame cancellation fault without stale visibility marks', async () => {
+  fetchMock.mockResolvedValueOnce(response(PREVIEW, 200, JSON.stringify(PLAN))).mockResolvedValueOnce(response(APPLY, 200, JSON.stringify(APPLIED)));
+  const sut = harness();
+  const edit = sut.start();
+  await vi.advanceTimersByTimeAsync(32);
+  await act(async () => edit.confirm());
+  const { plan, timing } = sut.result.current.flow.dialogState;
+  expect(timing?.handle()).toBeDefined();
+  const props = { plan: plan!, busy: false, onCancel: sut.result.current.flow.cancelDialog, onConfirm: sut.result.current.flow.confirmDialog };
+  const dialog = render(<PreviewDialog {...props} />);
+  const apply = screen.getByTestId('edit-preview-apply');
+  expect(apply).toBeEnabled();
+  const visibleRects = Object.assign([new DOMRect(0, 0, 10, 10)], { item: () => null });
+  const dialogRects = vi.spyOn(screen.getByRole('dialog'), 'getClientRects').mockReturnValue(visibleRects);
+  const applyRects = vi.spyOn(apply, 'getClientRects').mockReturnValue(visibleRects);
+  dialog.rerender(<PreviewDialog {...props} timing={timing} />);
+  const cancelFrame = vi.spyOn(window, 'cancelAnimationFrame').mockImplementationOnce(() => {
+    throw new Error('injected review frame cancellation fault');
+  });
+  try {
+    expect(() => dialog.rerender(<PreviewDialog {...props} />)).not.toThrow();
+    expect(cancelFrame).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(32);
+    expect(screen.getByTestId('edit-preview-apply')).toBeEnabled();
+    await act(() => sut.result.current.flow.confirmDialog());
+    await edit.work;
+    edit.save.validation('completed');
+    edit.save.grid('completed');
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({ outcome: 'success', write: 'confirmed' });
+    expect(records[0].marks).not.toHaveProperty('reviewVisible');
+    expect(records[0].marks).not.toHaveProperty('applyUsable');
+    expect(cancelFrame).toHaveBeenCalledTimes(1);
+  } finally {
+    cancelFrame.mockRestore();
+    applyRects.mockRestore();
+    dialogRects.mockRestore();
+  }
 });
 
 it('expires an in-flight Apply once and releases timers, ignoring its late success and read completion', async () => {
