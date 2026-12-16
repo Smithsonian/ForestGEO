@@ -1626,3 +1626,24 @@ it('settles a replaced SWR read and completes its replacement even when frame ca
   ).toEqual(['superseded']);
   expect(writes).toBe(1);
 });
+
+it('selects the tree tag and focuses Stem Tag on Enter after picking a suggestion', async () => {
+  const user = userEvent.setup();
+  const normal = respond;
+  respond = url => (url.startsWith('/api/fetchall/trees/') ? json([{ TreeTag: '045678', CensusID: ROW.censusID }]) : normal(url));
+  render(<Grid />);
+  await waitFor(() => expect(cell('treeTag')).toBeInTheDocument());
+  await user.dblClick(cell('treeTag'));
+  const input = await within(cell('treeTag')).findByRole('combobox');
+  expect(input).toHaveValue(ROW.treeTag);
+  await user.clear(input);
+  await user.type(input, '045');
+  const option = await screen.findByRole('option', { name: '045678' });
+  expect(within(screen.getByRole('listbox')).getAllByRole('option')).toEqual([option]);
+  await user.keyboard('{ArrowDown}');
+  expect(input).toHaveAttribute('aria-activedescendant', option.id);
+  expect(input).toHaveValue('045');
+  await user.keyboard('{Enter}');
+  expect(within(cell('treeTag')).getByRole('combobox'), 'Enter selects the highlighted tree tag').toHaveValue('045678');
+  expect(within(cell('stemTag')).getByRole('combobox'), 'Enter advances focus to Stem Tag').toHaveFocus();
+});
