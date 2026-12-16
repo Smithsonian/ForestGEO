@@ -1,6 +1,7 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent, { PointerEventsCheckLevel } from '@testing-library/user-event';
+import { mutate } from 'swr';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DETAILS_SHEET_TEXT,
@@ -139,7 +140,11 @@ beforeEach(() => {
   installMemoryStorage();
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(async () => {
+  cleanup();
+  await mutate(() => true, undefined, { revalidate: true });
+  vi.unstubAllGlobals();
+});
 
 function PageWithSidebarStandIn() {
   const [, force] = React.useReducer((count: number) => count + 1, 0);
@@ -1588,6 +1593,7 @@ describe('a code correction that resolves its row (#514)', () => {
     await user.click(input);
     await user.keyboard('{Backspace}');
     await user.click(await screen.findByRole('option', { name: CORRECTED_CODE }));
+    expect(network.requests.filter(request => SELECT_LIST.exec(request.url)?.[1] === 'attributes')).toHaveLength(1);
     await user.click(rowAction(grid, CORRECTED_ROW_ID, 'Save'));
     await waitFor(() => expect(network.bodiesFor(ROUTES.apply)).toHaveLength(1));
     await waitFor(() => expect(showButtons()[0], 'every read after the save has settled').toBeEnabled());

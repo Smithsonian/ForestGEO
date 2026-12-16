@@ -1,6 +1,7 @@
 import React from 'react';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { mutate } from 'swr';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { LocalizationProvider } from '@mui/x-date-pickers';
 import { AdapterMoment } from '@mui/x-date-pickers/AdapterMoment';
@@ -74,16 +75,20 @@ function renderManualEntry() {
   );
 }
 
-describe('2a regression', () => {
-  afterEach(() => vi.restoreAllMocks());
+afterEach(async () => {
+  cleanup();
+  await mutate(() => true, undefined, { revalidate: true });
+  vi.restoreAllMocks();
+});
 
+describe('2a regression', () => {
   it.each(['held tags', 'empty species', 'failed species'] as const)('offers New Row with %s', async scenario => {
     const tags = Promise.withResolvers<void>();
     const speciesState = scenario === 'empty species' ? 'empty' : scenario === 'failed species' ? 'failed' : 'ready';
     const fetchSpy = installManualEntryServer(speciesState, scenario === 'held tags' ? tags.promise : undefined);
     renderManualEntry();
     try {
-      expect(fetchSpy.mock.calls.filter(([input]) => String(input).includes('/api/fetchall/species/'))).toHaveLength(1);
+      await waitFor(() => expect(fetchSpy.mock.calls.filter(([input]) => String(input).includes('/api/fetchall/species/'))).toHaveLength(1));
       await waitFor(() => expect(Boolean(screen.queryByRole('button', { name: /New Row/ })), `New Row should be visible with ${scenario}`).toBe(true));
     } finally {
       await act(async () => tags.resolve());
@@ -97,9 +102,10 @@ describe('2a regression', () => {
     ['explicit selection', '179', '1794']
   ])('retains the tree tag after %s and New Row', async (exit, typed, saved) => {
     const user = userEvent.setup();
-    installManualEntryServer();
+    const fetchSpy = installManualEntryServer();
     renderManualEntry();
     const newRow = await screen.findByRole('button', { name: /New Row/ });
+    await waitFor(() => expect(fetchSpy.mock.calls.filter(([input]) => String(input).includes('/api/fetchall/species/'))).toHaveLength(1));
     await user.click(newRow);
     const input = await openEditor(user, 'tag');
     await user.type(input, typed);
@@ -118,11 +124,8 @@ describe('Manual measurement entry cells (#635)', () => {
   beforeEach(async () => {
     fetchSpy = installManualEntryServer();
     renderManualEntry();
+    await waitFor(() => expect(fetchSpy.mock.calls.filter(([input]) => String(input).includes('/api/fetchall/species/'))).toHaveLength(1));
     await userEvent.click(await screen.findByRole('button', { name: /New Row/ }));
-  });
-
-  afterEach(() => {
-    fetchSpy.mockRestore();
   });
 
   it.each(Object.keys(TYPED_VALUES))('opens an input in the %s cell', async field => {

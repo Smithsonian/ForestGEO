@@ -338,9 +338,10 @@ describe('2a regression', () => {
     ['lowercase species', VALID_SPECIES_CODE.toLowerCase(), VALID_QUADRAT],
     ['lowercase quadrat', VALID_SPECIES_CODE, VALID_QUADRAT.toLowerCase()]
   ])('treats %s as an available choice when saving a failed row', async (choice, species, quadrat) => {
+    const targetID = 91026;
     const tag = ALL_TAGS[0];
     const row = {
-      ...storedFailedRow(91026, tag),
+      ...storedFailedRow(targetID, tag),
       SpCode: species,
       Quadrat: quadrat,
       OriginalFailureReasons: null,
@@ -348,10 +349,19 @@ describe('2a regression', () => {
       FailureReasons: null,
       Description: ''
     };
-    const server = installFailedRowsServer({ rows: [row] });
+    const controlTag = ALL_TAGS[1];
+    const control = { ...row, FailedMeasurementID: 91027, Tag: controlTag, SpCode: INVALID_SPECIES_CODE, Quadrat: 'Q9999' };
+    const server = installFailedRowsServer({ rows: [row, control] });
     renderFixFailedRowsGrid();
     const element = await screen.findByRole('row', { name: new RegExp(tag) });
-    expect(server.pageReads).toEqual([[tag]]);
+    expect(server.pageReads).toEqual([[tag, controlTag]]);
+    await waitFor(() => {
+      const icons = within(rowForTag(controlTag)).queryAllByTestId('ErrorOutlineIcon');
+      const invalidFields = icons.map(icon => icon.closest('[data-field]')?.getAttribute('data-field'));
+      expect(invalidFields.sort(), 'both known nonmembers show invalid chips').toEqual(['quadrat', 'spCode']);
+    });
+    expect(requestsFor(ENDPOINTS.species)).toHaveLength(1);
+    expect(requestsFor(ENDPOINTS.quadrats)).toHaveLength(1);
     const invalidCells = Array.from(element.querySelectorAll<HTMLElement>('[data-field="spCode"], [data-field="quadrat"]'))
       .filter(cell => within(cell).queryByTestId('ErrorOutlineIcon') || within(cell).queryByText(/invalid/i))
       .map(cell => cell.textContent);
@@ -364,14 +374,19 @@ describe('2a regression', () => {
     await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
     await user.click(await screen.findByTestId('edit-preview-apply'));
     expect(await screen.findByText(ROW_UPDATED_MESSAGE)).toBeVisible();
-    expect(requestsFor(ENDPOINTS.editPreview).map(([, init]) => JSON.parse(String(init?.body)).newRow)).toEqual([{ DBH: 15 }]);
+    const previews = requestsFor(ENDPOINTS.editPreview).map(([, init]) => {
+      const { targetID, newRow } = JSON.parse(String(init?.body));
+      return { targetID, newRow };
+    });
+    expect(previews).toEqual([{ targetID, newRow: { DBH: 15 } }]);
+    expect(requestsFor(ENDPOINTS.editApply)).toHaveLength(1);
     expect(
       {
         invalidCells,
         reingestRequests: requestsFor(ENDPOINTS.reingestSingleFailure).map(([input]) => String(input).split('/').at(-1))
       },
       `${choice} should pass membership and allow one reingestion`
-    ).toEqual({ invalidCells: [], reingestRequests: ['91026'] });
+    ).toEqual({ invalidCells: [], reingestRequests: [String(targetID)] });
   });
 });
 
