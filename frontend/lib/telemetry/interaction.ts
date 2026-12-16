@@ -3,13 +3,24 @@ import { isLocalTimingOrigin, parseEditServerTiming, type EditServerPhases } fro
 const INACTIVITY_MS = 180000;
 const REQUEST_LIMIT = 16;
 const SAMPLE_RATE = 0.1;
-const OUTCOMES = ['lost-input', 'unchanged', 'blocked', 'failed', 'cancelled', 'superseded', 'timeout', 'committed-read-failed', 'success'] as const;
+const OUTCOMES = [
+  'lost-input',
+  'unchanged',
+  'already-current',
+  'blocked',
+  'failed',
+  'cancelled',
+  'superseded',
+  'timeout',
+  'committed-read-failed',
+  'success'
+] as const;
 const WRITES = ['none', 'unknown', 'confirmed'] as const;
 const REFRESH_STRATEGIES = ['unknown', 'none', 'paginated', 'infinite'] as const;
 const SIZE_BUCKETS = ['unknown', 'under-10k', '10k-99k', '100k+'] as const;
 const LOOKUP_AVAILABILITY = ['unknown', 'loading', 'failed', 'empty', 'ready'] as const;
 const LOOKUP_PROVENANCE = ['unknown', 'current', 'stale'] as const;
-const MARKS = ['acknowledged', 'save', 'confirm', 'reviewVisible', 'applyUsable', 'apply', 'applyResponse', 'settled'] as const;
+const MARKS = ['acknowledged', 'save', 'confirm', 'reviewVisible', 'applyUsable', 'apply', 'applyResponse', 'failed', 'settled'] as const;
 const OPERATIONS = ['preview', 'apply', 'validation', 'grid'] as const;
 
 export type InteractionOutcome = (typeof OUTCOMES)[number];

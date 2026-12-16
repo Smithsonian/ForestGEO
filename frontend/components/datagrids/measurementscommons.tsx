@@ -12,6 +12,7 @@ import {
   GridEventListener,
   GridFilterModel,
   GridRenderEditCellParams,
+  GridRowEditStartReasons,
   GridRowEditStopReasons,
   GridRowId,
   GridRowModel,
@@ -966,7 +967,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       timing?.reserveReads();
       promiseArguments.resolve(updatedRow);
     } catch (error: unknown) {
-      timing?.fail();
+      timing?.fail(previousCensusIDRef.current === saveCensusID && !(error instanceof EditOperationCancelledError));
       promiseArguments.reject(error);
       // A census change settles the pending save itself (see the census effect), so this reject is then a no-op.
       const censusChangedDuringSave = previousCensusIDRef.current !== saveCensusID;
@@ -1435,7 +1436,8 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
                         const original = params.api.getRow(params.id)?.speciesCode;
                         const node = params.api.getCellElement(params.id, params.field)?.querySelector('input');
                         if (node && observed !== undefined && (reason !== 'blur' || observed !== original)) {
-                          speciesTiming.input(params.id, original, observed, reason !== 'clear', node);
+                          const source = reason === 'selectOption' && (params.value ?? '') !== (original ?? '') ? 'select-retained' : undefined;
+                          speciesTiming.input(params.id, original, observed, reason !== 'clear', node, source);
                         }
                       }
                       if (value) {
@@ -1680,6 +1682,15 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
                 editMode="row"
                 rowModesModel={rowModesModel}
                 onRowModesModelChange={handleRowModesModelChange}
+                onRowEditStart={
+                  timingEnabled
+                    ? ({ id, field, reason, row }) => {
+                        if (row.isNew || field !== 'speciesCode' || reason !== GridRowEditStartReasons.deleteKeyDown) return;
+                        const cell = apiRef.current?.getCellElement(id, field);
+                        if (cell) speciesTiming.input(id, row.speciesCode, '', false, cell, 'clear-edit-start');
+                      }
+                    : undefined
+                }
                 onRowEditStop={handleRowEditStop}
                 processRowUpdate={async (newRow, oldRow) => {
                   const saveCensusID = activeCensusID;

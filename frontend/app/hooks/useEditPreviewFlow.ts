@@ -21,7 +21,8 @@ const REJECTED_APPLY_STATUSES: ReadonlySet<number> = new Set([
 
 interface ApplyTimingObservation {
   handle: InteractionHandle | undefined;
-  onWrite: (write: InteractionWrite) => void;
+  explicit: boolean;
+  onWrite: (write: InteractionWrite, planOmitsSpecies?: boolean) => void;
 }
 
 export interface EditTimingObserver {
@@ -179,9 +180,22 @@ async function postApply(
     if (request && timing?.handle) {
       const exact = isExactEditResponse(response, APPLY_ENDPOINT);
       request.response(exact ? response : { status: response.status, headers: response.headers, redirected: true });
-      timing.handle.mark('applyResponse');
+      // Leave the response mark available for the first explicit Apply after an automatic conflict.
+      if (timing.explicit || response.status !== HASH_DRIFT_STATUS) timing.handle.mark('applyResponse');
       if (exact && response.status === HTTPResponses.OK) {
-        timing.onWrite('confirmed');
+        const changes = plan.fieldChanges;
+        const planOmitsSpecies =
+          Array.isArray(changes) &&
+          changes.length > 0 &&
+          changes.every(
+            change =>
+              typeof change?.field === 'string' &&
+              change.field.length > 0 &&
+              change.field !== 'SpeciesCode' &&
+              Object.hasOwn(change, 'from') &&
+              Object.hasOwn(change, 'to')
+          );
+        timing.onWrite('confirmed', planOmitsSpecies);
         observeAffectedCount(timing.handle, plan, 'appliedAffectedCount');
       } else if (exact && REJECTED_APPLY_STATUSES.has(response.status)) {
         timing.onWrite('none');

@@ -32,13 +32,22 @@ export function isTimingElementVisible(element: HTMLElement) {
 export function observeTimingFrame(handle: InteractionHandle, callback: () => void) {
   let frame: number | undefined;
   let closed = false;
-  const release = handle.addCleanup(() => {
+  function stop() {
     closed = true;
-    if (frame !== undefined) cancelAnimationFrame(frame);
-  });
+    const pending = frame;
+    frame = undefined;
+    try {
+      if (pending !== undefined) cancelAnimationFrame(pending);
+    } catch {
+      // Ignore callbacks from frames the platform failed to cancel.
+    }
+  }
+  const release = handle.addCleanup(stop);
   if (!closed) {
     try {
       frame = requestAnimationFrame(() => {
+        if (closed) return;
+        closed = true;
         frame = undefined;
         release();
         try {
@@ -48,19 +57,19 @@ export function observeTimingFrame(handle: InteractionHandle, callback: () => vo
         }
       });
     } catch {
+      stop();
       release();
     }
   }
-  function cancel() {
-    if (frame !== undefined) cancelAnimationFrame(frame);
-    frame = undefined;
+  return () => {
+    stop();
     release();
-  }
-  return cancel;
+  };
 }
 
 interface Attempt {
   id: GridRowId;
+  sequence: number;
   handle: InteractionHandle;
   closed: boolean;
   terminal?: InteractionOutcome;
@@ -72,6 +81,7 @@ interface Attempt {
   dispatched: boolean;
   detached: boolean;
   awaitingReads: boolean;
+  failed?: boolean;
 }
 
 export interface SpeciesSaveTiming {
@@ -84,7 +94,7 @@ export interface SpeciesSaveTiming {
   confirm(): void;
   decision(decision: MeasurementEditSaveDecision): void;
   cancel(): void;
-  fail(): void;
+  fail(followUpReads?: boolean): void;
   reserveReads(): void;
   validation(result: ReadResult): void;
   grid(result: ReadResult): void;
@@ -123,6 +133,7 @@ function createSpeciesTiming(context: () => TimingContext) {
   let gesture: { id: GridRowId; at: number } | undefined;
   let retry: GridRowId | undefined;
   let generation = 0;
+  let attemptSequence = 0;
   let loadGeneration = 0;
   let loading = false;
   const published = new WeakMap<string[], { generation: number; status: SpeciesOptionsStatus }>();
@@ -150,6 +161,7 @@ function createSpeciesTiming(context: () => TimingContext) {
     if (!handle) return;
     const attempt: Attempt = {
       id,
+      sequence: ++attemptSequence,
       handle,
       closed: false,
       bound: false,
@@ -162,6 +174,7 @@ function createSpeciesTiming(context: () => TimingContext) {
       awaitingReads: false
     };
     if (current && (!current.dispatched || current.awaitingReads)) finish(current, 'superseded');
+    retry = undefined;
     attempts.add(attempt);
     current = attempt;
     handle.addCleanup(() => {
@@ -176,9 +189,9 @@ function createSpeciesTiming(context: () => TimingContext) {
 
   function finish(attempt: Attempt, outcome: InteractionOutcome) {
     if (attempt.closed) return;
-    attempt.terminal = outcome;
+    attempt.terminal = attempt.failed ? 'failed' : outcome;
     attempt.handle.mark('settled');
-    attempt.handle.finish({ outcome, write: attempt.write });
+    attempt.handle.finish({ outcome: attempt.terminal, write: attempt.write });
   }
 
   function observeSave(attempt: Attempt, at: number) {
@@ -197,11 +210,14 @@ function createSpeciesTiming(context: () => TimingContext) {
     let attempt = current?.id === id && !current.bound ? current : undefined;
     if (!attempt && retainedSpecies && retry === id) attempt = start(id, at);
     retry = undefined;
+    const boundSequence = attemptSequence;
     let confirmedAt: number | undefined;
     let speciesInDiff = false;
+    let speciesAlreadyCurrent = false;
     let lost = false;
     let changedRow = false;
     let reserved = false;
+    let expectsGrid = true;
     let validation: ReadResult | undefined;
     let grid: ReadResult | undefined;
     const { strategy, gridKey } = context();
@@ -214,11 +230,13 @@ function createSpeciesTiming(context: () => TimingContext) {
     bind();
 
     function rememberRetry() {
-      if (retainedSpecies && saveGeneration === generation && (!current || current === attempt)) retry = id;
+      if (retainedSpecies && saveGeneration === generation && (attempt?.sequence ?? boundSequence) === attemptSequence && (!current || current === attempt)) {
+        retry = id;
+      }
     }
 
     function complete() {
-      if (!attempt || !reserved || !validation || !grid) return;
+      if (!attempt || !reserved || !validation || (expectsGrid && !grid)) return;
       const readFailed = validation === 'failed' || grid === 'failed';
       const superseded = validation === 'superseded' || grid === 'superseded';
       const { write } = attempt;
@@ -227,8 +245,17 @@ function createSpeciesTiming(context: () => TimingContext) {
       else if (superseded) outcome = 'superseded';
       else if (changedRow && write !== 'confirmed') outcome = 'failed';
       else if (lost) outcome = 'lost-input';
+      else if (speciesAlreadyCurrent) outcome = 'already-current';
       else outcome = speciesInDiff ? 'success' : 'unchanged';
       finish(attempt, outcome);
+    }
+
+    function reserveReads() {
+      reserved = true;
+      if (attempt) {
+        attempt.awaitingReads = true;
+        if (attempt.detached) finish(attempt, 'superseded');
+      }
     }
 
     const edit: EditTimingObserver = {
@@ -251,10 +278,12 @@ function createSpeciesTiming(context: () => TimingContext) {
         const applying = attempt;
         return {
           handle: edit.handle(),
-          onWrite(write) {
+          explicit: gesture,
+          onWrite(write, planOmitsSpecies) {
             if (!applying || applying.closed || applying.write === 'confirmed') return;
             applying.dispatched = true;
             applying.write = write;
+            if (write === 'confirmed') speciesAlreadyCurrent = speciesInDiff && planOmitsSpecies === true;
           }
         };
       },
@@ -306,17 +335,22 @@ function createSpeciesTiming(context: () => TimingContext) {
         rememberRetry();
         if (attempt) finish(attempt, 'cancelled');
       },
-      fail() {
+      fail(followUpReads) {
+        if (attempt?.terminal || attempt?.failed) return;
         rememberRetry();
-        if (attempt) finish(attempt, 'failed');
-      },
-      reserveReads() {
-        reserved = true;
-        if (attempt) {
-          attempt.awaitingReads = true;
-          if (attempt.detached) finish(attempt, 'superseded');
+        if (!attempt || attempt.closed) return;
+        attempt.handle.mark('failed');
+        attempt.failed = true;
+        if (!followUpReads || saveGeneration !== generation) {
+          finish(attempt, 'failed');
+          return;
         }
+        // A rejected row never reaches the infinite grid refresh after processRowUpdate.
+        expectsGrid = strategy === 'paginated';
+        if (current === attempt) current = undefined;
+        reserveReads();
       },
+      reserveReads,
       validation(result) {
         validation ??= result;
         complete();
@@ -344,20 +378,23 @@ function createSpeciesTiming(context: () => TimingContext) {
         }
       };
     },
-    input(id: GridRowId, original: unknown, value: string, selected: boolean, node: HTMLElement) {
+    input(id: GridRowId, original: unknown, value: string, selected: boolean, node: HTMLElement, source?: 'clear-edit-start' | 'select-retained') {
       if (!context().allowed || !timingAvailable()) return;
       const differs = value !== (original ?? '');
       const existing = current?.id === id && !current.bound ? current : undefined;
-      const attempt = existing ?? (differs ? start(id, timingNow()) : undefined);
+      const clearOnEditStart = source === 'clear-edit-start';
+      const restoresRetry = source === 'select-retained' && !differs && retry === id;
+      const attempt = existing ?? (differs || restoresRetry || clearOnEditStart ? start(id, timingNow()) : undefined);
       if (!attempt) return;
-      attempt.changed ||= differs;
+      attempt.changed ||= differs || restoresRetry;
       attempt.restored = attempt.changed && !differs;
       attempt.selected ||= selected;
       attempt.handle.update({ selected: attempt.selected, restoredOriginal: attempt.restored });
       attempt.handle.touch();
       if (!existing)
         observeTimingFrame(attempt.handle, () => {
-          if (isTimingElementVisible(node)) attempt.handle.mark('acknowledged');
+          const editor = clearOnEditStart ? node.querySelector('input') : node;
+          if (editor && isTimingElementVisible(editor)) attempt.handle.mark('acknowledged');
         });
     },
     save(id: GridRowId, blocked: boolean, retainedSpecies: boolean) {
