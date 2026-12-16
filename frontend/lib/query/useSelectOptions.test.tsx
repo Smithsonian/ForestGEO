@@ -293,6 +293,25 @@ it('keeps natural scopes through overlapping A → B → A reads and partitions 
   }
 });
 
+it('keeps eligible quadrat names when the site also contains a quadrat with a null plot', async () => {
+  const rows = [...fixtures.quadrats, { quadratName: 'Orphan', plotID: null, isActive: true }];
+  transport(list => Response.json(list === 'quadrats' ? rows : fixtures[list]));
+  const { result } = renderHook(useAll, { wrapper: Isolated });
+  await flush();
+  expect(result.current.quadrats).toMatchObject({ status: 'ready', options: ['Shared'] });
+});
+
+it.each([
+  { kind: 'missing', row: { quadratName: 'Invalid', isActive: true } },
+  { kind: 'mistyped', row: { quadratName: 'Invalid', plotID: '22', isActive: true } }
+])('fails quadrat choices with a $kind plot field even when an eligible quadrat is present', async ({ row }) => {
+  const rows = [...fixtures.quadrats, row];
+  transport(list => Response.json(list === 'quadrats' ? rows : fixtures[list]));
+  const { result } = renderHook(useAll, { wrapper: Isolated });
+  await flush();
+  expect(result.current.quadrats).toMatchObject({ status: 'failed', options: [], stale: false });
+});
+
 it.each(['trees', 'stems'] as const)('fails %s with missing or other census IDs even if there is a valid member', async list => {
   let rows = [{ [fields[list]]: 'valid', CensusID: 6 }, { [fields[list]]: 'missing' }];
   const { reads } = transport(current => Response.json(current === list ? rows : fixtures[current]));
@@ -314,6 +333,48 @@ it('classifies effective field diffs without treating other edits as tag changes
   expect(tagChoicesForDiff(failed)).toEqual(['trees', 'stems']);
   expect(tagChoicesForDiff({ rawTreeTag: '008', stemTag: '002' })).toEqual(['trees', 'stems']);
   expect(tagChoicesForDiff({ attributes: 'B', Codes: 'B', MeasuredDBH: 3, SpeciesCode: 'BB' })).toEqual([]);
+});
+
+it('publishes one fresh species read when invalidation supersedes a pending Retry', async () => {
+  const retry = deferred();
+  const fresh = deferred();
+  let speciesReads = 0;
+  const { reads } = transport(list => {
+    if (list !== 'species') return Response.json(fixtures[list]);
+    speciesReads++;
+    if (speciesReads === 1) return Response.json([]);
+    if (speciesReads === 2) return retry.promise;
+    return fresh.promise.then(response => response.clone());
+  });
+  const test = render(<Consumer list="species" />, { wrapper: DefaultCache });
+  let invalidation: Promise<void> | undefined;
+  try {
+    const button = await screen.findByRole('button', { name: 'Retry species choices' });
+    expect(reads('species')).toHaveLength(1);
+    fireEvent.click(button);
+    expect(reads('species')).toHaveLength(2);
+
+    await act(async () => {
+      invalidation = invalidateChoices(scope, ['species']);
+    });
+    await act(async () => retry.resolve(Response.json([{ SpeciesCode: 'OBSOLETE' }])));
+    expect(screen.getByLabelText('first options')).toBeEmptyDOMElement();
+
+    await act(async () => {
+      fresh.resolve(Response.json([{ SpeciesCode: 'CURRENT' }]));
+      await invalidation;
+    });
+    expect(screen.getByLabelText('first options').textContent).toBe('CURRENT');
+    expect(reads('species'), 'one initial read, one Retry and one revalidation').toHaveLength(3);
+  } finally {
+    await act(async () => {
+      retry.resolve(Response.json([]));
+      fresh.resolve(Response.json([]));
+      await invalidation;
+    });
+    test.unmount();
+    await mutate(() => true, undefined, { revalidate: true });
+  }
 });
 
 it.each([
