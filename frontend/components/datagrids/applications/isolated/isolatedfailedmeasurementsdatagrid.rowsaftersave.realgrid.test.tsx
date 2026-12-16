@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import React from 'react';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -313,9 +314,18 @@ describe('2a regression', () => {
     const tags = Promise.withResolvers<void>();
     const speciesState = scenario === 'empty species' ? 'empty' : scenario === 'failed species' ? 'failed' : 'ready';
     const server = installFailedRowsServer({ speciesState, tagGate: scenario === 'held tags' ? tags.promise : undefined });
+    const fetchMock = vi.mocked(fetch);
     renderFixFailedRowsGrid();
     try {
-      await waitFor(() => expect(requestsFor(ENDPOINTS.species)).toHaveLength(1));
+      const speciesFetch = await waitFor(() => {
+        const replies = fetchMock.mock.calls.flatMap(([input], index) => (String(input).includes(ENDPOINTS.species) ? [fetchMock.mock.results[index]] : []));
+        expect(replies).toHaveLength(1);
+        return replies[0];
+      });
+      await act(async () => {
+        await speciesFetch.value;
+        await setImmediate();
+      });
       await waitFor(() =>
         expect(
           renderedFailedRows().map(row => row.tag),

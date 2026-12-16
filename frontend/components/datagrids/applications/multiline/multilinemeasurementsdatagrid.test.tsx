@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import React from 'react';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -88,7 +89,17 @@ describe('2a regression', () => {
     const fetchSpy = installManualEntryServer(speciesState, scenario === 'held tags' ? tags.promise : undefined);
     renderManualEntry();
     try {
-      await waitFor(() => expect(fetchSpy.mock.calls.filter(([input]) => String(input).includes('/api/fetchall/species/'))).toHaveLength(1));
+      const speciesFetch = await waitFor(() => {
+        const replies = fetchSpy.mock.calls.flatMap(([input], index) =>
+          String(input).includes('/api/fetchall/species/') ? [fetchSpy.mock.results[index]] : []
+        );
+        expect(replies).toHaveLength(1);
+        return replies[0];
+      });
+      await act(async () => {
+        await speciesFetch.value;
+        await setImmediate();
+      });
       await waitFor(() => expect(Boolean(screen.queryByRole('button', { name: /New Row/ })), `New Row should be visible with ${scenario}`).toBe(true));
     } finally {
       await act(async () => tags.resolve());
