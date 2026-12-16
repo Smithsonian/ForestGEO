@@ -3,49 +3,46 @@ import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import { FreeTextChoiceEditor } from './measurementchoiceeditor';
 
+function setupEditor(value: string, options: string[]) {
+  const user = userEvent.setup();
+  const commit = vi.fn();
+  const onFocus = vi.fn();
+  const editor = (text: string, choices: string[]) => (
+    <>
+      <FreeTextChoiceEditor value={text} options={choices} onFocus={onFocus} onCommit={commit} />
+      <button>Outside</button>
+    </>
+  );
+  const { rerender } = render(editor(value, options));
+  return {
+    user,
+    commit,
+    input: screen.getByRole('combobox'),
+    update: (text: string, choices: string[]) => rerender(editor(text, choices))
+  };
+}
+
 it.each([
   ['179', ['1179', '1794'], 'Tab'],
   ['1794', ['11794'], 'click'],
   ['0179', ['179'], 'Tab'],
   ['', ['179'], 'click']
 ] as const)('commits %j with suggestions %j on %s', async (value, options, exit) => {
-  const user = userEvent.setup();
-  const commit = vi.fn();
-  const props = { value: '1', onFocus: vi.fn(), onCommit: commit };
-  const { rerender } = render(
-    <>
-      <FreeTextChoiceEditor {...props} options={[]} />
-      <button>Outside</button>
-    </>
-  );
-  const input = screen.getByRole('combobox');
+  const { user, commit, input, update } = setupEditor('1', []);
   await user.clear(input);
   if (value) await user.type(input, value);
-  rerender(
-    <>
-      <FreeTextChoiceEditor {...props} options={[...options]} />
-      <button>Outside</button>
-    </>
-  );
+  update('1', [...options]);
   expect(input).toHaveValue(value);
   expect(commit).not.toHaveBeenCalled();
   if (exit === 'Tab') await user.tab();
   else await user.click(screen.getByRole('button', { name: 'Outside' }));
   expect(commit.mock.calls).toEqual([[value]]);
-  rerender(
-    <>
-      <FreeTextChoiceEditor {...props} value={value} options={[...options]} />
-      <button>Outside</button>
-    </>
-  );
+  update(value, [...options]);
   expect(commit.mock.calls).toEqual([[value]]);
 });
 
 it.each(['Tab', 'Enter', 'click'])('commits a deliberate choice with %s', async exit => {
-  const user = userEvent.setup();
-  const commit = vi.fn();
-  render(<FreeTextChoiceEditor value="" options={['1794']} onFocus={vi.fn()} onCommit={commit} />);
-  const input = screen.getByRole('combobox');
+  const { user, commit, input } = setupEditor('', ['1794']);
   await user.type(input, '179');
   if (exit === 'click') await user.click(screen.getByRole('option', { name: '1794' }));
   else await user.keyboard(`{ArrowDown}{${exit}}`);
@@ -54,17 +51,10 @@ it.each(['Tab', 'Enter', 'click'])('commits a deliberate choice with %s', async 
 });
 
 it('commits an explicit clear once', async () => {
-  const user = userEvent.setup();
-  const commit = vi.fn();
-  render(
-    <>
-      <FreeTextChoiceEditor value="0179" options={['179']} onFocus={vi.fn()} onCommit={commit} />
-      <button>Outside</button>
-    </>
-  );
-  await user.click(screen.getByRole('combobox'));
+  const { user, commit, input } = setupEditor('0179', ['179']);
+  await user.click(input);
   await user.click(screen.getByRole('button', { name: 'Clear' }));
-  expect(screen.getByRole('combobox')).toHaveValue('');
+  expect(input).toHaveValue('');
   await user.click(screen.getByRole('button', { name: 'Outside' }));
   expect(commit.mock.calls).toEqual([['']]);
 });

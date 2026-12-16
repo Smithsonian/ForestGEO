@@ -1700,23 +1700,12 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
           <div>
             <div role="alert">
               {blockedLists.length > 0 && <div>Save blocked.</div>}
+              <ChoiceNotices choices={choices} lists={blockedLists} mismatchLists={blockedLists} />
               {blockedLists.map(list => {
                 const label = list === 'species' ? 'species' : 'quadrat';
-                const choice = choices[list];
                 return (
                   <div key={list}>
-                    {!choice.enabled && <div>Could not load {label} choices without the required selection.</div>}
-                    {choice.status === 'loading' && <div>Loading {label} choices…</div>}
-                    {choice.status === 'empty' && <div>No {label} choices are available.</div>}
-                    {choice.status === 'failed' && <div>Could not load {label} choices.</div>}
-                    <div>
-                      {choiceIsReady(choice) ? `Choose a ${label} from the list.` : `Keep your edit and try again when ${label} choices are available.`}
-                    </div>
-                    {choice.enabled && (
-                      <button type="button" onClick={choice.retry} disabled={choice.pending} aria-busy={choice.pending}>
-                        Retry {label} choices
-                      </button>
-                    )}
+                    {choiceIsReady(choices[list]) ? `Choose a ${label} from the list.` : `Keep your edit and try again when ${label} choices are available.`}
                   </div>
                 );
               })}

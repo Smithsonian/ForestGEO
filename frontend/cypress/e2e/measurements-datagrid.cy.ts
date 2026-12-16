@@ -1,4 +1,4 @@
-import { buildMeasurementsSummaryRow, mockMeasurementsSummaryApi } from '../support/grid-api-helpers';
+import { buildMeasurementsSummaryRow, expectMeasurementChoiceOptions, mockMeasurementsSummaryApi } from '../support/grid-api-helpers';
 import { buildErrorsExplorerRow } from '../support/errors-explorer-helpers';
 import { mockMeasurementHubWorkflowApi } from '../support/measurement-hub-workflow-helpers';
 import { RESET_VALIDATION_MENU_ITEM, VIEW_DATA_SEARCH_PLACEHOLDER, openRowDetails, showOnly } from '../support/view-data-ui-helpers';
@@ -33,22 +33,9 @@ describe('Measurements Summary Grid', () => {
     cy.get('[role="row"][data-id="102"]').should('not.exist');
     const row = '[role="row"][data-id="101"]';
     cy.get(`${row} [data-field="treeTag"]`).dblclick();
-    for (const [field, present, absent] of [
-      ['quadratName', 'Q0101', 'Q0202'],
-      ['treeTag', 'TREE101', 'TREE102'],
-      ['stemTag', '001', '002']
-    ]) {
-      const input = `${row} [data-field="${field}"] input[role="combobox"]`;
-      cy.get(input).click();
-      cy.get(`${input}[aria-expanded="true"][aria-controls]`).then($input => {
-        cy.get(`[role="listbox"][id="${$input.attr('aria-controls')}"]`)
-          .should('be.visible')
-          .within(() => {
-            cy.contains('[role="option"]', new RegExp(`^${present}$`)).should('be.visible');
-            cy.contains('[role="option"]', new RegExp(`^${absent}$`)).should('not.exist');
-          });
-      });
-    }
+    expectMeasurementChoiceOptions(row, 'quadratName', 'Q0101', 'Q0202');
+    expectMeasurementChoiceOptions(row, 'treeTag', 'TREE101', 'TREE102');
+    expectMeasurementChoiceOptions(row, 'stemTag', '001', '002');
     cy.get(`${row} button[aria-label="Cancel your changes"]`).click();
     cy.get(`${row} input[role="combobox"]`).should('not.exist');
     cy.get(`${row} button[aria-label="Edit this row"]`).should('be.visible');

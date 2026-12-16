@@ -8,7 +8,7 @@ import {
   deriveErrorTypes,
   MOCK_ACTIVE_MEASUREMENTS
 } from './errors-explorer-helpers';
-import { withViewDataStatus, type MeasurementValidationFailure } from './grid-api-helpers';
+import { mockMeasurementChoiceLookups, withViewDataStatus, type MeasurementValidationFailure } from './grid-api-helpers';
 import { canonicalDiffToRowPatch, mockEditPlanFlow } from './edit-plan-helpers';
 
 type GenericRow = Record<string, any>;
@@ -347,22 +347,7 @@ export function mockMeasurementHubWorkflowApi({
     }))
   });
 
-  for (const [list, field, key] of [
-    ['trees', 'treeTag', 'TreeTag'],
-    ['stems', 'stemTag', 'StemTag']
-  ]) {
-    cy.intercept('GET', `**/api/fetchall/${list}/**`, req => {
-      const plotID = Number(req.query.plotID);
-      if (plotID && req.query.censusID) req.alias = `scoped${list}`;
-      const rows = state.summaryRows.filter(row => !plotID || row.plotID === plotID);
-      req.reply({ body: buildLookupRows(rows, field, key).map(row => ({ ...row, CensusID: Number(req.query.censusID) })) });
-    });
-  }
-
-  cy.intercept('GET', '**/api/fetchall/quadrats/**', req => {
-    if (req.query.plotID) req.alias = 'scopedquadrats';
-    req.reply({ body: state.summaryRows.map(row => ({ QuadratName: row.quadratName, PlotID: row.plotID, IsActive: 1 })) });
-  });
+  mockMeasurementChoiceLookups(() => state.summaryRows);
 
   cy.intercept('GET', '**/api/fetchall/species/**', {
     statusCode: 200,

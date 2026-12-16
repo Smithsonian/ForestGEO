@@ -115,6 +115,11 @@ const tagReads = (censusID = ROW.censusID) =>
 
 let respond: (url: string) => Response | Promise<Response>;
 
+function overrideResponses(override: (url: string) => Response | Promise<Response> | undefined) {
+  const fallback = respond;
+  respond = url => override(url) ?? fallback(url);
+}
+
 function Grid({ infinite = false, dedupingInterval = 0, children }: { infinite?: boolean; dedupingInterval?: number; children?: React.ReactNode }) {
   const [rows, setRows] = useState<GridRowsProp>([ROW]);
   const [rowCount, setRowCount] = useState(1);
@@ -280,15 +285,13 @@ async function beginReview(user: User) {
 
 it.each(['partial', 'ambiguous', 'later addition'])('keeps a missing bound choice and its sibling draft when Save is blocked (%s)', async scenario => {
   const user = userEvent.setup();
-  const normal = respond;
   const draft = scenario === 'partial' ? 'QUR' : 'quru';
   let species = scenario === 'ambiguous' ? [...options, { SpeciesCode: 'QuRu' }] : [options[0]];
-  respond = url => (url.startsWith(SPECIES) ? json(species) : normal(url));
+  overrideResponses(url => (url.startsWith(SPECIES) ? json(species) : undefined));
   render(<Grid />);
   const input = await openSpeciesEditor(user);
-  await user.clear(input);
-  await user.type(input, draft);
-  const tag = document.querySelector<HTMLInputElement>('.MuiDataGrid-row [data-field="treeTag"] input')!;
+  await replaceEditText(user, input, draft);
+  const tag = within(cell('treeTag')).getByRole('combobox');
   await user.type(tag, 'X');
   await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
   expect(screen.queryByRole('button', { name: 'Save Changes' }), 'an unresolved code must block the whole row').not.toBeInTheDocument();
@@ -391,10 +394,9 @@ async function expectTagOptions(user: User, row: typeof ROW, absent?: typeof ROW
   }
 }
 
-async function changeTreeTag(user: User) {
-  const input = within(cell('treeTag')).getByRole('combobox');
+async function replaceEditText(user: User, input: HTMLElement, text: string) {
   await user.clear(input);
-  await user.type(input, TAG_EDIT.to);
+  await user.type(input, text);
 }
 
 async function enterDbh(user: User, value: string, id = ROW.id) {
@@ -428,8 +430,7 @@ it.each(['tags held', 'empty'] as const)('reports actual species availability wi
   render(<Grid />);
   try {
     const input = await openSpeciesEditor(user);
-    await user.clear(input);
-    await user.type(input, 'QURU');
+    await replaceEditText(user, input, 'QURU');
     expect(document.activeElement).toBe(input);
     expect(input).toHaveValue('QURU');
     await user.tab();
@@ -453,13 +454,12 @@ it.each(['tags held', 'empty'] as const)('reports actual species availability wi
 it('rechecks a stale bound choice at confirmation and restores the whole row', async () => {
   const user = userEvent.setup();
   const update = deferredResponse();
-  const normal = respond;
   render(<Grid />);
   const input = await openSpeciesEditor(user);
   await selectSpecies(user, input);
-  await user.type(cell('treeTag').querySelector('input')!, 'X');
+  await user.type(within(cell('treeTag')).getByRole('combobox'), 'X');
   const confirm = await openSaveConfirmation(user);
-  respond = url => (url.startsWith(SPECIES) ? update.promise : normal(url));
+  overrideResponses(url => (url.startsWith(SPECIES) ? update.promise : undefined));
   try {
     await act(async () => {
       void mutate(key => Array.isArray(key) && key[0] === 'select:species');
@@ -485,7 +485,7 @@ it('routes an explicit species clear through the invalid-clear policy without a 
   render(<Grid />);
   const input = await openSpeciesEditor(user);
   await user.clear(input);
-  await user.type(cell('treeTag').querySelector('input')!, 'X');
+  await user.type(within(cell('treeTag')).getByRole('combobox'), 'X');
   await saveChanges(user);
   expect(await screen.findByText('Field "SpeciesCode" cannot be cleared')).toBeVisible();
   expect(within(cell('speciesCode')).getByRole('combobox')).toHaveValue('');
@@ -551,8 +551,7 @@ it.each([
 ] as const)('refreshes only affected tag choices on demand after applying and undoing %s', async (field, canonical, value, affected) => {
   const user = userEvent.setup();
   const revert = '/api/edits/revert';
-  const normal = respond;
-  respond = url => {
+  overrideResponses(url => {
     if (field === 'measuredDBH' && url.startsWith(SPECIES)) return json([], 503);
     if (url.startsWith('/api/fetchall/attributes/')) return json([{ Code: 'A', Description: 'Example code', Status: 'active' }, { Code: 'B' }]);
     if (url === APPLY) {
@@ -564,8 +563,8 @@ it.each([
       stored = ROW;
       return editResponse(revert, APPLIED);
     }
-    return tagResponse(url) ?? normal(url);
-  };
+    return tagResponse(url);
+  });
   render(<Grid dedupingInterval={1500} />);
   await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
   expect(tagReads()).toEqual([1, 1]);
@@ -581,10 +580,7 @@ it.each([
   if (field === 'attributes') {
     await user.click(input);
     await user.click(await screen.findByRole('option', { name: 'B' }));
-  } else {
-    await user.clear(input);
-    await user.type(input, value);
-  }
+  } else await replaceEditText(user, input, value);
   await saveChanges(user);
   expect(JSON.parse(String(posted(PREVIEW)[0].init?.body)).newRow).toEqual({ [canonical]: field === 'measuredDBH' ? Number(value) : value });
   await user.click(await screen.findByTestId('edit-preview-apply'));
@@ -614,8 +610,7 @@ it.each(['create', 'delete'])('refreshes both tag lists only on demand after con
   const creating = mutation === 'create';
   const endpoint = `/api/fixeddata/measurementssummary/${scope.site.schemaName}/coreMeasurementID`;
   const other = { ...ROW, id: 2, coreMeasurementID: 502, treeTag: '0179', stemTag: '002' };
-  const normal = respond;
-  respond = url => {
+  overrideResponses(url => {
     if (url === endpoint) {
       writes++;
       return creating
@@ -626,8 +621,8 @@ it.each(['create', 'delete'])('refreshes both tag lists only on demand after con
     const tags = hasOther ? [ROW, other] : [ROW];
     const rows = creating && !writes ? [ROW, { ...other, isNew: true }] : tags;
     if (url.startsWith(FILTER)) return json({ output: rows, totalCount: rows.length });
-    return tagResponse(url, tags) ?? normal(url);
-  };
+    return tagResponse(url, tags);
+  });
   render(<Grid dedupingInterval={1500} />);
   await waitFor(() => expect(cell('treeTag', other.id)).toBeInTheDocument());
   expect(tagReads()).toEqual([1, 1]);
@@ -653,9 +648,8 @@ it.each(['create', 'delete'])('refreshes both tag lists only on demand after con
 it.each([200, 503])('reloads an evicted tag list once when focused during a held %i response', async status => {
   const user = userEvent.setup();
   const held = deferredResponse();
-  const normal = respond;
   let treeReads = 0;
-  respond = url => {
+  overrideResponses(url => {
     if (url.startsWith('/api/fetchall/trees/')) {
       if (++treeReads === 2) return held.promise;
       return json([{ TreeTag: stored.treeTag, CensusID: ROW.censusID }]);
@@ -664,14 +658,11 @@ it.each([200, 503])('reloads an evicted tag list once when focused during a held
       stored = { ...stored, treeTag: '0179' };
       return editResponse(APPLY, APPLIED);
     }
-    return normal(url);
-  };
+  });
   render(<Grid dedupingInterval={1500} />);
   await user.click(await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow }));
   expect(treeReads).toBe(1);
-  const input = await within(cell('treeTag')).findByRole('combobox');
-  await user.clear(input);
-  await user.type(input, '0179');
+  await replaceEditText(user, await within(cell('treeTag')).findByRole('combobox'), '0179');
   try {
     await act(async () => {
       void mutate(key => Array.isArray(key) && key[0] === 'select:trees');
@@ -814,12 +805,11 @@ it.each([false, true])('waits for the owned paginated read and detects a later r
 
 it('retries a retained species change after actual confirmation and review cancellation without more input', async () => {
   const user = userEvent.setup();
-  const normal = respond;
-  respond = url => (url === PREVIEW ? editResponse(PREVIEW, TAG_PLAN) : (tagResponse(url) ?? normal(url)));
+  overrideResponses(url => (url === PREVIEW ? editResponse(PREVIEW, TAG_PLAN) : tagResponse(url)));
   render(<Grid dedupingInterval={1500} />);
   await selectSpecies(user, await openSpeciesEditor(user));
   expect(tagReads()).toEqual([1, 1]);
-  await changeTreeTag(user);
+  await replaceEditText(user, within(cell('treeTag')).getByRole('combobox'), TAG_EDIT.to);
   await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
   await user.click(await screen.findByRole('button', { name: 'Cancel' }));
   expect(await expectRecords(1)).toMatchObject({ outcome: 'cancelled', write: 'none' });
@@ -936,20 +926,19 @@ it.each(['typing', 'confirmation', 'preview', 'review'] as const)('cancels with 
 it('retains a detached Apply acknowledgement without assigning any new-scope reads', async () => {
   const user = userEvent.setup();
   const apply = deferredResponse();
-  const normal = respond;
   const other = { ...ROW, censusID: 2, treeTag: 'census-two' };
-  respond = url => {
+  overrideResponses(url => {
     if (url === APPLY) return apply.promise;
     if (url === PREVIEW) return editResponse(PREVIEW, TAG_PLAN);
-    if (url.endsWith('&censusID=2')) return tagResponse(url, [other]) ?? normal(url);
+    if (url.endsWith('&censusID=2')) return tagResponse(url, [other]);
     if (url.startsWith(FILTER) && url.endsWith('/1/2')) return json({ output: [other], totalCount: 1 });
-    return tagResponse(url) ?? normal(url);
-  };
+    return tagResponse(url);
+  });
   const { rerender } = render(<Grid dedupingInterval={1500} />);
   try {
     await selectSpecies(user, await openSpeciesEditor(user));
     expect(tagReads()).toEqual([1, 1]);
-    await changeTreeTag(user);
+    await replaceEditText(user, within(cell('treeTag')).getByRole('combobox'), TAG_EDIT.to);
     await saveChanges(user);
     await user.click(await screen.findByTestId('edit-preview-apply'));
     await waitFor(() => expect(posted(APPLY)).toHaveLength(1));
@@ -1632,7 +1621,7 @@ it.each([
   if (infinite) await enableInfiniteScroll(user);
   await selectSpecies(user, await openSpeciesEditor(user));
   expect(tagReads()).toEqual([1, 1]);
-  if (endpoint === APPLY) await changeTreeTag(user);
+  if (endpoint === APPLY) await replaceEditText(user, within(cell('treeTag')).getByRole('combobox'), TAG_EDIT.to);
   const priorGridReads = gridReads().length;
   const validationReads = () => requests.filter(request => request.url.startsWith(VALIDATION));
   const priorValidationReads = validationReads().length;

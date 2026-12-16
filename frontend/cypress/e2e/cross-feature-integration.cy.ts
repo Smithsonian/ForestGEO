@@ -1,7 +1,7 @@
 /// <reference types="cypress" />
 
 import { buildErrorsExplorerRow } from '../support/errors-explorer-helpers';
-import { buildMeasurementsSummaryRow, buildViewFullTableRow } from '../support/grid-api-helpers';
+import { buildMeasurementsSummaryRow, buildViewFullTableRow, expectMeasurementChoiceOptions } from '../support/grid-api-helpers';
 import { mockMeasurementHubWorkflowApi } from '../support/measurement-hub-workflow-helpers';
 // The leaf module, not measurementscommonsutils: that one reaches config/macros.ts, which imports CSS the e2e bundler can't load.
 import { ROW_UPDATED_MESSAGE } from '@/components/datagrids/rowmutationmessages';
@@ -202,22 +202,9 @@ describe('Cross-Feature Integration', () => {
     }
     const row = '[role="row"][data-id="101"]';
     cy.get(`${row} [data-field="treeTag"]`).dblclick();
-    for (const [field, present, absent] of [
-      ['quadratName', 'Q0101', 'Q0202'],
-      ['treeTag', 'TREE101', 'TREE102'],
-      ['stemTag', '001', '002']
-    ]) {
-      const input = `${row} [data-field="${field}"] input[role="combobox"]`;
-      cy.get(input).click();
-      cy.get(`${input}[aria-expanded="true"][aria-controls]`).then($input => {
-        cy.get(`[role="listbox"][id="${$input.attr('aria-controls')}"]`)
-          .should('be.visible')
-          .within(() => {
-            cy.contains('[role="option"]', new RegExp(`^${present}$`)).should('be.visible');
-            cy.contains('[role="option"]', new RegExp(`^${absent}$`)).should('not.exist');
-          });
-      });
-    }
+    expectMeasurementChoiceOptions(row, 'quadratName', 'Q0101', 'Q0202');
+    expectMeasurementChoiceOptions(row, 'treeTag', 'TREE101', 'TREE102');
+    expectMeasurementChoiceOptions(row, 'stemTag', '001', '002');
     cy.get(`${row} button[aria-label="Cancel your changes"]`).click();
     cy.get(`${row} input[role="combobox"]`).should('not.exist');
     cy.get(`${row} button[aria-label="Edit this row"]`).should('be.visible');
