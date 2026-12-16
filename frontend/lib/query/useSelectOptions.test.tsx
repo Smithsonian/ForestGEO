@@ -1,0 +1,499 @@
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import type { PropsWithChildren } from 'react';
+import { mutate, SWRConfig } from 'swr';
+import { afterEach, expect, it, vi } from 'vitest';
+import { ChoiceNotices } from '@/components/client/choicenotices';
+import { buildEditableFieldsDiffForSurface } from '@/components/datagrids/measurementscommonsutils';
+import type { OrgCensusRDS } from '@/lib/db/definitions/timekeeping';
+import { type ChoiceList, choiceScopeForSelection, invalidateChoices, tagChoicesForDiff } from './selectOptions';
+import { useSelectOptions } from './useSelectOptions';
+
+vi.unmock('@/config/datamapper');
+
+const site = { schemaName: 'forestgeo_testing_choices' };
+const plot = { plotID: 22 };
+const census: OrgCensusRDS = {
+  ...plot,
+  plotCensusNumber: 3,
+  censusIDs: [6],
+  dateRanges: [{ censusID: 6 }, { censusID: 5 }],
+  description: '',
+  isActive: true
+};
+const lists = ['species', 'attributes', 'quadrats', 'trees', 'stems'] as const;
+const fields = { species: 'SpeciesCode', attributes: 'code', quadrats: 'QuadratName', trees: 'TreeTag', stems: 'stemTag' };
+const labels = { species: 'species', attributes: 'code', quadrats: 'quadrat', trees: 'tree tag', stems: 'stem tag' };
+const scope = choiceScopeForSelection(site, plot, census);
+const fixtures = {
+  species: [{ SpeciesCode: 'QURU' }, { speciesCode: 'ACRU' }, { SpeciesCode: 'ACRU' }, { SpeciesCode: '  ' }, { SpeciesCode: null }],
+  attributes: [{ Code: 'M', Description: 'Missing', Status: 'active' }, { code: 'A' }],
+  quadrats: [
+    { QuadratName: 'Shared', PlotID: 22, IsActive: 1 },
+    { quadratName: 'Shared', plotID: 23, isActive: true },
+    { quadratName: 'Foreign', plotID: 23, isActive: 1 },
+    { quadratName: 'Inactive', plotID: 22, isActive: 0 },
+    { id: 1, quadratID: 2, quadratName: 'Mapped inactive', plotID: 22 }
+  ],
+  trees: [
+    { TreeTag: '0017', CensusID: 5 },
+    { treeTag: '0017', censusID: 6 },
+    { TreeTag: ' aB ', CensusID: 6 }
+  ],
+  stems: [
+    { stemTag: '001', censusID: 6 },
+    { id: 1, stemGUID: 2, censusID: 5 }
+  ]
+};
+
+const config = { dedupingInterval: 2000, focusThrottleInterval: 5000, revalidateOnFocus: true, revalidateOnReconnect: true, shouldRetryOnError: true };
+const localCache = () => new Map();
+const providerEvents = new EventTarget();
+const onProviderEvent = (name: string) => (callback: () => void) => {
+  const listener = () => callback();
+  providerEvents.addEventListener(name, listener);
+  return () => providerEvents.removeEventListener(name, listener);
+};
+function Isolated({ children }: PropsWithChildren) {
+  return (
+    <SWRConfig value={{ ...config, provider: localCache, initFocus: onProviderEvent('focus'), initReconnect: onProviderEvent('online') }}>{children}</SWRConfig>
+  );
+}
+function DefaultCache({ children }: PropsWithChildren) {
+  return <SWRConfig value={config}>{children}</SWRConfig>;
+}
+
+function deferred() {
+  let resolve!: (response: Response) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function transport(reply: (list: ChoiceList, url: URL) => Promise<Response> | Response = list => Response.json(fixtures[list])) {
+  const fetchMock = vi.fn(async (url: string, _options: RequestInit) => {
+    const list = lists.find(list => url.startsWith(`/api/fetchall/${list}/`));
+    if (!list) throw new Error('Unexpected request');
+    return reply(list, new URL(url, 'http://localhost'));
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  return {
+    fetchMock,
+    reads: (list: ChoiceList) => fetchMock.mock.calls.filter(([url]) => url.startsWith(`/api/fetchall/${list}/`)).map(([url]) => url)
+  };
+}
+
+function Consumer({ list = 'trees', name = 'first', mode = 'all' }: { list?: ChoiceList; name?: string; mode?: 'all' | 'codes' }) {
+  const choices = useSelectOptions(site, plot, census, mode);
+  return (
+    <section aria-label={name}>
+      <div aria-label={`${name} options`}>{choices[list].options.join(', ')}</div>
+      <input aria-label={`${name} field`} onFocus={choices[list].focus} />
+      <ChoiceNotices choices={choices} lists={[list]} />
+    </section>
+  );
+}
+
+const useAll = () => useSelectOptions(site, plot, census, 'all');
+const flush = async () => {
+  await act(async () => {});
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+it('publishes each shaped response independently and uses the selected scope despite stale cookies', async () => {
+  const tags = deferred();
+  const { fetchMock, reads } = transport(list => (list === 'trees' ? tags.promise : Response.json(fixtures[list])));
+  document.cookie = 'plotID=99';
+  document.cookie = 'censusID=99';
+  const { result } = renderHook(useAll, { wrapper: Isolated });
+  try {
+    await waitFor(() => expect(result.current.species.options).toEqual(['ACRU', 'QURU']));
+    expect(result.current.trees).toMatchObject({ enabled: true, pending: true, status: 'loading', options: [] });
+    expect(result.current.attributes.metadata.get('M')).toEqual({ code: 'M', description: 'Missing', status: 'active' });
+    expect(result.current.quadrats.options).toEqual(['Shared']);
+    expect(result.current.stems.options).toEqual(['001']);
+    expect(reads('species')).toEqual([`/api/fetchall/species/0/0?schema=${site.schemaName}`]);
+    expect(reads('attributes')).toEqual([`/api/fetchall/attributes/0/0?schema=${site.schemaName}`]);
+    expect(reads('quadrats')).toEqual([`/api/fetchall/quadrats/22/0?schema=${site.schemaName}&plotID=22`]);
+    expect(reads('trees')).toEqual([`/api/fetchall/trees/22/3?schema=${site.schemaName}&plotID=22&censusID=6`]);
+    expect(reads('stems')).toEqual([`/api/fetchall/stems/22/3?schema=${site.schemaName}&plotID=22&censusID=6`]);
+    expect(fetchMock.mock.calls.map(([, options]) => options)).toEqual(lists.map(() => ({ credentials: 'include' })));
+  } finally {
+    await act(async () => tags.resolve(Response.json(fixtures.trees)));
+    document.cookie = 'plotID=; Max-Age=0';
+    document.cookie = 'censusID=; Max-Age=0';
+  }
+  expect(result.current.trees.options).toEqual([' aB ', '0017']);
+});
+
+it('enables just codes in codes mode and disables reads when their selected context is missing', async () => {
+  const { reads, fetchMock } = transport();
+  const { result, rerender } = renderHook(
+    ({ selection, selectedPlot, mode }: { selection?: typeof site; selectedPlot?: typeof plot; mode: 'all' | 'codes' }) =>
+      useSelectOptions(selection, selectedPlot, census, mode),
+    { wrapper: Isolated, initialProps: { mode: 'all' } }
+  );
+  for (const list of lists) expect(result.current[list]).toMatchObject({ enabled: false, pending: false, status: undefined });
+  act(() => result.current.trees.retry());
+  expect(fetchMock).toHaveBeenCalledTimes(0);
+  rerender({ selection: site, selectedPlot: plot, mode: 'codes' });
+  await waitFor(() => expect(result.current.attributes.options).toEqual(['A', 'M']));
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  rerender({ selection: site, mode: 'all' });
+  await waitFor(() => expect(result.current.species.status).toBe('ready'));
+  expect(result.current.quadrats.enabled).toBe(false);
+  rerender({ selection: site, selectedPlot: { plotID: 23 }, mode: 'all' });
+  await waitFor(() => expect(result.current.quadrats.options).toEqual(['Foreign', 'Shared']));
+  expect(result.current.trees.enabled).toBe(false);
+  expect(result.current.stems.enabled).toBe(false);
+  expect(reads('attributes')).toHaveLength(1);
+  expect(reads('trees')).toHaveLength(0);
+});
+
+it.each(lists)('distinguishes delayed, empty, HTTP, invalid JSON and invalid mapping for %s and recovers once', async list => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  let reply = deferred();
+  const { reads } = transport(current => (current === list ? reply.promise : Response.json(fixtures[current])));
+  const test = render(<Consumer list={list} />, { wrapper: Isolated });
+  const label = labels[list];
+  const retry = () => screen.getByRole('button', { name: `Retry ${label} choices` });
+  const settle = (response: Response) => act(async () => reply.resolve(response));
+  const retryWith = async (response: Response) => {
+    reply = deferred();
+    fireEvent.click(retry());
+    await flush();
+    expect(screen.getByRole('status')).toHaveTextContent(`Loading ${label} choices…`);
+    await settle(response);
+  };
+
+  expect(reads(list)).toHaveLength(1);
+  expect(screen.getByRole('status')).toHaveTextContent(`Loading ${label} choices…`);
+  await settle(Response.json([]));
+  expect(screen.getByRole('status')).toHaveTextContent(`No ${label} choices are available.`);
+  fireEvent.focus(screen.getByLabelText('first field'));
+  expect(reads(list)).toHaveLength(1);
+
+  await retryWith(Response.json({ secret: 'private payload' }, { status: 503 }));
+  expect(screen.getByRole('status')).toHaveTextContent(`Could not load ${label} choices.`);
+  expect(screen.queryByText(/private payload/)).toBeNull();
+  await retryWith(new Response('{'));
+  expect(screen.getByRole('status')).toHaveTextContent(`Could not load ${label} choices.`);
+  await retryWith(Response.json([{ unexpected: true }]));
+  expect(screen.getByRole('status')).toHaveTextContent(`Could not load ${label} choices.`);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(6000);
+    providerEvents.dispatchEvent(new Event('focus'));
+    providerEvents.dispatchEvent(new Event('online'));
+    fireEvent.focus(screen.getByLabelText('first field'));
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  test.rerender(
+    <>
+      <Consumer list={list} />
+      <Consumer list={list} name="late" />
+    </>
+  );
+  expect(reads(list)).toHaveLength(4);
+  expect(screen.getAllByText(`Could not load ${label} choices.`)).toHaveLength(2);
+
+  reply = deferred();
+  for (const button of screen.getAllByRole('button', { name: `Retry ${label} choices` })) fireEvent.click(button);
+  await settle(Response.json(fixtures[list]));
+  expect(reads(list)).toHaveLength(5);
+  expect(screen.getByLabelText('first options').textContent).toBeTruthy();
+  expect(screen.getByLabelText('late options').textContent).toBe(screen.getByLabelText('first options').textContent);
+  await act(async () => vi.advanceTimersByTimeAsync(6000));
+  test.rerender(<Consumer list={list} name="warm" />);
+  expect(screen.getByLabelText('warm options').textContent).toBeTruthy();
+  expect(reads(list)).toHaveLength(5);
+});
+
+it('keeps retained choices stale only while refreshing or after a failed retry', async () => {
+  let held: ReturnType<typeof deferred> | undefined;
+  let description = 'Original';
+  const { reads } = transport(list => {
+    if (list === 'species' && held) return held.promise;
+    if (list === 'attributes') return Response.json([{ Code: 'M', Description: description, Status: 'active' }]);
+    return Response.json(fixtures[list]);
+  });
+  const { result } = renderHook(useAll, { wrapper: Isolated });
+  await waitFor(() => expect(result.current.species.status).toBe('ready'));
+  const options = result.current.species.options;
+  held = deferred();
+  await act(async () => result.current.species.retry());
+  expect(result.current.species).toMatchObject({ status: 'loading', pending: true, stale: true });
+  expect(result.current.species.options).toBe(options);
+  await act(async () => held?.reject(new Error('private failure')));
+  expect(result.current.species).toMatchObject({ status: 'failed', pending: false, stale: true });
+  expect(result.current.species.options).toBe(options);
+  held = undefined;
+  await act(async () => result.current.species.retry());
+  expect(result.current.species).toMatchObject({ status: 'ready', stale: false, options });
+  expect(reads('species')).toHaveLength(3);
+  expect(result.current.attributes.metadata.get('M')?.description).toBe('Original');
+  description = 'Updated';
+  await act(async () => result.current.attributes.retry());
+  expect(result.current.attributes.metadata.get('M')?.description).toBe('Updated');
+  expect(reads('attributes')).toHaveLength(2);
+});
+
+it('keeps natural scopes through overlapping A → B → A reads and partitions census groups', async () => {
+  const a = deferred();
+  const b = deferred();
+  const { reads } = transport((list, url) => {
+    if (list === 'species') return url.searchParams.get('schema') === site.schemaName ? a.promise : b.promise;
+    if (list === 'trees' && url.pathname.endsWith('/4')) return Response.json([{ TreeTag: 'New', CensusID: 7 }]);
+    return Response.json(fixtures[list]);
+  });
+  const { result, rerender } = renderHook(({ selectedSite, selectedPlot, group }) => useSelectOptions(selectedSite, selectedPlot, group, 'all'), {
+    wrapper: Isolated,
+    initialProps: { selectedSite: site, selectedPlot: plot, group: census }
+  });
+  const aProps = { selectedSite: site, selectedPlot: plot, group: census };
+  try {
+    rerender({ ...aProps, selectedSite: { schemaName: 'forestgeo_choices_b' } });
+    await act(async () => b.resolve(Response.json([{ SpeciesCode: 'B' }])));
+    expect(result.current.species.options).toEqual(['B']);
+    rerender(aProps);
+    expect(result.current.species).toMatchObject({ status: 'loading', options: [] });
+    await act(async () => a.resolve(Response.json([{ SpeciesCode: 'A' }])));
+    expect(result.current.species.options).toEqual(['A']);
+    await waitFor(() => expect(result.current.trees.status).toBe('ready'));
+    const tags = result.current.trees.options;
+    rerender({ ...aProps, group: { ...census, censusIDs: [5, 6, 5] } });
+    expect(result.current.trees.options).toBe(tags);
+    expect(reads('trees')).toHaveLength(2);
+    rerender({ ...aProps, group: { ...census, dateRanges: [{ censusID: 6 }] } });
+    await waitFor(() => expect(result.current.trees.status).toBe('failed'));
+    expect(reads('trees')).toHaveLength(3);
+    rerender({ ...aProps, group: { ...census, plotCensusNumber: 4, dateRanges: [{ censusID: 7 }] } });
+    await waitFor(() => expect(result.current.trees.options).toEqual(['New']));
+    rerender({ ...aProps, selectedPlot: { plotID: 23 } });
+    await waitFor(() => expect(result.current.quadrats.options).toEqual(['Foreign', 'Shared']));
+    expect(result.current.trees.enabled).toBe(false);
+    rerender(aProps);
+    expect(result.current.trees.options).toBe(tags);
+    expect(result.current.quadrats.options).toEqual(['Shared']);
+    expect(result.current.species.options).toEqual(['A']);
+    expect(reads('species')).toHaveLength(2);
+    expect(reads('quadrats')).toHaveLength(3);
+    expect(reads('trees')).toHaveLength(4);
+  } finally {
+    await act(async () => {
+      a.resolve(Response.json([]));
+      b.resolve(Response.json([]));
+    });
+  }
+});
+
+it.each(['trees', 'stems'] as const)('fails %s with missing or other census IDs even if there is a valid member', async list => {
+  let rows = [{ [fields[list]]: 'valid', CensusID: 6 }, { [fields[list]]: 'missing' }];
+  const { reads } = transport(current => Response.json(current === list ? rows : fixtures[current]));
+  const { result } = renderHook(useAll, { wrapper: Isolated });
+  await waitFor(() => expect(result.current[list]).toMatchObject({ status: 'failed', options: [], stale: false }));
+  rows = [{ [fields[list]]: 'foreign', CensusID: 45 }];
+  await act(async () => result.current[list].retry());
+  expect(result.current[list]).toMatchObject({ status: 'failed', options: [] });
+  expect(reads(list)).toHaveLength(2);
+});
+
+it('classifies effective field diffs without treating other edits as tag changes', () => {
+  const original = { treeTag: '007', stemTag: '001', speciesCode: 'AA', measuredDBH: 2, attributes: 'A' };
+  const viewData = buildEditableFieldsDiffForSurface({ ...original, treeTag: '008' }, original, 'measurementssummary');
+  expect(viewData).toEqual({ TreeTag: '008' });
+  expect(tagChoicesForDiff(viewData)).toEqual(['trees']);
+  const failed = buildEditableFieldsDiffForSurface({ tag: '008', rawStemTag: '002' }, { tag: '007', rawStemTag: '001' }, 'failedmeasurements');
+  expect(failed).toEqual({ Tag: '008', StemTag: '002' });
+  expect(tagChoicesForDiff(failed)).toEqual(['trees', 'stems']);
+  expect(tagChoicesForDiff({ rawTreeTag: '008', stemTag: '002' })).toEqual(['trees', 'stems']);
+  expect(tagChoicesForDiff({ attributes: 'B', Codes: 'B', MeasuredDBH: 3, SpeciesCode: 'BB' })).toEqual([]);
+});
+
+it.each([
+  { rejects: false, focusBefore: true, late: 'during' },
+  { rejects: true, focusBefore: true, late: 'during' },
+  { rejects: true, focusBefore: false, late: 'inside' },
+  { rejects: true, focusBefore: false, late: 'outside' }
+])(
+  'discards an evicted tag read with $rejects rejection, focus before settlement $focusBefore and late mount $late',
+  async ({ rejects, focusBefore, late }) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const old = deferred();
+    const fresh = deferred();
+    let reply = old;
+    const { reads } = transport(list => (list === 'trees' ? reply.promise : Response.json(fixtures[list])));
+    const surface = (second: boolean) => (
+      <>
+        <Consumer name="first" />
+        {second && <Consumer name="late" />}
+      </>
+    );
+    const test = render(surface(false), { wrapper: DefaultCache });
+    const focus = (name: string) => fireEvent.focus(screen.getByLabelText(`${name} field`));
+    try {
+      expect(reads('trees')).toHaveLength(1);
+      await act(async () => invalidateChoices(scope, ['trees', 'trees']));
+      expect(reads('trees')).toHaveLength(1);
+      if (late === 'during') test.rerender(surface(true));
+      if (focusBefore) {
+        focus('first');
+        focus('late');
+        expect(reads('trees')).toHaveLength(1);
+      }
+      reply = fresh;
+      await act(async () => {
+        if (rejects) old.reject(new Error('Obsolete network rejection'));
+        else old.resolve(Response.json([{ treeTag: 'OBSOLETE', censusID: 6 }]));
+      });
+      expect(screen.queryByText('Could not load tree tag choices.')).toBeNull();
+      expect(screen.getByLabelText('first options')).toBeEmptyDOMElement();
+
+      if (!focusBefore) {
+        expect(screen.queryByText('Loading tree tag choices…')).toBeNull();
+        expect(reads('trees')).toHaveLength(1);
+        if (late === 'outside') await act(async () => vi.advanceTimersByTimeAsync(config.dedupingInterval + 1));
+        test.rerender(surface(true));
+        expect(reads('trees')).toHaveLength(late === 'outside' ? 2 : 1);
+        expect(screen.queryByText('Could not load tree tag choices.')).toBeNull();
+        expect(screen.getByLabelText('late options')).toBeEmptyDOMElement();
+        focus('first');
+        focus('late');
+        await flush();
+      }
+      expect(reads('trees')).toHaveLength(2);
+      await act(async () => fresh.resolve(Response.json([{ treeTag: 'FRESH', censusID: 6, unusedRawTagPayload: 'omitted' }])));
+      expect(screen.getByLabelText('first options')).toHaveTextContent('FRESH');
+      expect(screen.getByLabelText('late options')).toHaveTextContent('FRESH');
+      expect(screen.queryByText('Loading tree tag choices…')).toBeNull();
+      expect(reads('trees')).toHaveLength(2);
+      expect(JSON.stringify([...SWRConfig.defaultValue.cache.keys()].map(key => SWRConfig.defaultValue.cache.get(key)?.data))).not.toContain(
+        'unusedRawTagPayload'
+      );
+    } finally {
+      await act(async () => {
+        old.resolve(Response.json([]));
+        fresh.resolve(Response.json([]));
+      });
+      test.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
+  }
+);
+
+it('withdraws abandoned demand and requires Retry after a fresh failure', async () => {
+  const held = deferred();
+  const retryRead = deferred();
+  let response = held.promise;
+  const { reads } = transport(list => (list === 'trees' ? response : Response.json(fixtures[list])));
+  const surface = (first: boolean) => (
+    <>
+      {first && <Consumer name="first" />}
+      <Consumer name="other" />
+    </>
+  );
+  const test = render(surface(true), { wrapper: DefaultCache });
+  try {
+    expect(reads('trees')).toHaveLength(1);
+    await act(async () => invalidateChoices(scope, ['trees']));
+    fireEvent.focus(screen.getByLabelText('first field'));
+    test.rerender(surface(false));
+    await act(async () => held.resolve(Response.json(fixtures.trees)));
+    expect(reads('trees')).toHaveLength(1);
+    expect(screen.getByLabelText('other options')).toBeEmptyDOMElement();
+    expect(screen.queryByText('Loading tree tag choices…')).toBeNull();
+
+    response = Promise.resolve(Response.json({ message: 'sensitive' }, { status: 503 }));
+    fireEvent.focus(screen.getByLabelText('other field'));
+    expect(await screen.findByText('Could not load tree tag choices.')).toBeVisible();
+    fireEvent.focus(screen.getByLabelText('other field'));
+    await flush();
+    expect(reads('trees')).toHaveLength(2);
+    response = Promise.resolve(Response.json([{ treeTag: 'Recovered', censusID: 6 }]));
+    fireEvent.click(screen.getByRole('button', { name: 'Retry tree tag choices' }));
+    await flush();
+    expect(reads('trees')).toHaveLength(3);
+    expect(screen.getByLabelText('other options')).toHaveTextContent('Recovered');
+
+    response = retryRead.promise;
+    fireEvent.focus(screen.getByLabelText('other field'));
+    expect(reads('trees')).toHaveLength(3);
+    await act(async () => invalidateChoices(scope, ['trees']));
+    fireEvent.focus(screen.getByLabelText('other field'));
+    expect(reads('trees')).toHaveLength(4);
+    await act(async () => invalidateChoices(scope, ['trees']));
+    expect(screen.getByLabelText('other options')).toBeEmptyDOMElement();
+    fireEvent.focus(screen.getByLabelText('other field'));
+    response = Promise.resolve(Response.json([{ treeTag: 'Current', censusID: 6 }]));
+    await act(async () => retryRead.reject(new Error('Obsolete retry')));
+    expect(reads('trees')).toHaveLength(5);
+    expect(screen.getByLabelText('other options')).toHaveTextContent('Current');
+  } finally {
+    await act(async () => {
+      held.resolve(Response.json([]));
+      retryRead.resolve(Response.json([]));
+    });
+    test.unmount();
+    await mutate(() => true, undefined, { revalidate: true });
+  }
+});
+
+it('evicts only affected tag and unmounted small cache entries and preserves other census and plot choices', async () => {
+  const otherCensus = { ...census, plotCensusNumber: 4, censusIDs: [7], dateRanges: [{ censusID: 7 }] };
+  let value = 'OLD';
+  let quadrat = 'First';
+  const { reads } = transport((list, url) => {
+    const censusID = Number(url.searchParams.get('censusID'));
+    const plotID = Number(url.searchParams.get('plotID'));
+    if (list === 'trees') return Response.json([{ treeTag: censusID === 6 ? value : 'OTHER', censusID }]);
+    if (list === 'stems') return Response.json([{ stemTag: 'STEM', censusID }]);
+    if (list === 'quadrats') return Response.json([{ quadratName: plotID === 22 ? quadrat : 'Other plot', plotID, isActive: true }]);
+    return Response.json(fixtures[list]);
+  });
+  const { result, rerender, unmount } = renderHook(({ group, selectedPlot }) => useSelectOptions(site, selectedPlot, group, 'all'), {
+    wrapper: DefaultCache,
+    initialProps: { group: census, selectedPlot: plot }
+  });
+  try {
+    await waitFor(() => expect(result.current.trees.options).toEqual(['OLD']));
+    expect(reads('trees')).toHaveLength(1);
+    expect(reads('quadrats')).toHaveLength(1);
+    rerender({ group: otherCensus, selectedPlot: plot });
+    await waitFor(() => expect(result.current.trees.options).toEqual(['OTHER']));
+    rerender({ group: otherCensus, selectedPlot: { plotID: 23 } });
+    await waitFor(() => expect(result.current.quadrats.options).toEqual(['Other plot']));
+    value = 'NEW';
+    quadrat = 'Updated';
+    await act(async () => invalidateChoices({ ...scope, censusID: undefined }, ['trees']));
+    await act(async () => invalidateChoices(scope, ['trees', 'quadrats']));
+    expect(result.current.quadrats.options).toEqual(['Other plot']);
+    expect(reads('quadrats')).toHaveLength(2);
+    expect(reads('trees')).toHaveLength(2);
+    rerender({ group: otherCensus, selectedPlot: plot });
+    await waitFor(() => expect(result.current.quadrats.options).toEqual(['Updated']));
+    expect(result.current.trees.options).toEqual(['OTHER']);
+    const oldStem = result.current.stems.options;
+    expect(result.current.trees.stale).toBe(false);
+    rerender({ group: census, selectedPlot: plot });
+    expect(result.current.trees).toMatchObject({ options: [], stale: false });
+    expect(result.current.stems.options).toEqual(['STEM']);
+    expect(reads('trees')).toHaveLength(2);
+    await act(async () => result.current.trees.focus());
+    expect(result.current.trees.options).toEqual(['NEW']);
+    expect(reads('trees')).toHaveLength(3);
+    expect(reads('quadrats')).toHaveLength(3);
+    expect(reads('stems')).toHaveLength(2);
+    rerender({ group: otherCensus, selectedPlot: plot });
+    expect(result.current.stems.options).toBe(oldStem);
+    expect(result.current.trees.options).toEqual(['OTHER']);
+  } finally {
+    unmount();
+    await mutate(() => true, undefined, { revalidate: true });
+  }
+});
