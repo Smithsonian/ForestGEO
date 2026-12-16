@@ -62,7 +62,7 @@ export type ChoiceRead = { status: 'ready' | 'empty'; data: ChoiceData } | { sta
 
 export interface ChoiceRetry {
   key: NonNullable<ReturnType<typeof choiceRequest>>['key'];
-  invalidated: boolean;
+  invalidation?: 'evict' | 'refresh';
   settled: Promise<void>;
 }
 
@@ -83,10 +83,15 @@ export async function invalidateChoices(scope: QueryScope, lists: readonly Choic
       const target = scopeForList(list, scope);
       if (!target) return;
       const [namespace, scopeKey] = queryKey(`select:${list}`, target);
+      const invalidation = isTagList(list) ? 'evict' : 'refresh';
+      let revalidate = invalidation === 'refresh';
       for (const retry of choiceRetries(SWRConfig.defaultValue.cache).values()) {
-        if (retry.key[0] === namespace && retry.key[1] === scopeKey) retry.invalidated = true;
+        if (retry.key[0] === namespace && retry.key[1] === scopeKey) {
+          retry.invalidation = invalidation;
+          revalidate = false;
+        }
       }
-      return mutateKey(namespace, { scope: target, revalidate: !isTagList(list) });
+      return mutateKey(namespace, { scope: target, revalidate });
     })
   );
 }
@@ -116,9 +121,11 @@ export async function fetchChoices(list: ChoiceList, request: NonNullable<Return
       if (value != null && typeof value !== 'string') throw choiceError();
       const mappedInput: Record<string, unknown> = { [field]: value };
       if (list === 'quadrats') {
+        const plotID = fieldValue(record, 'plotID');
+        if (plotID !== null && !isID(plotID)) throw choiceError();
         const active = fieldValue(record, 'isActive');
         if (active != null && typeof active !== 'boolean' && active !== 0 && active !== 1) throw choiceError();
-        mappedInput.plotID = fieldValue(record, 'plotID');
+        mappedInput.plotID = plotID;
         mappedInput.isActive = active;
       } else if (isTagList(list)) {
         mappedInput.censusID = fieldValue(record, 'censusID');
@@ -132,10 +139,7 @@ export async function fetchChoices(list: ChoiceList, request: NonNullable<Return
     const values = new Set<string>();
     const metadata = list === 'attributes' ? new Map<string, AttributesRDS>() : undefined;
     for (const row of mapped) {
-      if (list === 'quadrats') {
-        if (!isID(row.plotID)) throw choiceError();
-        if (row.plotID !== request.plotID || !row.isActive) continue;
-      }
+      if (list === 'quadrats' && (row.plotID !== request.plotID || !row.isActive)) continue;
       if (isTagList(list) && (!isID(row.censusID) || !request.censusIDs.includes(row.censusID))) throw choiceError();
       const value = row[field];
       if (typeof value !== 'string' || !value.trim()) continue;

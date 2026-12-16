@@ -28,7 +28,7 @@ export type SelectOptions = Record<ChoiceList, ChoiceOptions> & {
 };
 
 function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceRequest>) {
-  const { cache: swrCache } = useSWRConfig();
+  const { cache: swrCache, mutate } = useSWRConfig();
   const serialized = request ? unstable_serialize([...request.key, request.url]) : '';
   const subscription = useMemo(() => ({ cache: swrCache, key: serialized, active: false, demanded: false }), [swrCache, serialized]);
   const { cache, key } = subscription;
@@ -72,7 +72,6 @@ function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceReques
     let finish!: () => void;
     const operation: ChoiceRetry = {
       key: request.key,
-      invalidated: false,
       settled: new Promise<void>(resolve => {
         finish = resolve;
       })
@@ -90,12 +89,16 @@ function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceReques
         if (!(error instanceof QueryError || error instanceof StrictRefetchIncompleteError)) throw error;
         markFailure();
       } finally {
-        if (retries.get(key) === operation) retries.delete(key);
+        if (retries.get(key) === operation) {
+          retries.delete(key);
+          // Start the mutation's refresh after the strict loop has exited.
+          if (operation.invalidation === 'refresh') void mutate(key);
+        }
         finish();
       }
     }
     function markFailure() {
-      if (!operation.invalidated && subscription.active && retries.get(key) === operation) {
+      if (!operation.invalidation && subscription.active && retries.get(key) === operation) {
         subscription.demanded = false;
         setFailure({ subscription, state: cache.get(key) });
       }
