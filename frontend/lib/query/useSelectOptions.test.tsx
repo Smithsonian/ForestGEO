@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ChoiceNotices } from '@/components/client/choicenotices';
 import { buildEditableFieldsDiffForSurface } from '@/components/datagrids/measurementscommonsutils';
 import type { OrgCensusRDS } from '@/lib/db/definitions/timekeeping';
+import { queryKey } from './queryKey';
 import { type ChoiceList, choiceScopeForSelection, invalidateChoices, tagChoicesForDiff } from './selectOptions';
 import { useSelectOptions } from './useSelectOptions';
 
@@ -85,13 +86,25 @@ function transport(reply: (list: ChoiceList, url: URL) => Promise<Response> | Re
   };
 }
 
-function Consumer({ list = 'trees', name = 'first', mode = 'all' }: { list?: ChoiceList; name?: string; mode?: 'all' | 'codes' }) {
-  const choices = useSelectOptions(site, plot, census, mode);
+function Consumer({
+  list = 'trees',
+  name = 'first',
+  mode = 'all',
+  siteSelected = true,
+  mismatch = false
+}: {
+  list?: ChoiceList;
+  name?: string;
+  mode?: 'all' | 'codes';
+  siteSelected?: boolean;
+  mismatch?: boolean;
+}) {
+  const choices = useSelectOptions(siteSelected ? site : undefined, plot, census, mode);
   return (
     <section aria-label={name}>
       <div aria-label={`${name} options`}>{choices[list].options.join(', ')}</div>
       <input aria-label={`${name} field`} onFocus={choices[list].focus} />
-      <ChoiceNotices choices={choices} lists={[list]} />
+      <ChoiceNotices choices={choices} lists={[list]} mismatchLists={mismatch ? [list] : undefined} />
     </section>
   );
 }
@@ -154,6 +167,67 @@ it('enables just codes in codes mode and disables reads when their selected cont
   expect(result.current.stems.enabled).toBe(false);
   expect(reads('attributes')).toHaveLength(1);
   expect(reads('trees')).toHaveLength(0);
+});
+
+it('shows an unavailable species notice without a site selection', () => {
+  const { fetchMock } = transport();
+  render(<Consumer list="species" siteSelected={false} />, { wrapper: Isolated });
+
+  expect(screen.getByText('Could not load species choices without the required selection.')).toBeVisible();
+  expect(screen.queryByText('Loading species choices…')).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'Retry species choices' })).not.toBeInTheDocument();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
+
+it('offers Retry for a ready species list with a mismatch', async () => {
+  let species = fixtures.species;
+  const { reads } = transport(list => Response.json(list === 'species' ? species : fixtures[list]));
+  render(<Consumer list="species" mismatch />, { wrapper: Isolated });
+
+  expect(await screen.findByText('ACRU, QURU')).toBeVisible();
+  expect(reads('species')).toHaveLength(1);
+  const button = screen.getByRole('button', { name: 'Retry species choices' });
+  expect(button).toBeEnabled();
+  species = [...species, { SpeciesCode: 'NEW' }];
+  fireEvent.click(button);
+
+  expect(await screen.findByText('ACRU, NEW, QURU')).toBeVisible();
+  expect(reads('species')).toHaveLength(2);
+});
+
+it('shows failure when an external clear leaves a species Retry incomplete', async () => {
+  const retry = deferred();
+  let retryStarted = false;
+  const { reads } = transport(list => {
+    if (list !== 'species') return Response.json(fixtures[list]);
+    return retryStarted ? retry.promise.then(response => response.clone()) : Response.json([]);
+  });
+  const test = render(<Consumer list="species" />, { wrapper: DefaultCache });
+  const retryButton = () => screen.getByRole('button', { name: 'Retry species choices' });
+  try {
+    expect(await screen.findByText('No species choices are available.')).toBeVisible();
+    expect(reads('species')).toHaveLength(1);
+    retryStarted = true;
+    fireEvent.click(retryButton());
+    expect(screen.getByText('Loading species choices…')).toBeVisible();
+    expect(reads('species')).toHaveLength(2);
+
+    const [url] = reads('species');
+    const key = [...queryKey('select:species', { siteSchema: site.schemaName }), url];
+    await act(async () => mutate(key, undefined, { revalidate: false }));
+    await act(async () => retry.resolve(Response.json([{ SpeciesCode: 'OBSOLETE' }])));
+
+    expect(screen.getByText('Could not load species choices.')).toBeVisible();
+    expect(retryButton()).toBeEnabled();
+    expect(screen.getByLabelText('first options')).toBeEmptyDOMElement();
+    fireEvent.focus(screen.getByLabelText('first field'));
+    await flush();
+    expect(reads('species')).toHaveLength(2);
+  } finally {
+    await act(async () => retry.resolve(Response.json([])));
+    test.unmount();
+    await mutate(() => true, undefined, { revalidate: true });
+  }
 });
 
 it.each(lists)('distinguishes delayed, empty, HTTP, invalid JSON and invalid mapping for %s and recovers once', async list => {
