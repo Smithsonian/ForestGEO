@@ -1547,7 +1547,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     if (rowModesModel[params.id]?.mode !== GridRowModes.Edit) return;
     // Stops MUI's own Enter handler from ending the row edit (useGridRowEditing publishes rowEditStop).
     event.defaultMuiPrevented = true;
-    if (event.defaultPrevented) return;
     if (isSaveHighlighted) {
       setIsSaveHighlighted(false);
       openConfirmationDialog('save', params.id);
