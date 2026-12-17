@@ -71,22 +71,60 @@ describe('UploadRevisionApply', () => {
     vi.unstubAllGlobals();
   });
 
-  it.each<{ name: string; insertedCount: number; updatedCount: number; csvRow: FileRow; expected: string[]; detached: boolean; status: number }>([
+  it.each<{
+    name: string;
+    insertedCount: number;
+    updatedCount: number;
+    csvRow: FileRow;
+    fields?: string[];
+    expected: string[];
+    detached: boolean;
+    status: number;
+  }>([
     { name: 'inserted row', insertedCount: 1, updatedCount: 0, csvRow: {}, expected: ['new', 'new'], detached: true, status: 200 },
-    { name: 'tree retag', insertedCount: 0, updatedCount: 1, csvRow: { tag: 'new' }, expected: ['new', 'old'], detached: false, status: 200 },
-    { name: 'stem retag', insertedCount: 0, updatedCount: 1, csvRow: { stemtag: 'new' }, expected: ['old', 'new'], detached: false, status: 200 },
+    { name: 'tree retag', insertedCount: 0, updatedCount: 1, csvRow: { tag: 'new' }, fields: ['tag'], expected: ['new', 'old'], detached: false, status: 200 },
+    {
+      name: 'stem retag',
+      insertedCount: 0,
+      updatedCount: 1,
+      csvRow: { stemtag: 'new' },
+      fields: ['stemtag'],
+      expected: ['old', 'new'],
+      detached: false,
+      status: 200
+    },
+    {
+      name: 'mixed retags across matched rows',
+      insertedCount: 0,
+      updatedCount: 2,
+      csvRow: { tag: 'new', stemtag: 'new' },
+      fields: ['tag', 'StemTag'],
+      expected: ['new', 'new'],
+      detached: false,
+      status: 200
+    },
     { name: 'unchanged tag', insertedCount: 0, updatedCount: 0, csvRow: { tag: 'old' }, expected: ['old', 'old'], detached: false, status: 200 },
     {
       name: 'code association and measurement fields',
       insertedCount: 0,
       updatedCount: 1,
       csvRow: { codes: 'CODE', dbh: '9', hom: '1', date: '2020-01-01', comments: 'edited' },
+      fields: ['codes', 'dbh', 'hom', 'date', 'comments'],
       expected: ['old', 'old'],
       detached: false,
       status: 200
     },
-    { name: 'plan conflict', insertedCount: 0, updatedCount: 0, csvRow: { tag: 'new' }, expected: ['old', 'old'], detached: true, status: 409 }
-  ])('2a choices: $name', async ({ insertedCount, updatedCount, csvRow, expected, detached, status }) => {
+    {
+      name: 'plan conflict',
+      insertedCount: 0,
+      updatedCount: 0,
+      csvRow: { tag: 'new' },
+      fields: ['tag'],
+      expected: ['old', 'old'],
+      detached: true,
+      status: 409
+    }
+  ])('2a choices: $name', async ({ insertedCount, updatedCount, csvRow, fields = [], expected, detached, status }) => {
     const schema = 'forestgeo_testing';
     const plotID = 1;
     let tags = ['old', 'old'];
@@ -112,11 +150,19 @@ describe('UploadRevisionApply', () => {
       );
     const other = renderHook(() => useChoices(3));
     let target = renderHook(() => useChoices(2));
-    const writer = renderComponent({
-      matchedRows: insertedCount ? [] : [{ coreMeasurementID: 101, csvRow }],
+    const matchedRows = Array.from({ length: insertedCount ? 0 : Math.max(updatedCount, 1) }, (_, index) => ({
+      coreMeasurementID: 101 + index,
+      csvRow: { tag: 'old', stemtag: 'old', ...csvRow, ...(updatedCount > 1 && (index === 0 ? { stemtag: 'old' } : { tag: 'old' })) }
+    }));
+    const fixture = {
+      matchedRows,
+      matchedRowChanges: matchedRows.map((_, index) =>
+        Object.fromEntries((updatedCount > 1 ? fields.slice(index, index + 1) : fields).map(field => [field, { from: 'old', to: 'new' }]))
+      ),
       newRows: insertedCount ? [{ csvIndex: 0, csvRow: { tag: 'new', stemtag: 'new', spcode: 'SP', quadrat: 'Q' } }] : [],
       confirmNewRows: insertedCount > 0
-    });
+    };
+    const writer = renderComponent(fixture);
     try {
       await waitFor(() =>
         expect([target.result.current.trees.options, target.result.current.stems.options, other.result.current.trees.options]).toEqual([
@@ -127,6 +173,9 @@ describe('UploadRevisionApply', () => {
       );
       expect(read).toHaveBeenCalledTimes(7);
       expect(fetchMock).toHaveBeenCalledWith('/api/revisionupload/apply', expect.objectContaining({ method: 'POST' }));
+      const applyBody = JSON.parse(fetchMock.mock.calls.find(([input]) => input === '/api/revisionupload/apply')?.[1].body);
+      expect(applyBody.matchedRows).toEqual(matchedRows);
+      expect(applyBody).not.toHaveProperty('matchedRowChanges');
       if (detached) {
         target.unmount();
         writer.unmount();

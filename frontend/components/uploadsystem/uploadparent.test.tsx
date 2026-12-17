@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import UploadParent, { mergeFreshRevisionPlan } from './uploadparent';
 import { FormType, SourceFormat } from '@/config/macros/formdetails';
@@ -19,6 +19,10 @@ import { UploadMode } from '@/config/uploadmodes';
 import { RevisionUploadResponse } from '@/config/revisionuploadtypes';
 import { BulkEditPlan } from '@/config/editplan/types';
 import React from 'react';
+import { mutate } from 'swr';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
+
+vi.unmock('@/config/datamapper');
 
 // Mock AttributeStatusOptions and HC functions
 vi.mock('@/lib/db/definitions/core', async importOriginal => {
@@ -1261,6 +1265,63 @@ describe('UploadParent - Revision Upload Default Tab Selection', () => {
       matchRequestBodies[1].previousUploadAttemptID,
       "a new upload started via the real reset path must never echo back the previous upload's attempt identity"
     ).toBeUndefined();
+  });
+
+  it('refreshes only tree choices on demand after applying a reviewed tree retag', async () => {
+    const user = userEvent.setup();
+    const savedCensus = compatCensusValue;
+    compatCensusValue = { ...savedCensus, plotID: 1, censusIDs: [1] };
+    const csvRow = { tag: 'T001', stemtag: 'S1', quadrat: 'Q1', dbh: '10', date: '2024-01-01' };
+    mockRevisionUploadFetch({
+      matchResponse: {
+        matchedRows: [
+          {
+            csvRow,
+            csvIndex: 0,
+            coreMeasurementID: 101,
+            changes: { tag: { from: 'T000', to: 'T001' } },
+            existingValues: { measuredDBH: 10, measuredHOM: null, measurementDate: '2024-01-01', rawCodes: null, description: null }
+          }
+        ],
+        newRows: [],
+        invalidRows: [],
+        counts: { matched: 1, matchedWithChanges: 1, new: 0, invalid: 0, total: 1 }
+      },
+      applyResponse: { updatedCount: 1, insertedCount: 0, skippedCount: 0, deletedDuplicateCount: 0, applyErrors: [], validationPending: false }
+    });
+    const revisionFetch = global.fetch;
+    const tagReads: string[] = [];
+    let treeTag = 'T000';
+    global.fetch = async (input, init) => {
+      const url = String(input);
+      if (!url.startsWith('/api/fetchall/')) return revisionFetch(input, init);
+      const list = url.split('/')[3];
+      if (list === 'trees' || list === 'stems') tagReads.push(list);
+      return Response.json([{ treeTag, stemTag: 'S1', censusID: 1, plotID: 1, isActive: true }]);
+    };
+    const choices = renderHook(() => useSelectOptions(compatSiteValue, compatPlotValue, compatCensusValue, 'all'));
+    const writer = render(<UploadParent onReset={mockOnReset} overrideUploadForm={FormType.measurements} overrideUploadMode={UploadMode.REVISIONS} />);
+    try {
+      const tags = () => [choices.result.current.trees.options, choices.result.current.stems.options];
+      await waitFor(() => expect(tags()).toEqual([['T000'], ['S1']]));
+      expect(tagReads).toEqual(['trees', 'stems']);
+      await addFileAndContinueUpload(user);
+      treeTag = 'T001';
+      await user.click(await screen.findByTestId('revision-match-apply'));
+      await screen.findByText('Revisions Applied');
+      expect(tagReads).toEqual(['trees', 'stems']);
+      await act(async () => {
+        choices.result.current.trees.focus();
+        choices.result.current.stems.focus();
+      });
+      expect(tags()).toEqual([['T001'], ['S1']]);
+      expect(tagReads).toEqual(['trees', 'stems', 'trees']);
+    } finally {
+      writer.unmount();
+      choices.unmount();
+      compatCensusValue = savedCensus;
+      await mutate(() => true, undefined, { revalidate: true });
+    }
   });
 
   it('hands the revision apply counts, failedRowCount included, to the completion screen (#525 item 4)', async () => {
