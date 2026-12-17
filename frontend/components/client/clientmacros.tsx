@@ -140,12 +140,18 @@ function CodesChoiceEditor({
 }) {
   const selected = useMemo(() => value.split(';').filter(Boolean), [value]);
   const [input, setInput] = useState('');
+  const draft = useRef<string | null>(null);
   const keyboardOption = useRef<string | null>(null);
 
   function commitCodes(codes: string[]) {
     keyboardOption.current = null;
+    draft.current = null;
     setInput('');
     onCommit(codes.join(';'));
+  }
+
+  function commitOption(option: string | null) {
+    if (option && options.includes(option) && !selected.includes(option)) commitCodes([...selected, option]);
   }
 
   return (
@@ -159,8 +165,12 @@ function CodesChoiceEditor({
       inputValue={input}
       clearOnBlur={false}
       onFocus={onFocus}
-      onClose={() => {
+      onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget)) commitOption(draft.current);
+      }}
+      onClose={(_, reason) => {
         keyboardOption.current = null;
+        if (reason === 'escape') draft.current = null;
       }}
       onHighlightChange={(_, option, reason) => {
         keyboardOption.current = reason === 'keyboard' ? option : null;
@@ -168,6 +178,7 @@ function CodesChoiceEditor({
       onInputChange={(_, text, reason) => {
         if (reason === 'input' || reason === 'clear') {
           keyboardOption.current = null;
+          draft.current = text;
           setInput(text);
         }
       }}
@@ -175,7 +186,8 @@ function CodesChoiceEditor({
       onKeyDown={event => {
         if (event.key !== 'Tab' || event.nativeEvent.isComposing) return;
         const option = keyboardOption.current;
-        if (option !== null && options.includes(option) && !selected.includes(option)) commitCodes([...selected, option]);
+        if (option !== null) draft.current = null;
+        commitOption(option ?? draft.current);
       }}
     />
   );
