@@ -15,7 +15,7 @@ type ChoiceEditorProps = InputProps & {
 const filterOptions = createFilterOptions<string>();
 
 export function FreeTextChoiceEditor({ value, options, onCommit, onFocus, onIntent, ...inputProps }: ChoiceEditorProps) {
-  const [text, setText] = useState(value);
+  const [input, setInput] = useState({ text: value, filtering: false });
   const draft = useRef(value);
   const committed = useRef(value);
   const keyboardOption = useRef<string | null>(null);
@@ -23,12 +23,12 @@ export function FreeTextChoiceEditor({ value, options, onCommit, onFocus, onInte
   useLayoutEffect(() => {
     draft.current = value;
     committed.current = value;
-    setText(value);
+    setInput(input => (input.text === value ? input : { text: value, filtering: false }));
   }, [value]);
 
   function record(next: string, selected: boolean) {
     draft.current = next;
-    setText(next);
+    setInput({ text: next, filtering: !selected });
     onIntent?.(next, selected);
   }
 
@@ -44,13 +44,14 @@ export function FreeTextChoiceEditor({ value, options, onCommit, onFocus, onInte
       freeSolo
       clearOnBlur={false}
       value={null}
-      inputValue={text}
+      inputValue={input.text}
       options={options}
-      filterOptions={(items, state) => filterOptions(items, { ...state, inputValue: text === committed.current ? '' : state.inputValue })}
+      filterOptions={(items, state) => filterOptions(items, { ...state, inputValue: input.filtering ? state.inputValue : '' })}
       onFocus={onFocus}
       onBlur={commit}
-      onClose={() => {
+      onClose={(_, reason) => {
         keyboardOption.current = null;
+        if (reason === 'blur' || draft.current === committed.current) setInput(input => ({ ...input, filtering: false }));
       }}
       onHighlightChange={(_, option, reason) => {
         keyboardOption.current = reason === 'keyboard' ? option : null;
