@@ -1718,6 +1718,8 @@ describe('MeasurementsCommons View Data details sheet', () => {
       applyAnswer = async () => editJson(APPLY_RESULT);
       fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
+        if (url.startsWith(GRID_URL_PREFIX) && url.endsWith(`/${PLOT_ID}/${NEW_CENSUS_ID}`))
+          return Promise.resolve(respond({ output: [CENSUS_B_ROW], totalCount: 1 }));
         if (url === PREVIEW_URL) return previewAnswer(init);
         if (url === APPLY_URL) return applyAnswer(init);
         return route(input, init);
