@@ -261,7 +261,7 @@ describe('selectableAutocomplete', () => {
 
       render(<Harness />);
       await user.type(screen.getByRole('combobox'), typed);
-      expect(screen.getByRole('option', { name: option, exact: true })).toBeVisible();
+      expect(screen.getByRole('option', { name: option })).toBeVisible();
       expect(commit).not.toHaveBeenCalled();
       await user.keyboard(keys);
 

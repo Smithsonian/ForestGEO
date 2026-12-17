@@ -684,7 +684,7 @@ describe('IsolatedFailedMeasurementsDataGrid - Critical Bug Fixes', () => {
       await mountGridWithOptions();
       const fetchMock = vi.mocked(fetch);
       fetchMock.mockResolvedValueOnce(Response.json({ message: 'reingest ok' }));
-      const { testEditFlowOverride } = window as Window & { testEditFlowOverride: NonNullable<IsolatedDataGridCommonProps['editFlowOverride']> };
+      const { testEditFlowOverride } = window as typeof window & { testEditFlowOverride: NonNullable<IsolatedDataGridCommonProps['editFlowOverride']> };
       const oldRow = {
         id: 1,
         failedMeasurementID: 123,
