@@ -26,9 +26,9 @@ export function FreeTextChoiceEditor({ value, options, onCommit, onFocus, onInte
     setInput(input => (input.text === value ? input : { text: value, filtering: false }));
   }, [value]);
 
-  function record(next: string, selected: boolean) {
+  function record(next: string, selected: boolean, filtering = !selected) {
     draft.current = next;
-    setInput({ text: next, filtering: !selected });
+    setInput({ text: next, filtering });
     onIntent?.(next, selected);
   }
 
@@ -72,7 +72,7 @@ export function FreeTextChoiceEditor({ value, options, onCommit, onFocus, onInte
       }}
       onKeyDown={event => {
         if (event.key !== 'Tab' || event.nativeEvent.isComposing) return;
-        if (keyboardOption.current !== null) record(keyboardOption.current, true);
+        if (keyboardOption.current !== null) record(keyboardOption.current, true, input.filtering);
         commit();
       }}
     />
