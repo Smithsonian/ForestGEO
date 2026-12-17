@@ -348,16 +348,13 @@ it.each(['partial', 'keyboard partial', 'ambiguous', 'later addition', 'reused p
 });
 
 it('2a regression: offers only active quadrats for the selected plot, including a shared name', async () => {
-  overrideResponses(url =>
-    url.startsWith('/api/fetchall/quadrats/')
-      ? json([
-          { quadratName: 'Shared', plotID: 1, isActive: 1 },
-          { quadratName: 'Shared', plotID: 2, isActive: 1 },
-          { quadratName: 'Other plot', plotID: 2, isActive: 1 },
-          { quadratName: 'Inactive', plotID: 1 }
-        ])
-      : undefined
-  );
+  const quadrats = [
+    { quadratName: 'Shared', plotID: 1, isActive: 1 },
+    { quadratName: 'Shared', plotID: 2, isActive: 1 },
+    { quadratName: 'Other plot', plotID: 2, isActive: 1 },
+    { quadratName: 'Inactive', plotID: 1 }
+  ];
+  overrideResponses(url => (url.startsWith('/api/fetchall/quadrats/') ? json(quadrats) : undefined));
   const { user } = renderGrid();
   await openSpeciesEditor(user);
   const input = within(cell('quadratName')).getByRole('combobox');
@@ -446,8 +443,7 @@ async function replaceEditText(user: User, input: HTMLElement, text: string) {
 }
 
 async function enterDbh(user: User, value: string, id = ROW.id) {
-  const input = within(cell('measuredDBH', id)).getByRole('textbox', { name: 'edit measurements input' });
-  await replaceEditText(user, input, value);
+  await replaceEditText(user, within(cell('measuredDBH', id)).getByRole('textbox', { name: 'edit measurements input' }), value);
 }
 
 async function enableInfiniteScroll(user: User) {
@@ -728,10 +724,7 @@ it.each([200, 503])('reloads an evicted tag list once when focused during a held
   const held = deferredResponse(json([]));
   let treeReads = 0;
   overrideResponses(url => {
-    if (url.startsWith('/api/fetchall/trees/')) {
-      if (++treeReads === 2) return held.promise;
-      return tagResponse(url);
-    }
+    if (url.startsWith('/api/fetchall/trees/')) return ++treeReads === 2 ? held.promise : tagResponse(url);
     if (url === PREVIEW) return editResponse(url, { ...PLAN, fieldChanges: [TAG_EDIT], speciesCorrection: undefined });
     if (url === APPLY) {
       stored = { ...stored, treeTag: TAG_EDIT.to };
@@ -1033,16 +1026,13 @@ it('retains a detached Apply acknowledgement without assigning any new-scope rea
   });
   expect(screen.queryByTestId('edit-preview-apply')).not.toBeInTheDocument();
   expect(tagReads()).toEqual([1, 1]);
-  for (const [row, reads] of [
-    [other, [1, 1]],
-    [stored, [2, 1]]
-  ] as const) {
+  for (const row of [other, stored]) {
     switchCensus(row.censusID);
     rerender(<Grid dedupingInterval={1500} />);
     await waitFor(() => expect(cell('treeTag')).toHaveTextContent(row.treeTag));
     await user.dblClick(cell('treeTag'));
     await expectTagOptions(user, row);
-    expect(tagReads(row.censusID)).toEqual(reads);
+    expect(tagReads(row.censusID)).toEqual(row === other ? [1, 1] : [2, 1]);
   }
 });
 
@@ -1790,11 +1780,10 @@ it('settles a replaced SWR read and completes its replacement even when frame ca
   expect(writes).toBe(1);
 });
 
-it('selects and advances on Tree Tag Enter, then keeps unrelated choices out of the list on Tab', async () => {
+it.each(['Enter', 'Tab'])('selects the highlighted Tree Tag with %s and keeps unrelated choices out on Tab', async key => {
   overrideResponses(url => (url.startsWith('/api/fetchall/trees/') ? tagResponse(url, [ROW, { ...ROW, treeTag: '045678' }]) : undefined));
   const { user } = renderGrid();
-  await waitFor(() => expect(cell('treeTag')).toBeInTheDocument());
-  await user.dblClick(cell('treeTag'));
+  await user.dblClick(await screen.findByRole('gridcell', { name: ROW.treeTag }));
   const input = await within(cell('treeTag')).findByRole('combobox');
   expect(input).toHaveValue(ROW.treeTag);
   await replaceEditText(user, input, '045');
@@ -1803,8 +1792,13 @@ it('selects and advances on Tree Tag Enter, then keeps unrelated choices out of 
   await user.keyboard('{ArrowDown}');
   expect(input).toHaveAttribute('aria-activedescendant', option.id);
   expect(input).toHaveValue('045');
-  await user.keyboard('{Enter}');
-  expect(within(cell('treeTag')).getByRole('combobox'), 'Enter selects the highlighted tree tag').toHaveValue('045678');
+  if (key === 'Enter') await user.keyboard('{Enter}');
+  else fireEvent.keyDown(input, { key });
+  expect(within(cell('treeTag')).getByRole('combobox'), `${key} selects the highlighted tree tag`).toHaveValue('045678');
+  if (key === 'Tab') {
+    expect(screen.queryByRole('option', { name: ROW.treeTag }), 'Tab should keep unrelated suggestions out of the list').not.toBeInTheDocument();
+    return;
+  }
   expect(within(cell('stemTag')).getByRole('combobox'), 'Enter advances focus to Stem Tag').toHaveFocus();
   await user.click(input);
   fireEvent.input(input, { target: { value: '100021A' } });

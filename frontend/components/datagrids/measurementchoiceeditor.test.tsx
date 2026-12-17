@@ -41,11 +41,17 @@ it.each([
   expect(commit.mock.calls).toEqual([[value]]);
 });
 
-it.each(['Tab', 'Enter', 'click'])('commits a deliberate choice with %s', async exit => {
-  const { user, commit, input } = setupEditor('', ['1794']);
+it.each(['Tab', 'Enter', 'click', 'Tab after Escape'])('commits a deliberate choice with %s', async exit => {
+  const { user, commit, input } = setupEditor('', ['1794', '045678']);
   await user.type(input, '179');
+  if (exit === 'Tab after Escape') {
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    await user.click(input);
+    expect(screen.getByRole('option'), 'only the matching option should reopen').toHaveTextContent(/^1794$/);
+  }
   if (exit === 'click') await user.click(screen.getByRole('option', { name: '1794' }));
-  else await user.keyboard(`{ArrowDown}{${exit}}`);
+  else await user.keyboard(`{ArrowDown}{${exit === 'Tab after Escape' ? 'Tab' : exit}}`);
   expect(input).toHaveValue('1794');
   expect(commit.mock.calls).toEqual([['1794']]);
 });
