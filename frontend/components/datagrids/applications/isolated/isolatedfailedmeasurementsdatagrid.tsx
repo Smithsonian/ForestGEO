@@ -141,26 +141,19 @@ function choiceMembership(membership: Membership, field: MembershipField, value:
   return available ? (available.has(comparable(field, value)) ? 'member' : 'absent') : 'unknown';
 }
 
-function splitFailedCodes(value?: string) {
-  return (value ?? '')
-    .split(';')
-    .map(code => code.trim())
-    .filter(Boolean);
-}
-
 function computeFailedReasons(row: FailedMeasurementsRDS, membership: Membership) {
   const reasons: string[] = [];
   let unknownField: MembershipField | undefined;
-  const check = (field: MembershipField, values: string[], invalidReason: string) => {
-    const checks = values.map(value => choiceMembership(membership, field, value));
+  const check = (field: MembershipField, invalidReason: string) => {
+    const checks = membershipValues(field, row[field] ?? '').map(value => choiceMembership(membership, field, value));
     if (checks.includes('unknown')) unknownField ??= field;
     if (checks.includes('absent')) reasons.push(invalidReason);
   };
 
-  if (row.spCode?.trim()) check('spCode', [row.spCode], 'SpCode invalid');
+  if (row.spCode?.trim()) check('spCode', 'SpCode invalid');
   else reasons.push('SpCode missing');
 
-  if (row.quadrat?.trim()) check('quadrat', [row.quadrat], 'Quadrat invalid');
+  if (row.quadrat?.trim()) check('quadrat', 'Quadrat invalid');
   else reasons.push('Quadrat missing');
 
   if (row.x == null || row.x === -1) reasons.push('Missing X');
@@ -171,33 +164,24 @@ function computeFailedReasons(row: FailedMeasurementsRDS, membership: Membership
   if (!hasValidMeasurements) {
     if (!hasCodes && (row.dbh == null || row.dbh === -1)) reasons.push('Missing Codes and DBH');
     if (!hasCodes && (row.hom == null || row.hom === -1)) reasons.push('Missing Codes and HOM');
-    check('codes', splitFailedCodes(row.codes), 'Invalid Codes');
+    check('codes', 'Invalid Codes');
   }
 
   const sentinel = new Date('1900-01-01');
   if (row.date && new Date(row.date).getTime() === sentinel.getTime()) reasons.push('Missing Date');
 
-  return { reasons, unknownField };
+  return { reasons: reasons.join(COMPUTED_FAILURE_REASON_SEPARATOR), unknownField };
 }
 
 function failedEditDecision(newRow: GridRowModel, oldRow: GridRowModel, membership: Membership) {
   const { diff: editableDiff, roundedNoOpFields } = buildEditableFieldsDiffWithMetaForSurface(newRow, oldRow, 'failedmeasurements');
   const effectiveRow = { ...newRow };
-  if (roundedNoOpFields.length > 0) {
-    const aliases = FIELD_ALIASES_BY_SURFACE.failedmeasurements;
-    for (const rawKey of Object.keys(newRow)) {
-      const canonicalField = aliases[rawKey] ?? rawKey;
-      if (roundedNoOpFields.includes(canonicalField)) effectiveRow[rawKey] = oldRow[rawKey];
-    }
+  for (const rawKey of roundedNoOpFields.length ? Object.keys(newRow) : []) {
+    const canonicalField = FIELD_ALIASES_BY_SURFACE.failedmeasurements[rawKey] ?? rawKey;
+    if (roundedNoOpFields.includes(canonicalField)) effectiveRow[rawKey] = oldRow[rawKey];
   }
   const { reasons, unknownField } = computeFailedReasons(effectiveRow, membership);
-  return {
-    editableDiff,
-    roundedNoOpFields,
-    effectiveRow,
-    reasons: reasons.join(COMPUTED_FAILURE_REASON_SEPARATOR),
-    blocked: unknownField !== undefined && reasons.length === 0
-  };
+  return { editableDiff, roundedNoOpFields, effectiveRow, reasons, blocked: unknownField !== undefined && reasons.length === 0 };
 }
 
 const currentOptions = ({ options, stale, status }: ReturnType<typeof useSelectOptions>['species']) =>
@@ -236,10 +220,8 @@ function FailedReason({ row, field }: { row: FailedMeasurementsRDS; field: strin
   }, [field, isMembershipField, mismatch, countMismatch]);
 
   const decision = computeFailedReasons(row, membership);
-  const reason = failureReasonForField(
-    listFailureReasons(row, () => decision.reasons.join(COMPUTED_FAILURE_REASON_SEPARATOR)),
-    field
-  );
+  const visibleReasons = listFailureReasons(row, () => decision.reasons);
+  const reason = failureReasonForField(visibleReasons, field);
   return (
     <>
       {reason && (
@@ -253,7 +235,7 @@ function FailedReason({ row, field }: { row: FailedMeasurementsRDS; field: strin
 }
 
 function membershipValues(field: MembershipField, text: string) {
-  return field === 'codes' ? splitFailedCodes(text) : text.trim() ? [text] : [];
+  return field === 'codes' ? splitFailureReasons(text, ';') : text.trim() ? [text] : [];
 }
 
 function FailedChoiceValue({ value, field, row }: { value: unknown; field: string; row: FailedMeasurementsRDS }) {
@@ -283,11 +265,7 @@ function FailedChoiceValue({ value, field, row }: { value: unknown; field: strin
           )
         ) : (
           <Typography sx={{ whiteSpace: 'normal', lineHeight: 'normal' }}>
-            {field === 'date'
-              ? (toCalendarDayString(value as FailedMeasurementsRDS['date']) ?? '')
-              : ['dbh', 'hom', 'x', 'y'].includes(field)
-                ? Number(value).toFixed(2)
-                : text || 'null'}
+            {field === 'date' ? (toCalendarDayString(value as FailedMeasurementsRDS['date']) ?? '') : text || 'null'}
           </Typography>
         )}
       </Box>
@@ -308,7 +286,7 @@ const columns: GridColDef<FailedMeasurementsRDS>[] = FailedMeasurementsGridColum
         const displayValue = column.field === 'description' ? formatDetailedFailureDescription(params.value) : params.value;
         return <Typography sx={{ whiteSpace: 'normal', lineHeight: 'normal' }}>{String(displayValue === '' ? 'null' : (displayValue ?? 'null'))}</Typography>;
       }
-      return <FailedChoiceValue row={params.row} field={column.field} value={params.value} />;
+      return <FailedChoiceValue row={params.row} field={column.field} value={numeric ? params.formattedValue : params.value} />;
     },
     renderEditCell: params => {
       if (isReasonColumn) return null;

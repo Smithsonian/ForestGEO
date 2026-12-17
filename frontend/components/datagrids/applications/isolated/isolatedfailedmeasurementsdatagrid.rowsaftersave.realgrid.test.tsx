@@ -117,6 +117,7 @@ function storedFailedRow(coreMeasurementID: number, tag: string): StoredFailedRo
 const STORED_FAILED_ROWS = [storedFailedRow(91026, 'AGT1013-126'), storedFailedRow(91027, 'AGT1013-127'), storedFailedRow(91028, 'AGT1013-128')];
 const ALL_TAGS = STORED_FAILED_ROWS.map(row => String(row.Tag));
 const CORE_MEASUREMENT_ID_BY_TAG = new Map(STORED_FAILED_ROWS.map(row => [String(row.Tag), String(row.FailedMeasurementID)]));
+const ROW_REQUIRING_CODES = { ...STORED_FAILED_ROWS[0], SpCode: VALID_SPECIES_CODE, DBH: 0 };
 
 function jsonResponse(body: unknown, status = STATUS_OK): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -232,7 +233,7 @@ function failedRowsView(dedupingInterval = 0, second = false) {
   );
 }
 
-const renderFixFailedRowsGrid = () => render(failedRowsView());
+const renderFixFailedRowsGrid = () => ({ user: userEvent.setup(), ...render(failedRowsView()) });
 
 function secondRowUpdateAttempts(): string[] {
   return vi
@@ -372,7 +373,7 @@ describe('2a regression', () => {
     };
     const control = { ...row, FailedMeasurementID: 91027, Tag: controlTag, SpCode: INVALID_SPECIES_CODE, Quadrat: 'Q9999' };
     const server = installFailedRowsServer({ rows: [row, control] });
-    renderFixFailedRowsGrid();
+    const { user } = renderFixFailedRowsGrid();
     const element = await screen.findByRole('row', { name: new RegExp(tag) });
     expect(server.pageReads).toEqual([[tag, controlTag]]);
     await waitFor(() => {
@@ -386,7 +387,6 @@ describe('2a regression', () => {
       expect(within(cell).queryByTestId('ErrorOutlineIcon')).toBeNull();
       expect(within(cell).queryByText(/invalid/i)).toBeNull();
     }
-    const user = userEvent.setup();
     await user.click(within(element).getByRole('menuitem', { name: /Edit this row/i }));
     if (scenario === 'one Shift+Tab from Tree Tag') {
       const draft = within(element.querySelector<HTMLElement>('[data-field="tag"]')!).getByRole('combobox');
@@ -429,9 +429,7 @@ describe('2a regression', () => {
   it.each(['empty', 'failed', 'failed with missing X'] as const)('distinguishes %s code choices when deciding reingestion', async scenario => {
     const [tag] = ALL_TAGS;
     const row = {
-      ...storedFailedRow(91026, tag),
-      SpCode: VALID_SPECIES_CODE,
-      DBH: 0,
+      ...ROW_REQUIRING_CODES,
       X: scenario === 'failed with missing X' ? -1 : '0.000000',
       Y: '0.000000',
       CurrentFailureReasons: null,
@@ -442,7 +440,7 @@ describe('2a regression', () => {
       rows: [row],
       attributes: () => (recovered ? jsonResponse([{ code: VALID_CODE }]) : scenario === 'empty' ? jsonResponse([]) : unavailable())
     });
-    renderFixFailedRowsGrid();
+    const { user } = renderFixFailedRowsGrid();
     const element = await screen.findByRole('row', { name: new RegExp(tag) });
     const codeCell = within(element.querySelector<HTMLElement>('[data-field="codes"]')!);
     const waiting = 'Waiting for choices to check this row.';
@@ -455,7 +453,6 @@ describe('2a regression', () => {
       expect(codeCell.queryByText('Invalid Codes')).toBeNull();
       expect(within(element).getByText(waiting)).toBeVisible();
     }
-    const user = userEvent.setup();
     await user.click(within(element).getByRole('menuitem', { name: /Edit this row/i }));
     const tagField = within(element.querySelector<HTMLElement>('[data-field="tag"]')!).getByRole('combobox');
     await user.type(tagField, 'a');
@@ -490,12 +487,10 @@ describe('2a regression', () => {
 
   it('warns and keeps the draft on Shift+Tab when the row needs unavailable code choices', async () => {
     const [tag] = ALL_TAGS;
-    const row = { ...storedFailedRow(91026, tag), SpCode: VALID_SPECIES_CODE, DBH: 0 };
-    installFailedRowsServer({ rows: [row], attributes: unavailable });
-    renderFixFailedRowsGrid();
+    installFailedRowsServer({ rows: [ROW_REQUIRING_CODES], attributes: unavailable });
+    const { user } = renderFixFailedRowsGrid();
     await screen.findByRole('button', { name: 'Retry code choices' });
     const element = await screen.findByRole('row', { name: new RegExp(tag) });
-    const user = userEvent.setup();
     await user.click(within(element).getByRole('menuitem', { name: /Edit this row/i }));
     const tagCell = within(element.querySelector<HTMLElement>('[data-field="tag"]')!);
     const draft = tagCell.getByRole('combobox');

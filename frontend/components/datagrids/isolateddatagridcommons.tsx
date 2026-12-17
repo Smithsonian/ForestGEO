@@ -34,7 +34,7 @@ import {
   useGridApiRef
 } from '@mui/x-data-grid';
 import { Alert, AlertProps, Snackbar } from '@mui/material';
-import React, { ForwardedRef, forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import React, { ForwardedRef, forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useOrgCensusContext, usePlotContext, useQuadratContext, useSiteContext } from '@/app/contexts/compat-hooks';
 import { useDataValidityContext } from '@/app/contexts/datavalidityprovider';
 import { useSession } from 'next-auth/react';
@@ -1429,19 +1429,42 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
 
   const handleCloseSnackbar = useCallback(() => setSnackbar(null), []);
 
+  const cancelPendingExit = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => cancelPendingExit.current?.(), [localApiRef, fetchUrl, filterModel, queryScope, locked]);
+
   const handleRowEditStop = useCallback<GridEventListener<'rowEditStop'>>(
     (params, event) => {
       if (isSavingRef.current || params.reason === GridRowEditStopReasons.rowFocusOut) {
         event.defaultMuiPrevented = true;
         return;
       }
-      if (!guardRowSave || params.reason === GridRowEditStopReasons.escapeKeyDown) return;
-      const updatedRow = localApiRef.current?.getRowWithUpdatedValues(params.id, params.field ?? '');
-      const reason = updatedRow && guardRowSave(updatedRow, params.row);
-      if (reason) {
+      const api = localApiRef.current;
+      if (!api || !guardRowSave || params.reason === GridRowEditStopReasons.escapeKeyDown) return;
+      const { id, field, row } = params;
+      cancelPendingExit.current?.();
+      if (Object.values(api.state.editRows[id] ?? {}).some(cell => cell.isProcessingProps)) {
         event.defaultMuiPrevented = true;
-        setSnackbar({ children: reason, severity: 'warning' });
+        const unsubscribe = api.subscribeEvent('stateChange', () => {
+          if (Object.values(api.state.editRows[id] ?? {}).some(cell => cell.isProcessingProps)) return;
+          // Replay after MUI publishes the final validation state to its store.
+          queueMicrotask(() => {
+            if (cancelPendingExit.current !== cancel) return;
+            cancel();
+            if (pendingSaveRef.current || api.getRow(id) !== row || api.getRowMode(id) !== GridRowModes.Edit) return;
+            if (!Object.values(api.state.editRows[id]).some(cell => cell.error)) api.publishEvent('rowEditStop', params);
+          });
+        });
+        const cancel = () => {
+          unsubscribe();
+          cancelPendingExit.current = null;
+        };
+        cancelPendingExit.current = cancel;
+        return;
       }
+      const reason = guardRowSave(api.getRowWithUpdatedValues(id, field ?? ''), row);
+      if (!reason) return;
+      event.defaultMuiPrevented = true;
+      setSnackbar({ children: reason, severity: 'warning' });
     },
     [guardRowSave, localApiRef, setSnackbar]
   );
@@ -1472,6 +1495,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
   const handleCancelClick = useCallback(
     (id: GridRowId, event?: React.MouseEvent | React.KeyboardEvent) => {
       if (locked || isSavingRef.current || saveInFlightRef.current.has(rowKey(id))) return;
+      cancelPendingExit.current?.();
       markCancelled(id);
       event?.preventDefault();
 
@@ -1531,6 +1555,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         event.defaultMuiPrevented = true;
       }
       if (event.key === 'Escape') {
+        cancelPendingExit.current?.();
         event.defaultMuiPrevented = true;
       }
     },
