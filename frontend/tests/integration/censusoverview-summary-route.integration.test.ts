@@ -59,14 +59,14 @@ const FIXTURE_HOM = 1.3;
 const ERROR_TYPE_COUNT = 7;
 const FIRST_ERROR_ID = 9301;
 const CENSUS_A_ERROR_ROW_FIRST_ID = 101;
-const CENSUS_A_UNVALIDATED_ROW_ID = 108; // no log: the facets flag it with their fallback message
+const CENSUS_A_UNVALIDATED_ROW_ID = 108; // failed validation, no log: the facets flag it with their fallback message, and it is still exported
 const CENSUS_A_UNKNOWN_CODE_ROW_ID = CENSUS_A_ERROR_ROW_FIRST_ID;
 const CENSUS_B_ERROR_ROW_ID = 201; // carries error 1
 const CENSUS_B_CLEAN_ROW_ID = 202;
 const SEED_ROWS = 1;
 
 const CENSUS_A_ACTIVE_ROWS = SEED_ROWS + ERROR_TYPE_COUNT + 1;
-const CENSUS_A_EXPORTABLE_ROWS = SEED_ROWS + ERROR_TYPE_COUNT;
+const CENSUS_A_EXPORTABLE_ROWS = CENSUS_A_ACTIVE_ROWS; // a failed-validation row is exported
 const CENSUS_A_AFFECTED_ROWS = ERROR_TYPE_COUNT + 1;
 const CENSUS_A_MESSAGE_TYPES = ERROR_TYPE_COUNT + 1;
 const CENSUS_B_ACTIVE_ROWS = 2;
@@ -91,7 +91,7 @@ const EXPECTED_EXPORT_PREVIEW: CensusOverviewSummary['exportPreview'] = {
   exportableCount: CENSUS_A_EXPORTABLE_ROWS,
   skippedCount: CENSUS_A_ACTIVE_ROWS - CENSUS_A_EXPORTABLE_ROWS,
   skipReasons: [
-    { kind: 'not-validated', count: 1 },
+    { kind: 'not-validated', count: 0 },
     { kind: 'no-stem-guid', count: 0 },
     { kind: 'inactive-stem-or-tree', count: 0 },
     { kind: 'missing-link', count: 0 },

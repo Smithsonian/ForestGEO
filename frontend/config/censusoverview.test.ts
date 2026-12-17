@@ -106,7 +106,7 @@ describe('census overview option A formatters', () => {
 
   it('gives every skip reason a sentence-case row label', () => {
     expect(EXPORT_SKIP_REASON_ROW_LABELS).toEqual({
-      'not-validated': 'Not validated',
+      'not-validated': 'Not yet validated',
       'no-stem-guid': 'Failed (no stem)',
       'inactive-stem-or-tree': 'Inactive tree or stem',
       'missing-link': 'Missing tree, quadrat, species, genus or family link',
