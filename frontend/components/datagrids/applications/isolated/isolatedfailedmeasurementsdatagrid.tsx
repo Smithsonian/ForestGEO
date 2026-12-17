@@ -25,12 +25,8 @@ import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
 import { useEditPreviewFlow } from '@/app/hooks/useEditPreviewFlow';
 import PreviewDialog from '@/components/editplan/previewdialog';
 import UndoToast, { UndoRevertOutcome } from '@/components/editplan/undotoast';
-import {
-  buildEditableFieldsDiffWithMetaForSurface,
-  restorePersistedEditableFields,
-  revertEditAndRefresh
-} from '@/components/datagrids/measurementscommonsutils';
-import { isFieldEditableOnSurface } from '@/config/editplan/fieldpolicy';
+import { buildEditableFieldsDiffWithMetaForSurface, revertEditAndRefresh } from '@/components/datagrids/measurementscommonsutils';
+import { FIELD_ALIASES_BY_SURFACE, isFieldEditableOnSurface } from '@/config/editplan/fieldpolicy';
 import { RowSaveFinalizationError } from '@/components/datagrids/rowsaveerror';
 import { EditFlowPersistResult } from '@/config/datagridhelpers';
 
@@ -186,7 +182,14 @@ function computeFailedReasons(row: FailedMeasurementsRDS, membership: Membership
 
 function failedEditDecision(newRow: GridRowModel, oldRow: GridRowModel, membership: Membership) {
   const { diff: editableDiff, roundedNoOpFields } = buildEditableFieldsDiffWithMetaForSurface(newRow, oldRow, 'failedmeasurements');
-  const effectiveRow = restorePersistedEditableFields(newRow, oldRow, 'failedmeasurements', Object.keys(editableDiff));
+  const effectiveRow = { ...newRow };
+  if (roundedNoOpFields.length > 0) {
+    const aliases = FIELD_ALIASES_BY_SURFACE.failedmeasurements;
+    for (const rawKey of Object.keys(newRow)) {
+      const canonicalField = aliases[rawKey] ?? rawKey;
+      if (roundedNoOpFields.includes(canonicalField)) effectiveRow[rawKey] = oldRow[rawKey];
+    }
+  }
   const { reasons, unknownField } = computeFailedReasons(effectiveRow, membership);
   return {
     editableDiff,

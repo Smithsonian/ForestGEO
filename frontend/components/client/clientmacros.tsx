@@ -1,7 +1,7 @@
 'use client';
 
 import { Box, Collapse, LinearProgress, LinearProgressProps, Slide, SlideProps, Typography } from '@mui/material';
-import React, { createContext, useContext, useMemo, useState } from 'react';
+import React, { createContext, useContext, useMemo, useRef, useState } from 'react';
 import { GridColDef, GridRenderEditCellParams } from '@mui/x-data-grid';
 import { CELL_ALIGN, HEADER_ALIGN } from '@/config/macros';
 import type { ChoiceOptions, SelectOptions } from '@/lib/query/useSelectOptions';
@@ -127,24 +127,55 @@ type ChoiceCellParams = Pick<GridRenderEditCellParams, 'id' | 'field' | 'value'>
 const choiceEditorSx = { display: 'flex', flex: 1, width: '100%', height: '100%' };
 const emptyOptions: string[] = [];
 
-function CodesChoiceEditor({ value, options, onCommit }: { value: string; options: string[]; onCommit: (value: string) => void }) {
+function CodesChoiceEditor({
+  value,
+  options,
+  onCommit,
+  onFocus
+}: {
+  value: string;
+  options: string[];
+  onCommit: (value: string) => void;
+  onFocus: () => void;
+}) {
   const selected = useMemo(() => value.split(';').filter(Boolean), [value]);
   const [input, setInput] = useState('');
+  const keyboardOption = useRef<string | null>(null);
+
+  function commitCodes(codes: string[]) {
+    keyboardOption.current = null;
+    setInput('');
+    onCommit(codes.join(';'));
+  }
+
   return (
     <Autocomplete
       multiple
+      autoHighlight
       variant="soft"
       sx={choiceEditorSx}
       options={options}
       value={selected}
       inputValue={input}
       clearOnBlur={false}
-      onInputChange={(_, text, reason) => {
-        if (reason === 'input' || reason === 'clear') setInput(text);
+      onFocus={onFocus}
+      onClose={() => {
+        keyboardOption.current = null;
       }}
-      onChange={(_, codes) => {
-        setInput('');
-        onCommit(codes.join(';'));
+      onHighlightChange={(_, option, reason) => {
+        keyboardOption.current = reason === 'keyboard' ? option : null;
+      }}
+      onInputChange={(_, text, reason) => {
+        if (reason === 'input' || reason === 'clear') {
+          keyboardOption.current = null;
+          setInput(text);
+        }
+      }}
+      onChange={(_, codes) => commitCodes(codes)}
+      onKeyDown={event => {
+        if (event.key !== 'Tab' || event.nativeEvent.isComposing) return;
+        const option = keyboardOption.current;
+        if (option !== null && options.includes(option) && !selected.includes(option)) commitCodes([...selected, option]);
       }}
     />
   );
@@ -157,7 +188,7 @@ export function selectableAutocomplete(params: ChoiceCellParams, column: GridCol
     void params.api.setEditCellValue({ id: params.id, field: params.field, value: next });
   };
   return column.field === 'codes' ? (
-    <CodesChoiceEditor value={value} options={options} onCommit={onCommit} />
+    <CodesChoiceEditor value={value} options={options} onCommit={onCommit} onFocus={choice.focus} />
   ) : (
     <FreeTextChoiceEditor value={value} options={options} onCommit={onCommit} onFocus={choice.focus} variant="soft" sx={choiceEditorSx} />
   );
