@@ -62,11 +62,11 @@ export const BLOCKER_FIX_HINTS: Record<BlockingPreconditionKind, BlockerFixHint>
     label: 'Value too long for the Smithsonian database',
     hint: 'Shorten the tree tag, stem tag, quadrat name, comment or taxonomy text'
   },
-  'zero-exportable-rows': { label: 'Nothing to export', hint: 'Resolve errors or validate measurements first' }
+  'zero-exportable-rows': { label: 'Nothing to export', hint: 'Run validations first, or fix the rows the warnings list' }
 };
 
 export const EXPORT_SKIP_REASON_ROW_LABELS: Record<ExportSkipReasonKind, string> = {
-  'not-validated': 'Not validated',
+  'not-validated': 'Not yet validated',
   'no-stem-guid': 'Failed (no stem)',
   'inactive-stem-or-tree': 'Inactive tree or stem',
   'missing-link': 'Missing tree, quadrat, species, genus or family link',

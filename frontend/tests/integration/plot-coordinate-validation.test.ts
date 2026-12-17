@@ -799,16 +799,12 @@ describe('plot-coordinate-validation — integration', () => {
   // named "assertCensusPublishable" helper — its precondition gate IS
   // checkFinishedCensus from lib/ctfs-export/precondition.ts.
   //
-  // checkFinishedCensus classifies an unresolved measurement_error_log row as
-  // a WARNING kind (Task 10C: "unresolved-error" is data-quality, not
-  // destination-integrity), so on its own it does not 400 the route — the row
-  // is simply excluded and reported. What actually blocks a real publish is
-  // that exclusion (a row must have IsValidated=TRUE to export — see
-  // exportableMeasurementBaseWhere) taking the census below
-  // MIN_EXPORTABLE_FRACTION. These tests use a single-measurement census scope
-  // so that one unresolved validation-19 link drives the exportable count to
-  // zero and trips the blocking zero-exportable-rows check — the same
-  // mechanism a real, larger census hits once too much of it is unresolved.
+  // A measurement that failed validation is still exported: some validation
+  // errors cannot be resolved after the census, so the gate warns about the
+  // open error (exported-with-unresolved-error) instead of leaving the row out.
+  // These tests use a single-measurement census scope, so if the flagged row
+  // were left out the exportable count would drop to zero and the blocking
+  // zero-exportable-rows check would fire.
   describe('census-publish precondition gate (checkFinishedCensus + validation 19)', () => {
     /**
      * checkFinishedCensus's exportable-row count (check 8) joins the full
@@ -897,7 +893,7 @@ describe('plot-coordinate-validation — integration', () => {
       await connection.query(`UPDATE coremeasurements SET IsValidated = TRUE WHERE CoreMeasurementID = ?`, [coreMeasurementID]);
     }
 
-    it('blocks publish while a validation-19 error is unresolved, and clears once resolved', async () => {
+    it('warns without blocking publish while a validation-19 error is unresolved, and clears once resolved', async () => {
       const { coreMeasurementID } = await insertPublishableMeasurement('PUB01');
 
       // Baseline: the fully-validated, error-free row alone is publishable.
@@ -909,27 +905,22 @@ describe('plot-coordinate-validation — integration', () => {
 
       await seedUnresolvedValidation19Link(coreMeasurementID);
 
-      const duringBlock = await checkFinishedCensus(connection, { schema, plotId: plotID, censusId: censusID });
-      expect(duringBlock.ok, 'an unresolved validation-19 error must fail the precondition check').toBe(false);
-      if (!duringBlock.ok) {
+      const whileFlagged = await checkFinishedCensus(connection, { schema, plotId: plotID, censusId: censusID });
+      expect(whileFlagged.ok, 'an unresolved validation-19 error must be reported').toBe(false);
+      expect(whileFlagged.count, 'the flagged measurement must still be exported').toBe(1);
+      if (!whileFlagged.ok) {
+        const { blocking, warnings } = partitionPreconditionFailures(whileFlagged.reasons);
+        expect(blocking, 'a validation-19 error must never block the publish').toEqual([]);
         expect(
-          duringBlock.reasons.map(r => r.kind),
-          'validation 19 must surface through the unresolved-error check'
-        ).toContain('unresolved-error');
-        // This is the census's ONLY measurement, so excluding it (IsValidated
-        // must be TRUE to export) drops the exportable count to zero — the
-        // same outcome the CTFS export route 400s a real publish on.
-        const { blocking } = partitionPreconditionFailures(duringBlock.reasons);
-        expect(
-          blocking.map(r => r.kind),
-          'a sole unvalidated row must block the real publish, not just warn'
-        ).toContain('zero-exportable-rows');
+          warnings.map(r => r.kind),
+          'validation 19 must surface as a warning that an exported row still has an unresolved error'
+        ).toEqual(['exported-with-unresolved-error']);
       }
 
       await resolveValidation19Link(coreMeasurementID);
 
       const afterResolve = await checkFinishedCensus(connection, { schema, plotId: plotID, censusId: censusID });
-      expect(afterResolve.ok, 'resolving the validation-19 link must clear the publish blocker').toBe(true);
+      expect(afterResolve.ok, 'resolving the validation-19 link must clear the warning').toBe(true);
     });
   });
 });
