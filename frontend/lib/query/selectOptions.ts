@@ -22,7 +22,7 @@ export function choiceScopeForSelection(site: Site, plot: Plot, census: OrgCensu
 }
 
 function scopeForList(list: ChoiceList, { siteSchema, plotID, censusID }: QueryScope) {
-  if (!siteSchema?.trim()) return;
+  if (!siteSchema?.trim() || siteSchema === 'undefined') return;
   if (list === 'species' || list === 'attributes') return { siteSchema };
   if (!isID(plotID)) return;
   if (list === 'quadrats') return { siteSchema, plotID };
@@ -99,6 +99,7 @@ export async function invalidateChoices(scope: QueryScope, lists: readonly Choic
 const valueFields = { species: 'speciesCode', attributes: 'code', quadrats: 'quadratName', trees: 'treeTag', stems: 'stemTag' } as const;
 const idFields = { species: 'speciesID', attributes: 'id', quadrats: 'quadratID', trees: 'treeID', stems: 'stemGUID' } as const;
 const isRow = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const isOptionalString = (value: unknown): value is string | null | undefined => value == null || typeof value === 'string';
 function fieldValue(row: Record<string, unknown>, field: string) {
   const rawField = field[0].toUpperCase() + field.slice(1);
   return Object.hasOwn(row, field) ? row[field] : Object.hasOwn(row, rawField) ? row[rawField] : undefined;
@@ -132,8 +133,11 @@ export async function fetchChoices(list: ChoiceList, request: NonNullable<Return
         if (!isID(censusID)) throw choiceError();
         mappedInput.censusID = censusID;
       } else if (list === 'attributes') {
-        mappedInput.description = fieldValue(record, 'description');
-        mappedInput.status = fieldValue(record, 'status');
+        const description = fieldValue(record, 'description');
+        const status = fieldValue(record, 'status');
+        if (!isOptionalString(description) || !isOptionalString(status)) throw choiceError();
+        mappedInput.description = description;
+        mappedInput.status = status;
       }
       return mappedInput;
     });
@@ -148,7 +152,7 @@ export async function fetchChoices(list: ChoiceList, request: NonNullable<Return
       values.add(value);
       if (metadata) {
         const { description, status } = row;
-        if ((description != null && typeof description !== 'string') || (status != null && typeof status !== 'string')) throw choiceError();
+        if (!isOptionalString(description) || !isOptionalString(status)) throw choiceError();
         metadata.set(value, { code: value, description: description ?? undefined, status });
       }
     }
