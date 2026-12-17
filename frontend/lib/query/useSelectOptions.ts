@@ -1,12 +1,21 @@
 'use client';
 
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo } from 'react';
 import { type State, unstable_serialize, useSWRConfig } from 'swr';
 import type { AttributesRDS } from '@/lib/db/definitions/core';
 import type { OrgCensus } from '@/lib/db/definitions/timekeeping';
 import type { Plot, Site } from '@/lib/db/definitions/zones';
 import { QueryError } from './fetcher';
-import { choiceRequest, choiceRetries, choiceScopeForSelection, fetchChoices, type ChoiceList, type ChoiceRead, type ChoiceRetry } from './selectOptions';
+import {
+  choiceError,
+  choiceRequest,
+  choiceRetries,
+  choiceScopeForSelection,
+  fetchChoices,
+  type ChoiceList,
+  type ChoiceRead,
+  type ChoiceRetry
+} from './selectOptions';
 import { StrictRefetchIncompleteError, useForestQuery } from './useForestQuery';
 
 const emptyOptions: string[] = [];
@@ -32,7 +41,6 @@ function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceReques
   const serialized = request ? unstable_serialize([...request.key, request.url]) : '';
   const subscription = useMemo(() => ({ cache: swrCache, key: serialized, active: false, demanded: false }), [swrCache, serialized]);
   const { cache, key } = subscription;
-  const [failure, setFailure] = useState<{ subscription: typeof subscription; state: State<ChoiceRead> | undefined }>();
   const query = useForestQuery<ChoiceRead>(request?.key ?? null, request?.url ?? null, {
     fetcher: request ? () => fetchChoices(list, request, cache.get(key)?.data?.data) : undefined,
     revalidateIfStale: false,
@@ -50,8 +58,6 @@ function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceReques
     };
   }, [subscription]);
 
-  const failedRetry = () => failure?.subscription === subscription && failure.state === cache.get(key);
-
   function requestChoices(explicit: boolean) {
     if (!request || !subscription.active) return;
     const state = cache.get(key);
@@ -65,10 +71,9 @@ function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceReques
       }
       return;
     }
-    if (!explicit && (state?.data || state?.error || failedRetry())) return;
+    if (!explicit && (state?.data || state?.error)) return;
 
     subscription.demanded = false;
-    setFailure(undefined);
     let finish!: () => void;
     const operation: ChoiceRetry = {
       key: request.key,
@@ -82,12 +87,10 @@ function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceReques
     async function runRetry() {
       try {
         const result = await query.refetch({ strict: true });
-        // A published failure is authoritative. Only an incomplete result needs a local notice.
-        if (result?.status === 'failed') subscription.demanded = false;
-        else if (!result) markFailure();
+        if (!result) await publishFailure();
       } catch (error) {
         if (!(error instanceof QueryError || error instanceof StrictRefetchIncompleteError)) throw error;
-        markFailure();
+        await publishFailure(error);
       } finally {
         if (retries.get(key) === operation) {
           retries.delete(key);
@@ -97,11 +100,13 @@ function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceReques
         finish();
       }
     }
-    function markFailure() {
-      if (!operation.invalidation && subscription.active && retries.get(key) === operation) {
-        subscription.demanded = false;
-        setFailure({ subscription, state: cache.get(key) });
-      }
+    async function publishFailure(error?: QueryError | StrictRefetchIncompleteError) {
+      if (operation.invalidation || retries.get(key) !== operation) return;
+      const state: State<ChoiceRead, QueryError> | undefined = cache.get(key);
+      if (state?.isValidating || state?.data?.status === 'failed') return;
+      const queryError = error instanceof QueryError ? error : undefined;
+      if (state?.error !== queryError || (state?.data && !queryError)) return;
+      await mutate<ChoiceRead>(key, { status: 'failed', error: choiceError(error), data: state?.data?.data }, { revalidate: false });
     }
   }
 
@@ -119,7 +124,7 @@ function useChoiceList(list: ChoiceList, request: ReturnType<typeof choiceReques
   const entries = data?.data?.metadata;
   const metadata = useMemo(() => (entries ? new Map(entries) : emptyMetadata), [entries]);
   const pending = !!request && isValidating;
-  const status = failedRetry() ? 'failed' : pending ? 'loading' : error ? 'failed' : data?.status;
+  const status = pending ? 'loading' : error ? 'failed' : data?.status;
   return {
     enabled: !!request,
     pending,

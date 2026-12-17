@@ -104,7 +104,7 @@ function fieldValue(row: Record<string, unknown>, field: string) {
   return Object.hasOwn(row, field) ? row[field] : Object.hasOwn(row, rawField) ? row[rawField] : undefined;
 }
 
-function choiceError(error?: unknown): QueryError {
+export function choiceError(error?: unknown): QueryError {
   return new QueryError(error instanceof QueryError ? error.status : 0, undefined, 'Could not load choices.');
 }
 
@@ -128,7 +128,9 @@ export async function fetchChoices(list: ChoiceList, request: NonNullable<Return
         mappedInput.plotID = plotID;
         mappedInput.isActive = active;
       } else if (isTagList(list)) {
-        mappedInput.censusID = fieldValue(record, 'censusID');
+        const censusID = fieldValue(record, 'censusID');
+        if (!isID(censusID)) throw choiceError();
+        mappedInput.censusID = censusID;
       } else if (list === 'attributes') {
         mappedInput.description = fieldValue(record, 'description');
         mappedInput.status = fieldValue(record, 'status');
