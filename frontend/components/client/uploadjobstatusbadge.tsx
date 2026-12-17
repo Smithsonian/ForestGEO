@@ -13,6 +13,7 @@ import {
   takeNewlyFinishedUploadJobIDs
 } from '@/components/uploadsystemhelpers/uploadjobcompletiontracker';
 import { invalidateAfter } from '@/lib/query';
+import { invalidateChoices } from '@/lib/query/selectOptions';
 import StopUploadConfirmDialog from '@/components/uploadsystemhelpers/stopuploadconfirmdialog';
 import { SourceFormat } from '@/config/macros/formdetails';
 import { UploadCloseConsequence } from '@/config/macros/uploadsystemmacros';
@@ -256,10 +257,12 @@ function UploadJobStatusBadgeForScope({ schema, plotID, censusID }: UploadJobSta
     function refreshAfterFinishedUploadJobs(polledJobs: UploadJobSummary[]) {
       const finishedJobIDs = takeNewlyFinishedUploadJobIDs(polledJobs);
       if (finishedJobIDs.length === 0) return;
+      const scope = { siteSchema: schemaName, plotID, censusID };
+      void invalidateChoices(scope, ['trees', 'stems']).catch(error => ailogger.error('Finished upload choices eviction failed:', error));
       triggerRefresh();
-      announceFinishedUploadJobs({ siteSchema: schemaName, plotID, censusID });
+      announceFinishedUploadJobs(scope);
       // Not awaited: a slow refetch must never delay or skip the next poll.
-      invalidateAfter('upload-job', { siteSchema: schemaName, plotID, censusID }).catch((error: unknown) => {
+      invalidateAfter('upload-job', scope).catch((error: unknown) => {
         ailogger.error(
           `[UploadJobStatusBadge] Grid refresh after upload job(s) ${finishedJobIDs.join(', ')} finished was rejected`,
           error instanceof Error ? error : new Error(String(error))

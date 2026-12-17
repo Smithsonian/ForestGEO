@@ -57,7 +57,8 @@ import moment from 'moment/moment';
 import { EditToolbar } from '@/components/client/datagridelements';
 import ResetViewModal from '@/components/client/modals/resetviewmodal';
 import ailogger from '@/ailogger';
-import { useForestQuery, queryKey, QueryNamespace, QueryScope, defaultFetcher, QueryError, invalidateAfter, MutationKind } from '@/lib/query';
+import { useForestQuery, queryKey, QueryNamespace, QueryScope, defaultFetcher, QueryError, invalidateAfter } from '@/lib/query';
+import { invalidateChoices } from '@/lib/query/selectOptions';
 import { LoadingBar, ContentSkeleton } from '@/components/loading';
 import { areGridFilterModelsEqual, hasServerFilter, toServerFilterModel } from '@/lib/datagrid/filterModel';
 import { useDebouncedFilterModel } from '@/lib/datagrid/useDebouncedFilterModel';
@@ -353,7 +354,13 @@ function arePaginationModelsEqual(left: GridPaginationModel, right: GridPaginati
   return left.page === right.page && left.pageSize === right.pageSize;
 }
 
-function resolveDeleteMutationKind(gridType: string): MutationKind | null {
+const choiceListByDeleteKind = {
+  'delete-quadrat': 'quadrats',
+  'delete-attribute': 'attributes',
+  'delete-taxonomy': 'species'
+} as const;
+
+function resolveDeleteMutationKind(gridType: string): keyof typeof choiceListByDeleteKind | null {
   if (QUADRAT_GRID_TYPES.has(gridType)) return 'delete-quadrat';
   if (gridType === 'attributes') return 'delete-attribute';
   if (TAXONOMY_GRID_TYPES.has(gridType)) return 'delete-taxonomy';
@@ -515,6 +522,13 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         filterModel
       })
     : null;
+
+  const deleteMutationKind = resolveDeleteMutationKind(gridType);
+  const refreshChoices = useCallback(() => {
+    if (deleteMutationKind) {
+      void invalidateChoices(queryScope, [choiceListByDeleteKind[deleteMutationKind]]).catch(error => ailogger.error('Grid choices refresh failed:', error));
+    }
+  }, [deleteMutationKind, queryScope]);
 
   const filterBodyFetcher = React.useCallback(
     async (u: string): Promise<{ output: any[]; totalCount: number; finishedQuery?: string }> => {
@@ -1032,7 +1046,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
   );
 
   const finishPersistedSave = useCallback(
-    async (updatedRow: GridRowModel, oldRow: GridRowModel): Promise<Error | undefined> => {
+    async (updatedRow: GridRowModel, oldRow: GridRowModel, changed?: boolean): Promise<Error | undefined> => {
       // Commit the authoritative saved row locally before any refresh can fail.
       // This keeps a partial-success edit visible and gives a retry the right old row.
       if (isInfiniteOn) {
@@ -1046,6 +1060,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
           return nextRows;
         });
       }
+      if (changed !== false) refreshChoices();
       try {
         if (isInfiniteOn) await infinite.refresh();
         if (onDataUpdate) await onDataUpdate(updatedRow, oldRow);
@@ -1056,7 +1071,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
       }
       return undefined;
     },
-    [isInfiniteOn, infinite, setRows, onDataUpdate, triggerRefresh, gridType, refetchAndReplaceRows]
+    [isInfiniteOn, infinite, setRows, onDataUpdate, triggerRefresh, gridType, refetchAndReplaceRows, refreshChoices]
   );
 
   const performSaveAction = useCallback(
@@ -1110,7 +1125,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
           pending.settled = true;
           pending.resolve(updatedRow);
         }
-        const followUpError = await finishPersistedSave(updatedRow, pending.oldRow);
+        const followUpError = await finishPersistedSave(updatedRow, pending.oldRow, changed);
         return { row: updatedRow, changed, partialError, followUpError, infoMessage };
       } catch (error: unknown) {
         if (!pending.settled) {
@@ -1166,9 +1181,9 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
             children: ROW_DELETED_MESSAGE,
             severity: 'success'
           });
+          refreshChoices();
           triggerRefresh([gridType as keyof UnifiedValidityFlags]);
           await refetch();
-          const deleteMutationKind = resolveDeleteMutationKind(gridType);
           if (deleteMutationKind) {
             await invalidateAfter(deleteMutationKind, queryScope);
           } else {
@@ -1183,7 +1198,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         });
       }
     },
-    [locked, gridRows, currentSite, gridType, setSnackbar, triggerRefresh, adminEmail, refetch, queryScope, infinite]
+    [locked, gridRows, currentSite, gridType, setSnackbar, triggerRefresh, adminEmail, refetch, queryScope, infinite, deleteMutationKind, refreshChoices]
   );
 
   const handleConfirmAction = useCallback(
@@ -1361,7 +1376,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
       try {
         const persisted = await persistRow(newRow, oldRow);
         const updatedRow = persisted.row;
-        const followUpError = await finishPersistedSave(updatedRow, oldRow);
+        const followUpError = await finishPersistedSave(updatedRow, oldRow, persisted.changed);
         const outcome: SaveOutcome = { row: updatedRow, changed: persisted.changed, followUpError, infoMessage: persisted.infoMessage };
         // The isExplicitNewRow(oldRow) branch above already returns early, so an explicit new
         // row never reaches this point - isNewRow is always false here.
