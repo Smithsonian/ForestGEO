@@ -384,8 +384,8 @@ describe('2a regression', () => {
     expect(requestsFor(ENDPOINTS.species)).toHaveLength(1);
     expect(requestsFor(ENDPOINTS.quadrats)).toHaveLength(1);
     for (const cell of element.querySelectorAll<HTMLElement>('[data-field="spCode"], [data-field="quadrat"]')) {
-      expect(within(cell).queryByTestId('ErrorOutlineIcon')).toBeNull();
-      expect(within(cell).queryByText(/invalid/i)).toBeNull();
+      expect(within(cell).queryByTestId('ErrorOutlineIcon'), 'a listed choice has no invalid icon').toBeNull();
+      expect(within(cell).queryByText(/invalid/i), 'a listed choice has no invalid label').toBeNull();
     }
     await user.click(within(element).getByRole('menuitem', { name: /Edit this row/i }));
     if (scenario === 'one Shift+Tab from Tree Tag') {
@@ -423,7 +423,8 @@ describe('2a regression', () => {
     const expectedChoice = scenario === 'uppercase' ? {} : { [field === 'spCode' ? 'SpCode' : 'Quadrat']: typed };
     expect(previewBodies()).toEqual([expect.objectContaining({ targetID, newRow: { DBH: 15, ...expectedChoice } })]);
     expect(requestsFor(ENDPOINTS.editApply)).toHaveLength(1);
-    expect(requestsFor(ENDPOINTS.reingestSingleFailure).map(([input]) => String(input).split('/').at(-1))).toEqual([String(targetID)]);
+    const reingestedIDs = requestsFor(ENDPOINTS.reingestSingleFailure).map(([input]) => String(input).split('/').at(-1));
+    expect(reingestedIDs, 'the eligible row reingests once').toEqual([String(targetID)]);
   });
 
   it.each(['empty', 'failed', 'failed with missing X'] as const)('distinguishes %s code choices when deciding reingestion', async scenario => {
