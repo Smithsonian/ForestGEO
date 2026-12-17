@@ -41,7 +41,6 @@ import {
   getColumnVisibilityModel,
   getGridID,
   MeasurementsCommonsProps,
-  PendingAction,
   VisibleFilter
 } from '@/config/datagridhelpers';
 import { useForestQuery, queryKey, QueryNamespace, QueryScope, invalidateAfter } from '@/lib/query';
@@ -239,6 +238,10 @@ function choiceIsReady(choice: ChoiceOptions) {
   return choice.status === 'ready' && !choice.stale;
 }
 
+function sameMeasurement(row: GridRowModel | undefined, original: GridRowModel) {
+  return row?.id === original.id && row?.coreMeasurementID === original.coreMeasurementID && row?.censusID === original.censusID;
+}
+
 function resolveChoice(field: ChoiceField, text: string, original: unknown, choices: SelectOptions) {
   if (text === String(original ?? '')) return original;
   if (field === 'treeTag' || field === 'stemTag' || text === '') return text;
@@ -252,9 +255,8 @@ function resolveChoice(field: ChoiceField, text: string, original: unknown, choi
 function resolveChoiceEdits(row: GridRowModel, draft: ChoiceDraft | undefined, choices: SelectOptions) {
   const updates: GridRowModel = {};
   const missing: ChoiceList[] = [];
-  for (const field of Object.keys(choiceFields)) {
-    if (!isChoiceField(field) || draft?.[field] === undefined) continue;
-    const text = draft[field];
+  for (const [field, text] of Object.entries(draft ?? {})) {
+    if (!isChoiceField(field)) continue;
     const value = resolveChoice(field, text, row[field], choices);
     if (value === undefined && text !== String(row[field] ?? '')) missing.push(choiceFields[field]);
     else updates[field] = value;
@@ -267,19 +269,15 @@ function MeasurementCodeCell({ params }: { params: GridRenderEditCellParams }) {
   return <InputChip params={params} selectable={choiceIsReady(attributes) ? attributes.options : []} />;
 }
 
-function MeasurementChoiceCell({
-  params,
-  field,
-  drafts,
-  timing,
-  onDraftChange
-}: {
+function MeasurementChoiceCell(props: {
   params: GridRenderEditCellParams;
   field: ChoiceField;
   drafts: Map<GridRowId, ChoiceDraft>;
   timing: ReturnType<typeof useSpeciesTiming>;
   onDraftChange: (id: GridRowId) => void;
+  trackValidation: (id: GridRowId, validation: Promise<boolean>) => void;
 }) {
+  const { params, field, drafts, timing, onDraftChange, trackValidation } = props;
   const choices = useContext(MeasurementChoicesContext)!;
   const choice = choices[choiceFields[field]];
   const { id, api } = params;
@@ -305,7 +303,9 @@ function MeasurementChoiceCell({
         const row = api.getRow(id);
         if (!row || api.getRowMode(id) !== GridRowModes.Edit) return;
         const value = resolveChoice(field, text, row[field], choices);
-        if (value !== undefined) void api.setEditCellValue({ id, field, value });
+        if (value === undefined) return;
+        const validation = api.setEditCellValue({ id, field, value });
+        if (validation) trackValidation(id, validation);
       }}
     />
   );
@@ -340,10 +340,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   } = props;
 
   const [isDialogOpen, setIsDialogOpen] = useState<boolean>(false);
-  const [pendingAction, setPendingAction] = useState<PendingAction>({
-    actionType: '',
-    actionId: null
-  });
   const [isValidationModalOpen, setIsValidationModalOpen] = useState(false);
   const [isValidationOverrideModalOpen, setIsValidationOverrideModalOpen] = useState(false);
   const [isResetValidationModalOpen, setIsResetValidationModalOpen] = useState(false);
@@ -561,16 +557,16 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
 
   const editScope = JSON.stringify([queryScope.siteSchema, queryScope.plotID, activeCensusID, currentCensus?.plotCensusNumber]);
   const previousEditScope = useRef(editScope);
-  const numericEdit = useRef<{ id: GridRowId; validation: Promise<boolean> } | null>(null);
-  const trackNumericValidation = useCallback(
+  const editValidation = useRef<{ id: GridRowId; validation: Promise<boolean> } | null>(null);
+  const trackValidation = useCallback(
     (id: GridRowId, validation: Promise<boolean>) => {
-      if (apiRef.current?.getRowMode(id) === GridRowModes.Edit) numericEdit.current = { id, validation };
+      if (apiRef.current?.getRowMode(id) === GridRowModes.Edit) editValidation.current = { id, validation };
     },
     [apiRef]
   );
   useLayoutEffect(
     () => () => {
-      numericEdit.current = null;
+      editValidation.current = null;
     },
     [editScope, canEditRows]
   );
@@ -961,32 +957,31 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       setSnackbar({ children: 'Error: missing CoreMeasurementID for edit', severity: 'error' });
       return Promise.reject(new Error('missing CoreMeasurementID'));
     }
-    const scope = queryScope;
     let tags: ChoiceList[] = [];
     return runMeasurementEditSave({
       coreMeasurementID,
       newRow,
       oldRow,
       beginEdit: async (id, diff) => {
-        tags = tagChoicesForDiff(diff);
-        const result = await editFlow.beginEdit(id, diff, timing?.handle ? { timing: timing.edit } : undefined);
-        await invalidateChoices(scope, tags);
+        const result = await editFlow.beginEdit(id, diff, { includeAppliedFields: true, timing: timing?.handle ? timing.edit : undefined });
+        tags = tagChoicesForDiff(result.appliedFields ?? {});
+        await invalidateChoices(queryScope, tags);
         return result;
       },
       onDecision: timing?.decision,
       notify: (message, severity) => setSnackbar({ children: message, severity }),
-      onEditOperation: editOperationID => setUndoToastScope({ editOperationID, scope, tags, editScope })
+      onEditOperation: editOperationID => setUndoToastScope({ editOperationID, scope: queryScope, tags, editScope })
     });
   };
 
   const openConfirmationDialog = useCallback(
-    async (actionType: 'save', actionId: GridRowId) => {
-      const edit = numericEdit.current;
+    async (actionId: GridRowId) => {
+      const edit = editValidation.current;
       if (edit?.id === actionId) {
         // MUI drops a transition to View while it is still preprocessing edit cells.
         await edit.validation;
-        if (numericEdit.current !== edit || apiRef.current?.getRowMode(actionId) !== GridRowModes.Edit) return;
-        numericEdit.current = null;
+        if (editValidation.current !== edit || apiRef.current?.getRowMode(actionId) !== GridRowModes.Edit) return;
+        editValidation.current = null;
       }
       // A cell editor flagged an invalid value (e.g. negative DBH). MUI refuses to leave edit mode
       // while any cell has an error, so don't open a confirmation that can never complete.
@@ -996,8 +991,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       const edits = row && getChoiceEdits(row);
       const unresolved = !!edits?.missing.length;
       if (row && !row.isNew) {
-        const draft = choiceDrafts.get(actionId)?.speciesCode;
-        const retained = draft === undefined ? apiRef.current?.state.editRows[actionId]?.speciesCode?.value : draft;
+        const retained = choiceDrafts.get(actionId)?.speciesCode ?? apiRef.current?.state.editRows[actionId]?.speciesCode?.value;
         speciesTiming.save(
           actionId,
           invalidCell || unresolved,
@@ -1010,9 +1004,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         setSnackbar({ children: 'Error: fix the highlighted invalid value before saving (DBH must be non-negative).', severity: 'error' });
       }
       if (invalidCell || unresolved || editingCells.some(cell => cell?.isProcessingProps)) return;
-      setPendingAction({ actionType, actionId });
       if (row) {
-        setIsDialogOpen(true);
         setRowModesModel(oldModel => ({
           ...oldModel,
           [actionId]: { mode: GridRowModes.View }
@@ -1026,15 +1018,25 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     if (isDialogOpen) promiseArguments?.timing?.waitForConfirmation();
   }, [isDialogOpen, promiseArguments]);
 
+  const getCurrentRow = (id: GridRowId) => apiRef.current?.getRow?.(id) ?? gridRows.find(row => row.id === id);
+  const rejectMovedMeasurement = (timing?: SpeciesSaveTiming) => {
+    timing?.block();
+    setSnackbar({ children: 'Return to the original measurement to save, or cancel this edit.', severity: 'warning' });
+    return new Error(MUI_ROW_EDIT_CANCELLED_MESSAGE);
+  };
+
   const handleConfirmAction = async () => {
     setIsDialogOpen(false);
     // A census change can settle this save while its apply is detached, and the new census can open its own
     // Save Changes confirmation before the await returns: clear only the state this confirmation started with.
-    const confirmedAction = pendingAction;
     const confirmedSave = promiseArguments;
-    if (confirmedSave && (confirmedSave.scope !== editScope || confirmedSave.oldRow.id !== confirmedAction.actionId)) {
+    if (!confirmedSave) return;
+    const id = confirmedSave.oldRow.id;
+    if (confirmedSave.scope !== editScope) {
       confirmedSave.resolve(confirmedSave.oldRow);
-    } else if (confirmedAction.actionType === 'save' && confirmedAction.actionId !== null && confirmedSave) {
+    } else if (!sameMeasurement(getCurrentRow(id), confirmedSave.oldRow)) {
+      confirmedSave.reject(rejectMovedMeasurement(confirmedSave.timing));
+    } else {
       const { updates, missing } = getChoiceEdits(confirmedSave.oldRow);
       const newRow = { ...confirmedSave.newRow, ...updates };
       let invalidClear: InvalidClearError | undefined;
@@ -1047,16 +1049,15 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         invalidClear = error;
       }
       if (missing.length || invalidClear) {
-        if (missing.length) setBlocked({ id: confirmedAction.actionId });
+        if (missing.length) setBlocked({ id });
         if (invalidClear) setSnackbar({ children: invalidClear.message, severity: 'error' });
         confirmedSave.timing?.block();
         confirmedSave.reject(new Error(MUI_ROW_EDIT_CANCELLED_MESSAGE));
       } else {
         confirmedSave.timing?.confirm();
-        await performSaveAction(confirmedAction.actionId, newRow);
+        await performSaveAction(id, newRow);
       }
     }
-    setPendingAction(current => (current === confirmedAction ? { actionType: '', actionId: null } : current));
     setPromiseArguments(current => (current === confirmedSave ? null : current));
   };
 
@@ -1066,7 +1067,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       promiseArguments.timing?.cancel();
       promiseArguments.reject(new Error('Action cancelled by user'));
     }
-    setPendingAction({ actionType: '', actionId: null });
     setPromiseArguments(null); // Clear promise arguments after handling
   };
 
@@ -1223,7 +1223,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const handleSaveClick = useCallback(
     (id: GridRowId) => () => {
       if (locked) return;
-      openConfirmationDialog('save', id);
+      openConfirmationDialog(id);
     },
     [locked, openConfirmationDialog]
   );
@@ -1244,6 +1244,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
         }
 
         setPromiseArguments({ resolve, reject, newRow, oldRow, scope: draftScope, timing });
+        setIsDialogOpen(true);
         setLoading(false);
       }),
     [draftScope, setLoading]
@@ -1261,14 +1262,14 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
 
   const handleRowEditStop: GridEventListener<'rowEditStop'> = (params, event) => {
     if (params.reason === GridRowEditStopReasons.escapeKeyDown) {
-      numericEdit.current = null;
+      editValidation.current = null;
       choiceDrafts.delete(params.id);
       setBlocked(undefined);
       speciesTiming.abandon(params.id);
       return;
     }
     event.defaultMuiPrevented = true;
-    if (params.reason !== GridRowEditStopReasons.rowFocusOut) openConfirmationDialog('save', params.id);
+    if (params.reason !== GridRowEditStopReasons.rowFocusOut) openConfirmationDialog(params.id);
   };
 
   const handleEditClick = useCallback(
@@ -1286,7 +1287,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const handleCancelClick = useCallback(
     (id: GridRowId, event?: React.MouseEvent) => {
       if (locked) return;
-      numericEdit.current = null;
+      editValidation.current = null;
       choiceDrafts.delete(id);
       setBlocked(undefined);
       speciesTiming.abandon(id);
@@ -1402,7 +1403,6 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       // The "Save Changes" confirmation was open: nothing was sent.
       if (isDialogOpen) notifyEditNotSaved(pendingSave.oldRow);
       setIsDialogOpen(false);
-      setPendingAction({ actionType: '', actionId: null });
       setPromiseArguments(null);
     }
     // 'cancelled-before-apply': beginEdit rejects with EditOperationCancelledError and performSaveAction reports it.
@@ -1494,22 +1494,21 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
           if (['measuredDBH', 'measuredHOM', 'stemLocalX', 'stemLocalY'].includes(column.field)) {
             column = {
               ...column,
-              renderEditCell: (params: GridRenderEditCellParams) => <EditMeasurements params={params} trackValidation={trackNumericValidation} />
+              renderEditCell: (params: GridRenderEditCellParams) => <EditMeasurements params={params} trackValidation={trackValidation} />
             };
           }
           const field = column.field;
           if (isChoiceField(field)) {
+            const editorProps = { drafts: choiceDrafts, timing: speciesTiming, onDraftChange: onChoiceDraftChange, trackValidation };
             column = {
               ...column,
-              renderEditCell: params => (
-                <MeasurementChoiceCell params={params} field={field} drafts={choiceDrafts} timing={speciesTiming} onDraftChange={onChoiceDraftChange} />
-              )
+              renderEditCell: params => <MeasurementChoiceCell params={params} field={field} {...editorProps} />
             };
           }
           return column;
         })
       ),
-    [gridColumns, choiceDrafts, speciesTiming, onChoiceDraftChange, trackNumericValidation]
+    [gridColumns, choiceDrafts, speciesTiming, onChoiceDraftChange, trackValidation]
   );
 
   const handleColumnWidthChange: GridEventListener<'columnWidthChange'> = useCallback(({ colDef, width }) => {
@@ -1587,7 +1586,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     event.defaultMuiPrevented = true;
     if (isSaveHighlighted) {
       setIsSaveHighlighted(false);
-      openConfirmationDialog('save', params.id);
+      openConfirmationDialog(params.id);
       return;
     }
     const visibleFields = apiRef.current?.getVisibleColumns().map(column => column.field) ?? [];
@@ -1781,6 +1780,10 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
                 }}
                 onRowEditStop={handleRowEditStop}
                 processRowUpdate={async (newRow, oldRow) => {
+                  if (!sameMeasurement(newRow, oldRow) || !sameMeasurement(getCurrentRow(oldRow.id), oldRow)) {
+                    const timing = speciesTiming.bindSave(oldRow.id, choiceDrafts.get(oldRow.id)?.speciesCode !== undefined);
+                    throw rejectMovedMeasurement(timing);
+                  }
                   const { updates } = getChoiceEdits(oldRow);
                   const editedRow = { ...newRow, ...updates };
                   const timing = oldRow.isNew ? undefined : speciesTiming.bindSave(oldRow.id, editedRow.speciesCode !== oldRow.speciesCode);

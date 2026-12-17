@@ -50,13 +50,20 @@ export interface BeginEditOptions {
   /** The row's own physical census; defaults to the census the hook was created with. */
   censusID?: number;
   timing?: EditTimingObserver;
+  includeAppliedFields?: boolean;
+}
+
+export type EditApplyResult = ApplyResult & { appliedFields?: Record<string, unknown> };
+
+function withAppliedFields(result: ApplyResult, plan: EditPlan, include?: boolean): EditApplyResult {
+  return include ? { ...result, appliedFields: Object.fromEntries(plan.fieldChanges.map(({ field, to }) => [field, to])) } : result;
 }
 
 /** What cancelPendingOperation found: nothing, an operation it cancelled before any apply, or an apply it could only detach. */
 export type CancelPendingOperationResult = 'none' | 'cancelled-before-apply' | 'detached-apply';
 
 export interface UseEditPreviewFlowReturn {
-  beginEdit: (targetID: number, newRow: Record<string, unknown>, options?: BeginEditOptions) => Promise<ApplyResult>;
+  beginEdit: (targetID: number, newRow: Record<string, unknown>, options?: BeginEditOptions) => Promise<EditApplyResult>;
   dialogState: DialogState;
   cancelDialog: () => void;
   confirmDialog: () => Promise<void>;
@@ -227,6 +234,7 @@ interface PendingEditRef {
   /** The operation generation it belongs to; a later cancelPendingOperation() advances the current one. */
   generation: number;
   timing?: EditTimingObserver;
+  includeAppliedFields?: boolean;
   resolve: (result: ApplyResult) => void;
   reject: (err: Error) => void;
 }
@@ -345,7 +353,7 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
         setDialogState(CLOSED_DIALOG_STATE);
         if (onSuccess) onSuccess(applyResponse.result, currentPlan);
       }
-      pending.resolve(applyResponse.result);
+      pending.resolve(withAppliedFields(applyResponse.result, currentPlan, pending.includeAppliedFields));
     } catch (err) {
       const error = toError(err);
       const detached = pending.generation !== generationRef.current;
@@ -370,6 +378,7 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
       const callDataType: EditPlanDataType = options?.dataType ?? dataType;
       const callCensusID = options?.censusID ?? censusID;
       const timing = options?.timing;
+      const pendingEdit = { targetID, newRow, dataType: callDataType, censusID: callCensusID, generation, timing };
       let blockingBusy = false;
       const setBlockingBusy = (busy: boolean) => {
         if (blockingBusy === busy) return;
@@ -416,7 +425,7 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
           if (isDetached()) throw new EditOperationCancelledError();
           const freshPlan = applyResponse.freshPlan;
           return new Promise<ApplyResult>((resolve, reject) => {
-            pendingRef.current = { targetID, newRow, dataType: callDataType, censusID: callCensusID, generation, timing, resolve, reject };
+            pendingRef.current = { ...pendingEdit, includeAppliedFields: options?.includeAppliedFields, resolve, reject };
             const handle = timing?.handle();
             if (handle) observeAffectedCount(handle, freshPlan, 'previewAffectedCount');
             timing?.onReview();
@@ -424,12 +433,12 @@ export function useEditPreviewFlow(args: UseEditPreviewFlowArgs): UseEditPreview
           });
         }
         if (!isDetached() && onSuccess) onSuccess(applyResponse.result, plan);
-        return applyResponse.result;
+        return withAppliedFields(applyResponse.result, plan, options?.includeAppliedFields);
       }
 
       finishBlockingPhase();
       return new Promise<ApplyResult>((resolve, reject) => {
-        pendingRef.current = { targetID, newRow, dataType: callDataType, censusID: callCensusID, generation, timing, resolve, reject };
+        pendingRef.current = { ...pendingEdit, includeAppliedFields: options?.includeAppliedFields, resolve, reject };
         timing?.onReview();
         setDialogState({ open: true, plan, busy: false, wasRefreshed: false, ...(timing ? { timing } : {}) });
       });

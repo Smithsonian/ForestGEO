@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GridRowModel, GridRowModesModel } from '@mui/x-data-grid';
-import { EditOperationCancelledError, useEditPreviewFlow } from '@/app/hooks/useEditPreviewFlow';
+import { EditOperationCancelledError, useEditPreviewFlow, type EditApplyResult } from '@/app/hooks/useEditPreviewFlow';
 import { buildEditableFieldsDiffWithMetaForSurface, revertEditAndRefresh } from '@/components/datagrids/measurementscommonsutils';
 import type { UndoRevertOutcome } from '@/components/editplan/undotoast';
 import type { RefreshOptions } from '@/components/datagrids/hooks/useinfinitegridrows';
@@ -27,7 +27,6 @@ import {
   scopeOverlapsRead
 } from '@/lib/errorsexplorer/viewrebuilds';
 import { EDIT_LOCK_TOOLTIPS, VIEW_ERRORS_ALERTS, type ErrorExplorerRow, type ErrorsExplorerReadScope, type RowMutationScope } from '@/config/errorsexplorer';
-import type { ApplyResult } from '@/config/editplan/types';
 import { invalidateChoices, tagChoicesForDiff, type ChoiceList } from '@/lib/query/selectOptions';
 import type { QueryScope } from '@/lib/query/queryKey';
 import ailogger from '@/ailogger';
@@ -200,13 +199,8 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
   );
 
   const completeCommittedSave = useCallback(
-    async (
-      savingLock: RowEditLock,
-      editedRow: ErrorExplorerRow,
-      originalRow: ErrorExplorerRow,
-      applyResult: ApplyResult,
-      tagChoices: ChoiceList[]
-    ): Promise<GridRowModel> => {
+    async (savingLock: RowEditLock, editedRow: ErrorExplorerRow, originalRow: ErrorExplorerRow, applyResult: EditApplyResult): Promise<GridRowModel> => {
+      const tagChoices = tagChoicesForDiff(applyResult.appliedFields ?? {});
       const updatedRow: ErrorExplorerRow = {
         ...editedRow,
         rawCodes: editedRow.attributes !== originalRow.attributes ? editedRow.attributes : editedRow.rawCodes
@@ -270,11 +264,12 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
 
         const lockAtSave: RowEditLock = { ...current, phase: 'saving' };
         setLock(lockAtSave);
-        let applyResult: ApplyResult;
+        let applyResult: EditApplyResult;
         try {
           applyResult = await editFlow.beginEdit(Number(originalRow.coreMeasurementID), diff, {
             dataType: surface,
-            censusID: lockAtSave.mutationScope.censusID
+            censusID: lockAtSave.mutationScope.censusID,
+            includeAppliedFields: !originalRow.isFailedRow
           });
         } catch (error: unknown) {
           const stillLocked = isSameOperation(lockRef.current, lockAtSave);
@@ -289,7 +284,7 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
           else if (stillLocked) setLock({ ...lockAtSave, phase: 'editing' });
           throw error instanceof EditOperationCancelledError ? error : toError(error);
         }
-        return completeCommittedSave(lockAtSave, editedRow, originalRow, applyResult, originalRow.isFailedRow ? [] : tagChoicesForDiff(diff));
+        return completeCommittedSave(lockAtSave, editedRow, originalRow, applyResult);
       },
     [completeCommittedSave, editFlow, ownsPageContinuation, setLock]
   );
