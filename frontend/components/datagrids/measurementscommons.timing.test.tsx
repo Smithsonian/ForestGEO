@@ -409,7 +409,6 @@ it('retains the keyboard Save path and DBH draft after Tab from the last editor'
   await user.dblClick(cell('measuredDBH'));
   await enterDbh(user, '13');
   await user.tab();
-  if (!screen.queryByRole('button', { name: 'Save Changes' })) await user.keyboard('{Enter}{Enter}');
   const confirm = await screen.findByRole('button', { name: 'Save Changes' });
   await user.tab();
   expect(confirm).toHaveFocus();
