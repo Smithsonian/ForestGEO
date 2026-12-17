@@ -23,6 +23,7 @@ import { useIsMounted } from '@/app/hooks/useismounted';
 import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
 import ailogger from '@/ailogger';
 import { invalidateAfter } from '@/lib/query';
+import { choiceScopeForSelection, invalidateChoices } from '@/lib/query/selectOptions';
 
 interface FailedMeasurementsModalProps {
   open: boolean;
@@ -208,6 +209,7 @@ export default function FailedMeasurementsModal(props: FailedMeasurementsModalPr
       return;
     }
 
+    const choiceScope = choiceScopeForSelection(currentSite, currentPlot, currentCensus);
     setIsReingesting(true);
     try {
       ailogger.info('Starting bulk reingestion');
@@ -222,6 +224,7 @@ export default function FailedMeasurementsModal(props: FailedMeasurementsModalPr
       const result = await response.json();
       ailogger.info('Reingestion result:', result);
 
+      await invalidateChoices(choiceScope, ['trees', 'stems']);
       await invalidateAfter('reingest', {
         siteSchema: currentSite.schemaName,
         plotID: currentPlot.plotID,

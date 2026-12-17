@@ -1,6 +1,7 @@
 import React from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { mutate } from 'swr';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import IsolatedFailedMeasurementsDataGrid, {
   COMPUTED_FAILURE_REASON_SEPARATOR,
   dayToPickerMoment,
@@ -96,11 +97,10 @@ vi.mock('@/lib/db/definitions/unifiedchangelog', async importOriginal => {
   return actual;
 });
 
-// These context objects must keep stable references across renders so the
-// component's loadSelectableOptions effect, which depends on them, is not
-// retriggered on every render.
 const TEST_PLOT_CONTEXT = vi.hoisted(() => ({ plotID: 1, plotName: 'Test Plot' }));
 const TEST_CENSUS_CONTEXT = vi.hoisted(() => ({
+  plotID: 1,
+  censusIDs: [1],
   dateRanges: [{ censusID: 1, startDate: '2024-01-01', endDate: '2024-12-31' }],
   plotCensusNumber: 1
 }));
@@ -152,12 +152,7 @@ vi.mock('@/components/datagrids/isolateddatagridcommons', () => {
   return { default: MockIsolatedDataGridCommons };
 });
 
-vi.mock('@/components/client/clientmacros', () => ({
-  loadSelectableOptions: vi.fn().mockResolvedValue(undefined),
-  selectableAutocomplete: () => <div>Mock Autocomplete</div>,
-  standardizeGridColumns: (cols: any) => cols,
-  selectableOptionKeyForField: (field: string) => field
-}));
+vi.mock('@/config/datamapper', async importOriginal => importOriginal());
 
 vi.mock('@/ailogger', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
@@ -256,6 +251,30 @@ describe('Fix Failed Rows date display and editor (calendar day, never zone shif
   });
 });
 
+async function mountWithChoices() {
+  const lists: Record<string, object[]> = {
+    species: [{ speciesCode: 'CRATSN' }],
+    quadrats: [{ quadratName: '0101', plotID: 1, isActive: 1 }],
+    attributes: [{ code: 'M' }],
+    trees: [],
+    stems: []
+  };
+  const fetchMock = vi.mocked(fetch);
+  fetchMock.mockImplementation(async input => {
+    const list = /\/api\/fetchall\/(\w+)\//.exec(String(input))?.[1];
+    return Response.json(list ? lists[list] : {});
+  });
+  render(<IsolatedFailedMeasurementsDataGrid />);
+  await screen.findByRole('button', { name: 'Retry stem tag choices' });
+  expect(fetchMock.mock.calls).toHaveLength(5);
+  fetchMock.mockClear();
+}
+
+afterEach(async () => {
+  cleanup();
+  await mutate(() => true, undefined, { revalidate: true });
+});
+
 describe('IsolatedFailedMeasurementsDataGrid - Critical Bug Fixes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -299,18 +318,7 @@ describe('IsolatedFailedMeasurementsDataGrid - Critical Bug Fixes', () => {
     });
 
     it('does not auto-show the reingestion banner when failed measurements first load', async () => {
-      const { loadSelectableOptions } = await import('@/components/client/clientmacros');
-      (loadSelectableOptions as any).mockImplementation(async (_site: any, _plot: any, _census: any, setSelectableOpts: any) => {
-        setSelectableOpts({
-          treeTag: [],
-          stemTag: [],
-          quadratName: ['0101'],
-          speciesCode: ['CRATSN'],
-          codes: ['M']
-        });
-      });
-
-      render(<IsolatedFailedMeasurementsDataGrid />);
+      await mountWithChoices();
 
       await waitFor(() => {
         expect(screen.getByTestId('datagrid-commons')).toBeInTheDocument();
@@ -365,11 +373,7 @@ describe('IsolatedFailedMeasurementsDataGrid - Critical Bug Fixes', () => {
     }
 
     async function mountAndReadColumns() {
-      const { loadSelectableOptions } = await import('@/components/client/clientmacros');
-      (loadSelectableOptions as any).mockImplementation(async (_site: any, _plot: any, _census: any, setSelectableOpts: any) => {
-        setSelectableOpts({ treeTag: [], stemTag: [], quadratName: [VALID_QUADRAT], speciesCode: [VALID_SPECIES], codes: [VALID_CODE] });
-      });
-      render(<IsolatedFailedMeasurementsDataGrid />);
+      await mountWithChoices();
       await waitFor(() => {
         expect((window as any).testGridColumns, 'grid columns were never handed to the data grid').toBeDefined();
       });
@@ -449,17 +453,7 @@ describe('IsolatedFailedMeasurementsDataGrid - Critical Bug Fixes', () => {
 
   describe('Edit preview flow wiring (Task 15)', () => {
     async function mountGridWithOptions() {
-      const { loadSelectableOptions } = await import('@/components/client/clientmacros');
-      (loadSelectableOptions as any).mockImplementation(async (_site: any, _plot: any, _census: any, setSelectableOpts: any) => {
-        setSelectableOpts({
-          treeTag: [],
-          stemTag: [],
-          quadratName: ['0101'],
-          speciesCode: ['CRATSN'],
-          codes: ['M']
-        });
-      });
-      render(<IsolatedFailedMeasurementsDataGrid />);
+      await mountWithChoices();
       await waitFor(() => {
         expect((window as any).testEditFlowOverride).toBeDefined();
       });

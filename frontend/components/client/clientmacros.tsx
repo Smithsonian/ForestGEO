@@ -1,14 +1,11 @@
 'use client';
 
 import { Box, Collapse, LinearProgress, LinearProgressProps, Slide, SlideProps, Typography } from '@mui/material';
-import React, { Dispatch, SetStateAction } from 'react';
-import { GridColDef } from '@mui/x-data-grid';
+import React, { createContext, useContext, useMemo, useState } from 'react';
+import { GridColDef, GridRenderEditCellParams } from '@mui/x-data-grid';
 import { CELL_ALIGN, HEADER_ALIGN } from '@/config/macros';
-import MapperFactory from '@/config/datamapper';
-import { AttributesRDS, AttributesResult } from '@/lib/db/definitions/core';
-import { SpeciesRDS, SpeciesResult, StemRDS, StemResult, TreeRDS, TreeResult } from '@/lib/db/definitions/taxonomies';
-import { Plot, QuadratRDS, QuadratResult, Site } from '@/lib/db/definitions/zones';
-import { OrgCensus } from '@/lib/db/definitions/timekeeping';
+import type { ChoiceOptions, SelectOptions } from '@/lib/query/useSelectOptions';
+import { FreeTextChoiceEditor } from '@/components/datagrids/measurementchoiceeditor';
 import { Autocomplete } from '@mui/joy';
 
 export function LinearProgressWithLabel(
@@ -106,173 +103,68 @@ export function selectableOptionKeyForField(field: string): string {
   return SELECTABLE_FIELD_TO_OPTION_KEY[field] ?? field;
 }
 
-export function getSelectableOptionsForField(selectableOpts: Record<string, string[]>, field: string): string[] {
-  return selectableOpts[selectableOptionKeyForField(field)] ?? [];
+export const FORM_CHOICE_LISTS = ['species', 'quadrats', 'attributes', 'trees', 'stems'] as const;
+
+const listsForKey = {
+  treeTag: 'trees',
+  stemTag: 'stems',
+  quadratName: 'quadrats',
+  speciesCode: 'species',
+  codes: 'attributes'
+} as const;
+
+export function formChoiceList(field: string) {
+  const key = selectableOptionKeyForField(field);
+  return Object.hasOwn(listsForKey, key) ? listsForKey[key as keyof typeof listsForKey] : undefined;
 }
 
-export type SpeciesOptionsStatus = 'failed' | 'empty' | 'ready';
+export const FormChoicesContext = createContext<SelectOptions | null>(null);
 
-export interface SpeciesOptionsObserver {
-  onStatus: (status: SpeciesOptionsStatus) => void;
-  onPublish: (options: string[]) => void;
-}
+type ChoiceCellParams = Pick<GridRenderEditCellParams, 'id' | 'field' | 'value'> & {
+  api: Pick<GridRenderEditCellParams['api'], 'setEditCellValue'>;
+};
 
-function observeOptions<T>(observer: ((value: T) => void) | undefined, value: T) {
-  try {
-    observer?.(value);
-  } catch {
-    // Observation must not change the options or their publication.
-  }
-}
+const choiceEditorSx = { display: 'flex', flex: 1, width: '100%', height: '100%' };
+const emptyOptions: string[] = [];
 
-/**
- * Helper function to safely fetch and map data for selectable options
- * RDS = mapped type (what we work with in the app)
- * Result = raw API response type
- */
-async function fetchAndMapOptions<RDS, Result>(
-  endpoint: string,
-  mapperType: string,
-  extractField: (item: RDS) => string | null | undefined,
-  signal?: AbortSignal,
-  onStatus?: SpeciesOptionsObserver['onStatus']
-): Promise<string[]> {
-  let status: SpeciesOptionsStatus = 'failed';
-  try {
-    const response = await fetch(endpoint, { signal });
-    if (!response.ok) {
-      console.warn(`Failed to fetch ${mapperType}: ${response.statusText}`);
-      return [];
-    }
-    const data: Result[] = await response.json();
-    const mapper = MapperFactory.getMapper<RDS, Result>(mapperType as any);
-    const mappedData: RDS[] = mapper.mapData(data);
-    const values = mappedData.map(extractField).filter((code): code is string => code !== null && code !== undefined && code?.trim().length > 0);
-    // Trees/stems are unique by (TreeTag, SpeciesID, CensusID), not by tag alone, so the
-    // same display string can come from distinct rows. Collapse to one autocomplete option
-    // per displayed string here.
-    const options = Array.from(new Set(values)).sort((a, b) => a.localeCompare(b));
-    status = options.length ? 'ready' : 'empty';
-    return options;
-  } catch (error: any) {
-    // Ignore abort errors - they're expected during cleanup
-    if (error.name === 'AbortError') {
-      return [];
-    }
-    console.warn(`Error fetching ${mapperType}:`, error);
-    return [];
-  } finally {
-    observeOptions(onStatus, status);
-  }
-}
-
-/**
- * Loads selectable options for autocomplete fields with proper error handling
- * and optional AbortController support for cancellation
- */
-export async function loadSelectableOptions(
-  currentSite: Site | undefined,
-  currentPlot: Plot | undefined,
-  currentCensus: OrgCensus | undefined,
-  setSelectableOpts: Dispatch<SetStateAction<any>>,
-  signal?: AbortSignal,
-  speciesObserver?: SpeciesOptionsObserver
-) {
-  // Validate required parameters
-  if (!currentSite?.schemaName) {
-    console.warn('loadSelectableOptions: Site not selected, skipping fetch');
-    return;
-  }
-
-  const plotID = currentPlot?.plotID ?? 0;
-  const censusNumber = currentCensus?.plotCensusNumber ?? 0;
-  const schema = currentSite.schemaName;
-
-  // Fetch all options in parallel with proper error handling
-  const [codeOpts, tagOpts, stemOpts, quadOpts, specOpts] = await Promise.all([
-    fetchAndMapOptions<AttributesRDS, AttributesResult>(
-      `/api/fetchall/attributes/${plotID}/${censusNumber}?schema=${schema}`,
-      'attributes',
-      i => i.code,
-      signal
-    ),
-    fetchAndMapOptions<TreeRDS, TreeResult>(`/api/fetchall/trees/${plotID}/${censusNumber}?schema=${schema}`, 'trees', i => i.treeTag, signal),
-    fetchAndMapOptions<StemRDS, StemResult>(`/api/fetchall/stems/${plotID}/${censusNumber}?schema=${schema}`, 'stems', i => i.stemTag, signal),
-    fetchAndMapOptions<QuadratRDS, QuadratResult>(`/api/fetchall/quadrats/${plotID}/${censusNumber}?schema=${schema}`, 'quadrats', i => i.quadratName, signal),
-    fetchAndMapOptions<SpeciesRDS, SpeciesResult>(
-      `/api/fetchall/species/${plotID}/${censusNumber}?schema=${schema}`,
-      'species',
-      i => i.speciesCode,
-      signal,
-      speciesObserver?.onStatus
-    )
-  ]);
-
-  // Check if request was aborted before updating state
-  if (signal?.aborted) {
-    return;
-  }
-
-  observeOptions(speciesObserver?.onPublish, specOpts);
-  setSelectableOpts((prev: any) => {
-    return {
-      ...prev,
-      treeTag: tagOpts,
-      stemTag: stemOpts,
-      quadratName: quadOpts,
-      speciesCode: specOpts,
-      codes: codeOpts
-    };
-  });
-}
-
-// A real function component (not a plain JSX-returning helper) so it can hold the
-// per-field state below; `selectableAutocomplete` keeps its original call signature by
-// invoking this as JSX, so every existing call site is unaffected.
-function SelectableAutocompleteField({ params, column, selectableOpts }: { params: any; column: GridColDef; selectableOpts: any }) {
-  const isMultiple = column.field === 'codes';
-
-  // MUI's blur handler auto-selects the highlighted option (via `autoHighlight`) even
-  // when the visible text is empty, resurrecting a suggestion after an intentional
-  // clear. Tracking the clear here (via `onInputChange`, ignoring the 'reset' reason it
-  // fires as its own side effect) lets us disable `autoSelect` for exactly that case,
-  // suppressing the resurrection at its source instead of only its onChange payload.
-  const [inputWasCleared, setInputWasCleared] = React.useState(false);
-
+function CodesChoiceEditor({ value, options, onCommit }: { value: string; options: string[]; onCommit: (value: string) => void }) {
+  const selected = useMemo(() => value.split(';').filter(Boolean), [value]);
+  const [input, setInput] = useState('');
   return (
     <Autocomplete
-      sx={{ display: 'flex', flex: 1, width: '100%', height: '100%' }}
-      multiple={isMultiple}
-      variant={'soft'}
-      autoSelect={isMultiple || !inputWasCleared}
-      autoHighlight
-      freeSolo={!isMultiple}
+      multiple
+      variant="soft"
+      sx={choiceEditorSx}
+      options={options}
+      value={selected}
+      inputValue={input}
       clearOnBlur={false}
-      isOptionEqualToValue={(option, value) => option === value}
-      options={[...getSelectableOptionsForField(selectableOpts, column.field)].sort((a, b) => a.localeCompare(b))}
-      value={isMultiple ? (params.value ? (params.value ?? '').split(';').filter((s: string | any[]) => s.length > 0) : []) : (params.value ?? '')}
-      onInputChange={(_event, inputValue, reason) => {
-        if (!isMultiple && (reason === 'input' || reason === 'clear')) {
-          setInputWasCleared(inputValue === '');
-        }
+      onInputChange={(_, text, reason) => {
+        if (reason === 'input' || reason === 'clear') setInput(text);
       }}
-      onChange={(_event, value, reason) => {
-        // Falsy values (clear indicator, emptied freeSolo input) must still commit as
-        // '' - dropping them silently would keep the row's old value and produce a
-        // false-positive empty diff on save. An explicit selection always clears the
-        // marker above so a later genuine typed-freeSolo blur commit isn't disabled.
-        if (reason === 'selectOption') setInputWasCleared(false);
-        const nextValue = isMultiple && Array.isArray(value) ? value.join(';') : (value ?? '');
-        params.api.setEditCellValue({
-          id: params.id,
-          field: params.field,
-          value: nextValue
-        });
+      onChange={(_, codes) => {
+        setInput('');
+        onCommit(codes.join(';'));
       }}
     />
   );
 }
 
-export function selectableAutocomplete(params: any, column: GridColDef, selectableOpts: any) {
-  return <SelectableAutocompleteField params={params} column={column} selectableOpts={selectableOpts} />;
+export function selectableAutocomplete(params: ChoiceCellParams, column: GridColDef, choice: Pick<ChoiceOptions, 'options' | 'focus' | 'stale'>) {
+  const options = choice.stale ? emptyOptions : choice.options;
+  const value = String(params.value ?? '');
+  const onCommit = (next: string) => {
+    void params.api.setEditCellValue({ id: params.id, field: params.field, value: next });
+  };
+  return column.field === 'codes' ? (
+    <CodesChoiceEditor value={value} options={options} onCommit={onCommit} />
+  ) : (
+    <FreeTextChoiceEditor value={value} options={options} onCommit={onCommit} onFocus={choice.focus} variant="soft" sx={choiceEditorSx} />
+  );
+}
+
+export function FormChoiceEditCell({ params, column }: { params: GridRenderEditCellParams; column: GridColDef }) {
+  const choices = useContext(FormChoicesContext);
+  const list = formChoiceList(column.field);
+  return choices && list ? selectableAutocomplete(params, column, choices[list]) : null;
 }

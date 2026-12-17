@@ -379,6 +379,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
     onDataUpdate,
     onDataLoaded,
     editFlowOverride,
+    guardRowSave,
     enablePageJump = false,
     enableInfiniteScroll = false
   } = props;
@@ -1243,6 +1244,11 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
       const updatedRow = localApiRef.current?.getRowWithUpdatedValues(id, 'anyField');
 
       if (oldRow && updatedRow && !pendingSaveRef.current) {
+        const reason = guardRowSave?.(updatedRow, oldRow);
+        if (reason) {
+          setSnackbar({ children: reason, severity: 'warning' });
+          return;
+        }
         const pending: PendingSave = {
           resolve: (_value: GridRowModel) => {},
           reject: (_reason?: unknown) => {},
@@ -1259,7 +1265,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         }
       }
     },
-    [locked, rowModesModel, gridRows, localApiRef, openConfirmationDialog, setSnackbar]
+    [locked, rowModesModel, gridRows, localApiRef, guardRowSave, openConfirmationDialog, setSnackbar]
   );
 
   const handleDeleteClick = useCallback(
@@ -1408,15 +1414,22 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
 
   const handleCloseSnackbar = useCallback(() => setSnackbar(null), []);
 
-  const handleRowEditStop = useCallback<GridEventListener<'rowEditStop'>>((params, event) => {
-    if (isSavingRef.current) {
-      event.defaultMuiPrevented = true;
-      return;
-    }
-    if (params.reason === GridRowEditStopReasons.rowFocusOut) {
-      event.defaultMuiPrevented = true;
-    }
-  }, []);
+  const handleRowEditStop = useCallback<GridEventListener<'rowEditStop'>>(
+    (params, event) => {
+      if (isSavingRef.current || params.reason === GridRowEditStopReasons.rowFocusOut) {
+        event.defaultMuiPrevented = true;
+        return;
+      }
+      if (!guardRowSave || params.reason === GridRowEditStopReasons.escapeKeyDown) return;
+      const updatedRow = localApiRef.current?.getRowWithUpdatedValues(params.id, params.field ?? '');
+      const reason = updatedRow && guardRowSave(updatedRow, params.row);
+      if (reason) {
+        event.defaultMuiPrevented = true;
+        setSnackbar({ children: reason, severity: 'warning' });
+      }
+    },
+    [guardRowSave, localApiRef, setSnackbar]
+  );
 
   const handleEditClick = useCallback(
     (id: GridRowId, actionRow?: GridRowModel) => () => {

@@ -1,20 +1,22 @@
 'use client';
 
-import React, { RefObject, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { createContext, RefObject, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { FailedMeasurementsGridColumns, preprocessor } from '@/components/client/datagridcolumns';
 import IsolatedDataGridCommons from '@/components/datagrids/isolateddatagridcommons';
 import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
-import { GridColDef, GridRenderEditCellParams, GridRowModel, useGridApiRef } from '@mui/x-data-grid';
+import { GridColDef, GridRowModel, useGridApiRef } from '@mui/x-data-grid';
 import { FailedMeasurementsRDS } from '@/lib/db/definitions/core';
 import { EditMeasurements } from '@/components/datagrids/measurementscommons';
 import { Box, Button, Chip, Stack, Tooltip, Typography } from '@mui/joy';
 import { failureErrorMapping } from '@/config/datagridhelpers';
-import CircularProgress from '@mui/joy/CircularProgress';
 import { DatePicker } from '@mui/x-date-pickers';
 import moment from 'moment/moment';
 import { toCalendarDayString } from '@/config/dateformats';
 import { GridApiCommunity } from '@mui/x-data-grid/internals';
-import { loadSelectableOptions, selectableAutocomplete, selectableOptionKeyForField } from '@/components/client/clientmacros';
+import { FORM_CHOICE_LISTS, FormChoiceEditCell, FormChoicesContext, formChoiceList } from '@/components/client/clientmacros';
+import { ChoiceNotices } from '@/components/client/choicenotices';
+import { choiceScopeForSelection, invalidateChoices } from '@/lib/query/selectOptions';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
 import ailogger from '@/ailogger';
 import { invalidateAfter } from '@/lib/query';
 import ValidationCheckModal from '@/components/client/modals/validationcheckmodal';
@@ -23,8 +25,12 @@ import ErrorOutlineIcon from '@mui/icons-material/ErrorOutline';
 import { useEditPreviewFlow } from '@/app/hooks/useEditPreviewFlow';
 import PreviewDialog from '@/components/editplan/previewdialog';
 import UndoToast, { UndoRevertOutcome } from '@/components/editplan/undotoast';
-import { buildEditableFieldsDiffWithMetaForSurface, revertEditAndRefresh } from '@/components/datagrids/measurementscommonsutils';
-import { FIELD_ALIASES_BY_SURFACE, isFieldEditableOnSurface } from '@/config/editplan/fieldpolicy';
+import {
+  buildEditableFieldsDiffWithMetaForSurface,
+  restorePersistedEditableFields,
+  revertEditAndRefresh
+} from '@/components/datagrids/measurementscommonsutils';
+import { isFieldEditableOnSurface } from '@/config/editplan/fieldpolicy';
 import { RowSaveFinalizationError } from '@/components/datagrids/rowsaveerror';
 import { EditFlowPersistResult } from '@/config/datagridhelpers';
 
@@ -115,15 +121,239 @@ export function formatDetailedFailureDescription(description?: string | null): s
   return rawDescription;
 }
 
+const WAITING_FOR_CHOICES = 'Waiting for choices to check this row.';
+
+const membershipLists = {
+  spCode: 'species',
+  quadrat: 'quadrats',
+  codes: 'attributes'
+} as const;
+
+type MembershipField = keyof typeof membershipLists;
+type Membership = Record<MembershipField, Set<string> | undefined>;
+
+function comparable(field: MembershipField, value: string) {
+  return field === 'codes' ? value.trim() : value.trim().toLowerCase();
+}
+
+function membershipSet(field: MembershipField, options: string[] | undefined) {
+  return options && new Set(options.map(value => comparable(field, value)));
+}
+
+function choiceMembership(membership: Membership, field: MembershipField, value: string) {
+  const available = membership[field];
+  return available ? (available.has(comparable(field, value)) ? 'member' : 'absent') : 'unknown';
+}
+
+function splitFailedCodes(value?: string) {
+  return (value ?? '')
+    .split(';')
+    .map(code => code.trim())
+    .filter(Boolean);
+}
+
+function computeFailedReasons(row: FailedMeasurementsRDS, membership: Membership) {
+  const reasons: string[] = [];
+  let unknownField: MembershipField | undefined;
+  const check = (field: MembershipField, values: string[], invalidReason: string) => {
+    const checks = values.map(value => choiceMembership(membership, field, value));
+    if (checks.includes('unknown')) unknownField ??= field;
+    if (checks.includes('absent')) reasons.push(invalidReason);
+  };
+
+  if (row.spCode?.trim()) check('spCode', [row.spCode], 'SpCode invalid');
+  else reasons.push('SpCode missing');
+
+  if (row.quadrat?.trim()) check('quadrat', [row.quadrat], 'Quadrat invalid');
+  else reasons.push('Quadrat missing');
+
+  if (row.x == null || row.x === -1) reasons.push('Missing X');
+  if (row.y == null || row.y === -1) reasons.push('Missing Y');
+
+  const hasCodes = !!row.codes?.trim();
+  const hasValidMeasurements = row.dbh != null && row.dbh > 0 && row.hom != null && row.hom > 0;
+  if (!hasValidMeasurements) {
+    if (!hasCodes && (row.dbh == null || row.dbh === -1)) reasons.push('Missing Codes and DBH');
+    if (!hasCodes && (row.hom == null || row.hom === -1)) reasons.push('Missing Codes and HOM');
+    check('codes', splitFailedCodes(row.codes), 'Invalid Codes');
+  }
+
+  const sentinel = new Date('1900-01-01');
+  if (row.date && new Date(row.date).getTime() === sentinel.getTime()) reasons.push('Missing Date');
+
+  return { reasons, unknownField };
+}
+
+function failedEditDecision(newRow: GridRowModel, oldRow: GridRowModel, membership: Membership) {
+  const { diff: editableDiff, roundedNoOpFields } = buildEditableFieldsDiffWithMetaForSurface(newRow, oldRow, 'failedmeasurements');
+  const effectiveRow = restorePersistedEditableFields(newRow, oldRow, 'failedmeasurements', Object.keys(editableDiff));
+  const { reasons, unknownField } = computeFailedReasons(effectiveRow, membership);
+  return {
+    editableDiff,
+    roundedNoOpFields,
+    effectiveRow,
+    reasons: reasons.join(COMPUTED_FAILURE_REASON_SEPARATOR),
+    blocked: unknownField !== undefined && reasons.length === 0
+  };
+}
+
+const currentOptions = ({ options, stale, status }: ReturnType<typeof useSelectOptions>['species']) =>
+  !stale && (status === 'ready' || status === 'empty') ? options : undefined;
+
+function useFailedMembership({ species, quadrats, attributes }: ReturnType<typeof useSelectOptions>): Membership {
+  const speciesOptions = currentOptions(species);
+  const quadratOptions = currentOptions(quadrats);
+  const codeOptions = currentOptions(attributes);
+  const spCode = useMemo(() => membershipSet('spCode', speciesOptions), [speciesOptions]);
+  const quadrat = useMemo(() => membershipSet('quadrat', quadratOptions), [quadratOptions]);
+  const codes = useMemo(() => membershipSet('codes', codeOptions), [codeOptions]);
+  return useMemo(() => ({ spCode, quadrat, codes }), [spCode, quadrat, codes]);
+}
+
+const FailedMembershipContext = createContext<{
+  membership: Membership;
+  countMismatch: (field: MembershipField, change: number) => void;
+}>({ membership: { spCode: undefined, quadrat: undefined, codes: undefined }, countMismatch: () => {} });
+
+const invalidChoiceTooltips = {
+  spCode: 'Species code not in species table',
+  quadrat: 'Quadrat not in quadrats table',
+  codes: 'Code not in attributes table'
+};
+
+function FailedReason({ row, field }: { row: FailedMeasurementsRDS; field: string }) {
+  const { membership, countMismatch } = useContext(FailedMembershipContext);
+  const isMembershipField = field === 'codes' || field === 'spCode' || field === 'quadrat';
+  const mismatch =
+    isMembershipField && membershipValues(field, String(row[field] ?? '')).some(value => choiceMembership(membership, field, value) === 'absent');
+  useEffect(() => {
+    if (!isMembershipField || !mismatch) return;
+    countMismatch(field, 1);
+    return () => countMismatch(field, -1);
+  }, [field, isMembershipField, mismatch, countMismatch]);
+
+  const decision = computeFailedReasons(row, membership);
+  const reason = failureReasonForField(
+    listFailureReasons(row, () => decision.reasons.join(COMPUTED_FAILURE_REASON_SEPARATOR)),
+    field
+  );
+  return (
+    <>
+      {reason && (
+        <Chip variant="soft" color="danger" sx={{ my: 0.5, width: '100%', fontSize: '0.75rem', whiteSpace: 'normal', minHeight: '24px', height: 'auto' }}>
+          {reason}
+        </Chip>
+      )}
+      {decision.unknownField === field && <Typography level="body-xs">{WAITING_FOR_CHOICES}</Typography>}
+    </>
+  );
+}
+
+function membershipValues(field: MembershipField, text: string) {
+  return field === 'codes' ? splitFailedCodes(text) : text.trim() ? [text] : [];
+}
+
+function FailedChoiceValue({ value, field, row }: { value: unknown; field: string; row: FailedMeasurementsRDS }) {
+  const { membership } = useContext(FailedMembershipContext);
+  const isMembershipField = field === 'codes' || field === 'spCode' || field === 'quadrat';
+  const text = String(value ?? '');
+  const values = isMembershipField ? membershipValues(field, text) : [];
+  const invalid = (item: string) => isMembershipField && choiceMembership(membership, field, item) === 'absent';
+  const mismatch = values.some(invalid);
+
+  return (
+    <Stack direction="column" sx={{ flex: 1, width: '100%' }}>
+      <Box sx={{ display: 'flex', flex: 1, flexWrap: 'wrap', gap: 0.5, width: '100%', my: 0.5 }}>
+        {isMembershipField && (field === 'codes' || mismatch) ? (
+          values.map((item, index) =>
+            invalid(item) ? (
+              <Tooltip key={index} title={invalidChoiceTooltips[field]} variant="soft">
+                <Chip color="danger" variant="soft" startDecorator={<ErrorOutlineIcon fontSize="small" />}>
+                  {item}
+                </Chip>
+              </Tooltip>
+            ) : (
+              <Chip key={index} variant="soft">
+                {item}
+              </Chip>
+            )
+          )
+        ) : (
+          <Typography sx={{ whiteSpace: 'normal', lineHeight: 'normal' }}>
+            {field === 'date'
+              ? (toCalendarDayString(value as FailedMeasurementsRDS['date']) ?? '')
+              : ['dbh', 'hom', 'x', 'y'].includes(field)
+                ? Number(value).toFixed(2)
+                : text || 'null'}
+          </Typography>
+        )}
+      </Box>
+      <FailedReason row={row} field={field} />
+    </Stack>
+  );
+}
+
+const columns: GridColDef<FailedMeasurementsRDS>[] = FailedMeasurementsGridColumns.map(column => {
+  const isReasonColumn = ['currentFailureReasons', 'description', 'originalFailureReasons', 'failureReasons', 'lastValidatedAt'].includes(column.field);
+  const editable = column.editable !== false && isFieldEditableOnSurface('failedmeasurements', column.field);
+  const numeric = ['dbh', 'hom', 'x', 'y'].includes(column.field);
+  return {
+    ...column,
+    editable,
+    renderCell: params => {
+      if (isReasonColumn) {
+        const displayValue = column.field === 'description' ? formatDetailedFailureDescription(params.value) : params.value;
+        return <Typography sx={{ whiteSpace: 'normal', lineHeight: 'normal' }}>{String(displayValue === '' ? 'null' : (displayValue ?? 'null'))}</Typography>;
+      }
+      return <FailedChoiceValue row={params.row} field={column.field} value={params.value} />;
+    },
+    renderEditCell: params => {
+      if (isReasonColumn) return null;
+      if (column.field === 'date') {
+        return (
+          <Box sx={{ width: '100%', height: '100%' }}>
+            <DatePicker
+              sx={{ flex: 1 }}
+              label={column.headerName}
+              value={dayToPickerMoment(toCalendarDayString(params.value))}
+              onChange={newValue => {
+                // The picker works in local fields; save the same calendar day it displays.
+                params.api.setEditCellValue({ id: params.id, field: params.field, value: newValue ? newValue.format('YYYY-MM-DD') : null });
+              }}
+              slotProps={{
+                textField: {
+                  fullWidth: true,
+                  variant: 'outlined',
+                  sx: {
+                    marginTop: 0.5,
+                    height: '100%',
+                    '& .MuiInputBase-root': {
+                      height: '100%'
+                    },
+                    '& .MuiOutlinedInput-notchedOutline': {
+                      top: 0
+                    }
+                  }
+                }
+              }}
+            />
+          </Box>
+        );
+      }
+      return (
+        <Box sx={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
+          {numeric ? <EditMeasurements params={params} /> : formChoiceList(column.field) ? <FormChoiceEditCell params={params} column={column} /> : null}
+          <FailedReason row={{ ...params.row, [column.field]: params.value }} field={column.field} />
+        </Box>
+      );
+    },
+    valueFormatter: value => (numeric ? Number(value).toFixed(2) : value),
+    preProcessEditCellProps: params => (numeric ? preprocessor(params) : params.props)
+  };
+});
+
 export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: IsolatedFailedMeasurementsDataGridProps = {}) {
   const [refresh, setRefresh] = useState(false);
-  const [selectableOpts, setSelectableOpts] = useState<{ [optName: string]: string[] }>({
-    treeTag: [],
-    stemTag: [],
-    quadratName: [],
-    speciesCode: [],
-    codes: []
-  });
   const [validationModalOpen, setValidationModalOpen] = useState(false);
   const [validationResults, setValidationResults] = useState<any>(null);
   const [isValidating, setIsValidating] = useState(false);
@@ -143,9 +373,13 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
     dataType: 'failedmeasurements'
   });
 
-  useEffect(() => {
-    loadSelectableOptions(currentSite, currentPlot, currentCensus, setSelectableOpts).catch(ailogger.error);
-  }, [currentSite, currentPlot, currentCensus]);
+  const choices = useSelectOptions(currentSite, currentPlot, currentCensus, 'all');
+  const membership = useFailedMembership(choices);
+  const [mismatches, setMismatches] = useState({ spCode: 0, quadrat: 0, codes: 0 });
+  const countMismatch = useCallback((field: MembershipField, change: number) => {
+    setMismatches(counts => ({ ...counts, [field]: counts[field] + change }));
+  }, []);
+  const mismatchLists = (Object.keys(membershipLists) as MembershipField[]).filter(field => mismatches[field] > 0).map(field => membershipLists[field]);
 
   const initialFailedMeasurementsRow: FailedMeasurementsRDS = {
     id: 0,
@@ -169,69 +403,9 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
     lastValidatedAt: null
   };
 
-  const countInvalidCodes = useCallback(
-    (codes?: string): number => {
-      if (!codes?.trim()) return 0;
-      return codes
-        .trim()
-        .split(/\s*;\s*/)
-        .filter(Boolean)
-        .reduce((cnt, code) => (selectableOpts.codes.includes(code) ? cnt : cnt + 1), 0);
-    },
-    [selectableOpts.codes]
-  );
-
-  const computeFailureReasons = useCallback(
-    (row: FailedMeasurementsRDS): string => {
-      const reasons: string[] = [];
-
-      if (!row.spCode?.trim()) {
-        reasons.push('SpCode missing');
-      } else if (!selectableOpts.speciesCode.includes(row.spCode.trim())) {
-        reasons.push('SpCode invalid');
-      }
-
-      if (!row.quadrat?.trim()) {
-        reasons.push('Quadrat missing');
-      } else if (!selectableOpts.quadratName.includes(row.quadrat.trim())) {
-        reasons.push('Quadrat invalid');
-      }
-
-      // Note: x === 0 and y === 0 are valid coordinates (origin point)
-      // Only flag as missing if null or -1 (sentinel value for missing data)
-      if (row.x == null || row.x === -1) reasons.push('Missing X');
-      if (row.y == null || row.y === -1) reasons.push('Missing Y');
-
-      const hasCodes = !!row.codes?.trim();
-      // If both DBH > 0 AND HOM > 0, the row has valid measurement data
-      // and doesn't need codes - skip missing codes/DBH/HOM validation
-      const hasValidMeasurements = row.dbh != null && row.dbh > 0 && row.hom != null && row.hom > 0;
-
-      if (!hasValidMeasurements) {
-        // Only flag for missing/invalid codes if we don't have valid measurements
-        // Rows with DBH > 0 AND HOM > 0 are valid without codes
-        if (!hasCodes && (row.dbh == null || row.dbh === -1)) {
-          reasons.push('Missing Codes and DBH');
-        }
-        if (!hasCodes && (row.hom == null || row.hom === -1)) {
-          reasons.push('Missing Codes and HOM');
-        }
-        // Only check for invalid codes if row doesn't have valid measurements
-        if (countInvalidCodes(row.codes) > 0) {
-          reasons.push('Invalid Codes');
-        }
-      }
-
-      const sentinel = new Date('1900-01-01');
-      const actualDate = row.date instanceof Date ? row.date : new Date(row.date as any);
-
-      if (!actualDate || actualDate.getTime() === sentinel.getTime()) {
-        reasons.push('Missing Date');
-      }
-
-      return reasons.join('|');
-    },
-    [selectableOpts, countInvalidCodes]
+  const guardRowSave = useCallback(
+    (newRow: GridRowModel, oldRow: GridRowModel) => (failedEditDecision(newRow, oldRow, membership).blocked ? WAITING_FOR_CHOICES : undefined),
+    [membership]
   );
 
   const applyEditViaPreviewFlow = useCallback(
@@ -241,25 +415,10 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
         throw new Error('Missing failedMeasurementID for edit');
       }
 
-      const { diff: editableDiff, roundedNoOpFields } = buildEditableFieldsDiffWithMetaForSurface(newRow, oldRow, 'failedmeasurements');
-
-      // A typed edit that rounds to the existing value at server precision (e.g. 1.234
-      // persisted, displayed/edited as 1.23) must not look like it persisted or leak
-      // into failure-reason computation, so restore the authoritative old value for
-      // every raw row key that resolves to a rounded no-op field before computing
-      // reasons on this effective row.
-      const effectiveRow: GridRowModel = { ...newRow };
-      if (roundedNoOpFields.length > 0) {
-        const aliases = FIELD_ALIASES_BY_SURFACE.failedmeasurements;
-        for (const rawKey of Object.keys(newRow)) {
-          const canonical = aliases[rawKey] ?? rawKey;
-          if (roundedNoOpFields.includes(canonical)) {
-            effectiveRow[rawKey] = oldRow[rawKey];
-          }
-        }
-      }
-
-      const reasons = computeFailureReasons(effectiveRow as FailedMeasurementsRDS);
+      const { editableDiff, roundedNoOpFields, effectiveRow, reasons, blocked } = failedEditDecision(newRow, oldRow, membership);
+      if (blocked) throw new Error(WAITING_FOR_CHOICES);
+      const reingest = reasons.length === 0;
+      const choiceScope = choiceScopeForSelection(currentSite, currentPlot, currentCensus);
       const updatedRow: GridRowModel = { ...effectiveRow, failureReasons: reasons, currentFailureReasons: reasons };
 
       const roundedFieldsList = roundedNoOpFields.join(', ');
@@ -293,7 +452,7 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
       }
 
       try {
-        if (reasons.length === 0) {
+        if (reingest) {
           const reingestResponse = await fetch(`/api/reingestsinglefailure/${currentSite?.schemaName ?? ''}/${failedMeasurementID}`);
           if (!reingestResponse.ok) {
             const errorData = await reingestResponse.json().catch(() => ({ message: `HTTP ${reingestResponse.status}` }));
@@ -301,17 +460,16 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
           }
 
           // The reingest is a completed mutation the instant the server confirms it - a
-          // failure in a step below (invalidation, reloading options, onRowReingested)
+          // failure in a step below (invalidation or onRowReingested)
           // is a partial save, not a plain retryable failure (see the catch block).
           persistenceCompleted = true;
 
+          await invalidateChoices(choiceScope, ['trees', 'stems']);
           await invalidateAfter('reingest', {
             siteSchema: currentSite?.schemaName,
             plotID: currentPlot?.plotID,
             censusID: currentCensus?.dateRanges?.[0]?.censusID
           });
-
-          await loadSelectableOptions(currentSite, currentPlot, currentCensus, setSelectableOpts);
 
           if (onRowReingested) {
             onRowReingested();
@@ -342,39 +500,7 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
           : {})
       };
     },
-    [currentSite, currentPlot, currentCensus, computeFailureReasons, setSelectableOpts, onRowReingested, editFlow]
-  );
-
-  const displayFailureReason = useCallback(
-    (params: any, column: GridColDef) => {
-      const displayReason = failureReasonForField(listFailureReasons(params.row, computeFailureReasons), column.field);
-
-      if (displayReason) {
-        return (
-          <Stack direction={'column'} sx={{ display: 'flex', flex: 1, width: '100%' }}>
-            <Chip
-              variant={'soft'}
-              color={'danger'}
-              sx={{
-                marginY: 0.5,
-                display: 'flex',
-                flex: 1,
-                width: '100%',
-                justifyContent: 'center',
-                alignSelf: 'center',
-                fontSize: '0.75rem',
-                whiteSpace: 'normal',
-                minHeight: '24px',
-                height: 'auto'
-              }}
-            >
-              {displayReason}
-            </Chip>
-          </Stack>
-        );
-      } else return null;
-    },
-    [computeFailureReasons]
+    [currentSite, currentPlot, currentCensus, membership, onRowReingested, editFlow]
   );
 
   const handleCheckIfReady = useCallback(async () => {
@@ -397,155 +523,33 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
     }
   }, [currentSite?.schemaName, currentPlot?.plotID, currentCensus?.dateRanges]);
 
-  const columns: GridColDef[] = useMemo(() => {
-    return [
-      ...FailedMeasurementsGridColumns.map(column => {
-        const isReasonColumn = ['currentFailureReasons', 'description', 'originalFailureReasons', 'failureReasons', 'lastValidatedAt'].includes(column.field);
-        const editable = column.editable !== false && isFieldEditableOnSurface('failedmeasurements', column.field);
-        return {
-          ...column,
-          editable,
-          renderCell: (params: any) => {
-            if (isReasonColumn) {
-              const displayValue = column.field === 'description' ? formatDetailedFailureDescription(params.value) : params.value;
-              return (
-                <Typography sx={{ whiteSpace: 'normal', lineHeight: 'normal' }}>
-                  {displayValue === '' || displayValue === null || displayValue === undefined ? 'null' : String(displayValue)}
-                </Typography>
-              );
-            }
-            return (
-              <Stack direction={'column'} sx={{ display: 'flex', flex: 1, width: '100%' }}>
-                <Box sx={{ display: 'flex', flex: 1, flexDirection: 'row', flexWrap: 'wrap', gap: 0.5, width: '100%', marginY: 0.5 }}>
-                  {column.field === 'codes' ? (
-                    (params.value ?? '')
-                      .split(';')
-                      .map((code: string) => code.trim())
-                      .filter((code: string) => code !== '')
-                      .map((code: string, index: number) =>
-                        selectableOpts.codes.includes(code) ? (
-                          <Chip key={index} variant="soft">
-                            {code}
-                          </Chip>
-                        ) : (
-                          <Tooltip key={index} title="Code not in attributes table" variant="soft">
-                            <Chip color="danger" variant="soft" startDecorator={<ErrorOutlineIcon fontSize="small" />}>
-                              {code}
-                            </Chip>
-                          </Tooltip>
-                        )
-                      )
-                  ) : column.field === 'spCode' && params.value && !selectableOpts.speciesCode.includes(String(params.value).trim()) ? (
-                    <Tooltip title="Species code not in species table" variant="soft">
-                      <Chip color="danger" variant="soft" startDecorator={<ErrorOutlineIcon fontSize="small" />}>
-                        {String(params.value)}
-                      </Chip>
-                    </Tooltip>
-                  ) : column.field === 'quadrat' && params.value && !selectableOpts.quadratName.includes(String(params.value).trim()) ? (
-                    <Tooltip title="Quadrat not in quadrats table" variant="soft">
-                      <Chip color="danger" variant="soft" startDecorator={<ErrorOutlineIcon fontSize="small" />}>
-                        {String(params.value)}
-                      </Chip>
-                    </Tooltip>
-                  ) : (
-                    <Typography
-                      sx={{
-                        whiteSpace: 'normal',
-                        lineHeight: 'normal'
-                      }}
-                    >
-                      {column.field === 'date'
-                        ? (toCalendarDayString(params.value) ?? '')
-                        : ['dbh', 'hom', 'x', 'y'].includes(column.field)
-                          ? Number(params.value).toFixed(2)
-                          : params.value === '' || params.value === null
-                            ? 'null'
-                            : params.value}
-                    </Typography>
-                  )}
-                </Box>
-                {displayFailureReason(params, column)}
-              </Stack>
-            );
-          },
-          renderEditCell: (params: GridRenderEditCellParams) => {
-            if (isReasonColumn) return null;
-            if (column.field === 'date') {
-              return (
-                <Box sx={{ width: '100%', height: '100%' }}>
-                  <DatePicker
-                    sx={{ flex: 1 }}
-                    label={column.headerName}
-                    value={dayToPickerMoment(toCalendarDayString(params.value))}
-                    onChange={newValue => {
-                      // The picker works in local fields; save the same calendar day it displays.
-                      params.api.setEditCellValue({ id: params.id, field: params.field, value: newValue ? newValue.format('YYYY-MM-DD') : null });
-                    }}
-                    slotProps={{
-                      textField: {
-                        fullWidth: true,
-                        variant: 'outlined',
-                        sx: {
-                          marginTop: 0.5,
-                          height: '100%',
-                          '& .MuiInputBase-root': {
-                            height: '100%'
-                          },
-                          '& .MuiOutlinedInput-notchedOutline': {
-                            top: 0
-                          }
-                        }
-                      }
-                    }}
-                  />
-                </Box>
-              );
-            } else if (Object.prototype.hasOwnProperty.call(selectableOpts, selectableOptionKeyForField(column.field))) {
-              return (
-                <Box sx={{ display: 'flex', flex: 1, flexDirection: 'column', width: '100%', height: '100%' }}>
-                  {selectableAutocomplete(params, column, selectableOpts)}
-                  {displayFailureReason(params, column)}
-                </Box>
-              );
-            } else if (['dbh', 'hom', 'x', 'y'].includes(column.field)) {
-              return (
-                <Box sx={{ width: '100%', height: '100%' }}>
-                  <EditMeasurements params={params} />
-                  {displayFailureReason(params, column)}
-                </Box>
-              );
-            }
-          },
-          valueFormatter: (value: any) => (['dbh', 'hom', 'x', 'y'].includes(column.field) ? Number(value).toFixed(2) : value),
-          preProcessEditCellProps: (params: any) => (['dbh', 'hom', 'x', 'y'].includes(column.field) ? preprocessor(params) : params.props)
-        };
-      })
-    ];
-  }, [selectableOpts, displayFailureReason]);
-
-  return Object.keys(selectableOpts)
-    .filter(i => !['treeTag', 'stemTag'].includes(i))
-    .every(key => selectableOpts[key].length > 0) ? (
+  return (
     <>
-      <IsolatedDataGridCommons
-        gridType="failedmeasurements"
-        gridColumns={columns}
-        refresh={refresh}
-        setRefresh={setRefresh}
-        initialRow={initialFailedMeasurementsRow}
-        fieldToFocus={'tag'}
-        dynamicButtons={[
-          {
-            label: isValidating ? 'Checking...' : 'Check if Ready',
-            onClick: handleCheckIfReady,
-            tooltip: 'Recompute current validation reasons for failed measurements',
-            icon: <CheckCircleOutlineIcon />
-          }
-        ]}
-        defaultHideEmpty={false}
-        apiRef={apiRef as RefObject<GridApiCommunity>}
-        editFlowOverride={applyEditViaPreviewFlow}
-      />
+      <ChoiceNotices choices={choices} lists={FORM_CHOICE_LISTS} mismatchLists={mismatchLists} />
+      <FormChoicesContext.Provider value={choices}>
+        <FailedMembershipContext.Provider value={{ membership, countMismatch }}>
+          <IsolatedDataGridCommons
+            gridType="failedmeasurements"
+            gridColumns={columns}
+            refresh={refresh}
+            setRefresh={setRefresh}
+            initialRow={initialFailedMeasurementsRow}
+            fieldToFocus={'tag'}
+            dynamicButtons={[
+              {
+                label: isValidating ? 'Checking...' : 'Check if Ready',
+                onClick: handleCheckIfReady,
+                tooltip: 'Recompute current validation reasons for failed measurements',
+                icon: <CheckCircleOutlineIcon />
+              }
+            ]}
+            defaultHideEmpty={false}
+            apiRef={apiRef as RefObject<GridApiCommunity>}
+            editFlowOverride={applyEditViaPreviewFlow}
+            guardRowSave={guardRowSave}
+          />
+        </FailedMembershipContext.Provider>
+      </FormChoicesContext.Provider>
       {editFlow.dialogState.open && editFlow.dialogState.plan && (
         <PreviewDialog
           plan={editFlow.dialogState.plan}
@@ -588,7 +592,5 @@ export default function IsolatedFailedMeasurementsDataGrid({ onRowReingested }: 
       )}
       <ValidationCheckModal open={validationModalOpen} onClose={() => setValidationModalOpen(false)} results={validationResults} />
     </>
-  ) : (
-    <CircularProgress />
   );
 }

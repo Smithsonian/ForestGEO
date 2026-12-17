@@ -1,76 +1,14 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GridColDef } from '@mui/x-data-grid';
-import { loadSelectableOptions, selectableAutocomplete } from './clientmacros';
+import { selectableAutocomplete as renderChoice, selectableOptionKeyForField } from './clientmacros';
 
-const { getMapperSpy } = vi.hoisted(() => ({
-  getMapperSpy: vi.fn(() => ({
-    mapData: (rows: any[]) => rows
-  }))
-}));
-
-vi.mock('@/config/datamapper', () => ({
-  default: { getMapper: getMapperSpy }
-}));
-
-describe('loadSelectableOptions', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  afterEach(() => vi.unstubAllGlobals());
-
-  it('dedupes selectable option strings before storing autocomplete options', async () => {
-    const fetchMock = vi.fn(async (endpoint: string) => {
-      let rows: any[] = [];
-      if (endpoint.includes('/api/fetchall/attributes/')) {
-        rows = [{ code: 'A1' }, { code: 'A1' }];
-      } else if (endpoint.includes('/api/fetchall/trees/')) {
-        rows = [{ treeTag: 'T1' }, { treeTag: 'T1' }];
-      } else if (endpoint.includes('/api/fetchall/stems/')) {
-        rows = [{ stemTag: 'S1' }, { stemTag: 'S1' }];
-      } else if (endpoint.includes('/api/fetchall/quadrats/')) {
-        rows = [{ quadratName: 'Q1' }, { quadratName: 'Q1' }];
-      } else if (endpoint.includes('/api/fetchall/species/')) {
-        rows = [{ speciesCode: 'CRATSN' }, { speciesCode: 'CRATSN' }, { speciesCode: 'RUBI04' }];
-      }
-      return new Response(JSON.stringify(rows), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const previousOptions = { treeTag: [], stemTag: [], quadratName: [], speciesCode: [], codes: [] };
-    let nextOptions = previousOptions;
-    const setSelectableOpts = vi.fn((updater: (prev: typeof previousOptions) => typeof previousOptions) => {
-      nextOptions = updater(previousOptions);
-    });
-
-    const onStatus = vi.fn();
-    const onPublish = vi.fn((_options: string[]) => {
-      throw new Error('observer');
-    });
-    await loadSelectableOptions({ schemaName: 'myschema' } as any, { plotID: 42 } as any, { plotCensusNumber: 3 } as any, setSelectableOpts, undefined, {
-      onStatus,
-      onPublish
-    });
-
-    expect(onStatus).toHaveBeenCalledExactlyOnceWith('ready');
-    expect(onPublish.mock.calls).toHaveLength(1);
-    expect(onPublish.mock.calls[0][0]).toBe(nextOptions.speciesCode);
-    expect(onPublish.mock.invocationCallOrder[0]).toBeLessThan(setSelectableOpts.mock.invocationCallOrder[0]);
-    expect(nextOptions).toMatchObject({
-      treeTag: ['T1'],
-      stemTag: ['S1'],
-      quadratName: ['Q1'],
-      speciesCode: ['CRATSN', 'RUBI04'],
-      codes: ['A1']
-    });
-  });
-});
+const focus = vi.fn();
+function selectableAutocomplete(params: Parameters<typeof renderChoice>[0], column: GridColDef, options: Record<string, string[]>) {
+  return renderChoice(params, column, { options: options[selectableOptionKeyForField(column.field)], focus, stale: false });
+}
 
 // #481 follow-up (Opus review finding A3): the autocomplete editor's onChange used to
 // only commit truthy values, so clearing a cell (clear indicator, or emptying a
@@ -143,8 +81,8 @@ describe('selectableAutocomplete', () => {
       // Model the grid's controlled value flow: the row's editing state (and so
       // `params.value`) only updates once the grid re-renders the editor with the
       // just-committed value, before the field is blurred.
-      rerender(selectableAutocomplete({ ...params, value: '' }, column, selectableOpts));
       fireEvent.blur(input);
+      rerender(selectableAutocomplete({ ...params, value: '' }, column, selectableOpts));
 
       expect(setEditCellValue).not.toHaveBeenCalledWith({ id: 1, field: 'spCode', value: 'DEMO26X' });
       // The FINAL commit, not merely any commit in the sequence, must be '' - a later
@@ -169,8 +107,8 @@ describe('selectableAutocomplete', () => {
       fireEvent.mouseDown(input);
       fireEvent.change(input, { target: { value: '' } });
       // Model the grid's controlled value flow, exactly like the previous test.
-      rerender(selectableAutocomplete({ ...params, value: '' }, column, singleOptionOpts));
       fireEvent.blur(input);
+      rerender(selectableAutocomplete({ ...params, value: '' }, column, singleOptionOpts));
 
       expect(setEditCellValue).toHaveBeenLastCalledWith({ id: 1, field: 'spCode', value: '' });
       expect(setEditCellValue).not.toHaveBeenLastCalledWith({ id: 1, field: 'spCode', value: 'DEMO26' });
@@ -318,11 +256,12 @@ describe('selectableAutocomplete', () => {
 
     it('never commits a partial search string typed into the codes input', () => {
       const { params, setEditCellValue } = buildParams({ field: 'codes', value: 'A' });
-      render(selectableAutocomplete(params, column, selectableOpts));
+      render(selectableAutocomplete(params, column, { codes: ['A', 'BC'] }));
       const input = screen.getByRole('combobox');
 
       fireEvent.change(input, { target: { value: 'B' } });
-
+      expect(screen.getByRole('option', { name: 'BC' })).toBeVisible();
+      fireEvent.blur(input);
       expect(setEditCellValue).not.toHaveBeenCalled();
     });
   });

@@ -1,12 +1,15 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GridRowModes, type GridRowModesModel } from '@mui/x-data-grid';
+import { mutate } from 'swr';
 import { buildReadScopeKey, EDIT_LOCK_TOOLTIPS, VIEW_ERRORS_ALERTS, type ErrorExplorerRow, type ErrorsExplorerReadScope } from '@/config/errorsexplorer';
 import type { ApplyResult, EditPlan } from '@/config/editplan/types';
 import type { RefreshOptions } from '@/components/datagrids/hooks/useinfinitegridrows';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
 import { useErrorsExplorerRowEdit, type RowEditLock, type UseErrorsExplorerRowEditArgs } from './useerrorsexplorerrowedit';
 
 vi.mock('@/ailogger', () => ({ default: { error: vi.fn(), warn: vi.fn(), info: vi.fn() } }));
+vi.mock('@/config/datamapper', async importOriginal => importOriginal());
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -26,6 +29,7 @@ const OTHER_GRID = 'group:b';
 const ROW_CENSUS_ID = 6;
 const READ_SCOPE: ErrorsExplorerReadScope = { schema: 'forestgeo_testing', plotID: 1, censusID: 5, censusIDs: [5, ROW_CENSUS_ID] };
 const OTHER_READ_SCOPE: ErrorsExplorerReadScope = { schema: 'forestgeo_testing', plotID: 1, censusID: 9, censusIDs: [9] };
+const CHOICE_SCOPE = { siteSchema: READ_SCOPE.schema, plotID: READ_SCOPE.plotID, censusID: READ_SCOPE.censusID };
 const ROW = {
   id: 101,
   coreMeasurementID: 101,
@@ -54,7 +58,7 @@ const APPLY_RESULT: ApplyResult = { updatedIDs: { coremeasurements: 101 }, apply
 /** What both client rebuilds send after a save or an undo of ROW (r3.1, R4). */
 const EDITED_REBUILD_BODY = { coreMeasurementIDs: [ROW.coreMeasurementID] };
 
-type Route = { match: RegExp; respond: () => Promise<Response> | Response };
+type Route = { match: RegExp; respond: (url: string) => Promise<Response> | Response };
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -65,7 +69,7 @@ function harness(routes: Route[], initialScope = READ_SCOPE) {
     const url = String(input);
     const route = routes.find(candidate => candidate.match.test(url));
     if (!route) throw new Error(`No route for ${url}`);
-    return route.respond();
+    return route.respond(url);
   });
   vi.stubGlobal('fetch', fetchMock);
   const refreshAllReads = vi.fn<(options?: RefreshOptions) => Promise<void>>(async () => undefined);
@@ -145,7 +149,9 @@ describe('useErrorsExplorerRowEdit', () => {
     expect(result.current.undo).toEqual({
       editOperationID: OPERATION_ID,
       mutationScope: { schema: READ_SCOPE.schema, plotID: 1, censusID: ROW_CENSUS_ID },
-      coreMeasurementID: ROW.coreMeasurementID
+      coreMeasurementID: ROW.coreMeasurementID,
+      choiceScope: CHOICE_SCOPE,
+      tagChoices: []
     });
     expect(result.current.reasons.undo, 'Undo is free in refreshing').toBeNull();
     finishEdit(result);
@@ -294,28 +300,83 @@ describe('useErrorsExplorerRowEdit', () => {
 
   it('completes an apply already sent at a census change: rebuilds its edited measurement and keeps its undo scope, with no patch and no read', async () => {
     let settleApply!: (response: Response) => void;
-    const { result, rerender, refreshAllReads, patchRowEverywhere, bodies } = harness([
+    const { result, rerender, refreshAllReads, patchRowEverywhere, bodies, unmount } = harness([
       { match: /\/api\/edits\/preview/, respond: () => json(INFO_PLAN) },
       { match: /\/api\/edits\/apply/, respond: () => new Promise<Response>(resolve => (settleApply = resolve)) },
+      { match: /\/api\/edits\/revert/, respond: () => json({ ...APPLY_RESULT, editOperationID: OPERATION_ID + 1 }) },
+      {
+        match: /\/api\/fetchall\/trees\//,
+        respond: url =>
+          json(
+            url.includes('censusID=5') ? [{ treeTag: '000101', censusID: READ_SCOPE.censusID }] : [{ treeTag: 'other', censusID: OTHER_READ_SCOPE.censusID }]
+          )
+      },
+      { match: /\/api\/fetchall\/stems\//, respond: () => json([{ stemTag: '001', censusID: READ_SCOPE.censusID }]) },
+      { match: /\/api\/fetchall\//, respond: () => json([]) },
       okRebuilds
     ]);
+    const choicesAt = (scope: ErrorsExplorerReadScope) =>
+      renderHook(() =>
+        useSelectOptions(
+          { schemaName: scope.schema },
+          { plotID: scope.plotID },
+          {
+            plotID: scope.plotID,
+            plotCensusNumber: 1,
+            censusIDs: scope.censusIDs,
+            dateRanges: scope.censusIDs.map(censusID => ({ censusID })),
+            description: 'Test census',
+            isActive: true
+          },
+          'all'
+        )
+      );
+    const original = choicesAt(READ_SCOPE);
+    const other = choicesAt(OTHER_READ_SCOPE);
+    const readChoices = () => [original.result.current.trees.options, other.result.current.trees.options, original.result.current.stems.options];
+    const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/api/fetchall/trees/')).length;
     enterEdit(result);
     let saving!: Promise<unknown>;
     act(() => {
-      saving = result.current.processRowUpdate(GRID)(EDITED, ROW);
+      saving = result.current.processRowUpdate(GRID)({ ...EDITED, treeTag: '000102' }, ROW);
     });
-    await waitFor(() => expect(bodies(/\/api\/edits\/apply/)).toHaveLength(1));
-    rerender({ readScope: OTHER_READ_SCOPE });
-    expect(result.current.reasons.editEntry(GRID, 999), 'detached lock blocks new edits').toBe(EDIT_LOCK_TOOLTIPS.saving);
-    await act(async () => {
-      settleApply(json(APPLY_RESULT));
-      await saving;
-    });
-    expect(bodies(/\/api\/refreshviews\//), 'both rebuilds name only the edited measurement (r3.1, R4)').toEqual([EDITED_REBUILD_BODY, EDITED_REBUILD_BODY]);
-    expect(result.current.undo?.mutationScope.censusID).toBe(ROW_CENSUS_ID);
-    expect(patchRowEverywhere).not.toHaveBeenCalled();
-    expect(refreshAllReads).not.toHaveBeenCalled();
-    expect(result.current.lock).toBeNull();
+    try {
+      await waitFor(() => expect(readChoices()).toEqual([['000101'], ['other'], ['001']]));
+      expect(reads()).toBe(2);
+      await waitFor(() => expect(bodies(/\/api\/edits\/apply/)).toHaveLength(1));
+      rerender({ readScope: OTHER_READ_SCOPE });
+      expect(readChoices()[0]).toEqual(['000101']);
+      expect(result.current.reasons.editEntry(GRID, 999), 'detached lock blocks new edits').toBe(EDIT_LOCK_TOOLTIPS.saving);
+      await act(async () => {
+        settleApply(json(APPLY_RESULT));
+        await saving;
+      });
+      expect(bodies(/\/api\/refreshviews\//), 'both rebuilds name only the edited measurement (r3.1, R4)').toEqual([EDITED_REBUILD_BODY, EDITED_REBUILD_BODY]);
+      expect(result.current.undo?.mutationScope.censusID).toBe(ROW_CENSUS_ID);
+      expect(patchRowEverywhere).not.toHaveBeenCalled();
+      expect(refreshAllReads).not.toHaveBeenCalled();
+      expect(result.current.lock).toBeNull();
+      expect(readChoices()).toEqual([[], ['other'], ['001']]);
+      expect(reads()).toBe(2);
+      act(() => original.result.current.trees.focus());
+      await waitFor(() => expect(readChoices()[0]).toEqual(['000101']));
+      expect(reads()).toBe(3);
+      await act(async () => {
+        expect(await result.current.onUndo()).toEqual({ status: 'reverted' });
+      });
+      expect(bodies(/\/api\/edits\/revert/)[0]).toMatchObject({ censusID: ROW_CENSUS_ID, editOperationID: OPERATION_ID });
+      expect(readChoices()).toEqual([[], ['other'], ['001']]);
+      expect(reads()).toBe(3);
+    } finally {
+      await act(async () => {
+        settleApply?.(json(APPLY_RESULT));
+        await saving;
+      });
+      unmount();
+      original.unmount();
+      other.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
   });
 
   it('sends no apply when unmounted with the dialog open', async () => {
@@ -425,7 +486,9 @@ describe('useErrorsExplorerRowEdit', () => {
     expect(result.current.undo).toEqual({
       editOperationID: OPERATION_ID,
       mutationScope: { schema: READ_SCOPE.schema, plotID: 1, censusID: ROW_CENSUS_ID },
-      coreMeasurementID: ROW.coreMeasurementID
+      coreMeasurementID: ROW.coreMeasurementID,
+      choiceScope: CHOICE_SCOPE,
+      tagChoices: []
     });
     await act(async () => {
       summaryRebuild.resolve(json({ error: 'Lock wait timeout exceeded' }, 500));
@@ -481,7 +544,9 @@ describe('useErrorsExplorerRowEdit', () => {
     expect(result.current.undo, "the old scope's undo record stays").toEqual({
       editOperationID: OPERATION_ID,
       mutationScope: { schema: READ_SCOPE.schema, plotID: 1, censusID: ROW_CENSUS_ID },
-      coreMeasurementID: ROW.coreMeasurementID
+      coreMeasurementID: ROW.coreMeasurementID,
+      choiceScope: CHOICE_SCOPE,
+      tagChoices: []
     });
   });
 
