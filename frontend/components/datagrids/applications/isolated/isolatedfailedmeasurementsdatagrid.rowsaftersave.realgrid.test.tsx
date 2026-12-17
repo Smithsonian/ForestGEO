@@ -196,7 +196,7 @@ function installFailedRowsServer({
     }
     if (url.includes(ENDPOINTS.stems)) {
       await tagGate;
-      return jsonResponse([{ stemTag: '1', censusID: CENSUS_ID }]);
+      return jsonResponse([{ stemTag: promotedIDs.size ? '002' : '1', censusID: CENSUS_ID }]);
     }
     if (url.includes(ENDPOINTS.quadrats)) return jsonResponse([{ quadratName: VALID_QUADRAT, plotID: PLOT_ID, isActive: 1 }]);
     if (url.includes(ENDPOINTS.species)) {
@@ -490,6 +490,33 @@ describe('2a regression', () => {
     expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(scenario === 'failed' ? 1 : 0);
   });
 
+  it('warns and keeps the draft on Shift+Tab when the row needs unavailable code choices', async () => {
+    const [tag] = ALL_TAGS;
+    const row = { ...storedFailedRow(91026, tag), SpCode: VALID_SPECIES_CODE, DBH: 0 };
+    installFailedRowsServer({ rows: [row], attributes: () => jsonResponse({ error: 'Unavailable' }, 503) });
+    renderFixFailedRowsGrid();
+    await screen.findByRole('button', { name: 'Retry code choices' });
+    const element = await screen.findByRole('row', { name: new RegExp(tag) });
+    const user = userEvent.setup();
+    await user.click(within(element).getByRole('menuitem', { name: /Edit this row/i }));
+    const tagCell = within(element.querySelector<HTMLElement>('[data-field="tag"]')!);
+    const draft = tagCell.getByRole('combobox');
+    await user.type(draft, 'a');
+    expect(draft).toHaveFocus();
+    await user.tab({ shift: true });
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/^Waiting for choices to check this row\.$/);
+    expect(draft).toHaveValue(tag + 'a');
+    expect(screen.queryByRole('button', { name: 'Save Changes' })).toBeNull();
+    expect(requestsFor(ENDPOINTS.editPreview)).toHaveLength(0);
+
+    await user.click(within(element).getByRole('menuitem', { name: /Cancel your changes/i }));
+    await waitFor(() => expect(draft).not.toBeInTheDocument());
+    expect(tagCell.getByText(tag, { exact: true })).toBeVisible();
+    expect(requestsFor(ENDPOINTS.editPreview)).toHaveLength(0);
+    expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(0);
+  });
+
   it('retries a healthy list with a missing reference while preserving the stored reason', async () => {
     let referenceAdded = false;
     installFailedRowsServer({
@@ -568,6 +595,7 @@ describe('Fix Failed Rows after a save promotes a row (#514)', () => {
     const user = userEvent.setup();
     await waitFor(() => expect(renderedFailedRows().map(row => row.tag)).toEqual(ALL_TAGS));
     expect(server.pageReads).toEqual([ALL_TAGS]);
+    await waitFor(() => expect(requestsFor(ENDPOINTS.stems)).toHaveLength(1));
     console.log('[#514 fix failed rows] before save', JSON.stringify(renderedFailedRows()));
 
     await correctSpeciesAndSave(user, promotedTag);
@@ -600,11 +628,16 @@ describe('Fix Failed Rows after a save promotes a row (#514)', () => {
       'each row is keyed by its CoreMeasurementID, not by its position on the page'
     ).toEqual(stillFailedTags.map(tag => CORE_MEASUREMENT_ID_BY_TAG.get(tag)));
     expect(requestsFor(ENDPOINTS.trees)).toHaveLength(1);
+    expect(requestsFor(ENDPOINTS.stems)).toHaveLength(1);
     const remainingRow = rowForTag(stillFailedTags[0]);
     await user.click(within(remainingRow).getByRole('menuitem', { name: /Edit this row/i }));
     await user.click(within(remainingRow.querySelector<HTMLElement>('[data-field="tag"]')!).getByRole('combobox'));
     expect(await screen.findByRole('option', { name: '000FRESH' })).toBeVisible();
     expect(requestsFor(ENDPOINTS.trees)).toHaveLength(2);
+    await user.click(within(remainingRow.querySelector<HTMLElement>('[data-field="stemTag"]')!).getByRole('combobox'));
+    expect(await screen.findByRole('option', { name: '002' })).toBeVisible();
+    expect(screen.queryByRole('option', { name: '1' })).toBeNull();
+    expect(requestsFor(ENDPOINTS.stems)).toHaveLength(2);
   });
 
   it('keeps the saved row and reports the failed refresh, instead of restoring the stale cached page, when the reread after the save fails', async () => {

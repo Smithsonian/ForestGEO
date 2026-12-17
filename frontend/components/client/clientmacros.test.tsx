@@ -78,9 +78,6 @@ describe('selectableAutocomplete', () => {
 
       fireEvent.change(input, { target: { value: 'DEMO26X' } });
       fireEvent.change(input, { target: { value: '' } });
-      // Model the grid's controlled value flow: the row's editing state (and so
-      // `params.value`) only updates once the grid re-renders the editor with the
-      // just-committed value, before the field is blurred.
       fireEvent.blur(input);
       rerender(selectableAutocomplete({ ...params, value: '' }, column, selectableOpts));
 
@@ -106,7 +103,6 @@ describe('selectableAutocomplete', () => {
       // the sole option; a plain `fireEvent.change` alone never opens it.
       fireEvent.mouseDown(input);
       fireEvent.change(input, { target: { value: '' } });
-      // Model the grid's controlled value flow, exactly like the previous test.
       fireEvent.blur(input);
       rerender(selectableAutocomplete({ ...params, value: '' }, column, singleOptionOpts));
 
@@ -299,24 +295,33 @@ describe('selectableAutocomplete', () => {
       expect(setEditCellValue).toHaveBeenLastCalledWith({ id: 1, field: 'codes', value: '' });
     });
 
-    it.each(['Tab', 'click away'])('never commits a partial code search on %s without explicit selection', async exit => {
+    it.each([
+      { exit: 'Tab', typed: 'B', value: 'A', options: ['A', 'BC'], substringMatch: 'BC', committed: null },
+      { exit: 'click away', typed: 'B', value: 'A', options: ['A', 'BC'], substringMatch: 'BC', committed: null },
+      { exit: 'Tab', typed: 'M', value: 'A', options: ['AM', 'M', 'A'], substringMatch: 'AM', committed: 'A;M' },
+      { exit: 'click away', typed: 'M', value: 'A', options: ['AM', 'M', 'A'], substringMatch: 'AM', committed: 'A;M' },
+      { exit: 'Tab', typed: 'M', value: 'A;M', options: ['AM', 'M', 'A'], substringMatch: 'AM', committed: null },
+      { exit: 'click away', typed: 'M', value: 'A;M', options: ['AM', 'M', 'A'], substringMatch: 'AM', committed: null }
+    ])('resolves code "$typed" on $exit with existing codes "$value"', async ({ exit, typed, value, options, substringMatch, committed }) => {
       const user = userEvent.setup();
-      const { params, setEditCellValue } = buildParams({ field: 'codes', value: 'A' });
+      const { params, setEditCellValue } = buildParams({ field: 'codes', value });
       render(
         <>
-          {selectableAutocomplete(params, column, { codes: ['A', 'BC'] })}
+          {selectableAutocomplete(params, column, { codes: options })}
           <button type="button">Leave editor</button>
         </>
       );
       const input = screen.getByRole('combobox');
 
-      await user.type(input, 'B');
-      expect(screen.getByRole('option', { name: 'BC' })).toBeVisible();
+      await user.type(input, typed);
+      expect(screen.getByRole('option', { name: substringMatch })).toBeVisible();
+      expect(setEditCellValue).not.toHaveBeenCalled();
       const leave = screen.getByRole('button', { name: 'Leave editor' });
       if (exit === 'Tab') await user.tab();
       else await user.click(leave);
       expect(leave).toHaveFocus();
-      expect(setEditCellValue).not.toHaveBeenCalled();
+      const expected = committed === null ? [] : [[{ id: 1, field: 'codes', value: committed }]];
+      expect(setEditCellValue.mock.calls, 'only a complete new code should be committed, exactly once').toEqual(expected);
     });
   });
 });

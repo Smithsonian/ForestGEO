@@ -1,6 +1,6 @@
 import { setImmediate } from 'node:timers/promises';
 import React from 'react';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { mutate } from 'swr';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
@@ -141,6 +141,24 @@ describe('2a regression', () => {
     await user.click(newRow);
     await waitFor(() => expect(document.querySelectorAll('.MuiDataGrid-row')).toHaveLength(2));
     expect(cellFor('tag').textContent?.trim(), 'the first row keeps the tag after adding a second row').toBe(saved);
+  });
+
+  it.each(['Tab', 'click-away'])('keeps a typed complete code after %s and New Row', async exit => {
+    const user = userEvent.setup();
+    installManualEntryServer();
+    renderManualEntry();
+    const newRow = await screen.findByRole('button', { name: /New Row/ });
+    await user.click(newRow);
+    await user.type(await openEditor(user, 'codes'), 'A');
+    expect(await screen.findByRole('option', { name: 'A' })).toBeVisible();
+    if (exit === 'Tab') await user.tab();
+    else await user.click(cellFor('description'));
+    await waitFor(() => expect(cellFor('codes').querySelector('input')).toBeNull());
+    await user.click(newRow);
+    await waitFor(() => expect(document.querySelectorAll('.MuiDataGrid-row')).toHaveLength(2));
+    expect(cellFor('codes').textContent?.trim(), 'the first row retains code A after adding a second row').toBe('A');
+    await openEditor(user, 'codes');
+    expect(within(cellFor('codes')).getByText('A', { exact: true })).toBeVisible();
   });
 
   it('keeps a typed value and selected codes when a failed species lookup recovers', async () => {

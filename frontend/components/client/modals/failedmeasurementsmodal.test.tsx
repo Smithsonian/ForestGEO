@@ -160,10 +160,12 @@ describe('FailedMeasurementsModal', () => {
           return Response.json({ rowsMoved: 5 });
         }
         if (url.includes('/api/fetchall/trees/')) return Response.json([{ treeTag: reingested ? '0002' : '0001', censusID: 1 }]);
+        if (url.includes('/api/fetchall/stems/')) return Response.json([{ stemTag: reingested ? '002' : '001', censusID: 1 }]);
         if (url.includes('/api/fetchall/')) return Response.json([]);
         return Response.json({ recordCount: 5 });
       });
-      const reads = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/fetchall/trees/')).length;
+      const lists = ['trees', 'stems'] as const;
+      const reads = () => lists.map(list => fetchMock.mock.calls.filter(([url]) => String(url).includes(`/api/fetchall/${list}/`)).length);
       const choices = renderHook(() =>
         useSelectOptions(
           { schemaName: 'testschema' },
@@ -179,19 +181,20 @@ describe('FailedMeasurementsModal', () => {
           'all'
         )
       );
+      const options = () => lists.map(list => choices.result.current[list].options);
       const modal = render(<FailedMeasurementsModal {...defaultProps} />);
       try {
-        await waitFor(() => expect(choices.result.current.trees.options).toEqual(['0001']));
-        expect(reads()).toBe(1);
+        await waitFor(() => expect(options()).toEqual([['0001'], ['001']]));
+        expect(reads()).toEqual([1, 1]);
         await waitFor(() => expect(screen.getByRole('button', { name: /Clear Failed/i })).toHaveTextContent('5'));
         await user.click(screen.getByRole('button', { name: /Reingest All Rows/i }));
         await waitFor(() => expect(mockHandleCloseModal).toHaveBeenCalledWith({ dataChanged: true }));
         expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/api/reingest/testschema/1/1'), { method: 'GET' });
-        expect(choices.result.current.trees.options).toEqual([]);
-        expect(reads()).toBe(1);
-        act(() => choices.result.current.trees.focus());
-        await waitFor(() => expect(choices.result.current.trees.options).toEqual(['0002']));
-        expect(reads()).toBe(2);
+        expect(options()).toEqual([[], []]);
+        expect(reads()).toEqual([1, 1]);
+        act(() => lists.forEach(list => choices.result.current[list].focus()));
+        await waitFor(() => expect(options()).toEqual([['0002'], ['002']]));
+        expect(reads()).toEqual([2, 2]);
       } finally {
         modal.unmount();
         choices.unmount();
