@@ -30,7 +30,7 @@ const uploadSession = vi.hoisted(() => ({
   heartbeatAnswer: 'live' as 'live' | 'session-ended' | 'unanswered',
   /** The next updateState call with this state waits until the test calls releaseHeldStateUpdate; later calls are not held. */
   stateToHold: null as string | null,
-  releaseHeldStateUpdate: null as null | (() => void)
+  releaseHeldStateUpdate: null as null | ((error?: Error) => void)
 }));
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
@@ -60,8 +60,8 @@ vi.mock('@/app/hooks/useuploadsession', async importOriginal => ({
         updateState: vi.fn(async (state: string) => {
           if (state !== uploadSession.stateToHold) return;
           uploadSession.stateToHold = null;
-          await new Promise<void>(resolve => {
-            uploadSession.releaseHeldStateUpdate = resolve;
+          await new Promise<void>((resolve, reject) => {
+            uploadSession.releaseHeldStateUpdate = error => (error ? reject(error) : resolve());
           });
         }),
         completeSession: vi.fn().mockResolvedValue(undefined),
@@ -1299,73 +1299,78 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     vi.unstubAllGlobals();
   });
 
-  it.each([
-    { form: FormType.quadrats, list: 'quadrats', detached: false, fail: '', files: 2 },
-    { form: FormType.attributes, list: 'attributes', detached: true, fail: 'second.csv', files: 2 },
-    { form: FormType.species, list: 'species', detached: false, fail: '', files: 1 },
-    { form: FormType.species, list: 'species', detached: false, fail: 'first.csv', files: 1 },
-    { form: FormType.measurements, list: 'trees', detached: false, fail: '', files: 2 },
-    { form: FormType.measurements, list: 'trees', detached: true, fail: 'collapse', files: 1 },
-    { form: FormType.measurements, list: 'trees', detached: false, fail: 'after replacement', files: 1 },
-    { form: FormType.measurements, list: 'trees', detached: false, fail: 'second.csv', files: 2 }
-  ] as const)('2a choices: $form, detached=$detached, failing step=$fail', async ({ form, list, detached, fail, files }) => {
+  it.each<{
+    name: string;
+    form?: FormType.quadrats | FormType.attributes | FormType.species | FormType.measurements;
+    files?: number;
+    detached?: boolean;
+    fail?: string;
+    ingestion?: IngestionResponse;
+    refill?: boolean;
+    arcgis?: boolean;
+    blankCode?: boolean;
+  }>([
+    { name: 'quadrats', form: FormType.quadrats, files: 2 },
+    { name: 'attributes before later refusal', form: FormType.attributes, files: 2, detached: true, fail: 'second.csv' },
+    { name: 'species', form: FormType.species },
+    { name: 'refused species', form: FormType.species, fail: 'first.csv' },
+    { name: 'attributes with no usable code', form: FormType.attributes, blankCode: true },
+    { name: 'ingestion', files: 2 },
+    { name: 'ingestion before failed collapser', detached: true, fail: 'collapse', ingestion: 'held' },
+    { name: 'replacement before failed collapser', fail: 'collapse after replacement', ingestion: 'monitoring-error' },
+    { name: 'replacement before processing fails', fail: 'after replacement' },
+    { name: 'staging without ingestion', files: 2, fail: 'second.csv' },
+    { name: 'monitoring error then verified ingestion', ingestion: 'monitoring-error' },
+    { name: 'monitoring error with intervening tag reads', ingestion: 'monitoring-error', refill: true },
+    { name: 'ArcGIS commit then recovered ingestion', arcgis: true, ingestion: 'gateway-timeout', refill: true }
+  ])('2a choices: $name', async ({ name, form = FormType.measurements, files = 1, detached, fail, ingestion = 'answered', refill, arcgis, blankCode }) => {
     const measurements = form === FormType.measurements;
-    const replacementOnly = fail === 'after replacement';
-    const names = ['first.csv', 'second.csv'].slice(0, files);
-    const headers = {
-      quadrats: 'quadrat,startx,starty,dimx,dimy,area,quadratshape',
-      attributes: 'code,description,status',
-      species: 'spcode,species,authority'
+    const list = measurements ? 'trees' : form;
+    const processingRefused = fail === 'after replacement';
+    const replacementOnly = processingRefused || fail === 'collapse after replacement';
+    const names = arcgis ? ['first.xlsx'] : ['first.csv', 'second.csv'].slice(0, files);
+    const [firstFile] = names;
+    const referenceCsv = {
+      quadrats: (code: string) => `quadrat,startx,starty,dimx,dimy,area,quadratshape\n${code},0,0,20,20,400,square`,
+      attributes: (code: string) => `code,description,status\n${code},description,alive`,
+      species: (code: string) => `spcode,species,authority\n${code},alba,author`
     };
-    const csvRow = { quadrats: ',0,0,20,20,400,square', attributes: ',description,alive', species: ',alba,author' };
-    const accepted = names.map((name, i) =>
-      measurements
-        ? buildMeasurementFile(name, [acceptedRow(`TAG${i}`)])
-        : new FileWithStream(
-            new File(
-              [
-                `${headers[form]}
-NEW${i}${csvRow[form]}`
-              ],
-              name,
-              { type: 'text/csv' }
-            ),
-            false
-          )
-    );
-    const server = standInServer({
-      failStagingOf: fail,
-      ingestionResponseByFile: fail === 'collapse' ? { 'first.csv': 'held' } : replacementOnly ? { 'first.csv': 'monitoring-error' } : {}
+    const accepted = names.map((file, i) => {
+      if (arcgis) return new FileWithStream(new File(['xlsx'], file), false);
+      if (measurements) return buildMeasurementFile(file, [acceptedRow(`TAG${i}`)]);
+      return new FileWithStream(new File([referenceCsv[form](blankCode ? ' ' : `NEW${i}`)], file, { type: 'text/csv' }), false);
     });
+    const server = standInServer({ failStagingOf: fail, ingestionResponseByFile: { [firstFile]: ingestion } });
+    const releaseIngestion = Promise.withResolvers<void>();
+    const pausePath = arcgis ? VERIFY_SESSION_PATH : COLLAPSER_PATH_PREFIX;
+    let ingestionPaused = false;
     let referenceWrites = 0;
-    let replaced = false;
-    const initialReads = measurements ? 7 : 10;
+    let expectedReads = measurements ? 7 : 10;
+    const plotID = WIZARD_PLOT_ID;
     const read = vi.fn((url: URL) => {
       const censusID = Number(url.searchParams.get('censusID'));
       const other = url.searchParams.get('schema') !== WIZARD_SCHEMA || (censusID > 0 && censusID !== WIZARD_CENSUS_ID);
       const value = other ? 'OTHER' : referenceWrites ? `NEW${referenceWrites - 1}` : 'OLD';
       const tagList = url.pathname.includes('/trees/') || url.pathname.includes('/stems/');
-      const tags = ingestedBatches.size ? Array.from({ length: ingestedBatches.size }, (_, index) => `TAG${index}`) : replaced ? [] : ['OLD'];
-      return Response.json(
-        (!other && tagList ? tags : [value]).map(option => ({
-          treeTag: option,
-          stemTag: option,
-          censusID,
-          code: option,
-          speciesCode: option,
-          quadratName: option,
-          plotID: WIZARD_PLOT_ID,
-          isActive: true
-        }))
-      );
+      const tags = ingestedBatches.size ? ['TAG0', 'TAG1'].slice(0, ingestedBatches.size) : ['OLD'];
+      const data = !other && tagList ? tags : [value];
+      return Response.json(data.map(tag => ({ treeTag: tag, stemTag: tag, censusID, code: tag, speciesCode: tag, quadratName: tag, plotID, isActive: true })));
     });
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input), 'http://localhost');
       if (url.pathname.startsWith('/api/fetchall/')) return read(url);
-      if ((fail === 'collapse' || replacementOnly) && url.pathname.startsWith(COLLAPSER_PATH_PREFIX)) return jsonResponse({ error: 'Reread failed' }, 400);
-      if (replacementOnly && url.pathname === CENSUS_REPLACEMENT_PATH) {
-        replaced = true;
-        return jsonResponse({ completed: true, deletedRows: 1 });
+      if (fail?.startsWith('collapse') && url.pathname.startsWith(COLLAPSER_PATH_PREFIX)) return jsonResponse({ error: 'Reread failed' }, 400);
+      if (url.pathname === '/api/arcgis/commit') {
+        stagedRowsByBatch.set(batchKey(firstFile, 'arcgis-batch'), 1);
+        return jsonResponse({ batchID: 'arcgis-batch', fileName: firstFile, rowCount: 1, alreadyCommitted: false });
+      }
+      if (refill && url.pathname.startsWith(pausePath) && batchesStillIngesting.size) {
+        ingestionPaused = true;
+        await releaseIngestion.promise;
+        if (arcgis) {
+          for (const batch of batchesStillIngesting) ingestedBatches.add(batch);
+          batchesStillIngesting.clear();
+        }
       }
       const response = await server(input, init);
       if (!measurements && url.pathname === SQL_PACKET_LOAD_PATH && response.ok) referenceWrites++;
@@ -1374,15 +1379,8 @@ NEW${i}${csvRow[form]}`
     const useChoices = (schemaName: string, censusID = WIZARD_CENSUS_ID) =>
       useSelectOptions(
         { schemaName },
-        { plotID: WIZARD_PLOT_ID },
-        {
-          plotID: WIZARD_PLOT_ID,
-          plotCensusNumber: 1,
-          dateRanges: [{ censusID }],
-          censusIDs: [censusID],
-          description: '',
-          isActive: true
-        },
+        { plotID },
+        { plotID, plotCensusNumber: 1, dateRanges: [{ censusID }], censusIDs: [censusID], description: '', isActive: true },
         'all'
       );
     const other = renderHook(() => useChoices(measurements ? WIZARD_SCHEMA : 'forestgeo_other', measurements ? OTHER_CENSUS_ID : WIZARD_CENSUS_ID));
@@ -1390,38 +1388,65 @@ NEW${i}${csvRow[form]}`
     const affected: ChoiceList[] = measurements ? ['trees', 'stems'] : [list];
     const unaffected = list === 'attributes' ? 'species' : 'attributes';
     const options = () => affected.map(key => target.result.current[key].options);
+    const focusChoices = () => act(async () => affected.forEach(key => target.result.current[key].focus()));
     let writer: ReturnType<typeof render> | undefined;
     try {
       await waitFor(() => expect(options()).toEqual(affected.map(() => ['OLD'])));
       expect(other.result.current[list].options).toEqual(['OTHER']);
-      expect(read).toHaveBeenCalledTimes(initialReads);
+      expect(read).toHaveBeenCalledTimes(expectedReads);
       if (detached) target.unmount();
-      writer = render(<UploadFireSQL {...wizardProps(accepted, { uploadForm: form })} />);
-      if (fail === 'collapse') {
-        await waitFor(() => expect(heldIngestionResponses.has('first.csv')).toBe(true));
-        expect(read, 'staging alone must not reload tag choices').toHaveBeenCalledTimes(initialReads);
-        await act(async () => {
-          heldIngestionResponses.get('first.csv')?.();
-          heldIngestionResponses.delete('first.csv');
-        });
+      if (processingRefused) uploadSession.stateToHold = 'processing';
+      const arcgisProps = arcgis
+        ? { sourceFormat: SourceFormat.arcgis_xlsx, arcgisImportSession: { importSessionId: 'arcgis-import', fileName: firstFile, rowCount: 1 } }
+        : {};
+      writer = render(<UploadFireSQL {...wizardProps(accepted, { uploadForm: form, ...arcgisProps })} />);
+      if (processingRefused) {
+        await waitFor(() => expect(uploadSession.releaseHeldStateUpdate).toBeTypeOf('function'));
+        act(() => uploadSession.releaseHeldStateUpdate?.(new Error('Processing state refused')));
       }
-      await waitForUploadToEnd(`2a ${form} ${fail}`);
+      if (fail === 'collapse') {
+        await waitFor(() => expect(heldIngestionResponses.has(firstFile)).toBe(true));
+        expect(read, 'staging alone must not reload tag choices').toHaveBeenCalledTimes(expectedReads);
+        await act(async () => releaseHeldIngestionResponse(firstFile));
+      }
+      if (refill) {
+        await waitFor(() => expect(ingestionPaused).toBe(true));
+        expect(read, 'replacement or ArcGIS commit must not trigger a tag read').toHaveBeenCalledTimes(expectedReads);
+        await focusChoices();
+        expect(options()).toEqual([['OLD'], ['OLD']]);
+        expectedReads += affected.length;
+        expect(read, 'both tag caches must be refilled while ingestion is still pending').toHaveBeenCalledTimes(expectedReads);
+        await act(async () => releaseIngestion.resolve());
+      }
+      await waitForUploadToEnd(`2a ${name}`);
       if (fail) expectUploadReportedFailed();
       else expectUploadReportedComplete();
       const changes = measurements ? ingestedBatches.size : referenceWrites;
-      expect(changes).toBe(replacementOnly || fail === 'first.csv' || (measurements && fail === 'second.csv') ? 0 : fail ? 1 : files);
-      if (replacementOnly) expect(replaced).toBe(true);
-      if (detached || measurements) expect(read).toHaveBeenCalledTimes(initialReads);
+      expect(changes).toBe(blankCode || replacementOnly || fail === 'first.csv' || (measurements && fail === 'second.csv') ? 0 : fail ? 1 : files);
+      if (blankCode) {
+        expect(positionsOf('request', SQL_PACKET_LOAD_PATH)).toEqual([]);
+        expect(positionsOf('response', REJECTED_ROWS_PATH_PREFIX)).toHaveLength(1);
+      }
+      if (replacementOnly) expect(positionsOf('response', CENSUS_REPLACEMENT_PATH)).toHaveLength(1);
+      if (processingRefused) expect(positionsOf('request', INGEST_FILE_PATH_PREFIX)).toEqual([]);
+      if (!fail && (ingestion === 'monitoring-error' || arcgis)) {
+        expect(recordedOutcomes()).toEqual([{ kind: 'ingestion', sourceRows: 1, insertedRows: 1, failedRows: 0 }]);
+        expect(rejectedRowRequests()).toEqual([]);
+        expect(positionsOf('response', VERIFY_SESSION_PATH)).toHaveLength(arcgis ? 2 : 1);
+      }
+      if (detached || measurements) expect(read).toHaveBeenCalledTimes(expectedReads);
       if (detached) target = renderHook(() => useChoices(WIZARD_SCHEMA));
-      await act(async () => affected.forEach(key => target.result.current[key].focus()));
+      await focusChoices();
       expect(other.result.current[list].options).toEqual(['OTHER']);
       expect(target.result.current[unaffected].options).toEqual(['OLD']);
-      const expected =
-        changes && measurements ? Array.from({ length: changes }, (_, index) => `TAG${index}`) : replacementOnly ? [] : [changes ? `NEW${changes - 1}` : 'OLD'];
+      const expected = changes && measurements ? ['TAG0', 'TAG1'].slice(0, changes) : [changes ? `NEW${changes - 1}` : 'OLD'];
       expect(options(), 'choices after confirmed upload writes').toEqual(affected.map(() => expected));
-      expect(read).toHaveBeenCalledTimes(initialReads + (changes || replacementOnly ? affected.length : 0));
+      expect(read).toHaveBeenCalledTimes(expectedReads + (changes || replacementOnly ? affected.length : 0));
     } finally {
-      await act(async () => heldIngestionResponses.get('first.csv')?.());
+      await act(async () => {
+        releaseIngestion.resolve();
+        heldIngestionResponses.get(firstFile)?.();
+      });
       writer?.unmount();
       target.unmount();
       other.unmount();
