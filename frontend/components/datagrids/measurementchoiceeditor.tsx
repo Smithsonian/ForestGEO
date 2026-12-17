@@ -49,9 +49,9 @@ export function FreeTextChoiceEditor({ value, options, onCommit, onFocus, onInte
       filterOptions={(items, state) => filterOptions(items, { ...state, inputValue: input.filtering ? state.inputValue : '' })}
       onFocus={onFocus}
       onBlur={commit}
-      onClose={(_, reason) => {
+      onOpen={() => draft.current === committed.current && setInput(input => (input.filtering ? { ...input, filtering: false } : input))}
+      onClose={() => {
         keyboardOption.current = null;
-        if (reason === 'blur' || draft.current === committed.current) setInput(input => ({ ...input, filtering: false }));
       }}
       onHighlightChange={(_, option, reason) => {
         keyboardOption.current = reason === 'keyboard' ? option : null;
