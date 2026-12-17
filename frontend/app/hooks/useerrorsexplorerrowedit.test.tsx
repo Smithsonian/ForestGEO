@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { GridRowModes, type GridRowModesModel } from '@mui/x-data-grid';
 import { mutate } from 'swr';
 import { buildReadScopeKey, EDIT_LOCK_TOOLTIPS, VIEW_ERRORS_ALERTS, type ErrorExplorerRow, type ErrorsExplorerReadScope } from '@/config/errorsexplorer';
@@ -298,85 +298,88 @@ describe('useErrorsExplorerRowEdit', () => {
     expect(showPageAlert).toHaveBeenCalledWith(VIEW_ERRORS_ALERTS.editCancelledByCensusChange('T101', '1'));
   });
 
-  it('completes an apply already sent at a census change: rebuilds its edited measurement and keeps its undo scope, with no patch and no read', async () => {
-    let settleApply!: (response: Response) => void;
-    const { result, rerender, refreshAllReads, patchRowEverywhere, bodies, unmount } = harness([
-      { match: /\/api\/edits\/preview/, respond: () => json(INFO_PLAN) },
-      { match: /\/api\/edits\/apply/, respond: () => new Promise<Response>(resolve => (settleApply = resolve)) },
+  it.each(['retained tag', 'reviewed tag', 'normalized tag'])('completes detached Apply and Undo with a %s', async scenario => {
+    const changed = scenario !== 'normalized tag';
+    const reviewed = scenario === 'reviewed tag';
+    const editedTag = changed ? '000102' : ROW.treeTag + ' ';
+    const tagChange = { field: 'TreeTag', from: ROW.treeTag, to: editedTag };
+    const plan = changed ? { ...(reviewed ? WARN_PLAN : INFO_PLAN), fieldChanges: [...INFO_PLAN.fieldChanges, tagChange] } : INFO_PLAN;
+    const apply = deferred<Response>();
+    let treeTag = ROW.treeTag;
+    const { result, rerender, refreshAllReads, patchRowEverywhere, bodies, unmount, fetchMock } = harness([
+      { match: /\/api\/edits\/preview/, respond: () => json(plan) },
+      { match: /\/api\/edits\/apply/, respond: () => apply.promise },
       { match: /\/api\/edits\/revert/, respond: () => json({ ...APPLY_RESULT, editOperationID: OPERATION_ID + 1 }) },
-      {
-        match: /\/api\/fetchall\/trees\//,
-        respond: url =>
-          json(
-            url.includes('censusID=5') ? [{ treeTag: '000101', censusID: READ_SCOPE.censusID }] : [{ treeTag: 'other', censusID: OTHER_READ_SCOPE.censusID }]
-          )
-      },
+      { match: /\/api\/fetchall\/trees\//, respond: url => json([url.endsWith('=5') ? { treeTag, censusID: 5 } : { treeTag: 'other', censusID: 9 }]) },
       { match: /\/api\/fetchall\/stems\//, respond: () => json([{ stemTag: '001', censusID: READ_SCOPE.censusID }]) },
       { match: /\/api\/fetchall\//, respond: () => json([]) },
       okRebuilds
     ]);
-    const choicesAt = (scope: ErrorsExplorerReadScope) =>
+    const choicesAt = ({ schema, plotID, censusID, censusIDs }: ErrorsExplorerReadScope) =>
       renderHook(() =>
         useSelectOptions(
-          { schemaName: scope.schema },
-          { plotID: scope.plotID },
-          {
-            plotID: scope.plotID,
-            plotCensusNumber: 1,
-            censusIDs: scope.censusIDs,
-            dateRanges: scope.censusIDs.map(censusID => ({ censusID })),
-            description: 'Test census',
-            isActive: true
-          },
+          { schemaName: schema },
+          { plotID },
+          { plotID, plotCensusNumber: 1, censusIDs, dateRanges: [{ censusID }], description: 'Test census', isActive: true },
           'all'
         )
       );
     const original = choicesAt(READ_SCOPE);
     const other = choicesAt(OTHER_READ_SCOPE);
     const readChoices = () => [original.result.current.trees.options, other.result.current.trees.options, original.result.current.stems.options];
-    const reads = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/api/fetchall/trees/')).length;
-    enterEdit(result);
+    const reads = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/api/fetchall/trees/')).length;
     let saving!: Promise<unknown>;
-    act(() => {
-      saving = result.current.processRowUpdate(GRID)({ ...EDITED, treeTag: '000102' }, ROW);
-    });
-    try {
-      await waitFor(() => expect(readChoices()).toEqual([['000101'], ['other'], ['001']]));
-      expect(reads()).toBe(2);
-      await waitFor(() => expect(bodies(/\/api\/edits\/apply/)).toHaveLength(1));
-      rerender({ readScope: OTHER_READ_SCOPE });
-      expect(readChoices()[0]).toEqual(['000101']);
-      expect(result.current.reasons.editEntry(GRID, 999), 'detached lock blocks new edits').toBe(EDIT_LOCK_TOOLTIPS.saving);
-      await act(async () => {
-        settleApply(json(APPLY_RESULT));
-        await saving;
-      });
-      expect(bodies(/\/api\/refreshviews\//), 'both rebuilds name only the edited measurement (r3.1, R4)').toEqual([EDITED_REBUILD_BODY, EDITED_REBUILD_BODY]);
-      expect(result.current.undo?.mutationScope.censusID).toBe(ROW_CENSUS_ID);
-      expect(patchRowEverywhere).not.toHaveBeenCalled();
-      expect(refreshAllReads).not.toHaveBeenCalled();
-      expect(result.current.lock).toBeNull();
-      expect(readChoices()).toEqual([[], ['other'], ['001']]);
-      expect(reads()).toBe(2);
-      act(() => original.result.current.trees.focus());
-      await waitFor(() => expect(readChoices()[0]).toEqual(['000101']));
-      expect(reads()).toBe(3);
-      await act(async () => {
-        expect(await result.current.onUndo()).toEqual({ status: 'reverted' });
-      });
-      expect(bodies(/\/api\/edits\/revert/)[0]).toMatchObject({ censusID: ROW_CENSUS_ID, editOperationID: OPERATION_ID });
-      expect(readChoices()).toEqual([[], ['other'], ['001']]);
-      expect(reads()).toBe(3);
-    } finally {
-      await act(async () => {
-        settleApply?.(json(APPLY_RESULT));
-        await saving;
-      });
+    onTestFinished(async () => {
+      apply.resolve(json({}, 503));
       unmount();
       original.unmount();
       other.unmount();
+      await saving?.catch(() => undefined);
       await mutate(() => true, undefined, { revalidate: true });
+    });
+    enterEdit(result);
+    act(() => {
+      saving = result.current.processRowUpdate(GRID)({ ...EDITED, treeTag: editedTag }, ROW);
+    });
+    await waitFor(() => expect(readChoices()).toEqual([[ROW.treeTag], ['other'], ['001']]));
+    expect(reads()).toBe(2);
+    if (reviewed) {
+      await waitFor(() => expect(result.current.editFlow.dialogState.plan).toMatchObject(plan));
+      act(() => {
+        void result.current.editFlow.confirmDialog();
+      });
     }
+    await waitFor(() => expect(bodies(/\/api\/edits\/apply/)).toHaveLength(1));
+    expect(bodies(/\/api\/edits\/preview/)).toMatchObject([{ censusID: ROW_CENSUS_ID, newRow: { TreeTag: editedTag, MeasuredDBH: 12 } }]);
+    rerender({ readScope: OTHER_READ_SCOPE });
+    expect(readChoices()[0]).toEqual([ROW.treeTag]);
+    expect(result.current.reasons.editEntry(GRID, 999), 'detached lock blocks new edits').toBe(EDIT_LOCK_TOOLTIPS.saving);
+    if (changed) treeTag = editedTag;
+    await act(async () => {
+      apply.resolve(json(APPLY_RESULT));
+      await saving;
+    });
+    expect(bodies(/\/api\/refreshviews\//), 'both rebuilds name only the edited measurement (r3.1, R4)').toEqual([EDITED_REBUILD_BODY, EDITED_REBUILD_BODY]);
+    expect(result.current.undo?.mutationScope.censusID).toBe(ROW_CENSUS_ID);
+    expect(patchRowEverywhere).not.toHaveBeenCalled();
+    expect(refreshAllReads).not.toHaveBeenCalled();
+    expect(result.current.lock).toBeNull();
+    const expectedChoices = [changed ? [] : [ROW.treeTag], ['other'], ['001']];
+    expect.soft(readChoices(), 'choices after detached Apply').toEqual(expectedChoices);
+    expect(reads()).toBe(2);
+    act(() => original.result.current.trees.focus());
+    await waitFor(() => expect(readChoices()[0]).toEqual([treeTag]));
+    expect.soft(reads(), 'tree reads after Apply and focus').toBe(changed ? 3 : 2);
+    treeTag = ROW.treeTag;
+    await act(async () => {
+      expect(await result.current.onUndo()).toEqual({ status: 'reverted' });
+    });
+    expect(bodies(/\/api\/edits\/revert/)[0]).toMatchObject({ censusID: ROW_CENSUS_ID, editOperationID: OPERATION_ID });
+    expect.soft(readChoices(), 'choices after detached Undo').toEqual(expectedChoices);
+    expect.soft(reads(), 'Undo must not download tags').toBe(changed ? 3 : 2);
+    act(() => original.result.current.trees.focus());
+    await waitFor(() => expect(readChoices()[0]).toEqual([ROW.treeTag]));
+    expect.soft(reads(), 'tree reads after Undo and focus').toBe(changed ? 4 : 2);
   });
 
   it('sends no apply when unmounted with the dialog open', async () => {
