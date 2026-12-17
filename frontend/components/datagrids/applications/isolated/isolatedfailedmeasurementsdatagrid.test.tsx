@@ -13,6 +13,7 @@ import IsolatedFailedMeasurementsDataGrid, {
   STORED_FAILURE_REASON_SEPARATOR
 } from './isolatedfailedmeasurementsdatagrid';
 import { RowSaveFinalizationError } from '@/components/datagrids/rowsaveerror';
+import type { IsolatedDataGridCommonProps } from '@/config/datagridhelpers';
 import type { ApplyResult } from '@/config/editplan/types';
 import type { UndoRevertOutcome } from '@/components/editplan/undotoast';
 import { UNCONFIRMED_OUTCOME_MESSAGE } from '@/lib/editplan/requestrevert';
@@ -674,6 +675,37 @@ describe('IsolatedFailedMeasurementsDataGrid - Critical Bug Fixes', () => {
       // Reingest should have been invoked because computed reasons are empty.
       const urls = (global.fetch as any).mock.calls.map(([url]: any[]) => url);
       expect(urls.some((u: string) => u.includes('/api/reingestsinglefailure/') && u.endsWith('/123'))).toBe(true);
+    });
+
+    it.each([
+      { dbh: null, reingestRequests: [], changed: false },
+      { dbh: 15, reingestRequests: ['/api/reingestsinglefailure/testschema/123'], changed: true }
+    ])('reduced save-boundary regression: DBH $dbh reports changed=$changed with no preview', async ({ dbh, reingestRequests, changed }) => {
+      await mountGridWithOptions();
+      const fetchMock = vi.mocked(fetch);
+      fetchMock.mockResolvedValueOnce(Response.json({ message: 'reingest ok' }));
+      const { testEditFlowOverride } = window as Window & { testEditFlowOverride: NonNullable<IsolatedDataGridCommonProps['editFlowOverride']> };
+      const oldRow = {
+        id: 1,
+        failedMeasurementID: 123,
+        tag: '011375',
+        stemTag: '5',
+        spCode: 'CRATSN',
+        quadrat: '0101',
+        x: 18.4,
+        y: 9.9,
+        dbh: 15,
+        hom: 1.3,
+        date: '1994-12-05',
+        codes: ''
+      };
+
+      const result = await testEditFlowOverride({ ...oldRow, dbh }, oldRow);
+
+      expect(mockBeginEdit).not.toHaveBeenCalled();
+      const urls = fetchMock.mock.calls.map(([input]) => String(input)).filter(url => url.startsWith('/api/reingestsinglefailure/'));
+      expect(urls, `expected single-row reingestion requests for DBH ${dbh}`).toEqual(reingestRequests);
+      expect(result.changed).toBe(changed);
     });
 
     it('does not call the legacy /api/fixeddata PATCH endpoint', async () => {
