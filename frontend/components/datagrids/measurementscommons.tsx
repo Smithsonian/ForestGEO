@@ -148,7 +148,13 @@ const preventHeaderClickSort: GridEventListener<'columnHeaderClick'> = (_params,
   event.defaultMuiPrevented = true;
 };
 
-export function EditMeasurements({ params }: { params: GridRenderEditCellParams }) {
+export function EditMeasurements({
+  params,
+  trackValidation
+}: {
+  params: GridRenderEditCellParams;
+  trackValidation?: (id: GridRowId, validation: Promise<boolean>) => void;
+}) {
   const initialValue = params.value ? Number(params.value).toFixed(2) : '0.00';
   const [value, setValue] = useState(initialValue);
   const { isMountedRef } = useIsMounted();
@@ -156,6 +162,11 @@ export function EditMeasurements({ params }: { params: GridRenderEditCellParams 
   // value) so the invalid entry is visible, flagged inline, and blocked from saving.
   const isDbhField = params.field === 'measuredDBH';
   const invalidMessage = isDbhField && Number(value) < 0 ? NEGATIVE_DBH_INPUT_MESSAGE : null;
+
+  const setEditValue = (value: number | null) => {
+    const validation = params.api.setEditCellValue({ id: params.id, field: params.field, value });
+    if (validation) trackValidation?.(params.id, validation);
+  };
 
   const handleChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const newValue = event.target.value;
@@ -166,7 +177,7 @@ export function EditMeasurements({ params }: { params: GridRenderEditCellParams 
       // Push an invalid value into the grid edit state immediately so the cell error set by the
       // column preprocessor blocks Save even if the click lands before this input's blur is handled.
       if (isDbhField && Number(newValue) < 0) {
-        params.api.setEditCellValue({ id: params.id, field: params.field, value: parseFloat(newValue) });
+        setEditValue(parseFloat(newValue));
       }
     }
   };
@@ -176,7 +187,7 @@ export function EditMeasurements({ params }: { params: GridRenderEditCellParams 
     const parsed = parseFloat(value);
     // '', '-' and '.' are not numbers: leave the edit value alone rather than writing NaN.
     if (Number.isNaN(parsed)) return;
-    params.api.setEditCellValue({ id: params.id, field: params.field, value: parsed === 0 ? null : parseFloat(parsed.toFixed(2)) });
+    setEditValue(parsed === 0 ? null : parseFloat(parsed.toFixed(2)));
   };
 
   return (
@@ -550,6 +561,19 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
 
   const editScope = JSON.stringify([queryScope.siteSchema, queryScope.plotID, activeCensusID, currentCensus?.plotCensusNumber]);
   const previousEditScope = useRef(editScope);
+  const numericEdit = useRef<{ id: GridRowId; validation: Promise<boolean> } | null>(null);
+  const trackNumericValidation = useCallback(
+    (id: GridRowId, validation: Promise<boolean>) => {
+      if (apiRef.current?.getRowMode(id) === GridRowModes.Edit) numericEdit.current = { id, validation };
+    },
+    [apiRef]
+  );
+  useLayoutEffect(
+    () => () => {
+      numericEdit.current = null;
+    },
+    [editScope, canEditRows]
+  );
   const { rows: choiceDrafts, scope: draftScope } = useMemo(() => ({ scope: editScope, rows: new Map<GridRowId, ChoiceDraft>() }), [editScope]);
   const [blocked, setBlocked] = useState<{ id: GridRowId }>();
   const onChoiceDraftChange = useCallback((id: GridRowId) => {
@@ -956,7 +980,14 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   };
 
   const openConfirmationDialog = useCallback(
-    (actionType: 'save', actionId: GridRowId) => {
+    async (actionType: 'save', actionId: GridRowId) => {
+      const edit = numericEdit.current;
+      if (edit?.id === actionId) {
+        // MUI drops a transition to View while it is still preprocessing edit cells.
+        await edit.validation;
+        if (numericEdit.current !== edit || apiRef.current?.getRowMode(actionId) !== GridRowModes.Edit) return;
+        numericEdit.current = null;
+      }
       // A cell editor flagged an invalid value (e.g. negative DBH). MUI refuses to leave edit mode
       // while any cell has an error, so don't open a confirmation that can never complete.
       const editingCells = Object.values(apiRef.current?.state?.editRows?.[actionId] ?? {});
@@ -978,7 +1009,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       if (invalidCell) {
         setSnackbar({ children: 'Error: fix the highlighted invalid value before saving (DBH must be non-negative).', severity: 'error' });
       }
-      if (invalidCell || unresolved) return;
+      if (invalidCell || unresolved || editingCells.some(cell => cell?.isProcessingProps)) return;
       setPendingAction({ actionType, actionId });
       if (row) {
         setIsDialogOpen(true);
@@ -1230,6 +1261,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
 
   const handleRowEditStop: GridEventListener<'rowEditStop'> = (params, event) => {
     if (params.reason === GridRowEditStopReasons.escapeKeyDown) {
+      numericEdit.current = null;
       choiceDrafts.delete(params.id);
       setBlocked(undefined);
       speciesTiming.abandon(params.id);
@@ -1254,6 +1286,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const handleCancelClick = useCallback(
     (id: GridRowId, event?: React.MouseEvent) => {
       if (locked) return;
+      numericEdit.current = null;
       choiceDrafts.delete(id);
       setBlocked(undefined);
       speciesTiming.abandon(id);
@@ -1461,7 +1494,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
           if (['measuredDBH', 'measuredHOM', 'stemLocalX', 'stemLocalY'].includes(column.field)) {
             column = {
               ...column,
-              renderEditCell: (params: GridRenderEditCellParams) => <EditMeasurements params={params} />
+              renderEditCell: (params: GridRenderEditCellParams) => <EditMeasurements params={params} trackValidation={trackNumericValidation} />
             };
           }
           const field = column.field;
@@ -1476,7 +1509,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
           return column;
         })
       ),
-    [gridColumns, choiceDrafts, speciesTiming, onChoiceDraftChange]
+    [gridColumns, choiceDrafts, speciesTiming, onChoiceDraftChange, trackNumericValidation]
   );
 
   const handleColumnWidthChange: GridEventListener<'columnWidthChange'> = useCallback(({ colDef, width }) => {
