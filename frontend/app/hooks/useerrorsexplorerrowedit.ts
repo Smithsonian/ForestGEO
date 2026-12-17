@@ -269,7 +269,7 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
           applyResult = await editFlow.beginEdit(Number(originalRow.coreMeasurementID), diff, {
             dataType: surface,
             censusID: lockAtSave.mutationScope.censusID,
-            includeAppliedFields: !originalRow.isFailedRow
+            ...(originalRow.isFailedRow ? {} : { includeAppliedFields: true })
           });
         } catch (error: unknown) {
           const stillLocked = isSameOperation(lockRef.current, lockAtSave);
