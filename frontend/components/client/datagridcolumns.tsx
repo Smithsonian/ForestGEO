@@ -525,8 +525,7 @@ export function InputChip({ params, selectable }: { params: GridRenderEditCellPa
         autoComplete
         value={selectedValues}
         filterSelectedOptions
-        onChange={(_, newValues, reason) => {
-          if (reason === 'selectOption' && newValues.some(value => !selectedValues.includes(value) && !selectable.includes(value))) return;
+        onChange={(_, newValues) => {
           setSelectedValues(newValues);
           params.api.setEditCellValue({ id: params.id, field: 'attributes', value: newValues.join(';') });
         }}

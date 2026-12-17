@@ -403,6 +403,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
   const { isMountedRef } = useIsMounted();
 
   const apiRef = useGridApiRef();
+  const resizedColumnWidths = useRef(new Map<string, number>());
   const { markCancelled, isDeleteGuarded } = useDeleteAfterCancelGuard();
   const activeCensusID = currentCensus?.dateRanges?.[0]?.censusID;
 
@@ -1478,15 +1479,19 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
     [gridColumns, choiceDrafts, speciesTiming, onChoiceDraftChange]
   );
 
+  const handleColumnWidthChange: GridEventListener<'columnWidthChange'> = useCallback(({ colDef, width }) => {
+    resizedColumnWidths.current.set(colDef.field, width);
+  }, []);
+
   const columns = useMemo(
     () =>
       buildViewDataColumns({ dataColumns, actionsColumn: getGridActionsColumn(), canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips }).map(
         column => {
-          const previous = apiRef.current?.getColumn?.(column.field);
-          return previous?.hasBeenResized ? { ...column, width: previous.width } : column;
+          const width = resizedColumnWidths.current.get(column.field);
+          return width === undefined ? column : { ...column, width };
         }
       ),
-    [apiRef, dataColumns, getGridActionsColumn, canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips]
+    [dataColumns, getGridActionsColumn, canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips]
   );
 
   const filteredColumns = useMemo(
@@ -1727,6 +1732,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
                 density={density}
                 rows={gridRows}
                 columns={filteredColumns}
+                onColumnWidthChange={handleColumnWidthChange}
                 editMode="row"
                 rowModesModel={rowModesModel}
                 onRowModesModelChange={handleRowModesModelChange}
