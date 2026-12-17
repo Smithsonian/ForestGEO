@@ -103,10 +103,10 @@ function deferredResponse(teardownResponse?: Response) {
 }
 
 const posted = (url: string) => requests.filter(request => request.url === url);
+const previewBodies = () => posted(PREVIEW).map(({ init }) => JSON.parse(String(init?.body)));
 const gridReads = () => requests.filter(request => request.url.startsWith(FILTER));
 const infiniteRead = (url: string) => url.includes(`/${INFINITE_DEFAULT_CHUNK}/`);
 const options = [{ SpeciesCode: 'ACRU' }, { SpeciesCode: 'QURU' }];
-const tagFields = ['treeTag', 'stemTag'] as const;
 
 function tagResponse(url: string, rows = [stored]) {
   if (url.startsWith('/api/fetchall/trees/')) return json(rows.map(row => ({ TreeTag: row.treeTag, CensusID: row.censusID })));
@@ -335,8 +335,7 @@ it.each(['partial', 'keyboard partial', 'ambiguous', 'later addition', 'reused p
     if (save) await user.click(save);
     const confirm = screen.queryByRole('button', { name: 'Save Changes' });
     if (confirm) await user.click(confirm);
-    const previews = posted(PREVIEW).map(({ init }) => JSON.parse(String(init?.body)));
-    expect(previews, 'no preview after paging').toEqual([]);
+    expect(previewBodies(), 'no preview after paging').toEqual([]);
     return;
   }
   await user.click(screen.getByRole('button', { name: 'Retry species choices' }));
@@ -434,7 +433,7 @@ it('keeps a dragged width through Codes publication and allows only removal afte
 });
 
 async function expectTagOptions(user: User, row: typeof ROW, absent?: typeof ROW) {
-  for (const tag of tagFields) {
+  for (const tag of ['treeTag', 'stemTag'] as const) {
     await user.click(within(cell(tag)).getByRole('combobox'));
     expect(await screen.findByRole('option', { name: row[tag] })).toBeVisible();
     if (absent && absent[tag] !== row[tag]) expect.soft(screen.queryByRole('option', { name: absent[tag] })).not.toBeInTheDocument();
@@ -507,9 +506,7 @@ it.each(['ready', 'both tags held', 'tree held', 'empty', 'species last'])('2a r
     else await saveChanges(user);
     expect(await screen.findByRole('dialog', { name: /Review changes.*Measurement #501/ })).toBeVisible();
     expect(screen.getByTestId('edit-preview-field-SpeciesCode')).toHaveTextContent('QURU');
-    expect(posted(PREVIEW).map(({ init }) => JSON.parse(String(init?.body)))).toEqual([
-      expect.objectContaining({ targetID: ROW.coreMeasurementID, newRow: { SpeciesCode: 'QURU' } })
-    ]);
+    expect(previewBodies()).toEqual([expect.objectContaining({ targetID: ROW.coreMeasurementID, newRow: { SpeciesCode: 'QURU' } })]);
     expect(posted(APPLY)).toHaveLength(0);
     if (scenario !== 'tree held') return;
     await user.click(screen.getByTestId('edit-preview-apply'));
@@ -526,8 +523,7 @@ it.each(['ready', 'both tags held', 'tree held', 'empty', 'species last'])('2a r
 it('rechecks a stale bound choice at confirmation and restores the whole row', async () => {
   const update = deferredResponse(json(options));
   const { user } = renderGrid();
-  const input = await openSpeciesEditor(user);
-  await selectSpecies(user, input);
+  await selectSpecies(user, await openSpeciesEditor(user));
   await user.type(within(cell('treeTag')).getByRole('combobox'), 'X');
   const confirm = await openSaveConfirmation(user);
   overrideResponses(url => (url.startsWith(SPECIES) ? update.promise : undefined));
@@ -550,8 +546,7 @@ it('rechecks a stale bound choice at confirmation and restores the whole row', a
 
 it('routes an explicit species clear through the invalid-clear policy without a sibling write', async () => {
   const { user } = renderGrid();
-  const input = await openSpeciesEditor(user);
-  await user.clear(input);
+  await user.clear(await openSpeciesEditor(user));
   await user.type(within(cell('treeTag')).getByRole('combobox'), 'X');
   await saveChanges(user);
   expect(await screen.findByText('Field "SpeciesCode" cannot be cleared')).toBeVisible();
@@ -1795,8 +1790,8 @@ it('settles a replaced SWR read and completes its replacement even when frame ca
   expect(writes).toBe(1);
 });
 
-it('selects the tree tag and focuses Stem Tag on Enter after picking a suggestion', async () => {
-  overrideResponses(url => (url.startsWith('/api/fetchall/trees/') ? json([{ TreeTag: '045678', CensusID: ROW.censusID }]) : undefined));
+it('selects and advances on Tree Tag Enter, then keeps unrelated choices out of the list on Tab', async () => {
+  overrideResponses(url => (url.startsWith('/api/fetchall/trees/') ? tagResponse(url, [ROW, { ...ROW, treeTag: '045678' }]) : undefined));
   const { user } = renderGrid();
   await waitFor(() => expect(cell('treeTag')).toBeInTheDocument());
   await user.dblClick(cell('treeTag'));
@@ -1811,4 +1806,9 @@ it('selects the tree tag and focuses Stem Tag on Enter after picking a suggestio
   await user.keyboard('{Enter}');
   expect(within(cell('treeTag')).getByRole('combobox'), 'Enter selects the highlighted tree tag').toHaveValue('045678');
   expect(within(cell('stemTag')).getByRole('combobox'), 'Enter advances focus to Stem Tag').toHaveFocus();
+  await user.click(input);
+  fireEvent.input(input, { target: { value: '100021A' } });
+  expect(screen.queryAllByRole('option')).toHaveLength(0);
+  fireEvent.keyDown(input, { key: 'Tab' });
+  expect(screen.queryAllByRole('option').map(option => option.textContent)).toEqual([]);
 });
