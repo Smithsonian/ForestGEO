@@ -4,7 +4,7 @@
  * Each test isolates one behaviour: happy path field mapping, stable
  * TempMeasurementID indexing across multiple measurements, attribute
  * pass-through without marker filtering, subspecies taxonomy, and skip
- * behaviour for rows that fail the IsValidated/IsActive gate.
+ * behaviour for rows that are not yet validated or are inactive.
  *
  * Tests are verbose by design so test output is useful for debugging
  * failures against the live schema.
@@ -360,10 +360,12 @@ describe('selectMeasurements', () => {
   });
 
   // -------------------------------------------------------------------------
-  // Filter: IsValidated = FALSE
+  // IsValidated = FALSE: failed validation, still exported
   // -------------------------------------------------------------------------
 
-  it('excludes measurements where IsValidated = FALSE', async () => {
+  it('selects a measurement that failed validation (IsValidated = FALSE) with its attributes', async () => {
+    // Validation errors cannot always be resolved after the fact, so a flagged
+    // measurement is still published; only one never validated is left out.
     await conn.query('UPDATE coremeasurements SET IsValidated = FALSE WHERE CoreMeasurementID = 1');
 
     const { measurementRows, attributeRows } = await selectMeasurements(conn, {
@@ -372,8 +374,11 @@ describe('selectMeasurements', () => {
       censusId: CENSUS_ID
     });
 
-    expect(measurementRows, 'unvalidated measurement should be excluded').toHaveLength(0);
-    expect(attributeRows, 'attributes of excluded measurement should also be absent').toHaveLength(0);
+    expect(
+      measurementRows.map(row => row.CoreMeasurementID),
+      'the failed-validation measurement must be selected for the artifact'
+    ).toEqual([1]);
+    expect(attributeRows, 'the selected measurement must keep its attribute').toHaveLength(1);
   });
 
   it('excludes measurements where IsValidated = NULL', async () => {

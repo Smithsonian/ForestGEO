@@ -56,7 +56,7 @@ describe('PublishPreviewCard', () => {
     render(<PublishPreviewCard exportPreview={buildExportPreview()} />);
     expect(screen.getByText(CENSUS_OVERVIEW_TEXT.skipReasonsHeading)).toBeInTheDocument();
     expect(skipReasonRows()).toEqual([
-      ['Not validated', '21'],
+      ['Not yet validated', '21'],
       ['Failed (no stem)', '11']
     ]);
   });

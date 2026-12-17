@@ -56,12 +56,17 @@ export function measurementLinksMatched(aliases: readonly MeasurementLinkAlias[]
   return keyGuards.length === 0 ? 'TRUE' : keyGuards.join(' AND ');
 }
 
-/** The export predicate's row clauses; the census scope and the inner-joined links make up the rest. */
-export const EXPORTABLE_ROW_CONDITION = 'cm.IsValidated = TRUE AND cm.StemGUID IS NOT NULL AND s.IsActive = 1 AND t.IsActive = 1';
+/**
+ * The export predicate's row clauses; the census scope and the inner-joined links make up the rest.
+ * A measurement that failed validation (IsValidated = FALSE) is still exported: some validation errors
+ * cannot be resolved after the fact, and the gate warns about the open errors instead of dropping the row.
+ * Only a measurement no validation run has reached yet (IsValidated IS NULL) is left out.
+ */
+export const EXPORTABLE_ROW_CONDITION = 'cm.IsValidated IS NOT NULL AND cm.StemGUID IS NOT NULL AND s.IsActive = 1 AND t.IsActive = 1';
 
 /**
  * TRUE exactly when a measurement in scope is exportable, over a graph that LEFT JOINs every link.
- * NULL, not FALSE, when cm.IsValidated is NULL: negate it with IS NOT TRUE, never NOT.
+ * It can be NULL when a joined column is NULL: negate it with IS NOT TRUE, never NOT.
  */
 export const EXPORTABLE_IN_MEASUREMENT_GRAPH = `(${measurementLinksMatched(ALL_MEASUREMENT_LINK_ALIASES)}) AND (${EXPORTABLE_ROW_CONDITION})`;
 
