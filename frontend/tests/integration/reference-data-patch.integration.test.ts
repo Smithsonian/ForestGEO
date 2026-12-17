@@ -86,6 +86,8 @@ const EDITED_START_Y = 33.75;
 let setupConnection: Connection | null = null;
 let config: TestDatabaseConfig;
 let schema: string;
+/** The seeded plot: quadrats are read the way the grid reads them, for one plot. */
+let plotID: number;
 
 const connectionManager = ConnectionManager.getInstance();
 
@@ -106,7 +108,7 @@ function memberSession() {
 
 /** Read reference rows through the production GET route (real mapper). */
 async function readReferenceRows(dataType: string): Promise<ReferenceRow[]> {
-  const slugs = [schema, READ_PAGE, READ_PAGE_SIZE];
+  const slugs = [schema, READ_PAGE, READ_PAGE_SIZE, String(plotID)];
   const request = new NextRequest(`http://localhost/api/fixeddata/${dataType}/${slugs.join('/')}`);
   const response = await GET(request, { params: Promise.resolve({ dataType, slugs }) });
   expect(response.status, `GET ${dataType} should return OK`).toBe(HTTPResponses.OK);
@@ -141,6 +143,7 @@ beforeAll(async () => {
   setupConnection = setup.connection;
   config = setup.config;
   schema = config.database;
+  plotID = setup.testData.plots[0].plotID;
 }, 90000);
 
 beforeEach(() => {

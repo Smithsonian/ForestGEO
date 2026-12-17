@@ -132,5 +132,9 @@ export const SCHEMA_MIGRATION_MANIFEST: readonly MigrationManifestEntry[] = [
   {
     id: '2026-12-08-02-repair-new-stem-statistics-queries',
     file: 'schema-contract-repair/2026-12-08-02-repair-new-stem-statistics-queries.sql'
+  },
+  {
+    id: '2026-12-11-01-drop-quadrats-site-wide-signature-index',
+    file: 'schema-contract-repair/2026-12-11-01-drop-quadrats-site-wide-signature-index.sql'
   }
 ] as const;
