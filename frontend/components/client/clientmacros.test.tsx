@@ -236,6 +236,51 @@ describe('selectableAutocomplete', () => {
     const column = { field: 'codes' } as GridColDef;
     const selectableOpts = { codes: ['A', 'B', 'C'] };
 
+    it.each([
+      { typed: 'A', option: 'A', keys: '{Enter}' },
+      { typed: 'B', option: 'BC', keys: '{ArrowDown}{Tab}' }
+    ])('adds the $option chip with $keys after typing $typed', async ({ typed, option, keys }) => {
+      const user = userEvent.setup();
+      const commit = vi.fn();
+
+      function Harness() {
+        const [value, setValue] = React.useState('C');
+        const params = {
+          id: 1,
+          field: 'codes',
+          value,
+          api: {
+            setEditCellValue: ({ value: next }: { value: string }) => {
+              commit(next);
+              setValue(next);
+            }
+          }
+        };
+        return selectableAutocomplete(params, column, { codes: ['A', 'BC', 'C'] });
+      }
+
+      render(<Harness />);
+      await user.type(screen.getByRole('combobox'), typed);
+      expect(screen.getByRole('option', { name: option, exact: true })).toBeVisible();
+      expect(commit).not.toHaveBeenCalled();
+      await user.keyboard(keys);
+
+      expect(commit.mock.calls, 'the keyboard selection should add exactly one code without removing the original').toEqual([[`C;${option}`]]);
+      expect(screen.getByText(option, { exact: true })).toBeVisible();
+      expect(screen.getByText('C', { exact: true })).toBeVisible();
+    });
+
+    it('calls the code choices focus callback when the input receives focus with no options', async () => {
+      const { params } = buildParams({ field: 'codes', value: 'C' });
+      render(selectableAutocomplete(params, column, { codes: [] }));
+      const input = screen.getByRole('combobox');
+
+      await userEvent.click(input);
+
+      expect(input).toHaveFocus();
+      expect(focus).toHaveBeenCalledTimes(1);
+    });
+
     it('commits the remaining ";"-joined string when a chip is removed, and "" when the last chip is removed', () => {
       const { params, setEditCellValue } = buildParams({ field: 'codes', value: 'A;B' });
       const { rerender } = render(selectableAutocomplete(params, column, selectableOpts));
@@ -254,14 +299,23 @@ describe('selectableAutocomplete', () => {
       expect(setEditCellValue).toHaveBeenLastCalledWith({ id: 1, field: 'codes', value: '' });
     });
 
-    it('never commits a partial search string typed into the codes input', () => {
+    it.each(['Tab', 'click away'])('never commits a partial code search on %s without explicit selection', async exit => {
+      const user = userEvent.setup();
       const { params, setEditCellValue } = buildParams({ field: 'codes', value: 'A' });
-      render(selectableAutocomplete(params, column, { codes: ['A', 'BC'] }));
+      render(
+        <>
+          {selectableAutocomplete(params, column, { codes: ['A', 'BC'] })}
+          <button type="button">Leave editor</button>
+        </>
+      );
       const input = screen.getByRole('combobox');
 
-      fireEvent.change(input, { target: { value: 'B' } });
+      await user.type(input, 'B');
       expect(screen.getByRole('option', { name: 'BC' })).toBeVisible();
-      fireEvent.blur(input);
+      const leave = screen.getByRole('button', { name: 'Leave editor' });
+      if (exit === 'Tab') await user.tab();
+      else await user.click(leave);
+      expect(leave).toHaveFocus();
       expect(setEditCellValue).not.toHaveBeenCalled();
     });
   });
