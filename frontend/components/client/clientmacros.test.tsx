@@ -1,5 +1,6 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GridColDef } from '@mui/x-data-grid';
 import { loadSelectableOptions, selectableAutocomplete } from './clientmacros';
@@ -92,6 +93,26 @@ describe('selectableAutocomplete', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  describe('2a regression', () => {
+    it.each(['179', '1794'])('commits the typed tree tag %s when clicking away with a different suggestion highlighted', async typed => {
+      const user = userEvent.setup();
+      const { params, setEditCellValue } = buildParams({ field: 'tag', value: '' });
+      render(
+        <>
+          {selectableAutocomplete(params, { field: 'tag' }, { treeTag: ['11794', '1794'] })}
+          <button type="button">Leave editor</button>
+        </>
+      );
+      const input = screen.getByRole('combobox');
+      await user.type(input, typed);
+      expect(input).toHaveValue(typed);
+      expect(await screen.findByRole('option', { name: '11794' })).toBeVisible();
+      expect(setEditCellValue).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: 'Leave editor' }));
+      expect(setEditCellValue.mock.lastCall?.[0]?.value, `clicking away should keep tag ${typed}`).toBe(typed);
+    });
   });
 
   describe('single-value freeSolo field (e.g. spCode)', () => {

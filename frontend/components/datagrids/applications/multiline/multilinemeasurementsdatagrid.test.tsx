@@ -1,12 +1,12 @@
 import React from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { LocalizationProvider } from '@mui/x-date-pickers';
 import { AdapterMoment } from '@mui/x-date-pickers/AdapterMoment';
 import MultilineMeasurementsDataGrid from '@/components/datagrids/applications/multiline/multilinemeasurementsdatagrid';
-import * as clientMacros from '@/components/client/clientmacros';
 
+vi.unmock('@/config/datamapper');
 vi.unmock('@/lib/db/definitions/views');
 vi.unmock('@/lib/db/definitions/zones');
 vi.unmock('@/lib/db/definitions/personnel');
@@ -20,7 +20,16 @@ vi.mock('@/app/contexts/compat-hooks', () => {
 });
 
 const BULKCRUD_ENDPOINT = '/api/bulkcrud';
-const PICK_LIST_OPTIONS = { treeTag: [], stemTag: [], quadratName: ['Q01'], speciesCode: ['ACERRU'], codes: ['A'] };
+const WIRE_CHOICES: Record<string, object[]> = {
+  trees: [
+    { treeTag: '1179', censusID: 1 },
+    { treeTag: '1794', censusID: 1 }
+  ],
+  stems: [{ stemTag: '1', censusID: 1 }],
+  quadrats: [{ quadratName: 'Q01', plotID: 1, isActive: 1 }],
+  species: [{ speciesCode: 'ACERRU' }],
+  attributes: [{ code: 'A', description: 'Alive', status: 'alive' }]
+};
 const NON_ZERO_FIRST_VALUE = '7';
 const TYPED_VALUES = { lx: '1.25', ly: '2.5', dbh: '12.345678', hom: '1.3', description: 'Field note' };
 
@@ -47,23 +56,72 @@ async function typeInto(user: ReturnType<typeof userEvent.setup>, field: string,
   await waitFor(() => expect(cellFor(field).querySelector('input'), `editor stayed open; ${describeCell(field)}`).toBeNull());
 }
 
+function installManualEntryServer(speciesState: 'ready' | 'empty' | 'failed' = 'ready', tagGate?: Promise<void>) {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+    const list = /\/api\/fetchall\/(\w+)\//.exec(String(input))?.[1];
+    if (!list) return Response.json({});
+    if (list === 'trees' || list === 'stems') await tagGate;
+    if (list === 'species' && speciesState === 'failed') return Response.json({ error: 'Unavailable' }, { status: 503 });
+    return Response.json(list === 'species' && speciesState === 'empty' ? [] : WIRE_CHOICES[list]);
+  });
+}
+
+function renderManualEntry() {
+  return render(
+    <LocalizationProvider dateAdapter={AdapterMoment}>
+      <MultilineMeasurementsDataGrid setChangesSubmitted={vi.fn()} setIsSubmittingChanges={vi.fn()} />
+    </LocalizationProvider>
+  );
+}
+
+describe('2a regression', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each(['held tags', 'empty species', 'failed species'] as const)('offers New Row with %s', async scenario => {
+    const tags = Promise.withResolvers<void>();
+    const speciesState = scenario === 'empty species' ? 'empty' : scenario === 'failed species' ? 'failed' : 'ready';
+    const fetchSpy = installManualEntryServer(speciesState, scenario === 'held tags' ? tags.promise : undefined);
+    renderManualEntry();
+    try {
+      expect(fetchSpy.mock.calls.filter(([input]) => String(input).includes('/api/fetchall/species/'))).toHaveLength(1);
+      await waitFor(() => expect(Boolean(screen.queryByRole('button', { name: /New Row/ })), `New Row should be visible with ${scenario}`).toBe(true));
+    } finally {
+      await act(async () => tags.resolve());
+      if (scenario === 'held tags') expect(await screen.findByRole('button', { name: /New Row/ })).toBeEnabled();
+    }
+  });
+
+  it.each([
+    ['Tab', '000TEST', '000TEST'],
+    ['click-away', '000TEST', '000TEST'],
+    ['explicit selection', '179', '1794']
+  ])('retains the tree tag after %s and New Row', async (exit, typed, saved) => {
+    const user = userEvent.setup();
+    installManualEntryServer();
+    renderManualEntry();
+    const newRow = await screen.findByRole('button', { name: /New Row/ });
+    await user.click(newRow);
+    const input = await openEditor(user, 'tag');
+    await user.type(input, typed);
+    expect(input).toHaveValue(typed);
+    if (exit === 'Tab') await user.tab();
+    if (exit === 'explicit selection') await user.click(await screen.findByRole('option', { name: saved }));
+    await user.click(newRow);
+    await waitFor(() => expect(document.querySelectorAll('.MuiDataGrid-row')).toHaveLength(2));
+    expect(cellFor('tag').textContent?.trim(), 'the first row keeps the tag after adding a second row').toBe(saved);
+  });
+});
+
 describe('Manual measurement entry cells (#635)', () => {
   let fetchSpy: MockInstance<typeof fetch>;
-  let optionsSpy: MockInstance<typeof clientMacros.loadSelectableOptions>;
 
   beforeEach(async () => {
-    optionsSpy = vi.spyOn(clientMacros, 'loadSelectableOptions').mockImplementation(async (_site, _plot, _census, setOptions) => setOptions(PICK_LIST_OPTIONS));
-    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({}));
-    render(
-      <LocalizationProvider dateAdapter={AdapterMoment}>
-        <MultilineMeasurementsDataGrid setChangesSubmitted={vi.fn()} setIsSubmittingChanges={vi.fn()} />
-      </LocalizationProvider>
-    );
+    fetchSpy = installManualEntryServer();
+    renderManualEntry();
     await userEvent.click(await screen.findByRole('button', { name: /New Row/ }));
   });
 
   afterEach(() => {
-    optionsSpy.mockRestore();
     fetchSpy.mockRestore();
   });
 

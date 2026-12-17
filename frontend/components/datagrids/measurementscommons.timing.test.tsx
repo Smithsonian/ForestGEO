@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MeasurementsSummaryViewGridColumns } from '@/components/client/datagridcolumns';
 import { VIEW_DATA_TEXT } from '@/config/viewdata';
 import type { InteractionRecord } from '@/lib/telemetry/interaction';
@@ -249,6 +249,74 @@ async function beginReview(user: User) {
   await saveChanges(user);
   return screen.findByTestId('edit-preview-apply');
 }
+
+describe('2a regression', () => {
+  it.each(['ready', 'held'] as const)('reviews an exact typed species while tag responses are %s', async tagState => {
+    const user = userEvent.setup();
+    const normal = respond;
+    const gate = Promise.withResolvers<void>();
+    const lookups: string[] = [];
+    respond = async url => {
+      if (url.startsWith(SPECIES)) {
+        lookups.push('species 200');
+        return json([{ speciesCode: 'ACRU' }, { speciesCode: 'QURU' }]);
+      }
+      for (const [list, row] of [
+        ['trees', { treeTag: ROW.treeTag, censusID: ROW.censusID }],
+        ['stems', { stemTag: ROW.stemTag, censusID: ROW.censusID }]
+      ] as const) {
+        if (!url.startsWith(`/api/fetchall/${list}/`)) continue;
+        lookups.push(list);
+        if (tagState === 'held') await gate.promise;
+        return json([row]);
+      }
+      return normal(url);
+    };
+    render(<Grid />);
+    try {
+      const input = await openSpeciesEditor(user);
+      expect(lookups).toEqual(expect.arrayContaining(['species 200', 'trees', 'stems']));
+      await user.clear(input);
+      await user.type(input, 'QURU');
+      expect(input).toHaveValue('QURU');
+      await user.tab();
+      await saveChanges(user);
+
+      await waitFor(() =>
+        expect(
+          posted(PREVIEW).map(request => JSON.parse(String(request.init?.body))),
+          'one preview for QURU should reach the server before any held tag reply'
+        ).toEqual([expect.objectContaining({ targetID: ROW.coreMeasurementID, newRow: { SpeciesCode: 'QURU' } })])
+      );
+      expect(await screen.findByRole('dialog', { name: /Review changes.*Measurement #501/ })).toBeVisible();
+      expect(screen.getByTestId('edit-preview-field-SpeciesCode')).toHaveTextContent('QURU');
+      expect(posted(APPLY)).toHaveLength(0);
+    } finally {
+      await act(async () => gate.resolve());
+    }
+  });
+
+  it('offers only active quadrats for the selected plot, including a shared name', async () => {
+    const user = userEvent.setup();
+    const normal = respond;
+    respond = url =>
+      url.startsWith('/api/fetchall/quadrats/')
+        ? json([
+            { quadratName: 'Shared', plotID: 1, isActive: 1 },
+            { quadratName: 'Shared', plotID: 2, isActive: 1 },
+            { quadratName: 'Other plot', plotID: 2, isActive: 1 },
+            { quadratName: 'Inactive', plotID: 1 }
+          ])
+        : normal(url);
+    render(<Grid />);
+    await openSpeciesEditor(user);
+    const input = within(cell('quadratName')).getByRole('combobox');
+    await user.click(input);
+    await user.clear(input);
+    expect(await screen.findByRole('option', { name: 'Shared' })).toBeVisible();
+    expect(screen.getAllByRole('option').map(option => option.textContent)).toEqual(['Shared']);
+  });
+});
 
 async function expectRecords(count: number) {
   await waitFor(() => expect(records).toHaveLength(count));

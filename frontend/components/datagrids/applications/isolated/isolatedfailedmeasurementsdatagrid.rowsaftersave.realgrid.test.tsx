@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { mutate, SWRConfig } from 'swr';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,7 +29,7 @@ const PLOT_ID = 48;
 const CENSUS_ID = 71;
 const VALID_SPECIES_CODE = 'DEMO26';
 const INVALID_SPECIES_CODE = 'TYPO26';
-const VALID_QUADRAT = '0101';
+const VALID_QUADRAT = 'Q0101';
 const VALID_CODE = 'M';
 const INVALID_SPECIES_REASON = 'SpCode invalid';
 const EDIT_OPERATION_ID = 51401;
@@ -55,12 +55,17 @@ const ENDPOINTS = {
   species: '/api/fetchall/species/'
 } as const;
 
-vi.mock('@/app/contexts/compat-hooks', () => ({
-  usePlotContext: () => ({ plotID: 48, plotName: 'Rehersal' }),
-  useOrgCensusContext: () => ({ plotCensusNumber: 3, dateRanges: [{ censusID: 71, startDate: '2020-01-01', endDate: '2020-12-31' }] }),
-  useSiteContext: () => ({ schemaName: 'forestgeo_testing', siteName: 'Test Site' }),
-  useQuadratContext: () => undefined
-}));
+vi.mock('@/app/contexts/compat-hooks', () => {
+  const plot = { plotID: 48, plotName: 'Rehersal' };
+  const census = { plotCensusNumber: 3, dateRanges: [{ censusID: 71, startDate: '2020-01-01', endDate: '2020-12-31' }] };
+  const site = { schemaName: 'forestgeo_testing', siteName: 'Test Site' };
+  return {
+    usePlotContext: () => plot,
+    useOrgCensusContext: () => census,
+    useSiteContext: () => site,
+    useQuadratContext: () => undefined
+  };
+});
 vi.mock('@/app/contexts/datavalidityprovider', () => ({ useDataValidityContext: () => ({ triggerRefresh: mocks.triggerRefresh }) }));
 vi.mock('@/config/datamapper', async importOriginal => importOriginal());
 vi.mock('@/lib/db/definitions/core', async importOriginal => importOriginal());
@@ -137,7 +142,17 @@ function previewPlan(targetID: number) {
 
 // A server with three failed rows. Reingesting a corrected row promotes it, so every
 // later page read lists only the rows that are still failed.
-function installFailedRowsServer({ failPageReadsAfterReingest = false }: { failPageReadsAfterReingest?: boolean } = {}) {
+function installFailedRowsServer({
+  failPageReadsAfterReingest = false,
+  rows = STORED_FAILED_ROWS,
+  speciesState = 'ready',
+  tagGate
+}: {
+  failPageReadsAfterReingest?: boolean;
+  rows?: StoredFailedRow[];
+  speciesState?: 'ready' | 'empty' | 'failed';
+  tagGate?: Promise<void>;
+} = {}) {
   const promotedIDs = new Set<number>();
   let previewTargetID: number | null = null;
   const pageReads: string[][] = [];
@@ -146,8 +161,11 @@ function installFailedRowsServer({ failPageReadsAfterReingest = false }: { failP
     const url = String(input);
     const method = init?.method ?? 'GET';
     if (url.includes(ENDPOINTS.editPreview)) {
-      previewTargetID = Number(JSON.parse(String(init?.body)).targetID);
-      return jsonResponse(previewPlan(previewTargetID));
+      const edit = JSON.parse(String(init?.body));
+      previewTargetID = Number(edit.targetID);
+      const plan = previewPlan(previewTargetID);
+      if (edit.newRow.DBH !== undefined) plan.fieldChanges = [{ field: 'DBH', from: '12.34', to: String(edit.newRow.DBH) }];
+      return jsonResponse(plan);
     }
     if (url.includes(ENDPOINTS.editApply)) {
       return jsonResponse({
@@ -161,17 +179,26 @@ function installFailedRowsServer({ failPageReadsAfterReingest = false }: { failP
       promotedIDs.add(Number(url.split('/').pop()));
       return jsonResponse({ message: 'reingested' });
     }
-    if (url.includes(ENDPOINTS.attributes)) return jsonResponse([{ Code: VALID_CODE }]);
-    if (url.includes(ENDPOINTS.trees)) return jsonResponse(ALL_TAGS.map(tag => ({ TreeTag: tag })));
-    if (url.includes(ENDPOINTS.stems)) return jsonResponse([{ StemTag: '1' }]);
-    if (url.includes(ENDPOINTS.quadrats)) return jsonResponse([{ QuadratName: VALID_QUADRAT }]);
-    if (url.includes(ENDPOINTS.species)) return jsonResponse([{ SpeciesCode: VALID_SPECIES_CODE }]);
+    if (url.includes(ENDPOINTS.attributes)) return jsonResponse([{ code: VALID_CODE, description: 'Missing stem', status: 'alive' }]);
+    if (url.includes(ENDPOINTS.trees)) {
+      await tagGate;
+      return jsonResponse(rows.map(row => ({ treeTag: row.Tag, censusID: CENSUS_ID })));
+    }
+    if (url.includes(ENDPOINTS.stems)) {
+      await tagGate;
+      return jsonResponse([{ stemTag: '1', censusID: CENSUS_ID }]);
+    }
+    if (url.includes(ENDPOINTS.quadrats)) return jsonResponse([{ quadratName: VALID_QUADRAT, plotID: PLOT_ID, isActive: 1 }]);
+    if (url.includes(ENDPOINTS.species)) {
+      if (speciesState === 'failed') return jsonResponse({ error: 'Unavailable' }, 503);
+      return jsonResponse(speciesState === 'empty' ? [] : [{ speciesCode: VALID_SPECIES_CODE }]);
+    }
     if (url.includes(ENDPOINTS.failedMeasurementsPage) || url.includes(ENDPOINTS.failedMeasurementsFilteredPage)) {
       if (failPageReadsAfterReingest && promotedIDs.size > 0) {
         pageReads.push([`HTTP ${STATUS_INTERNAL_SERVER_ERROR}`]);
         return jsonResponse({ error: 'Failed to retrieve data' }, STATUS_INTERNAL_SERVER_ERROR);
       }
-      const stillFailed = STORED_FAILED_ROWS.filter(row => !promotedIDs.has(Number(row.FailedMeasurementID)));
+      const stillFailed = rows.filter(row => !promotedIDs.has(Number(row.FailedMeasurementID)));
       pageReads.push(stillFailed.map(row => String(row.Tag)));
       return failedMeasurementsPage(stillFailed);
     }
@@ -204,6 +231,10 @@ function secondRowUpdateAttempts(): string[] {
 
 function rowForTag(tag: string): HTMLElement {
   return screen.getByRole('row', { name: new RegExp(tag) });
+}
+
+function requestsFor(path: string) {
+  return vi.mocked(fetch).mock.calls.filter(([input]) => String(input).includes(path));
 }
 
 interface RenderedFailedRow {
@@ -273,8 +304,75 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  // Each test starts from a server with three failed rows; drop the shared cache's copy.
-  await mutate(() => true, undefined, { revalidate: false });
+  cleanup();
+  await mutate(() => true, undefined, { revalidate: true });
+});
+
+describe('2a regression', () => {
+  it.each(['held tags', 'empty species', 'failed species'] as const)('shows failed rows with %s', async scenario => {
+    const tags = Promise.withResolvers<void>();
+    const speciesState = scenario === 'empty species' ? 'empty' : scenario === 'failed species' ? 'failed' : 'ready';
+    const server = installFailedRowsServer({ speciesState, tagGate: scenario === 'held tags' ? tags.promise : undefined });
+    renderFixFailedRowsGrid();
+    try {
+      await waitFor(() => expect(requestsFor(ENDPOINTS.species)).toHaveLength(1));
+      await waitFor(() =>
+        expect(
+          renderedFailedRows().map(row => row.tag),
+          `failed rows should be visible with ${scenario}`
+        ).toEqual(ALL_TAGS)
+      );
+    } finally {
+      await act(async () => tags.resolve());
+      if (scenario === 'held tags') {
+        await waitFor(() => expect(renderedFailedRows().map(row => row.tag)).toEqual(ALL_TAGS));
+        expect(server.pageReads).toEqual([ALL_TAGS]);
+      }
+    }
+    expect(server.pageReads).toEqual([ALL_TAGS]);
+    expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(0);
+  });
+
+  it.each([
+    ['uppercase', VALID_SPECIES_CODE, VALID_QUADRAT],
+    ['lowercase species', VALID_SPECIES_CODE.toLowerCase(), VALID_QUADRAT],
+    ['lowercase quadrat', VALID_SPECIES_CODE, VALID_QUADRAT.toLowerCase()]
+  ])('treats %s as an available choice when saving a failed row', async (choice, species, quadrat) => {
+    const tag = ALL_TAGS[0];
+    const row = {
+      ...storedFailedRow(91026, tag),
+      SpCode: species,
+      Quadrat: quadrat,
+      OriginalFailureReasons: null,
+      CurrentFailureReasons: null,
+      FailureReasons: null,
+      Description: ''
+    };
+    const server = installFailedRowsServer({ rows: [row] });
+    renderFixFailedRowsGrid();
+    const element = await screen.findByRole('row', { name: new RegExp(tag) });
+    expect(server.pageReads).toEqual([[tag]]);
+    const invalidCells = Array.from(element.querySelectorAll<HTMLElement>('[data-field="spCode"], [data-field="quadrat"]'))
+      .filter(cell => within(cell).queryByTestId('ErrorOutlineIcon') || within(cell).queryByText(/invalid/i))
+      .map(cell => cell.textContent);
+    const user = userEvent.setup();
+    await user.click(within(element).getByRole('menuitem', { name: /Edit this row/i }));
+    const dbh = within(element.querySelector<HTMLElement>('[data-field="dbh"]')!).getByRole('textbox', { name: 'edit measurements input' });
+    await user.clear(dbh);
+    await user.type(dbh, '15');
+    await user.click(within(element).getByRole('menuitem', { name: /Save your changes/i }));
+    await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
+    await user.click(await screen.findByTestId('edit-preview-apply'));
+    expect(await screen.findByText(ROW_UPDATED_MESSAGE)).toBeVisible();
+    expect(requestsFor(ENDPOINTS.editPreview).map(([, init]) => JSON.parse(String(init?.body)).newRow)).toEqual([{ DBH: 15 }]);
+    expect(
+      {
+        invalidCells,
+        reingestRequests: requestsFor(ENDPOINTS.reingestSingleFailure).map(([input]) => String(input).split('/').at(-1))
+      },
+      `${choice} should pass membership and allow one reingestion`
+    ).toEqual({ invalidCells: [], reingestRequests: ['91026'] });
+  });
 });
 
 describe('Fix Failed Rows after a save promotes a row (#514)', () => {
@@ -286,6 +384,7 @@ describe('Fix Failed Rows after a save promotes a row (#514)', () => {
     renderFixFailedRowsGrid();
     const user = userEvent.setup();
     await waitFor(() => expect(renderedFailedRows().map(row => row.tag)).toEqual(ALL_TAGS));
+    expect(server.pageReads).toEqual([ALL_TAGS]);
     console.log('[#514 fix failed rows] before save', JSON.stringify(renderedFailedRows()));
 
     await correctSpeciesAndSave(user, promotedTag);
@@ -325,6 +424,7 @@ describe('Fix Failed Rows after a save promotes a row (#514)', () => {
     renderFixFailedRowsGrid();
     const user = userEvent.setup();
     await waitFor(() => expect(renderedFailedRows().map(row => row.tag)).toEqual(ALL_TAGS));
+    expect(server.pageReads).toEqual([ALL_TAGS]);
 
     await correctSpeciesAndSave(user, promotedTag);
     const refreshFailedNotice = `Changes were saved, but ${GRID_REFRESH_FAILED_MESSAGE.toLowerCase()}`;
