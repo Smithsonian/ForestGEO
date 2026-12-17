@@ -152,7 +152,7 @@ async function insertKnownTotalsFixture(conn: Connection): Promise<void> {
     { id: MISSING_LINK_ROW_IDS.treeSpeciesID, stemGUID: 53, isValidated: true, dbh: 503 },
     { id: MISSING_LINK_ROW_IDS.speciesGenusID, stemGUID: 54, isValidated: true, dbh: 504 },
     { id: MISSING_LINK_ROW_IDS.genusFamilyID, stemGUID: 55, isValidated: true, dbh: 505 },
-    { id: FAILED_UNVALIDATED_ROW_ID, stemGUID: null, isValidated: false, dbh: 601 },
+    { id: FAILED_UNVALIDATED_ROW_ID, stemGUID: null, isValidated: null, dbh: 601 },
     { id: UNVALIDATED_ROW_ID, stemGUID: SEED_STEM_GUID, isValidated: null, dbh: 602 },
     { id: MISSING_SPECIES_CODE_ROW_IDS[0], stemGUID: 71, isValidated: true, dbh: 701 },
     { id: MISSING_SPECIES_CODE_ROW_IDS[1], stemGUID: 71, isValidated: true, dbh: 702 },

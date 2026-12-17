@@ -13,7 +13,7 @@ This page covers when to use the feature, what each option does, what the artifa
 
 Use **Publish census** when a census has completed application-side validation and is ready to become part of the Smithsonian database.
 
-The publish flow is intended for finished census data only. If a census still has unresolved validation or upload errors, fix those records in the ForestGEO app before generating the SQL artifact.
+The publish flow is intended for finished census data only: run validations on the whole census first. Validation errors do not stop a publish. A measurement that failed validation is published as it is, and the modal lists it as a warning, because some validation errors cannot be resolved after the census. Resolve the ones you can in **Census Hub -> Errors** before publishing.
 
 ---
 
@@ -34,14 +34,14 @@ When one of these fails, the modal returns a structured list of disqualifying `C
 
 **These warn, and the publish proceeds.** Five of them name rows the artifact **leaves out**; the export already filters them, so nothing broken is sent:
 
-- `not-validated`: `IsValidated` is `FALSE` or `NULL`
+- `not-validated`: no validation run has reached the measurement yet (`IsValidated` is `NULL`)
 - `no-stem-guid`: `StemGUID IS NULL` (an app-side failure marker)
 - `inactive-join`: the joined stem or tree is inactive (`IsActive = 0`)
 - `missing-link`: the stem's tree, quadrat, species, genus or family link is missing, so the measurement cannot be joined to its taxonomy. The warning states how many measurements are left out.
 - `unresolved-error`: a row the artifact leaves out, for any reason, that also carries an unresolved `measurement_error_log` entry
 
 :::caution
-`exported-with-unresolved-error` is different. The export selects on `IsValidated = TRUE` and does not consult `measurement_error_log`, so a measurement that is validated **and** still carries an unresolved error **is included in the artifact**. Resolve those rows in **Census Hub -> Errors** before running the artifact against the Smithsonian database, or accept that they will land.
+`exported-with-unresolved-error` is different. Every validated measurement is exported, whether it passed or failed validation, so a measurement that still carries an unresolved error **is included in the artifact**. The warning lists those rows. Resolve the ones you can in **Census Hub -> Errors** before running the artifact against the Smithsonian database; the rest land as they are.
 :::
 
 ### 2. Publishing less than half of a census needs your confirmation
@@ -208,12 +208,12 @@ The modal returns a structured list of failure kinds with the first 20 `CoreMeas
 | `missing-taxonomy-fields` | Blocks | The species row is missing `SpeciesCode`, which the destination needs for mnemonic lookup. Fix it in **Stem & Plot Details -> All Taxonomies**. |
 | `string-too-long` | Blocks | A destination-bound value exceeds the Smithsonian DB column width. Shorten the offending field. |
 | `zero-exportable-rows` | Blocks | No measurements remain after applying all filters. Verify the census, plot, and validated state. |
-| `not-validated` | Warns; rows excluded | Re-run validation in the app for those rows, then re-publish to include them. |
+| `not-validated` | Warns; rows excluded | No validation run has reached these rows. Run validations in the app, then re-publish to include them. |
 | `no-stem-guid` | Warns; rows excluded | App-side failure marker. The row needs re-ingestion, then a re-publish to include it. |
 | `inactive-join` | Warns; rows excluded | The joined stem or tree is inactive. Restore or remove the measurement. |
 | `missing-link` | Warns; rows excluded | The warning gives the exact count. A species without a genus, or a genus without a family, is fixed in **Stem & Plot Details -> All Taxonomies**. A stem without a tree or quadrat needs its measurements corrected or re-uploaded. Then re-publish to include the rows. |
 | `unresolved-error` | Warns; rows excluded | The row is left out of the artifact and also has an unresolved error. Resolve it in **Census Hub -> Errors**. |
-| `exported-with-unresolved-error` | Warns; **rows still exported** | Resolve the rows in **Census Hub -> Errors** before running the artifact, or they will be loaded as-is. |
+| `exported-with-unresolved-error` | Warns; **rows still exported** | The rows failed validation or still have an open error. Resolve what you can in **Census Hub -> Errors** before running the artifact; the rest are loaded as they are. |
 | `insufficient-exportable-rows` | Warns; needs confirmation | Fewer than half the active measurements are exportable. Tick the confirmation to publish anyway, or resolve the warnings above first. |
 
 ### "Expected exactly one Census row for PlotID=N, PlotCensusNumber=X; found 0"

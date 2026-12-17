@@ -567,7 +567,7 @@ class WorldBuilder {
     addWitness(WITNESS_ROW_IDS.W2, { isValidated: null });
     addWitness(WITNESS_ROW_IDS.W3, { description: DESCRIPTION_FILLER.repeat(CTFS_WIDTH.dbhComments) });
     addWitness(WITNESS_ROW_IDS.W4, { treeId: WITNESS_DANGLING_TREE_ID, stemIsActive: false });
-    addWitness(WITNESS_ROW_IDS.W5, { isValidated: false, speciesId: WITNESS_REFERENCE.danglingFamilySpeciesId });
+    addWitness(WITNESS_ROW_IDS.W5, { isValidated: null, speciesId: WITNESS_REFERENCE.danglingFamilySpeciesId });
     addWitness(WITNESS_ROW_IDS.W6, { rawCodes: '\tLI ; ZZ ', attributeCodes: [ACTIVE_ATTRIBUTE_CODE] });
     world.censuses.push(census);
   }
@@ -743,7 +743,8 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
       longerThan(family?.family, CTFS_WIDTH.taxonomyName) ||
       row.attributeCodes.some(code => longerThan(code, CTFS_WIDTH.tsmCode)));
   // The export ignores DeletedAt; only IsActive excludes a stem or tree.
-  const exportable = fullChain && row.isValidated === true && row.stemGUID !== null && stem?.isActive === true && tree?.isActive === true;
+  // A measurement that failed validation is exported; only one no validation run has reached is left out.
+  const exportable = fullChain && row.isValidated !== null && row.stemGUID !== null && stem?.isActive === true && tree?.isActive === true;
   const hasUnresolvedError = row.errorLogs.some(log => !log.isResolved);
   const missingLink = row.stemGUID !== null && !fullChain;
   const omittedStemCodes =
@@ -753,7 +754,7 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
       .map(code => code.trim())
       .some(code => code !== '' && !(row.attributeCodes.includes(code) && world.activeAttributeCodes.has(code)));
   const flags: Record<ModelledRowKind, boolean> = {
-    'not-validated': row.isValidated !== true,
+    'not-validated': row.isValidated === null,
     'unresolved-error': hasUnresolvedError && !exportable,
     'exported-with-unresolved-error': hasUnresolvedError && exportable,
     'no-stem-guid': row.stemGUID === null,
@@ -765,7 +766,7 @@ function judgeRow(world: World, row: MeasurementRow): RowVerdict {
     'omitted-stem-codes': omittedStemCodes
   };
   const namedSkipReasons = {
-    'not-validated': row.isValidated !== true,
+    'not-validated': row.isValidated === null,
     'no-stem-guid': row.stemGUID === null,
     'inactive-stem-or-tree': (stem !== undefined && !stem.isActive) || (tree !== undefined && !tree.isActive),
     'missing-link': missingLink
@@ -876,6 +877,9 @@ function uncoveredFeatures(world: World): string[] {
       if (row.attributeCodes.filter(code => code !== null && !world.activeAttributeCodes.has(code)).length >= 2) covered.add('a row with two unknown codes');
       if (row.errorLogs.filter(log => !log.isResolved).length >= 2) covered.add('a row with two unresolved logs');
       if (verdict.exportable && (links.stem?.isDeleted || links.tree?.isDeleted)) covered.add('an exported row on a stem or tree with DeletedAt set');
+      if (verdict.exportable && row.isValidated === false && row.errorLogs.some(log => !log.isResolved)) {
+        covered.add('an exported row that failed validation and has an unresolved error');
+      }
       if (hasEveryLink(links)) {
         covered.add(`description length ${row.description?.length ?? 'NULL'}`);
         covered.add(`species code length ${links.species?.speciesCode?.length ?? 'NULL'}`);
@@ -894,7 +898,7 @@ function uncoveredFeatures(world: World): string[] {
         covered.add('M4 witness: inactive or deleted stem with a dangling TreeID');
       }
       const everyLinkButFamily = links.stem && links.tree && links.quadrat && links.species && links.genus;
-      if (row.isValidated !== true && everyLinkButFamily && states.family === 'dangling') {
+      if (row.isValidated === null && everyLinkButFamily && states.family === 'dangling') {
         covered.add('M5 witness: unvalidated row whose only missing link is a dangling FamilyID');
       }
     }
@@ -913,6 +917,7 @@ function uncoveredFeatures(world: World): string[] {
     'a row with two unknown codes',
     'a row with two unresolved logs',
     'an exported row on a stem or tree with DeletedAt set',
+    'an exported row that failed validation and has an unresolved error',
     ...BOUNDARY_DESCRIPTION_LENGTHS.map(length => `description length ${length}`),
     `species code length ${CTFS_WIDTH.speciesMnemonic}`,
     `species code length ${CTFS_WIDTH.speciesMnemonic + 1}`,

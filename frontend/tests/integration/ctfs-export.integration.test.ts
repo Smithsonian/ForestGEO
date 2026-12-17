@@ -25,7 +25,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createTestDatabase, teardownTestDatabase, DEFAULT_TEST_CONFIG } from '../setup/local-db-setup';
 import { splitSqlFile } from '../../lib/provisioning/sql-runner';
-import { checkFinishedCensus, selectMeasurements, renderArtifact, renderRebuildViewFullTableArtifact } from '../../lib/ctfs-export';
+import {
+  checkFinishedCensus,
+  partitionPreconditionFailures,
+  selectMeasurements,
+  renderArtifact,
+  renderRebuildViewFullTableArtifact
+} from '../../lib/ctfs-export';
 import { MISSING_PLOT_COORDINATE_SCOPE, DESTINATION_PLOT_COORDINATE_TYPE_SCOPE } from '../../lib/csv-to-sql-v2';
 import { testDbServerOptions } from '../setup/test-db-connection';
 
@@ -97,6 +103,10 @@ const HISTORICAL_TREE_TAG = '1';
 const HISTORICAL_NULL_TAG_STEM_ID = 201;
 const HISTORICAL_CENSUS_1_DBH = 10;
 const DESTINATION_LIVING_TSM_ID = 3;
+
+// A validation-source error code for the flagged-measurement publish test; any
+// validation code a run can leave open would do.
+const FLAGGED_VALIDATION_ERROR_CODE = '2';
 
 // ---------------------------------------------------------------------------
 // CTFS DDL + app schema helpers
@@ -408,6 +418,63 @@ describe('ctfs-export E2E: library pipeline → CTFS DB', () => {
     expect(Number(diagnostic![0].n), 'the seed stem has both axes populated, so the diagnostic count is 0').toBe(0);
   });
 
+  it('a measurement that failed validation and still carries its open error is published, with a warning and no block', async () => {
+    // A validation error some sites cannot resolve after the fact must not keep the
+    // measurement out of the Smithsonian database: the row is published and the
+    // operator is warned that it still has an unresolved error.
+    await appConn.query(`UPDATE \`${appSchema}\`.coremeasurements SET IsValidated = FALSE WHERE CoreMeasurementID = 1`);
+    await appConn.query(
+      `INSERT IGNORE INTO \`${appSchema}\`.measurement_errors (ErrorSource, ErrorCode, ErrorMessage) VALUES ('validation', ?, 'DBH shrinkage')`,
+      [FLAGGED_VALIDATION_ERROR_CODE]
+    );
+    await appConn.query(
+      `INSERT INTO \`${appSchema}\`.measurement_error_log (MeasurementID, ErrorID, IsResolved)
+       SELECT 1, ErrorID, 0 FROM \`${appSchema}\`.measurement_errors WHERE ErrorSource = 'validation' AND ErrorCode = ?`,
+      [FLAGGED_VALIDATION_ERROR_CODE]
+    );
+
+    const precondition = await checkFinishedCensus(appConn, { schema: appSchema, plotId: APP_PLOT_ID, censusId: APP_CENSUS_ID });
+    expect(precondition.count, 'the flagged measurement must count as exportable').toBe(1);
+    const reasons = precondition.ok ? [] : precondition.reasons;
+    const { blocking, warnings } = partitionPreconditionFailures(reasons);
+    expect(blocking, `a validation flag must never block the publish; got ${JSON.stringify(blocking)}`).toEqual([]);
+    expect(
+      warnings.map(reason => reason.kind),
+      'the publish must warn that an exported measurement still has an unresolved error, and must not call it not-validated'
+    ).toEqual(['exported-with-unresolved-error']);
+
+    const { measurementRows, attributeRows } = await selectMeasurements(appConn, { schema: appSchema, plotId: APP_PLOT_ID, censusId: APP_CENSUS_ID });
+    expect(
+      measurementRows.map(row => row.CoreMeasurementID),
+      'the flagged measurement must be selected for the artifact'
+    ).toEqual([1]);
+
+    const ctfsSeed = readFileSync(path.resolve(__dirname, '../fixtures/csv-to-sql-v2/seed-census-1.sql'), 'utf8');
+    for (const stmt of splitSqlFile(ctfsSeed)) {
+      if (stmt.sql.trim()) await ctfsConn.query(stmt.sql);
+    }
+    const artifact = renderArtifact({
+      schema: appSchema,
+      appPlotId: APP_PLOT_ID,
+      destinationPlotId: DESTINATION_PLOT_ID,
+      appCensusId: APP_CENSUS_ID,
+      plotCensusNumber: '1',
+      allowReload: false,
+      reloadDryRun: false,
+      generatedAt: new Date(),
+      measurementRows,
+      attributeRows,
+      preconditionWarnings: warnings
+    });
+    await executeCtfsSql(ctfsConn, artifact.sql);
+
+    const [dbhRows] = await ctfsConn.query<mysql.RowDataPacket[]>('SELECT DBH FROM DBH WHERE CensusID = 1');
+    expect(
+      dbhRows.map(row => Number(row.DBH)),
+      'the flagged measurement must land in the Smithsonian DBH table with the DBH the researchers gave'
+    ).toEqual([12.3]);
+  });
+
   // -------------------------------------------------------------------------
   // Missing quadrat origin (#475): PX NULL, PY populated, diagnostic n=1
   // -------------------------------------------------------------------------
@@ -621,14 +688,14 @@ describe('ctfs-export E2E: library pipeline → CTFS DB', () => {
   // -------------------------------------------------------------------------
 
   it('401 branch: checkFinishedCensus rejects when no exportable rows exist (zero-exportable-rows precondition)', async () => {
-    // Request a census that has no exportable rows (IsValidated=FALSE). The
-    // app-db-seed has CensusID=1 fully valid, so we insert a fresh CensusID=3
-    // with an unvalidated measurement.
+    // Request a census that has no exportable rows (IsValidated NULL: no
+    // validation run has reached it). The app-db-seed has CensusID=1 fully
+    // valid, so we insert a fresh CensusID=3 with an unvalidated measurement.
     await appConn.query(
       `INSERT INTO \`${appSchema}\`.census (CensusID, PlotID, PlotCensusNumber, StartDate, EndDate, Description) VALUES (3, 1, 3, '2026-01-01', '2026-12-31', 'Unvalidated')`
     );
     await appConn.query(
-      `INSERT INTO \`${appSchema}\`.coremeasurements (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, Description, IsActive) VALUES (10, 3, 1, FALSE, '2026-06-01', 5.0, 1.3, NULL, 1)`
+      `INSERT INTO \`${appSchema}\`.coremeasurements (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, Description, IsActive) VALUES (10, 3, 1, NULL, '2026-06-01', 5.0, 1.3, NULL, 1)`
     );
 
     const result = await checkFinishedCensus(appConn, {

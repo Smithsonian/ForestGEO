@@ -188,10 +188,10 @@ describe('GET /api/export/ctfs-sql: publish warnings', () => {
       return measurements;
     }
 
-    it.each(DOWNLOAD_MODES)('$label preserves the five-row fixture when V14 rows become eligible', async ({ dryRun }) => {
+    it.each(DOWNLOAD_MODES)('$label exports all five rows and warns about the V14 rows before and after the override', async ({ dryRun }) => {
+      // V14 rows failed validation and are exported anyway: an unresolved validation error never keeps a row out.
       const rows = await seedBadCodeCensus();
-      const excluded = rows.filter(row => row.hasV14);
-      const excludedIds = excluded.map(row => row.id);
+      const flaggedIds = rows.filter(row => row.hasV14).map(row => row.id);
       const expectedPairs = [
         [rows[1].id, 'A'],
         [rows[1].id, 'D'],
@@ -202,15 +202,15 @@ describe('GET /api/export/ctfs-sql: publish warnings', () => {
 
       for (const beforeOverride of [true, false]) {
         if (!beforeOverride) {
-          await conn.query('UPDATE coremeasurements SET IsValidated = TRUE WHERE CoreMeasurementID IN (?)', [excludedIds]);
-          await conn.query('UPDATE measurement_error_log SET IsResolved = 1 WHERE MeasurementID IN (?)', [excludedIds]);
+          await conn.query('UPDATE coremeasurements SET IsValidated = TRUE WHERE CoreMeasurementID IN (?)', [flaggedIds]);
+          await conn.query('UPDATE measurement_error_log SET IsResolved = 1 WHERE MeasurementID IN (?)', [flaggedIds]);
         }
 
         const response = await publish(params, CODE_CENSUS_ID);
         expect(response.status, 'the download needs no additional acknowledgment').toBe(HTTPResponses.OK);
         const artifact = await response.text();
         const warnings = warningsOf(response);
-        const expectedRows = beforeOverride ? rows.filter(row => !row.hasV14) : rows;
+        const expectedRows = rows;
         expect(artifact).toContain(`-- Measurement rows: ${expectedRows.length}\n`);
         expect(artifact).toContain('-- Attribute rows: 4\n');
         expect(artifact).not.toMatch(/A,D|QQ/);
@@ -229,11 +229,14 @@ describe('GET /api/export/ctfs-sql: publish warnings', () => {
           expect(measurements.sort()).toEqual(expectedRows.map(row => [row.id, row.tag]).sort());
           expect(attributes.sort()).toEqual(expectedPairs.sort());
         }
-        const kinds = beforeOverride ? ['not-validated', 'unresolved-error'] : [OMITTED_CODES_KIND];
-        expect(warnings.map(warning => warning.kind)).toEqual(kinds);
+        const kinds = beforeOverride ? ['exported-with-unresolved-error', OMITTED_CODES_KIND] : [OMITTED_CODES_KIND];
+        expect(
+          warnings.map(warning => warning.kind),
+          'flagged rows are exported with a warning for the open error and for the typed codes the export leaves out'
+        ).toEqual(kinds);
         for (const warning of warnings) {
           expect(warning).not.toHaveProperty('blocking');
-          expect(warning.coreMeasurementIds.slice().sort((a, b) => a - b)).toEqual(excludedIds);
+          expect(warning.coreMeasurementIds.slice().sort((a, b) => a - b)).toEqual(flaggedIds);
         }
         if (!beforeOverride) {
           expect(warnings[0].message).toMatch(/\b2 measurements\b/);

@@ -148,7 +148,7 @@ describe('checkFinishedCensus', () => {
       linked?: string;
       omitted?: boolean;
       isActive?: number;
-      isValidated?: boolean;
+      isValidated?: boolean | null;
       stemGUID?: number;
     }
     const cases: CodeCase[] = [
@@ -165,7 +165,8 @@ describe('checkFinishedCensus', () => {
       { name: 'quoted and backslash token', raw: 'A;Q"Q\\Z', linked: 'A', omitted: true },
       { name: '255-character token with a known ten-character prefix', raw: wideCode.padEnd(255, 'Z'), linked: wideCode, omitted: true },
       { name: 'inactive measurement', raw: 'QQ', isActive: 0 },
-      { name: 'unvalidated measurement', raw: 'QQ', isValidated: false },
+      { name: 'measurement no validation run has reached', raw: 'QQ', isValidated: null },
+      { name: 'measurement that failed validation is still exported', raw: 'QQ', isValidated: false, omitted: true },
       { name: 'missing tree', raw: 'QQ', stemGUID: 2 },
       { name: 'inactive stem', raw: 'QQ', stemGUID: 3 },
       ...JS_TRIM_CHARACTERS.map(char => ({ name: `trim U+${char.charCodeAt(0).toString(16)}`, raw: `${char}A${char}`, linked: 'A' })),
@@ -179,7 +180,19 @@ describe('checkFinishedCensus', () => {
     await conn.query(
       `INSERT INTO coremeasurements (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive, RawCodes)
        VALUES ?`,
-      [rows.map(row => [row.id, CENSUS_ID, row.stemGUID ?? 1, row.isValidated ?? true, '2024-07-01', row.id, 1.3, row.isActive ?? 1, row.raw])]
+      [
+        rows.map(row => [
+          row.id,
+          CENSUS_ID,
+          row.stemGUID ?? 1,
+          row.isValidated === undefined ? true : row.isValidated,
+          '2024-07-01',
+          row.id,
+          1.3,
+          row.isActive ?? 1,
+          row.raw
+        ])
+      ]
     );
     await conn.query('INSERT INTO cmattributes (CoreMeasurementID, Code) VALUES ?', [rows.flatMap(row => (row.linked ? [[row.id, row.linked]] : []))]);
 
@@ -209,17 +222,15 @@ describe('checkFinishedCensus', () => {
   // Check 1: not-validated
   // -------------------------------------------------------------------------
 
-  it('fails with not-validated when IsValidated = FALSE', async () => {
+  it('exports a measurement that failed validation and does not report it as not-validated', async () => {
+    // A validation run that flagged the row sets IsValidated = FALSE. Such errors cannot
+    // always be resolved after the fact, so the row is still published.
     await conn.query('UPDATE coremeasurements SET IsValidated = FALSE WHERE CoreMeasurementID = 1');
 
     const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
 
-    expect(result.ok, 'expected ok=false for unvalidated measurement').toBe(false);
-    if (!result.ok) {
-      const failure = result.reasons.find(r => r.kind === 'not-validated');
-      expect(failure, 'not-validated failure should be present').toBeDefined();
-      expect(failure!.coreMeasurementIds, 'should include the unvalidated CoreMeasurementID').toContain(1);
-    }
+    expect(result.ok, 'a failed-validation row with no open error and nothing else wrong leaves the census clean').toBe(true);
+    expect(result.count, 'the failed-validation row must be counted as exportable').toBe(1);
   });
 
   it('fails with not-validated when IsValidated = NULL', async () => {
@@ -276,7 +287,7 @@ describe('checkFinishedCensus', () => {
     await conn.query(
       `INSERT INTO coremeasurements
          (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
-       VALUES (201, 1, 1, FALSE, '2024-07-01', 10.1, 1.3, 1)`
+       VALUES (201, 1, 1, NULL, '2024-07-01', 10.1, 1.3, 1)`
     );
     await logUnresolvedError(201);
 
@@ -599,8 +610,8 @@ describe('checkFinishedCensus', () => {
     await conn.query(
       `INSERT INTO coremeasurements
          (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
-       VALUES (201, 1, 1, FALSE, '2024-07-01', 10.1, 1.3, 1),
-              (202, 1, 1, FALSE, '2024-07-01', 10.2, 1.3, 1)`
+       VALUES (201, 1, 1, NULL, '2024-07-01', 10.1, 1.3, 1),
+              (202, 1, 1, NULL, '2024-07-01', 10.2, 1.3, 1)`
     );
 
     const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
@@ -628,7 +639,7 @@ describe('checkFinishedCensus', () => {
     await conn.query(
       `INSERT INTO coremeasurements
          (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
-       VALUES (201, 1, 1, FALSE, '2024-07-01', 10.1, 1.3, 1)`
+       VALUES (201, 1, 1, NULL, '2024-07-01', 10.1, 1.3, 1)`
     );
 
     const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
@@ -686,8 +697,8 @@ describe('checkFinishedCensus', () => {
     await conn.query(
       `INSERT INTO coremeasurements
          (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
-       VALUES (201, 1, 1, FALSE, '2024-07-01', 10.1, 1.3, 1),
-              (202, 1, 1, FALSE, '2024-07-01', 10.2, 1.3, 1)`
+       VALUES (201, 1, 1, NULL, '2024-07-01', 10.1, 1.3, 1),
+              (202, 1, 1, NULL, '2024-07-01', 10.2, 1.3, 1)`
     );
 
     const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
@@ -707,19 +718,19 @@ describe('checkFinishedCensus', () => {
   // -------------------------------------------------------------------------
 
   it('caps coreMeasurementIds at MAX_DISPLAY_FAILURES even when more rows fail', async () => {
-    // Insert MAX_DISPLAY_FAILURES + 10 invalid measurements (all IsValidated=FALSE).
+    // Insert MAX_DISPLAY_FAILURES + 10 measurements no validation run has reached (IsValidated NULL).
     // Each needs a unique StemGUID; re-use existing stem but add new coremeasurements.
     const extraCount = MAX_DISPLAY_FAILURES + 10;
     for (let i = 2; i <= extraCount + 1; i++) {
       await conn.query(
         `INSERT INTO coremeasurements
            (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
-         VALUES (?, 1, 1, FALSE, '2024-07-01', ?, 1.3, 1)`,
+         VALUES (?, 1, 1, NULL, '2024-07-01', ?, 1.3, 1)`,
         [i + 100, i * 0.1 + 1]
       );
     }
     // Also mark the original row as unvalidated.
-    await conn.query('UPDATE coremeasurements SET IsValidated = FALSE WHERE CoreMeasurementID = 1');
+    await conn.query('UPDATE coremeasurements SET IsValidated = NULL WHERE CoreMeasurementID = 1');
 
     const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
 
@@ -763,7 +774,7 @@ describe('checkFinishedCensus', () => {
     // exportable rows. Under the warn-don't-block policy the zero-rows gate must still
     // run (it no longer short-circuits on the warning), so a would-be empty publish
     // is caught rather than slipping through as a warning-only proceed.
-    await conn.query('UPDATE coremeasurements SET IsValidated = FALSE WHERE CoreMeasurementID = 1');
+    await conn.query('UPDATE coremeasurements SET IsValidated = NULL WHERE CoreMeasurementID = 1');
 
     const result = await checkFinishedCensus(conn, { schema: DB_NAME, plotId: PLOT_ID, censusId: CENSUS_ID });
 
@@ -894,7 +905,7 @@ async function insertBelowCapFixture(conn: Connection): Promise<void> {
             (312, 1, 2, TRUE, '2024-06-02', 42, 1.3, NULL, 1),
             (321, 1, 1, TRUE, '2024-06-02', 51, 1.3, ?, 1),
             (322, 1, 1, TRUE, '2024-06-02', 52, 1.3, ?, 1),
-            (331, 1, 1, FALSE, '2024-06-02', 61, 1.3, NULL, 1),
+            (331, 1, 1, NULL, '2024-06-02', 61, 1.3, NULL, 1),
             (332, 1, NULL, FALSE, '2024-06-02', 62, 1.3, NULL, 1),
             (333, 1, 1, TRUE, '2024-06-02', 63, 1.3, NULL, 1),
             (334, 1, 3, TRUE, '2024-06-02', 64, 1.3, NULL, 1)`,
@@ -979,8 +990,8 @@ describe('countPublishPreconditions', () => {
     await conn.query(
       `INSERT INTO coremeasurements
          (CoreMeasurementID, CensusID, StemGUID, IsValidated, MeasurementDate, MeasuredDBH, MeasuredHOM, IsActive)
-       VALUES (201, 1, 1, FALSE, '2024-07-01', 10.1, 1.3, 1),
-              (202, 1, 1, FALSE, '2024-07-01', 10.2, 1.3, 1)`
+       VALUES (201, 1, 1, NULL, '2024-07-01', 10.1, 1.3, 1),
+              (202, 1, 1, NULL, '2024-07-01', 10.2, 1.3, 1)`
     );
 
     const production = await countPublishPreconditions(conn, publishInput(), isBlockingPreconditionKind);

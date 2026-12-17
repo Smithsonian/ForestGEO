@@ -110,7 +110,7 @@ export type ExportableShortfallKind = Extract<PreconditionFailureKind, 'zero-exp
 export const UNRESOLVED_ERROR_LOG_CONDITION = 'COALESCE(mel.IsResolved, FALSE) = FALSE';
 
 /** Check 1's predicate, never NULL; the export preview's not-validated skip reason reuses it. */
-export const NOT_VALIDATED_CONDITION = 'cm.IsValidated IS NULL OR cm.IsValidated = FALSE';
+export const NOT_VALIDATED_CONDITION = 'cm.IsValidated IS NULL';
 
 /** Check 3's predicate, never NULL; the export preview's no-stem-guid and missing-link skip reasons reuse it. */
 export const NO_STEM_GUID_CONDITION = 'cm.StemGUID IS NULL';
@@ -290,12 +290,11 @@ export const MEASUREMENT_SCOPE_WHERE = 'c.PlotID = ? AND cm.CensusID = ? AND cm.
  * two from drifting.
  */
 export const PRECONDITION_ROW_CHECKS: readonly PreconditionRowCheck[] = [
-  // Check 1: IsValidated IS NOT TRUE
-  // Must use `IS NULL OR = FALSE` rather than `<> TRUE` — SQL three-valued logic
-  // would silently pass NULL through a <> comparison.
+  // Check 1: no validation run has reached the measurement yet (IsValidated IS NULL).
+  // A measurement that failed validation is exported, so it is not counted here.
   {
     kind: 'not-validated',
-    message: 'Measurements not validated (IsValidated is FALSE or NULL)',
+    message: 'Measurements not yet validated (IsValidated is NULL)',
     joinShape: 'measurement-graph',
     links: [],
     condition: NOT_VALIDATED_CONDITION
