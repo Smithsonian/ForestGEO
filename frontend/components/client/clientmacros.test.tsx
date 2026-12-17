@@ -323,5 +323,26 @@ describe('selectableAutocomplete', () => {
       const expected = committed === null ? [] : [[{ id: 1, field: 'codes', value: committed }]];
       expect(setEditCellValue.mock.calls, 'only a complete new code should be committed, exactly once').toEqual(expected);
     });
+
+    it('keeps the original code when Escape dismisses a complete code before Tab', async () => {
+      const user = userEvent.setup();
+      const { params, setEditCellValue } = buildParams({ field: 'codes', value: 'A' });
+      render(
+        <>
+          {selectableAutocomplete(params, column, { codes: ['AM', 'M', 'A'] })}
+          <button type="button">Leave editor</button>
+        </>
+      );
+
+      await user.type(screen.getByRole('combobox'), 'M');
+      expect(screen.getByRole('option', { name: 'M' })).toBeVisible();
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+
+      await user.tab();
+      expect(screen.getByRole('button', { name: 'Leave editor' })).toHaveFocus();
+      expect(setEditCellValue, 'Tab should leave the dismissed code uncommitted').not.toHaveBeenCalled();
+      expect(screen.getByText('A', { exact: true })).toBeVisible();
+    });
   });
 });
