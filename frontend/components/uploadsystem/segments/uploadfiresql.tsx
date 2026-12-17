@@ -2094,7 +2094,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                     throw await buildClientResponseError(response, `processing batch ${fileID}-${batchID}`);
                   }
                   const result = await response.json();
-                  if (result.attemptsNeeded > 0 && result.message !== 'No data found') tagsChanged = true;
+                  if (result.attemptsNeeded > 0) tagsChanged = true;
 
                   // Check if batch was handled internally (moved to failedmeasurements by the procedure)
                   if (result.batchFailedButHandled) {
@@ -2378,6 +2378,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
                 if (sessionVerifyResponse) {
                   const sessionData = await sessionVerifyResponse.json();
                   const processedCount = Number(sessionData.processedCount || 0);
+                  if (processedCount > 0 && filesWithUnconfirmedIngestion.current.has(fileID)) tagsChanged = true;
                   const failedCount = Number(sessionData.failedCount || 0);
                   totalSessionProcessed += processedCount;
                   totalSessionFailed += failedCount + persistedRejectedRows;
@@ -2410,6 +2411,7 @@ const UploadFireSQL: React.FC<UploadFireProps> = ({
               }
             }
 
+            flushTagChoices();
             const totalSessionAccounted = totalSessionProcessed + totalSessionFailed;
 
             if (reconciliationMismatches.length > 0 || unverifiableFiles.length > 0) {
