@@ -17,7 +17,7 @@ vi.unmock('@/lib/db/definitions/taxonomies');
 vi.mock('@/app/contexts/compat-hooks', () => {
   const site = { schemaName: 'testschema', siteName: 'Test Site' };
   const plot = { plotID: 1, plotName: 'Test Plot' };
-  const census = { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] };
+  const census = { plotID: 1, censusIDs: [1], plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] };
   return { useSiteContext: () => site, usePlotContext: () => plot, useOrgCensusContext: () => census };
 });
 
@@ -101,6 +101,14 @@ describe('2a regression', () => {
         await setImmediate();
       });
       await waitFor(() => expect(Boolean(screen.queryByRole('button', { name: /New Row/ })), `New Row should be visible with ${scenario}`).toBe(true));
+      if (scenario === 'held tags') {
+        const user = userEvent.setup();
+        await user.click(screen.getByRole('button', { name: /New Row/ }));
+        const input = await openEditor(user, 'tag');
+        await user.type(input, '000draft');
+        await act(async () => tags.resolve());
+        expect(input).toHaveValue('000draft');
+      }
     } finally {
       await act(async () => tags.resolve());
       if (scenario === 'held tags') expect(await screen.findByRole('button', { name: /New Row/ })).toBeEnabled();
@@ -109,6 +117,8 @@ describe('2a regression', () => {
 
   it.each([
     ['Tab', '000TEST', '000TEST'],
+    ['Shift+Tab', '000TEST', '000TEST'],
+    ['arrow then Tab', '179', '1794'],
     ['click-away', '000TEST', '000TEST'],
     ['explicit selection', '179', '1794']
   ])('retains the tree tag after %s and New Row', async (exit, typed, saved) => {
@@ -122,10 +132,39 @@ describe('2a regression', () => {
     await user.type(input, typed);
     expect(input).toHaveValue(typed);
     if (exit === 'Tab') await user.tab();
+    if (exit === 'Shift+Tab') await user.tab({ shift: true });
+    if (exit === 'arrow then Tab') {
+      expect(await screen.findByRole('option', { name: saved })).toBeVisible();
+      await user.keyboard('{ArrowDown}{ArrowDown}{Tab}');
+    }
     if (exit === 'explicit selection') await user.click(await screen.findByRole('option', { name: saved }));
     await user.click(newRow);
     await waitFor(() => expect(document.querySelectorAll('.MuiDataGrid-row')).toHaveLength(2));
     expect(cellFor('tag').textContent?.trim(), 'the first row keeps the tag after adding a second row').toBe(saved);
+  });
+
+  it('keeps a typed value and selected codes when a failed species lookup recovers', async () => {
+    const user = userEvent.setup();
+    const network = installManualEntryServer('failed');
+    renderManualEntry();
+    const retry = await screen.findByRole('button', { name: 'Retry species choices' });
+    await user.click(screen.getByRole('button', { name: /New Row/ }));
+    const codes = await openEditor(user, 'codes');
+    await user.click(codes);
+    await user.click(await screen.findByRole('option', { name: 'A' }));
+    const input = await openEditor(user, 'spcode');
+    await user.type(input, 'Acerru');
+    const originalFetch = network.getMockImplementation()!;
+    network.mockImplementation((url, init) =>
+      String(url).includes('/api/fetchall/species/') ? Promise.resolve(Response.json(WIRE_CHOICES.species)) : originalFetch(url, init)
+    );
+    await user.click(retry);
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry species choices' })).toBeNull());
+    expect(cellFor('spcode')).toHaveTextContent('Acerru');
+    expect(cellFor('codes')).toHaveTextContent('A');
+    expect(network.mock.calls.filter(([url]) => String(url).includes('/api/fetchall/species/'))).toHaveLength(2);
+    await user.click(screen.getByRole('button', { name: /Discard all changes/ }));
+    expect(document.querySelectorAll('.MuiDataGrid-row')).toHaveLength(0);
   });
 });
 

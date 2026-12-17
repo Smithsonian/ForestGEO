@@ -10,6 +10,7 @@ import MapperFactory from '@/config/datamapper';
 import { ROW_UPDATED_MESSAGE } from '@/components/datagrids/rowmutationmessages';
 import { GRID_REFRESH_FAILED_MESSAGE } from '@/components/datagrids/isolateddatagridcommons';
 import ailogger from '@/ailogger';
+import { invalidateChoices } from '@/lib/query/selectOptions';
 import IsolatedFailedMeasurementsDataGrid from './isolatedfailedmeasurementsdatagrid';
 
 // Issue #514: after a save that promotes one failed row, the Fix Failed Rows grid must
@@ -58,7 +59,7 @@ const ENDPOINTS = {
 
 vi.mock('@/app/contexts/compat-hooks', () => {
   const plot = { plotID: 48, plotName: 'Rehersal' };
-  const census = { plotCensusNumber: 3, dateRanges: [{ censusID: 71, startDate: '2020-01-01', endDate: '2020-12-31' }] };
+  const census = { plotID: 48, censusIDs: [71], plotCensusNumber: 3, dateRanges: [{ censusID: 71, startDate: '2020-01-01', endDate: '2020-12-31' }] };
   const site = { schemaName: 'forestgeo_testing', siteName: 'Test Site' };
   return {
     usePlotContext: () => plot,
@@ -147,11 +148,17 @@ function installFailedRowsServer({
   failPageReadsAfterReingest = false,
   rows = STORED_FAILED_ROWS,
   speciesState = 'ready',
+  attributes = () => jsonResponse([{ code: VALID_CODE, description: 'Missing stem', status: 'alive' }]),
+  species,
+  trees,
   tagGate
 }: {
   failPageReadsAfterReingest?: boolean;
   rows?: StoredFailedRow[];
   speciesState?: 'ready' | 'empty' | 'failed';
+  attributes?: () => Response;
+  species?: () => Response;
+  trees?: () => Promise<Response>;
   tagGate?: Promise<void>;
 } = {}) {
   const promotedIDs = new Set<number>();
@@ -180,10 +187,12 @@ function installFailedRowsServer({
       promotedIDs.add(Number(url.split('/').pop()));
       return jsonResponse({ message: 'reingested' });
     }
-    if (url.includes(ENDPOINTS.attributes)) return jsonResponse([{ code: VALID_CODE, description: 'Missing stem', status: 'alive' }]);
+    if (url.includes(ENDPOINTS.attributes)) return attributes();
     if (url.includes(ENDPOINTS.trees)) {
+      if (trees) return trees();
       await tagGate;
-      return jsonResponse(rows.map(row => ({ treeTag: row.Tag, censusID: CENSUS_ID })));
+      const tagRows = rows.map(row => ({ treeTag: row.Tag, censusID: CENSUS_ID }));
+      return jsonResponse(promotedIDs.size ? [...tagRows, { treeTag: '000FRESH', censusID: CENSUS_ID }] : tagRows);
     }
     if (url.includes(ENDPOINTS.stems)) {
       await tagGate;
@@ -191,6 +200,7 @@ function installFailedRowsServer({
     }
     if (url.includes(ENDPOINTS.quadrats)) return jsonResponse([{ quadratName: VALID_QUADRAT, plotID: PLOT_ID, isActive: 1 }]);
     if (url.includes(ENDPOINTS.species)) {
+      if (species) return species();
       if (speciesState === 'failed') return jsonResponse({ error: 'Unavailable' }, 503);
       return jsonResponse(speciesState === 'empty' ? [] : [{ speciesCode: VALID_SPECIES_CODE }]);
     }
@@ -209,18 +219,24 @@ function installFailedRowsServer({
   return { promotedIDs, pageReads };
 }
 
-function renderFixFailedRowsGrid() {
+function failedRowsView(dedupingInterval: number, second = false) {
   // No SWR provider of its own: the app's grid shares SWR's default cache with
   // invalidateAfter's global mutate, and that shared cache is part of what is under test.
-  render(
-    <SWRConfig value={{ revalidateOnFocus: false, dedupingInterval: 0 }}>
+  return (
+    <SWRConfig value={{ revalidateOnFocus: false, dedupingInterval }}>
       <LocalizationProvider dateAdapter={AdapterMoment}>
-        <div style={{ width: 4200, height: 720 }}>
-          <IsolatedFailedMeasurementsDataGrid />
-        </div>
+        {(second ? ['original', 'second'] : ['original']).map(name => (
+          <div key={name} data-testid={name} style={{ width: 4200, height: 720 }}>
+            <IsolatedFailedMeasurementsDataGrid />
+          </div>
+        ))}
       </LocalizationProvider>
     </SWRConfig>
   );
+}
+
+function renderFixFailedRowsGrid() {
+  return render(failedRowsView(0));
 }
 
 function secondRowUpdateAttempts(): string[] {
@@ -340,6 +356,7 @@ describe('2a regression', () => {
       }
     }
     expect(server.pageReads).toEqual([ALL_TAGS]);
+    await waitFor(() => expect(requestsFor(ENDPOINTS.trees)).toHaveLength(1));
     expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(0);
   });
 
@@ -380,6 +397,16 @@ describe('2a regression', () => {
     const dbh = within(element.querySelector<HTMLElement>('[data-field="dbh"]')!).getByRole('textbox', { name: 'edit measurements input' });
     await user.clear(dbh);
     await user.type(dbh, '15');
+    const field = choice === 'lowercase species' ? 'spCode' : 'quadrat';
+    const original = field === 'spCode' ? species : quadrat;
+    const typed = original[0].toUpperCase() + original.slice(1);
+    if (choice !== 'uppercase') {
+      const cell = within(element.querySelector<HTMLElement>(`[data-field="${field}"]`)!);
+      const input = cell.getByRole('combobox');
+      await user.clear(input);
+      await user.type(input, typed);
+      await user.tab({ shift: true });
+    }
     await user.click(within(element).getByRole('menuitem', { name: /Save your changes/i }));
     await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
     await user.click(await screen.findByTestId('edit-preview-apply'));
@@ -388,7 +415,8 @@ describe('2a regression', () => {
       const { targetID, newRow } = JSON.parse(String(init?.body));
       return { targetID, newRow };
     });
-    expect(previews).toEqual([{ targetID, newRow: { DBH: 15 } }]);
+    const expectedChoice = choice === 'uppercase' ? {} : { [field === 'spCode' ? 'SpCode' : 'Quadrat']: typed };
+    expect(previews).toEqual([{ targetID, newRow: { DBH: 15, ...expectedChoice } }]);
     expect(requestsFor(ENDPOINTS.editApply)).toHaveLength(1);
     expect(
       {
@@ -397,6 +425,136 @@ describe('2a regression', () => {
       },
       `${choice} should pass membership and allow one reingestion`
     ).toEqual({ invalidCells: [], reingestRequests: [String(targetID)] });
+  });
+
+  it.each(['empty', 'failed', 'failed with missing X'] as const)('distinguishes %s code choices when deciding reingestion', async scenario => {
+    const [tag] = ALL_TAGS;
+    const row = {
+      ...storedFailedRow(91026, tag),
+      SpCode: VALID_SPECIES_CODE,
+      DBH: 0,
+      X: scenario === 'failed with missing X' ? -1 : '0.000000',
+      Y: '0.000000',
+      CurrentFailureReasons: null,
+      FailureReasons: null
+    };
+    let recovered = false;
+    installFailedRowsServer({
+      rows: [row],
+      attributes: () =>
+        recovered ? jsonResponse([{ code: VALID_CODE }]) : scenario === 'empty' ? jsonResponse([]) : jsonResponse({ error: 'Unavailable' }, 503)
+    });
+    renderFixFailedRowsGrid();
+    const element = await screen.findByRole('row', { name: new RegExp(tag) });
+    const codeCell = within(element.querySelector<HTMLElement>('[data-field="codes"]')!);
+    const waiting = 'Waiting for choices to check this row.';
+    const retry = await screen.findByRole('button', { name: 'Retry code choices' });
+    expect(requestsFor(ENDPOINTS.attributes)).toHaveLength(1);
+    if (scenario === 'empty') {
+      expect(codeCell.getByText('Invalid Codes')).toBeVisible();
+      expect(within(element).queryByText(waiting)).toBeNull();
+    } else {
+      expect(codeCell.queryByText('Invalid Codes')).toBeNull();
+      expect(within(element).getByText(waiting)).toBeVisible();
+    }
+    const user = userEvent.setup();
+    await user.click(within(element).getByRole('menuitem', { name: /Edit this row/i }));
+    const tagField = within(element.querySelector<HTMLElement>('[data-field="tag"]')!).getByRole('combobox');
+    await user.type(tagField, 'a');
+    const save = within(element).getByRole('menuitem', { name: /Save your changes/i });
+    await user.click(save);
+    if (scenario === 'failed') {
+      expect(screen.queryByRole('button', { name: 'Save Changes' })).toBeNull();
+      expect(tagField).toHaveValue(tag + 'a');
+      expect(requestsFor(ENDPOINTS.editPreview)).toHaveLength(0);
+      recovered = true;
+      await user.click(retry);
+      await waitFor(() => expect(within(element).queryByText(waiting)).toBeNull());
+      expect(requestsFor(ENDPOINTS.attributes)).toHaveLength(2);
+      expect(tagField).toHaveValue(tag + 'a');
+      await user.click(save);
+      recovered = false;
+      await act(() => invalidateChoices({ siteSchema: 'forestgeo_testing' }, ['attributes']));
+      await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
+      expect(requestsFor(ENDPOINTS.editPreview)).toHaveLength(0);
+      expect(tagField).toHaveValue(tag + 'a');
+      recovered = true;
+      await user.click(await screen.findByRole('button', { name: 'Retry code choices' }));
+      await waitFor(() => expect(within(element).queryByText(waiting)).toBeNull());
+      await user.click(save);
+    }
+    await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
+    await user.click(await screen.findByTestId('edit-preview-apply'));
+    expect(await screen.findByText(ROW_UPDATED_MESSAGE)).toBeVisible();
+    expect(requestsFor(ENDPOINTS.editApply)).toHaveLength(1);
+    expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(scenario === 'failed' ? 1 : 0);
+  });
+
+  it('retries a healthy list with a missing reference while preserving the stored reason', async () => {
+    let referenceAdded = false;
+    installFailedRowsServer({
+      rows: STORED_FAILED_ROWS.slice(0, 1),
+      species: () => jsonResponse([{ speciesCode: VALID_SPECIES_CODE }, ...(referenceAdded ? [{ speciesCode: INVALID_SPECIES_CODE }] : [])])
+    });
+    renderFixFailedRowsGrid();
+    const element = await screen.findByRole('row', { name: new RegExp(ALL_TAGS[0]) });
+    expect(await within(element).findByTestId('ErrorOutlineIcon')).toBeVisible();
+    const retry = await screen.findByRole('button', { name: 'Retry species choices' });
+    expect(requestsFor(ENDPOINTS.species)).toHaveLength(1);
+    referenceAdded = true;
+    await userEvent.click(retry);
+    await waitFor(() => expect(within(element).queryByTestId('ErrorOutlineIcon')).toBeNull());
+    expect(requestsFor(ENDPOINTS.species)).toHaveLength(2);
+    expect(element.querySelector('[data-field="currentFailureReasons"]')).toHaveTextContent(INVALID_SPECIES_REASON);
+    expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(0);
+  });
+
+  it.each(['fulfilled', 'rejected'] as const)('shares a fresh tag read after an evicted request is %s', async outcome => {
+    const first = Promise.withResolvers<Response>();
+    const settle = () =>
+      outcome === 'rejected' ? first.reject(new Error('Obsolete tag read')) : first.resolve(jsonResponse([{ treeTag: 'obsolete', censusID: CENSUS_ID }]));
+    installFailedRowsServer({
+      trees: () => (requestsFor(ENDPOINTS.trees).length === 1 ? first.promise : Promise.resolve(jsonResponse([{ treeTag: 'fresh', censusID: CENSUS_ID }])))
+    });
+    const dedupingInterval = 5000;
+    const view = render(failedRowsView(dedupingInterval));
+    const user = userEvent.setup();
+    const [promotedTag, remainingTag] = ALL_TAGS;
+    try {
+      await waitFor(() => expect(requestsFor(ENDPOINTS.trees)).toHaveLength(1));
+      if (outcome === 'fulfilled') {
+        await screen.findByRole('row', { name: new RegExp(promotedTag) });
+        await correctSpeciesAndSave(user, promotedTag);
+        expect(await screen.findByText(ROW_UPDATED_MESSAGE)).toBeVisible();
+        expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(1);
+        view.rerender(failedRowsView(dedupingInterval, true));
+      } else {
+        await act(() => invalidateChoices({ siteSchema: 'forestgeo_testing', plotID: PLOT_ID, censusID: CENSUS_ID }, ['trees']));
+      }
+      await act(async () => {
+        settle();
+        await Promise.allSettled([first.promise]);
+      });
+      if (outcome === 'rejected') view.rerender(failedRowsView(dedupingInterval, true));
+      expect(screen.queryByText('Could not load tree tag choices.')).toBeNull();
+      for (const name of ['original', 'second']) {
+        const container = within(screen.getByTestId(name));
+        const row = await container.findByRole('row', { name: new RegExp(remainingTag) });
+        await user.click(within(row).getByRole('menuitem', { name: /Edit this row/i }));
+        const input = within(row.querySelector<HTMLElement>('[data-field="tag"]')!).getByRole('combobox');
+        await user.click(input);
+        expect(await screen.findByRole('option', { name: 'fresh' })).toBeVisible();
+        expect(screen.queryByRole('option', { name: 'obsolete' })).toBeNull();
+        expect(screen.queryByText('Could not load tree tag choices.')).toBeNull();
+      }
+      expect(requestsFor(ENDPOINTS.trees)).toHaveLength(2);
+    } finally {
+      await act(async () => {
+        settle();
+        await Promise.allSettled([first.promise]);
+      });
+      view.unmount();
+    }
   });
 });
 
@@ -441,6 +599,12 @@ describe('Fix Failed Rows after a save promotes a row (#514)', () => {
       renderedAfterSave.map(row => row.rowID),
       'each row is keyed by its CoreMeasurementID, not by its position on the page'
     ).toEqual(stillFailedTags.map(tag => CORE_MEASUREMENT_ID_BY_TAG.get(tag)));
+    expect(requestsFor(ENDPOINTS.trees)).toHaveLength(1);
+    const remainingRow = rowForTag(stillFailedTags[0]);
+    await user.click(within(remainingRow).getByRole('menuitem', { name: /Edit this row/i }));
+    await user.click(within(remainingRow.querySelector<HTMLElement>('[data-field="tag"]')!).getByRole('combobox'));
+    expect(await screen.findByRole('option', { name: '000FRESH' })).toBeVisible();
+    expect(requestsFor(ENDPOINTS.trees)).toHaveLength(2);
   });
 
   it('keeps the saved row and reports the failed refresh, instead of restoring the stale cached page, when the reread after the save fails', async () => {

@@ -352,6 +352,30 @@ describe('2a regression', () => {
     expect(await screen.findByRole('option', { name: 'M' })).toBeVisible();
     expect(network.requests.flatMap(request => SELECT_LIST.exec(request.url)?.[1] ?? [])).toEqual(['attributes']);
   });
+
+  it('applies and undoes a free code with the original measurement and census while lookup fails', async () => {
+    const user = userEvent.setup();
+    const network = installPageFetch([
+      { ...attributeOptions(), respond: () => jsonResponse({ error: 'Unavailable' }, 503) },
+      ...defaultRoutes({ preview: () => jsonResponse({ ...WARN_PLAN, targetID: 102, fieldChanges: [{ field: 'Attributes', from: 'L', to: 'L;FIELD' }] }) })
+    ]);
+    render(<ErrorsExplorer />);
+    const grid = await findLoadedGrid(GROUP_LABEL);
+    expect(await screen.findByRole('button', { name: 'Retry code choices' })).toBeVisible();
+    await startEdit(user, grid, 102);
+    const input = within(grid).getByRole('combobox');
+    await user.type(input, 'FIELD{Enter}');
+    await user.click(await screen.findByTestId('edit-preview-apply'));
+    await waitFor(() => expect(network.bodiesFor(ROUTES.apply)).toHaveLength(1));
+    expect(network.bodiesFor(ROUTES.preview)).toEqual([
+      expect.objectContaining({ targetID: 102, censusID: SECOND_CENSUS_ID, newRow: { Attributes: 'L;FIELD' } })
+    ]);
+    await user.click(await screen.findByTestId('undo-toast-undo'));
+    await waitFor(() =>
+      expect(network.bodiesFor(ROUTES.revert)).toEqual([expect.objectContaining({ editOperationID: APPLY_RESULT.editOperationID, censusID: SECOND_CENSUS_ID })])
+    );
+    expect(network.requests.flatMap(request => SELECT_LIST.exec(request.url)?.[1] ?? [])).toEqual(['attributes']);
+  });
 });
 
 describe('the page edit lock with the real grid (D-g, D-i, P2-4, P2-8, P2-13)', () => {
