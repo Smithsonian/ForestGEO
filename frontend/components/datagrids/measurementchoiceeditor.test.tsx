@@ -4,28 +4,22 @@ import { expect, it, vi } from 'vitest';
 import { FreeTextChoiceEditor } from './measurementchoiceeditor';
 
 function setupEditor(value: string, options: string[]) {
-  const user = userEvent.setup();
   const commit = vi.fn();
-  const onFocus = vi.fn();
   const editor = (text: string, choices: string[]) => (
     <>
-      <FreeTextChoiceEditor value={text} options={choices} onFocus={onFocus} onCommit={commit} />
+      <FreeTextChoiceEditor value={text} options={choices} onFocus={() => undefined} onCommit={commit} />
       <button>Outside</button>
     </>
   );
   const { rerender } = render(editor(value, options));
-  return {
-    user,
-    commit,
-    input: screen.getByRole('combobox'),
-    update: (text: string, choices: string[]) => rerender(editor(text, choices))
-  };
+  return { user: userEvent.setup(), commit, input: screen.getByRole('combobox'), update: (text: string, choices: string[]) => rerender(editor(text, choices)) };
 }
 
 it.each([
   ['179', ['1179', '1794'], 'Tab'],
   ['1794', ['11794'], 'click'],
   ['0179', ['179'], 'Tab'],
+  ['0179', ['179'], 'Escape then Tab'],
   ['', ['179'], 'click']
 ] as const)('commits %j with suggestions %j on %s', async (value, options, exit) => {
   const { user, commit, input, update } = setupEditor('1', []);
@@ -34,9 +28,15 @@ it.each([
   update('1', [...options]);
   expect(input).toHaveValue(value);
   expect(commit).not.toHaveBeenCalled();
-  if (exit === 'Tab') await user.tab();
-  else await user.click(screen.getByRole('button', { name: 'Outside' }));
+  if (exit === 'Escape then Tab') await user.keyboard('{Escape}');
+  if (exit === 'click') await user.click(screen.getByRole('button', { name: 'Outside' }));
+  else await user.tab();
   expect(commit.mock.calls).toEqual([[value]]);
+  if (exit !== 'click') {
+    await user.click(input);
+    const reopenedOptions = screen.queryAllByRole('option').map(option => option.textContent);
+    expect(reopenedOptions, 'reopened suggestions should include the original choices').toEqual(options);
+  }
   update(value, [...options]);
   expect(commit.mock.calls).toEqual([[value]]);
 });
