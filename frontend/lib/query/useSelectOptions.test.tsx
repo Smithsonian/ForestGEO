@@ -169,6 +169,22 @@ it('enables just codes in codes mode and disables reads when their selected cont
   expect(reads('trees')).toHaveLength(0);
 });
 
+it('disables all choices for the missing schema sentinel despite a stale cookie', async () => {
+  document.cookie = 'schema=forestgeo_testing';
+  try {
+    expect(document.cookie).toContain('schema=forestgeo_testing');
+    const { fetchMock } = transport();
+    const { result } = renderHook(() => useSelectOptions({ schemaName: 'undefined' }, plot, census, 'all'), { wrapper: Isolated });
+    await flush();
+
+    const enabled = lists.filter(list => result.current[list].enabled);
+    expect.soft(enabled, 'no list has a selected schema').toEqual([]);
+    expect(fetchMock, 'missing selection cannot issue a cookie-backed request').not.toHaveBeenCalled();
+  } finally {
+    document.cookie = 'schema=; Max-Age=0';
+  }
+});
+
 it('shows an unavailable species notice without a site selection', () => {
   const { fetchMock } = transport();
   render(<Consumer list="species" siteSelected={false} />, { wrapper: Isolated });
@@ -329,6 +345,46 @@ it.each(lists)('distinguishes delayed, empty, HTTP, invalid JSON and invalid map
   await act(async () => vi.advanceTimersToNextFrame());
   expect(screen.getByLabelText('warm options').textContent).toBe(recovered);
   expect(reads(list), 'a new warm subscriber does not refetch after dedupe').toHaveLength(5);
+});
+
+it.each([
+  { field: 'Description', row: { Description: false } },
+  { field: 'Status', row: { Status: 0 } }
+])('fails code choices with malformed $field and restores metadata on Retry', async ({ row }) => {
+  let rows: unknown[] = [{ Code: 'M', ...row }];
+  const { reads } = transport(() => Response.json(rows));
+  const { result } = renderHook(() => useSelectOptions(site, plot, census, 'codes'), { wrapper: Isolated });
+  await flush();
+
+  expect(reads('attributes')).toHaveLength(1);
+  expect(result.current.attributes, 'malformed metadata fails the list without publishing choices').toMatchObject({
+    status: 'failed',
+    options: [],
+    retryable: true
+  });
+  expect(result.current.attributes.metadata.size).toBe(0);
+
+  rows = fixtures.attributes;
+  await act(async () => result.current.attributes.focus());
+  expect(reads('attributes'), 'a failed list requires explicit Retry').toHaveLength(1);
+  await act(async () => result.current.attributes.retry());
+
+  expect(reads('attributes')).toHaveLength(2);
+  expect(result.current.attributes).toMatchObject({ status: 'ready', options: ['A', 'M'] });
+  expect(result.current.attributes.metadata.get('M')).toEqual({ code: 'M', description: 'Missing', status: 'active' });
+});
+
+it.each([
+  { kind: 'missing', row: {} },
+  { kind: 'null', row: { Description: null, Status: null } }
+])('keeps code choices with $kind metadata', async ({ row }) => {
+  const { reads } = transport(() => Response.json([{ Code: 'M', ...row }]));
+  const { result } = renderHook(() => useSelectOptions(site, plot, census, 'codes'), { wrapper: Isolated });
+  await flush();
+
+  expect(reads('attributes')).toHaveLength(1);
+  expect(result.current.attributes).toMatchObject({ status: 'ready', options: ['M'] });
+  expect(result.current.attributes.metadata.get('M')).toEqual({ code: 'M', description: undefined, status: null });
 });
 
 it('keeps retained choices stale only while refreshing or after a failed retry', async () => {
