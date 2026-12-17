@@ -195,21 +195,35 @@ it('offers Retry for a ready species list with a mismatch', async () => {
   expect(reads('species')).toHaveLength(2);
 });
 
-it('shows failure when an external clear leaves a species Retry incomplete', async () => {
+it.each([
+  { scenario: 'the initiating subscriber still mounted', withdrawInitiator: false },
+  { scenario: 'queued sibling demand and the initiator unmounted', withdrawInitiator: true }
+])('shares an incomplete species Retry failure with $scenario', async ({ withdrawInitiator }) => {
   const retry = deferred();
-  let retryStarted = false;
+  const recovery = deferred();
+  let speciesReads = 0;
   const { reads } = transport(list => {
     if (list !== 'species') return Response.json(fixtures[list]);
-    return retryStarted ? retry.promise.then(response => response.clone()) : Response.json([]);
+    speciesReads++;
+    if (speciesReads === 1) return Response.json([]);
+    if (speciesReads === 2) return retry.promise;
+    return recovery.promise.then(response => response.clone());
   });
-  const test = render(<Consumer list="species" />, { wrapper: DefaultCache });
-  const retryButton = () => screen.getByRole('button', { name: 'Retry species choices' });
+  const surface = (names: string[]) => names.map(name => <Consumer key={name} list="species" name={name} />);
+  const mounted = withdrawInitiator ? ['sibling'] : ['first', 'sibling'];
+  const test = render(surface(['first', 'sibling']), { wrapper: DefaultCache });
+  const failureNotice = 'Could not load species choices.';
+  const retryButtons = () => screen.queryAllByRole('button', { name: 'Retry species choices' });
+  const focus = (name: string) => fireEvent.focus(screen.getByLabelText(`${name} field`));
   try {
-    expect(await screen.findByText('No species choices are available.')).toBeVisible();
+    expect(await screen.findAllByText('No species choices are available.')).toHaveLength(2);
     expect(reads('species')).toHaveLength(1);
-    retryStarted = true;
-    fireEvent.click(retryButton());
-    expect(screen.getByText('Loading species choices…')).toBeVisible();
+    fireEvent.click(retryButtons()[0]);
+    expect(screen.getAllByText('Loading species choices…')).toHaveLength(2);
+    if (withdrawInitiator) {
+      focus('sibling');
+      test.rerender(surface(mounted));
+    }
     expect(reads('species')).toHaveLength(2);
 
     const [url] = reads('species');
@@ -217,23 +231,49 @@ it('shows failure when an external clear leaves a species Retry incomplete', asy
     await act(async () => mutate(key, undefined, { revalidate: false }));
     await act(async () => retry.resolve(Response.json([{ SpeciesCode: 'OBSOLETE' }])));
 
-    expect(screen.getByText('Could not load species choices.')).toBeVisible();
-    expect(retryButton()).toBeEnabled();
-    expect(screen.getByLabelText('first options')).toBeEmptyDOMElement();
-    fireEvent.focus(screen.getByLabelText('first field'));
+    expect.soft(screen.queryAllByText(failureNotice), 'all mounted subscribers show the incomplete Retry failure').toHaveLength(mounted.length);
+    expect.soft(reads('species'), 'queued demand cannot recover a current failure').toHaveLength(2);
+
+    const withLate = [...mounted, 'late'];
+    const readsBeforeMount = reads('species').length;
+    test.rerender(surface(withLate));
     await flush();
-    expect(reads('species')).toHaveLength(2);
+    expect.soft(screen.queryAllByText(failureNotice), 'a late subscriber shares the failure notice').toHaveLength(withLate.length);
+    expect.soft(reads('species'), 'mounting on the failed key does not recover it').toHaveLength(readsBeforeMount);
+    for (const name of withLate) {
+      expect(screen.getByLabelText(`${name} options`)).toBeEmptyDOMElement();
+      const readsBeforeFocus = reads('species').length;
+      focus(name);
+      await flush();
+      expect.soft(reads('species'), `focusing ${name} leaves recovery to Retry`).toHaveLength(readsBeforeFocus);
+    }
+
+    const buttons = retryButtons();
+    expect.soft(buttons, 'all subscribers can explicitly Retry').toHaveLength(withLate.length);
+    for (const button of buttons) expect(button).toBeEnabled();
+    act(() => {
+      for (const button of buttons) fireEvent.click(button);
+    });
+    expect(reads('species'), 'all explicit retries share one read').toHaveLength(3);
+    await act(async () => recovery.resolve(Response.json([{ SpeciesCode: 'FRESH' }])));
+    for (const name of withLate) expect(screen.getByLabelText(`${name} options`)).toHaveTextContent(/^FRESH$/);
+    expect(screen.queryAllByText(failureNotice)).toHaveLength(0);
+    expect(retryButtons()).toHaveLength(0);
+    expect(reads('species')).toHaveLength(3);
   } finally {
-    await act(async () => retry.resolve(Response.json([])));
+    await act(async () => {
+      retry.resolve(Response.json([]));
+      recovery.resolve(Response.json([]));
+    });
     test.unmount();
     await mutate(() => true, undefined, { revalidate: true });
   }
 });
 
 it.each(lists)('distinguishes delayed, empty, HTTP, invalid JSON and invalid mapping for %s and recovers once', async list => {
-  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
   let reply = deferred();
-  const { reads } = transport(current => (current === list ? reply.promise : Response.json(fixtures[current])));
+  const { reads } = transport(current => (current === list ? reply.promise.then(response => response.clone()) : Response.json(fixtures[current])));
   const test = render(<Consumer list={list} />, { wrapper: Isolated });
   const label = labels[list];
   const retry = () => screen.getByRole('button', { name: `Retry ${label} choices` });
@@ -281,12 +321,14 @@ it.each(lists)('distinguishes delayed, empty, HTTP, invalid JSON and invalid map
   for (const button of screen.getAllByRole('button', { name: `Retry ${label} choices` })) fireEvent.click(button);
   await settle(Response.json(fixtures[list]));
   expect(reads(list)).toHaveLength(5);
-  expect(screen.getByLabelText('first options').textContent).toBeTruthy();
-  expect(screen.getByLabelText('late options').textContent).toBe(screen.getByLabelText('first options').textContent);
-  await act(async () => vi.advanceTimersByTimeAsync(6000));
-  test.rerender(<Consumer list={list} name="warm" />);
-  expect(screen.getByLabelText('warm options').textContent).toBeTruthy();
-  expect(reads(list)).toHaveLength(5);
+  const recovered = screen.getByLabelText('first options').textContent;
+  expect(recovered).toBeTruthy();
+  expect(screen.getByLabelText('late options').textContent).toBe(recovered);
+  await act(async () => vi.advanceTimersByTimeAsync(config.dedupingInterval + 1));
+  test.rerender(<Consumer key="warm" list={list} name="warm" />);
+  await act(async () => vi.advanceTimersToNextFrame());
+  expect(screen.getByLabelText('warm options').textContent).toBe(recovered);
+  expect(reads(list), 'a new warm subscriber does not refetch after dedupe').toHaveLength(5);
 });
 
 it('keeps retained choices stale only while refreshing or after a failed retry', async () => {
@@ -395,6 +437,15 @@ it.each(['trees', 'stems'] as const)('fails %s with missing or other census IDs 
   await act(async () => result.current[list].retry());
   expect(result.current[list]).toMatchObject({ status: 'failed', options: [] });
   expect(reads(list)).toHaveLength(2);
+});
+
+it.each(['trees', 'stems'] as const)('rejects a fractional census ID for %s without publishing choices', async list => {
+  const rows = [...fixtures[list], { [fields[list]]: 'FRACTIONAL', CensusID: 6.001 }];
+  const { reads } = transport(current => Response.json(current === list ? rows : fixtures[current]));
+  const { result } = renderHook(useAll, { wrapper: Isolated });
+  await flush();
+  expect(reads(list)).toHaveLength(1);
+  expect(result.current[list], `${list} cannot accept a census ID that rounds into the group`).toMatchObject({ status: 'failed', options: [], stale: false });
 });
 
 it('classifies effective field diffs without treating other edits as tag changes', () => {
