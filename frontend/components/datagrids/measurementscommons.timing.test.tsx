@@ -399,6 +399,25 @@ async function expectRecords(count: number) {
 
 const cell = (field: string, id = ROW.id) => document.querySelector<HTMLElement>(`.MuiDataGrid-row[data-id="${id}"] [data-field="${field}"]`)!;
 
+it('retains the keyboard Save path and DBH draft after Tab from the last editor', async () => {
+  const user = userEvent.setup();
+  stored = { ...ROW, attributes: '', measurementDate: '' };
+  const plan = { ...PLAN, fieldChanges: [{ field: 'MeasuredDBH', from: ROW.measuredDBH, to: 13 }], speciesCorrection: undefined };
+  overrideResponses(url => (url === PREVIEW ? editResponse(url, plan) : undefined));
+  render(<Grid />);
+  await screen.findByRole('menuitem', { name: VIEW_DATA_TEXT.editRow });
+  await user.dblClick(cell('measuredDBH'));
+  await enterDbh(user, '13');
+  await user.tab();
+  if (!screen.queryByRole('button', { name: 'Save Changes' })) await user.keyboard('{Enter}{Enter}');
+  const confirm = await screen.findByRole('button', { name: 'Save Changes' });
+  await user.tab();
+  expect(confirm).toHaveFocus();
+  await user.keyboard('{Enter}');
+  await waitFor(() => expect(posted(PREVIEW).map(({ init }) => JSON.parse(String(init?.body)).newRow)).toEqual([{ MeasuredDBH: 13 }]));
+  expect(await screen.findByTestId('edit-preview-field-MeasuredDBH')).toHaveTextContent('13');
+});
+
 it('keeps the first printable Tree Tag keystroke through Tab and preview', async () => {
   const user = userEvent.setup();
   render(<Grid />);
