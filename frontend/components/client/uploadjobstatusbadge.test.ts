@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createElement } from 'react';
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { JOB_POLL_INTERVAL_MS, selectVisibleJobs, summarizeJobs, type UploadJobSummary } from './uploadjobstatusbadge';
 import UploadJobStatusBadge from './uploadjobstatusbadge';
 import { registerSubmittedUploadJob, resetUploadJobCompletionTrackerForTests } from '@/components/uploadsystemhelpers/uploadjobcompletiontracker';
+import { mutate } from 'swr';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
 import ailogger from '@/ailogger';
 import { UPLOAD_JOB_BUSY_CODE, UPLOAD_JOB_BUSY_MESSAGE, UPLOAD_JOB_CANCEL_REFUSED_CODE, UPLOAD_JOB_CANCEL_REFUSED_MESSAGE } from '@/lib/background-jobs/types';
 
@@ -15,6 +17,8 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
+
+vi.unmock('@/config/datamapper');
 
 const NOW = Date.parse('2026-07-28T12:00:00.000Z');
 
@@ -279,6 +283,83 @@ describe('UploadJobStatusBadge refreshes data when an upload job finishes (#525 
     expectPolls(2, 'pre-existing terminal job');
     expect(mockInvalidateAfter).not.toHaveBeenCalled();
     expect(mockTriggerRefresh).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['completed', false],
+    ['failed', false],
+    ['cancelled', true],
+    ['history', true]
+  ])('2a choices: %s job, detached=%s', async (status, detached) => {
+    const readChoices = vi.fn((url: URL) => {
+      const value = url.searchParams.get('plotID') === String(PLOT_A) ? tags : 'other';
+      return Response.json([
+        {
+          treeTag: value,
+          stemTag: value,
+          censusID: CENSUS_ID,
+          code: 'CODE',
+          speciesCode: 'SP',
+          quadratName: 'Q',
+          plotID: Number(url.searchParams.get('plotID')),
+          isActive: true
+        }
+      ]);
+    });
+    let tags = 'old';
+    const jobFetch = fetchMock.getMockImplementation();
+    fetchMock.mockImplementation((input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      return url.pathname.startsWith('/api/fetchall/') ? Promise.resolve(readChoices(url)) : jobFetch?.(input);
+    });
+    const useChoices = (plotID: number) =>
+      useSelectOptions(
+        { schemaName: SCHEMA },
+        { plotID },
+        { plotID, plotCensusNumber: 1, dateRanges: [{ censusID: CENSUS_ID }], censusIDs: [CENSUS_ID], description: '', isActive: true },
+        'all'
+      );
+    const history = status === 'history';
+    jobsByPlot.set(PLOT_A, [job(history ? 'completed' : 'running', nowIso())]);
+    const badge = render(badgeFor(PLOT_A));
+    const other = renderHook(() => useChoices(PLOT_B));
+    let target = renderHook(() => useChoices(PLOT_A));
+    try {
+      await settlePoll();
+      expect([target.result.current.trees.options, target.result.current.stems.options, other.result.current.trees.options]).toEqual([
+        ['old'],
+        ['old'],
+        ['other']
+      ]);
+      expect(readChoices).toHaveBeenCalledTimes(8);
+      expect(mockInvalidateAfter).toHaveBeenCalledTimes(0);
+
+      if (detached) target.unmount();
+      tags = 'new';
+      jobsByPlot.set(PLOT_A, [job(history ? 'completed' : status, nowIso())]);
+      await advanceToNextPoll();
+      expect(mockInvalidateAfter.mock.calls).toEqual(history ? [] : [['upload-job', scopeFor(PLOT_A)]]);
+      expect(readChoices, 'a terminal poll must not eagerly load tags').toHaveBeenCalledTimes(8);
+
+      if (detached) target = renderHook(() => useChoices(PLOT_A));
+      await act(async () => {
+        target.result.current.trees.focus();
+        target.result.current.stems.focus();
+      });
+      await advanceToNextPoll();
+      expect(mockInvalidateAfter).toHaveBeenCalledTimes(history ? 0 : 1);
+      expect(other.result.current.trees.options).toEqual(['other']);
+      expect(target.result.current.attributes.options).toEqual(['CODE']);
+      expect([target.result.current.trees.options, target.result.current.stems.options], 'choices after a terminal poll and demand').toEqual(
+        history ? [['old'], ['old']] : [['new'], ['new']]
+      );
+      expect(readChoices).toHaveBeenCalledTimes(history ? 8 : 10);
+    } finally {
+      badge.unmount();
+      target.unmount();
+      other.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
   });
 
   it('logs a rejected invalidation and keeps polling', async () => {

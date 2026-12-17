@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, waitFor } from '@testing-library/react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
 import { useMemo } from 'react';
 import UploadFireSQL from './uploadfiresql';
 import { FileWithStream, ReviewStates, type UploadFireProps } from '@/config/macros/uploadsystemmacros';
@@ -10,6 +10,12 @@ import { CONCURRENT_UPLOAD_MESSAGE } from '@/lib/errorhelpers';
 import { isUploadSessionRestartRequiredError } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
 import { HTTPResponses } from '@/config/macros';
 import { findRetryClassifierSubstrings } from '@/tests/setup/retry-classifier-substrings';
+
+import { mutate } from 'swr';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
+import type { ChoiceList } from '@/lib/query/selectOptions';
+
+vi.unmock('@/config/datamapper');
 
 const startValidation = vi.fn();
 const selectedCensus = vi.hoisted(() => ({ censusID: 3 }));
@@ -29,7 +35,7 @@ const uploadSession = vi.hoisted(() => ({
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => useMemo(() => ({ plotID: 7, plotName: 'Test Plot', dimensionX: 100, dimensionY: 100 }), []),
-  useOrgCensusContext: () => useMemo(() => ({ dateRanges: [{ censusID: selectedCensus.censusID }] }), [selectedCensus.censusID])
+  useOrgCensusContext: () => useMemo(() => ({ plotID: 7, dateRanges: [{ censusID: selectedCensus.censusID }] }), [selectedCensus.censusID])
 }));
 
 vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
@@ -1291,6 +1297,136 @@ describe('UploadFireSQL — rows rejected before staging are recorded only after
     resetWizardHarness();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each([
+    { form: FormType.quadrats, list: 'quadrats', detached: false, fail: '', files: 2 },
+    { form: FormType.attributes, list: 'attributes', detached: true, fail: 'second.csv', files: 2 },
+    { form: FormType.species, list: 'species', detached: false, fail: '', files: 1 },
+    { form: FormType.species, list: 'species', detached: false, fail: 'first.csv', files: 1 },
+    { form: FormType.measurements, list: 'trees', detached: false, fail: '', files: 2 },
+    { form: FormType.measurements, list: 'trees', detached: true, fail: 'collapse', files: 1 },
+    { form: FormType.measurements, list: 'trees', detached: false, fail: 'after replacement', files: 1 },
+    { form: FormType.measurements, list: 'trees', detached: false, fail: 'second.csv', files: 2 }
+  ] as const)('2a choices: $form, detached=$detached, failing step=$fail', async ({ form, list, detached, fail, files }) => {
+    const measurements = form === FormType.measurements;
+    const replacementOnly = fail === 'after replacement';
+    const names = ['first.csv', 'second.csv'].slice(0, files);
+    const headers = {
+      quadrats: 'quadrat,startx,starty,dimx,dimy,area,quadratshape',
+      attributes: 'code,description,status',
+      species: 'spcode,species,authority'
+    };
+    const csvRow = { quadrats: ',0,0,20,20,400,square', attributes: ',description,alive', species: ',alba,author' };
+    const accepted = names.map((name, i) =>
+      measurements
+        ? buildMeasurementFile(name, [acceptedRow(`TAG${i}`)])
+        : new FileWithStream(
+            new File(
+              [
+                `${headers[form]}
+NEW${i}${csvRow[form]}`
+              ],
+              name,
+              { type: 'text/csv' }
+            ),
+            false
+          )
+    );
+    const server = standInServer({
+      failStagingOf: fail,
+      ingestionResponseByFile: fail === 'collapse' ? { 'first.csv': 'held' } : replacementOnly ? { 'first.csv': 'monitoring-error' } : {}
+    });
+    let referenceWrites = 0;
+    let replaced = false;
+    const initialReads = measurements ? 7 : 10;
+    const read = vi.fn((url: URL) => {
+      const censusID = Number(url.searchParams.get('censusID'));
+      const other = url.searchParams.get('schema') !== WIZARD_SCHEMA || (censusID > 0 && censusID !== WIZARD_CENSUS_ID);
+      const value = other ? 'OTHER' : referenceWrites ? `NEW${referenceWrites - 1}` : 'OLD';
+      const tagList = url.pathname.includes('/trees/') || url.pathname.includes('/stems/');
+      const tags = ingestedBatches.size ? Array.from({ length: ingestedBatches.size }, (_, index) => `TAG${index}`) : replaced ? [] : ['OLD'];
+      return Response.json(
+        (!other && tagList ? tags : [value]).map(option => ({
+          treeTag: option,
+          stemTag: option,
+          censusID,
+          code: option,
+          speciesCode: option,
+          quadratName: option,
+          plotID: WIZARD_PLOT_ID,
+          isActive: true
+        }))
+      );
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname.startsWith('/api/fetchall/')) return read(url);
+      if ((fail === 'collapse' || replacementOnly) && url.pathname.startsWith(COLLAPSER_PATH_PREFIX)) return jsonResponse({ error: 'Reread failed' }, 400);
+      if (replacementOnly && url.pathname === CENSUS_REPLACEMENT_PATH) {
+        replaced = true;
+        return jsonResponse({ completed: true, deletedRows: 1 });
+      }
+      const response = await server(input, init);
+      if (!measurements && url.pathname === SQL_PACKET_LOAD_PATH && response.ok) referenceWrites++;
+      return response;
+    });
+    const useChoices = (schemaName: string, censusID = WIZARD_CENSUS_ID) =>
+      useSelectOptions(
+        { schemaName },
+        { plotID: WIZARD_PLOT_ID },
+        {
+          plotID: WIZARD_PLOT_ID,
+          plotCensusNumber: 1,
+          dateRanges: [{ censusID }],
+          censusIDs: [censusID],
+          description: '',
+          isActive: true
+        },
+        'all'
+      );
+    const other = renderHook(() => useChoices(measurements ? WIZARD_SCHEMA : 'forestgeo_other', measurements ? OTHER_CENSUS_ID : WIZARD_CENSUS_ID));
+    let target = renderHook(() => useChoices(WIZARD_SCHEMA));
+    const affected: ChoiceList[] = measurements ? ['trees', 'stems'] : [list];
+    const unaffected = list === 'attributes' ? 'species' : 'attributes';
+    const options = () => affected.map(key => target.result.current[key].options);
+    let writer: ReturnType<typeof render> | undefined;
+    try {
+      await waitFor(() => expect(options()).toEqual(affected.map(() => ['OLD'])));
+      expect(other.result.current[list].options).toEqual(['OTHER']);
+      expect(read).toHaveBeenCalledTimes(initialReads);
+      if (detached) target.unmount();
+      writer = render(<UploadFireSQL {...wizardProps(accepted, { uploadForm: form })} />);
+      if (fail === 'collapse') {
+        await waitFor(() => expect(heldIngestionResponses.has('first.csv')).toBe(true));
+        expect(read, 'staging alone must not reload tag choices').toHaveBeenCalledTimes(initialReads);
+        await act(async () => {
+          heldIngestionResponses.get('first.csv')?.();
+          heldIngestionResponses.delete('first.csv');
+        });
+      }
+      await waitForUploadToEnd(`2a ${form} ${fail}`);
+      if (fail) expectUploadReportedFailed();
+      else expectUploadReportedComplete();
+      const changes = measurements ? ingestedBatches.size : referenceWrites;
+      expect(changes).toBe(replacementOnly || fail === 'first.csv' || (measurements && fail === 'second.csv') ? 0 : fail ? 1 : files);
+      if (replacementOnly) expect(replaced).toBe(true);
+      if (detached || measurements) expect(read).toHaveBeenCalledTimes(initialReads);
+      if (detached) target = renderHook(() => useChoices(WIZARD_SCHEMA));
+      await act(async () => affected.forEach(key => target.result.current[key].focus()));
+      expect(other.result.current[list].options).toEqual(['OTHER']);
+      expect(target.result.current[unaffected].options).toEqual(['OLD']);
+      const expected =
+        changes && measurements ? Array.from({ length: changes }, (_, index) => `TAG${index}`) : replacementOnly ? [] : [changes ? `NEW${changes - 1}` : 'OLD'];
+      expect(options(), 'choices after confirmed upload writes').toEqual(affected.map(() => expected));
+      expect(read).toHaveBeenCalledTimes(initialReads + (changes || replacementOnly ? affected.length : 0));
+    } finally {
+      await act(async () => heldIngestionResponses.get('first.csv')?.());
+      writer?.unmount();
+      target.unmount();
+      other.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
   });
 
   it('one file: records the rejected row, with its reason, after the file has been ingested, and counts it once', async () => {

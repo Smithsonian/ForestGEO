@@ -1,17 +1,23 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps } from 'react';
 import UploadRevisionApply from './uploadrevisionapply';
 import { ReviewStates } from '@/config/macros/uploadsystemmacros';
 import { RevisionApplyMatchedRow } from '@/config/revisionuploadtypes';
+import type { FileRow } from '@/config/macros/formdetails';
 import { BulkEditPlan } from '@/config/editplan/types';
+
+import { mutate } from 'swr';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
+
+vi.unmock('@/config/datamapper');
 
 const startValidation = vi.fn();
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => ({ plotID: 1 }),
-  useOrgCensusContext: () => ({ dateRanges: [{ censusID: 2 }] })
+  useOrgCensusContext: () => ({ plotID: 1, dateRanges: [{ censusID: 2 }] })
 }));
 
 vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
@@ -63,6 +69,109 @@ describe('UploadRevisionApply', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it.each<{ name: string; insertedCount: number; updatedCount: number; csvRow: FileRow; expected: string[]; detached: boolean; status: number }>([
+    { name: 'inserted row', insertedCount: 1, updatedCount: 0, csvRow: {}, expected: ['new', 'new'], detached: true, status: 200 },
+    { name: 'tree retag', insertedCount: 0, updatedCount: 1, csvRow: { tag: 'new' }, expected: ['new', 'old'], detached: false, status: 200 },
+    { name: 'stem retag', insertedCount: 0, updatedCount: 1, csvRow: { stemtag: 'new' }, expected: ['old', 'new'], detached: false, status: 200 },
+    { name: 'unchanged tag', insertedCount: 0, updatedCount: 0, csvRow: { tag: 'old' }, expected: ['old', 'old'], detached: false, status: 200 },
+    {
+      name: 'code association and measurement fields',
+      insertedCount: 0,
+      updatedCount: 1,
+      csvRow: { codes: 'CODE', dbh: '9', hom: '1', date: '2020-01-01', comments: 'edited' },
+      expected: ['old', 'old'],
+      detached: false,
+      status: 200
+    },
+    { name: 'plan conflict', insertedCount: 0, updatedCount: 0, csvRow: { tag: 'new' }, expected: ['old', 'old'], detached: true, status: 409 }
+  ])('2a choices: $name', async ({ insertedCount, updatedCount, csvRow, expected, detached, status }) => {
+    const schema = 'forestgeo_testing';
+    const plotID = 1;
+    let tags = ['old', 'old'];
+    let reply!: (response: Response) => void;
+    const apply = new Promise<Response>(resolve => {
+      reply = resolve;
+    });
+    const read = vi.fn((url: URL) => {
+      const censusID = Number(url.searchParams.get('censusID'));
+      const [treeTag, stemTag] = censusID === 2 ? tags : ['other', 'other'];
+      return Response.json([{ treeTag, stemTag, censusID, code: 'CODE', speciesCode: 'SP', quadratName: 'Q', plotID, isActive: true }]);
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      return url.pathname === '/api/revisionupload/apply' ? apply : read(url);
+    });
+    const useChoices = (censusID: number) =>
+      useSelectOptions(
+        { schemaName: schema },
+        { plotID },
+        { plotID, plotCensusNumber: censusID, censusIDs: [censusID], dateRanges: [{ censusID }], description: '', isActive: true },
+        'all'
+      );
+    const other = renderHook(() => useChoices(3));
+    let target = renderHook(() => useChoices(2));
+    const writer = renderComponent({
+      matchedRows: insertedCount ? [] : [{ coreMeasurementID: 101, csvRow }],
+      newRows: insertedCount ? [{ csvIndex: 0, csvRow: { tag: 'new', stemtag: 'new', spcode: 'SP', quadrat: 'Q' } }] : [],
+      confirmNewRows: insertedCount > 0
+    });
+    try {
+      await waitFor(() =>
+        expect([target.result.current.trees.options, target.result.current.stems.options, other.result.current.trees.options]).toEqual([
+          ['old'],
+          ['old'],
+          ['other']
+        ])
+      );
+      expect(read).toHaveBeenCalledTimes(7);
+      expect(fetchMock).toHaveBeenCalledWith('/api/revisionupload/apply', expect.objectContaining({ method: 'POST' }));
+      if (detached) {
+        target.unmount();
+        writer.unmount();
+      }
+      if (status === 200) tags = expected;
+      const body =
+        status === 409
+          ? {
+              freshPlan: {
+                dataType: 'measurementssummary',
+                rowCount: 1,
+                rowPlans: [],
+                aggregateEffects: [],
+                maxSeverity: 'warn',
+                planHash: 'fresh-hash',
+                generatedAt: '2026-04-21T00:00:00Z',
+                duplicateDeletions: []
+              } satisfies BulkEditPlan,
+              freshInvalidRows: [],
+              freshInvalidRowsIntegrityHash: DEFAULT_INVALID_ROWS_INTEGRITY_HASH
+            }
+          : { updatedCount, insertedCount, skippedCount: 0, deletedDuplicateCount: 0, failedRowCount: 0, applyErrors: [], validationPending: false };
+      await act(async () => reply(Response.json(body, { status })));
+      if (status === 409) expect(onPlanConflict).toHaveBeenCalledTimes(1);
+      else expect(setUploadOutcome).toHaveBeenLastCalledWith(expect.objectContaining({ insertedCount, updatedCount }));
+      expect(read, 'revision response must not eagerly reload choices').toHaveBeenCalledTimes(7);
+      if (detached) target = renderHook(() => useChoices(2));
+      await act(async () => {
+        target.result.current.trees.focus();
+        target.result.current.stems.focus();
+      });
+      expect(other.result.current.trees.options).toEqual(['other']);
+      expect(target.result.current.attributes.options).toEqual(['CODE']);
+      expect([target.result.current.trees.options, target.result.current.stems.options], 'tag options after apply and demand').toEqual(
+        expected.map(value => [value])
+      );
+      expect(read).toHaveBeenCalledTimes(7 + expected.filter(value => value === 'new').length);
+      expect(fetchMock.mock.calls.filter(([input]) => input === '/api/revisionupload/apply')).toHaveLength(1);
+    } finally {
+      reply(Response.json({}, { status: 500 }));
+      writer.unmount();
+      target.unmount();
+      other.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
   });
 
   it('sends duplicate deletion hints with the apply request', async () => {
