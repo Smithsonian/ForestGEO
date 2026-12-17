@@ -305,6 +305,7 @@ it.each(['partial', 'keyboard partial', 'ambiguous', 'later addition', 'reused p
   });
   const { user } = renderGrid();
   const input = await openSpeciesEditor(user);
+  await waitFor(() => expect(requests.filter(({ url }) => url.startsWith(SPECIES))).toHaveLength(1));
   await replaceEditText(user, input, draft);
   const tag = within(cell('treeTag')).getByRole('combobox');
   await user.type(tag, 'X');
@@ -331,20 +332,23 @@ it.each(['partial', 'keyboard partial', 'ambiguous', 'later addition', 'reused p
     await user.click(screen.getByRole('button', { name: 'Go to next page' }));
     await screen.findByText(/second-page/);
     await act(() => mutate(key => Array.isArray(key) && key[0] === 'select:species'));
-    const save = screen.queryByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow });
-    if (save) await user.click(save);
-    const confirm = screen.queryByRole('button', { name: 'Save Changes' });
-    if (confirm) await user.click(confirm);
+    await user.click(screen.getByRole('menuitem', { name: VIEW_DATA_TEXT.saveRow }));
+    expect(await screen.findByText('Return to the original measurement to save, or cancel this edit.')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Save Changes' })).not.toBeInTheDocument();
     expect(previewBodies(), 'no preview after paging').toEqual([]);
-    return;
+    await user.click(screen.getByRole('button', { name: 'Go to previous page' }));
+    await waitFor(() => expect(screen.queryByText(/second-page/)).not.toBeInTheDocument());
+    expect(within(cell('speciesCode')).getByRole('combobox')).toHaveValue('quru');
+    expect(within(cell('treeTag')).getByRole('combobox')).toHaveValue('010203X');
+  } else {
+    await user.click(screen.getByRole('button', { name: 'Retry species choices' }));
+    await waitFor(() => expect(screen.queryByText('Choose a species from the list.')).not.toBeInTheDocument());
+    expect(input).toHaveValue(draft);
+    expect(posted(PREVIEW)).toHaveLength(0);
   }
-  await user.click(screen.getByRole('button', { name: 'Retry species choices' }));
-  await waitFor(() => expect(screen.queryByText('Choose a species from the list.')).not.toBeInTheDocument());
-  expect(input).toHaveValue(draft);
-  expect(posted(PREVIEW)).toHaveLength(0);
   await saveChanges(user);
   expect(await screen.findByTestId('edit-preview-apply')).toBeVisible();
-  expect(posted(PREVIEW).map(({ init }) => JSON.parse(String(init?.body)).newRow)).toEqual([{ SpeciesCode: 'QURU', TreeTag: `${ROW.treeTag}X` }]);
+  expect(previewBodies()).toEqual([expect.objectContaining({ targetID: 501, newRow: { SpeciesCode: 'QURU', TreeTag: '010203X' } })]);
 });
 
 it('2a regression: offers only active quadrats for the selected plot, including a shared name', async () => {

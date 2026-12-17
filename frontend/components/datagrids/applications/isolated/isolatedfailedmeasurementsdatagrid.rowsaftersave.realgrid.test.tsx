@@ -122,6 +122,9 @@ function jsonResponse(body: unknown, status = STATUS_OK): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+const unavailable = () => jsonResponse({ error: 'Unavailable' }, 503);
+const speciesChoices = [{ speciesCode: VALID_SPECIES_CODE }];
+
 // What app/api/fixeddata answers for the failedmeasurements page: the stored rows mapped
 // by the same mapper the route uses, then serialized over the wire.
 function failedMeasurementsPage(storedRows: StoredFailedRow[]): Response {
@@ -147,15 +150,13 @@ function previewPlan(targetID: number) {
 function installFailedRowsServer({
   failPageReadsAfterReingest = false,
   rows = STORED_FAILED_ROWS,
-  speciesState = 'ready',
   attributes = () => jsonResponse([{ code: VALID_CODE, description: 'Missing stem', status: 'alive' }]),
-  species,
+  species = () => jsonResponse(speciesChoices),
   trees,
   tagGate
 }: {
   failPageReadsAfterReingest?: boolean;
   rows?: StoredFailedRow[];
-  speciesState?: 'ready' | 'empty' | 'failed';
   attributes?: () => Response;
   species?: () => Response;
   trees?: () => Promise<Response>;
@@ -199,11 +200,7 @@ function installFailedRowsServer({
       return jsonResponse([{ stemTag: promotedIDs.size ? '002' : '1', censusID: CENSUS_ID }]);
     }
     if (url.includes(ENDPOINTS.quadrats)) return jsonResponse([{ quadratName: VALID_QUADRAT, plotID: PLOT_ID, isActive: 1 }]);
-    if (url.includes(ENDPOINTS.species)) {
-      if (species) return species();
-      if (speciesState === 'failed') return jsonResponse({ error: 'Unavailable' }, 503);
-      return jsonResponse(speciesState === 'empty' ? [] : [{ speciesCode: VALID_SPECIES_CODE }]);
-    }
+    if (url.includes(ENDPOINTS.species)) return species();
     if (url.includes(ENDPOINTS.failedMeasurementsPage) || url.includes(ENDPOINTS.failedMeasurementsFilteredPage)) {
       if (failPageReadsAfterReingest && promotedIDs.size > 0) {
         pageReads.push([`HTTP ${STATUS_INTERNAL_SERVER_ERROR}`]);
@@ -219,7 +216,7 @@ function installFailedRowsServer({
   return { promotedIDs, pageReads };
 }
 
-function failedRowsView(dedupingInterval: number, second = false) {
+function failedRowsView(dedupingInterval = 0, second = false) {
   // No SWR provider of its own: the app's grid shares SWR's default cache with
   // invalidateAfter's global mutate, and that shared cache is part of what is under test.
   return (
@@ -235,9 +232,7 @@ function failedRowsView(dedupingInterval: number, second = false) {
   );
 }
 
-function renderFixFailedRowsGrid() {
-  return render(failedRowsView(0));
-}
+const renderFixFailedRowsGrid = () => render(failedRowsView());
 
 function secondRowUpdateAttempts(): string[] {
   return vi
@@ -253,6 +248,8 @@ function rowForTag(tag: string): HTMLElement {
 function requestsFor(path: string) {
   return vi.mocked(fetch).mock.calls.filter(([input]) => String(input).includes(path));
 }
+
+const previewBodies = () => requestsFor(ENDPOINTS.editPreview).map(([, init]) => JSON.parse(String(init?.body)));
 
 interface RenderedFailedRow {
   rowID: string | null;
@@ -328,18 +325,17 @@ afterEach(async () => {
 describe('2a regression', () => {
   it.each(['held tags', 'empty species', 'failed species'] as const)('shows failed rows with %s', async scenario => {
     const tags = Promise.withResolvers<void>();
-    const speciesState = scenario === 'empty species' ? 'empty' : scenario === 'failed species' ? 'failed' : 'ready';
-    const server = installFailedRowsServer({ speciesState, tagGate: scenario === 'held tags' ? tags.promise : undefined });
+    const server = installFailedRowsServer({
+      species: scenario === 'failed species' ? unavailable : () => jsonResponse(scenario === 'empty species' ? [] : speciesChoices),
+      tagGate: scenario === 'held tags' ? tags.promise : undefined
+    });
     const fetchMock = vi.mocked(fetch);
     renderFixFailedRowsGrid();
     try {
-      const speciesFetch = await waitFor(() => {
-        const replies = fetchMock.mock.calls.flatMap(([input], index) => (String(input).includes(ENDPOINTS.species) ? [fetchMock.mock.results[index]] : []));
-        expect(replies).toHaveLength(1);
-        return replies[0];
-      });
+      await waitFor(() => expect(requestsFor(ENDPOINTS.species)).toHaveLength(1));
+      const speciesIndex = fetchMock.mock.calls.findIndex(([input]) => String(input).includes(ENDPOINTS.species));
       await act(async () => {
-        await speciesFetch.value;
+        await fetchMock.mock.results[speciesIndex].value;
         await setImmediate();
       });
       await waitFor(() =>
@@ -350,11 +346,8 @@ describe('2a regression', () => {
       );
     } finally {
       await act(async () => tags.resolve());
-      if (scenario === 'held tags') {
-        await waitFor(() => expect(renderedFailedRows().map(row => row.tag)).toEqual(ALL_TAGS));
-        expect(server.pageReads).toEqual([ALL_TAGS]);
-      }
     }
+    if (scenario === 'held tags') await waitFor(() => expect(renderedFailedRows().map(row => row.tag)).toEqual(ALL_TAGS));
     expect(server.pageReads).toEqual([ALL_TAGS]);
     await waitFor(() => expect(requestsFor(ENDPOINTS.trees)).toHaveLength(1));
     expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(0);
@@ -363,12 +356,13 @@ describe('2a regression', () => {
   it.each([
     ['uppercase', VALID_SPECIES_CODE, VALID_QUADRAT],
     ['lowercase species', VALID_SPECIES_CODE.toLowerCase(), VALID_QUADRAT],
-    ['lowercase quadrat', VALID_SPECIES_CODE, VALID_QUADRAT.toLowerCase()]
-  ])('treats %s as an available choice when saving a failed row', async (choice, species, quadrat) => {
+    ['lowercase quadrat', VALID_SPECIES_CODE, VALID_QUADRAT.toLowerCase()],
+    ['one Shift+Tab from Tree Tag', VALID_SPECIES_CODE, VALID_QUADRAT]
+  ])('previews eligible failed-row edits with %s', async (scenario, species, quadrat) => {
     const targetID = 91026;
-    const tag = ALL_TAGS[0];
+    const [tag, controlTag] = ALL_TAGS;
     const row = {
-      ...storedFailedRow(targetID, tag),
+      ...STORED_FAILED_ROWS[0],
       SpCode: species,
       Quadrat: quadrat,
       OriginalFailureReasons: null,
@@ -376,7 +370,6 @@ describe('2a regression', () => {
       FailureReasons: null,
       Description: ''
     };
-    const controlTag = ALL_TAGS[1];
     const control = { ...row, FailedMeasurementID: 91027, Tag: controlTag, SpCode: INVALID_SPECIES_CODE, Quadrat: 'Q9999' };
     const server = installFailedRowsServer({ rows: [row, control] });
     renderFixFailedRowsGrid();
@@ -389,18 +382,34 @@ describe('2a regression', () => {
     });
     expect(requestsFor(ENDPOINTS.species)).toHaveLength(1);
     expect(requestsFor(ENDPOINTS.quadrats)).toHaveLength(1);
-    const invalidCells = Array.from(element.querySelectorAll<HTMLElement>('[data-field="spCode"], [data-field="quadrat"]'))
-      .filter(cell => within(cell).queryByTestId('ErrorOutlineIcon') || within(cell).queryByText(/invalid/i))
-      .map(cell => cell.textContent);
+    for (const cell of element.querySelectorAll<HTMLElement>('[data-field="spCode"], [data-field="quadrat"]')) {
+      expect(within(cell).queryByTestId('ErrorOutlineIcon')).toBeNull();
+      expect(within(cell).queryByText(/invalid/i)).toBeNull();
+    }
     const user = userEvent.setup();
     await user.click(within(element).getByRole('menuitem', { name: /Edit this row/i }));
+    if (scenario === 'one Shift+Tab from Tree Tag') {
+      const draft = within(element.querySelector<HTMLElement>('[data-field="tag"]')!).getByRole('combobox');
+      await user.type(draft, 'a');
+      expect(draft).toHaveFocus();
+      expect(draft).toHaveValue('AGT1013-126a');
+      await user.tab({ shift: true });
+      await waitFor(() => expect(requestsFor(ENDPOINTS.editPreview), 'one preview after Shift+Tab from Tree Tag').toHaveLength(1));
+      expect(previewBodies()[0]).toMatchObject({ targetID: 91026, newRow: { Tag: 'AGT1013-126a' } });
+      await user.click(await screen.findByTestId('edit-preview-cancel'));
+      await waitFor(() => expect(screen.queryByTestId('edit-preview-cancel')).not.toBeInTheDocument());
+      expect(requestsFor(ENDPOINTS.editPreview)).toHaveLength(1);
+      expect(requestsFor(ENDPOINTS.editApply)).toHaveLength(0);
+      expect(requestsFor(ENDPOINTS.reingestSingleFailure)).toHaveLength(0);
+      return;
+    }
     const dbh = within(element.querySelector<HTMLElement>('[data-field="dbh"]')!).getByRole('textbox', { name: 'edit measurements input' });
     await user.clear(dbh);
     await user.type(dbh, '15');
-    const field = choice === 'lowercase species' ? 'spCode' : 'quadrat';
+    const field = scenario === 'lowercase species' ? 'spCode' : 'quadrat';
     const original = field === 'spCode' ? species : quadrat;
     const typed = original[0].toUpperCase() + original.slice(1);
-    if (choice !== 'uppercase') {
+    if (scenario !== 'uppercase') {
       const cell = within(element.querySelector<HTMLElement>(`[data-field="${field}"]`)!);
       const input = cell.getByRole('combobox');
       await user.clear(input);
@@ -411,20 +420,10 @@ describe('2a regression', () => {
     await user.click(await screen.findByRole('button', { name: 'Save Changes' }));
     await user.click(await screen.findByTestId('edit-preview-apply'));
     expect(await screen.findByText(ROW_UPDATED_MESSAGE)).toBeVisible();
-    const previews = requestsFor(ENDPOINTS.editPreview).map(([, init]) => {
-      const { targetID, newRow } = JSON.parse(String(init?.body));
-      return { targetID, newRow };
-    });
-    const expectedChoice = choice === 'uppercase' ? {} : { [field === 'spCode' ? 'SpCode' : 'Quadrat']: typed };
-    expect(previews).toEqual([{ targetID, newRow: { DBH: 15, ...expectedChoice } }]);
+    const expectedChoice = scenario === 'uppercase' ? {} : { [field === 'spCode' ? 'SpCode' : 'Quadrat']: typed };
+    expect(previewBodies()).toEqual([expect.objectContaining({ targetID, newRow: { DBH: 15, ...expectedChoice } })]);
     expect(requestsFor(ENDPOINTS.editApply)).toHaveLength(1);
-    expect(
-      {
-        invalidCells,
-        reingestRequests: requestsFor(ENDPOINTS.reingestSingleFailure).map(([input]) => String(input).split('/').at(-1))
-      },
-      `${choice} should pass membership and allow one reingestion`
-    ).toEqual({ invalidCells: [], reingestRequests: [String(targetID)] });
+    expect(requestsFor(ENDPOINTS.reingestSingleFailure).map(([input]) => String(input).split('/').at(-1))).toEqual([String(targetID)]);
   });
 
   it.each(['empty', 'failed', 'failed with missing X'] as const)('distinguishes %s code choices when deciding reingestion', async scenario => {
@@ -441,8 +440,7 @@ describe('2a regression', () => {
     let recovered = false;
     installFailedRowsServer({
       rows: [row],
-      attributes: () =>
-        recovered ? jsonResponse([{ code: VALID_CODE }]) : scenario === 'empty' ? jsonResponse([]) : jsonResponse({ error: 'Unavailable' }, 503)
+      attributes: () => (recovered ? jsonResponse([{ code: VALID_CODE }]) : scenario === 'empty' ? jsonResponse([]) : unavailable())
     });
     renderFixFailedRowsGrid();
     const element = await screen.findByRole('row', { name: new RegExp(tag) });
@@ -493,7 +491,7 @@ describe('2a regression', () => {
   it('warns and keeps the draft on Shift+Tab when the row needs unavailable code choices', async () => {
     const [tag] = ALL_TAGS;
     const row = { ...storedFailedRow(91026, tag), SpCode: VALID_SPECIES_CODE, DBH: 0 };
-    installFailedRowsServer({ rows: [row], attributes: () => jsonResponse({ error: 'Unavailable' }, 503) });
+    installFailedRowsServer({ rows: [row], attributes: unavailable });
     renderFixFailedRowsGrid();
     await screen.findByRole('button', { name: 'Retry code choices' });
     const element = await screen.findByRole('row', { name: new RegExp(tag) });
@@ -521,7 +519,7 @@ describe('2a regression', () => {
     let referenceAdded = false;
     installFailedRowsServer({
       rows: STORED_FAILED_ROWS.slice(0, 1),
-      species: () => jsonResponse([{ speciesCode: VALID_SPECIES_CODE }, ...(referenceAdded ? [{ speciesCode: INVALID_SPECIES_CODE }] : [])])
+      species: () => jsonResponse(referenceAdded ? [...speciesChoices, { speciesCode: INVALID_SPECIES_CODE }] : speciesChoices)
     });
     renderFixFailedRowsGrid();
     const element = await screen.findByRole('row', { name: new RegExp(ALL_TAGS[0]) });
@@ -539,7 +537,11 @@ describe('2a regression', () => {
   it.each(['fulfilled', 'rejected'] as const)('shares a fresh tag read after an evicted request is %s', async outcome => {
     const first = Promise.withResolvers<Response>();
     const settle = () =>
-      outcome === 'rejected' ? first.reject(new Error('Obsolete tag read')) : first.resolve(jsonResponse([{ treeTag: 'obsolete', censusID: CENSUS_ID }]));
+      act(async () => {
+        if (outcome === 'rejected') first.reject(new Error('Obsolete tag read'));
+        else first.resolve(jsonResponse([{ treeTag: 'obsolete', censusID: CENSUS_ID }]));
+        await Promise.allSettled([first.promise]);
+      });
     installFailedRowsServer({
       trees: () => (requestsFor(ENDPOINTS.trees).length === 1 ? first.promise : Promise.resolve(jsonResponse([{ treeTag: 'fresh', censusID: CENSUS_ID }])))
     });
@@ -558,10 +560,7 @@ describe('2a regression', () => {
       } else {
         await act(() => invalidateChoices({ siteSchema: 'forestgeo_testing', plotID: PLOT_ID, censusID: CENSUS_ID }, ['trees']));
       }
-      await act(async () => {
-        settle();
-        await Promise.allSettled([first.promise]);
-      });
+      await settle();
       if (outcome === 'rejected') view.rerender(failedRowsView(dedupingInterval, true));
       expect(screen.queryByText('Could not load tree tag choices.')).toBeNull();
       for (const name of ['original', 'second']) {
@@ -576,10 +575,7 @@ describe('2a regression', () => {
       }
       expect(requestsFor(ENDPOINTS.trees)).toHaveLength(2);
     } finally {
-      await act(async () => {
-        settle();
-        await Promise.allSettled([first.promise]);
-      });
+      await settle();
       view.unmount();
     }
   });
