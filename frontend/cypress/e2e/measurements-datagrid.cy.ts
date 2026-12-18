@@ -63,6 +63,24 @@ describe('Measurements Summary Grid', () => {
     cy.contains('[role="row"]', 'TREE103').should('contain', 'CECR01');
   });
 
+  it('fills the grid after widening the window and scrolls within the grid on narrow screens', () => {
+    mockMeasurementsSummaryApi({ rows: [buildMeasurementsSummaryRow({ coreMeasurementID: 101, treeTag: 'TREE101' })] });
+    cy.viewport(1280, 900);
+    openMeasurementsSummary();
+    cy.contains('[role="row"]', 'TREE101').should('be.visible');
+
+    cy.viewport(2417, 1100);
+    cy.get('[role="columnheader"][data-field="stemStatus"]').should(header => {
+      const grid = header.closest('[role="grid"]')[0];
+      expect(header[0].getBoundingClientRect().right).to.be.closeTo(grid.getBoundingClientRect().right, 2);
+    });
+
+    cy.viewport(900, 900);
+    cy.get('.MuiDataGrid-virtualScroller').should(scroller => {
+      expect(scroller[0].scrollWidth).to.be.greaterThan(scroller[0].clientWidth);
+    });
+  });
+
   it('filters rows through the quick-search POST contract', () => {
     mockMeasurementsSummaryApi({
       rows: [
