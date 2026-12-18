@@ -50,6 +50,9 @@ const ALWAYS_SHOWN_FIELDS: ReadonlySet<string> = new Set([VIEW_DATA_FIELDS.actio
 const HIDE_EMPTY_VALUE_KEYS: Readonly<Record<string, string>> = { stemState: 'userDefinedFields', stemStatus: 'stemStatuses' };
 const CODES_SEPARATOR = /\s*;\s*/;
 
+// Keep the compact layout on narrow screens and share extra space in the same proportions.
+const columnSizing = (minWidth: number) => ({ minWidth, flex: minWidth });
+
 /** Narrow columns cut their titles off, so each header shows its title on hover; the sort arrows live only in the column menu. */
 const withTitleTooltipAndMenuOnlySort = (column: GridColDef): GridColDef => ({
   ...column,
@@ -194,8 +197,7 @@ export function buildViewDataColumns({
       Boolean(column.editable) && canEditRows && !NEVER_EDITABLE_FIELDS.has(field) && (field !== VIEW_DATA_FIELDS.speciesCode || canEditSpeciesCode);
     return {
       ...column,
-      flex: undefined,
-      width: VIEW_DATA_COLUMN_WIDTHS[field] ?? column.width ?? VIEW_DATA_DEFAULT_COLUMN_WIDTH,
+      ...columnSizing(VIEW_DATA_COLUMN_WIDTHS[field] ?? column.width ?? VIEW_DATA_DEFAULT_COLUMN_WIDTH),
       headerName: VIEW_DATA_COLUMN_HEADERS[field] ?? column.headerName,
       renderHeader: undefined,
       sortable: isViewDataSortableField(field),
@@ -212,7 +214,7 @@ export function buildViewDataColumns({
   const validationColumn: GridColDef = {
     field: VIEW_DATA_FIELDS.measurementStatus,
     headerName: VIEW_DATA_COLUMN_HEADERS.measurementStatus,
-    width: VIEW_DATA_COLUMN_WIDTHS.measurementStatus,
+    ...columnSizing(VIEW_DATA_COLUMN_WIDTHS.measurementStatus),
     sortable: true,
     filterable: false,
     editable: false,
@@ -223,7 +225,7 @@ export function buildViewDataColumns({
   const stemStateColumn: GridColDef = {
     field: VIEW_DATA_FIELDS.stemState,
     headerName: VIEW_DATA_COLUMN_HEADERS.stemState,
-    width: VIEW_DATA_COLUMN_WIDTHS.stemState,
+    ...columnSizing(VIEW_DATA_COLUMN_WIDTHS.stemState),
     type: 'singleSelect',
     valueOptions: ALL_TREE_STEM_STATES.map(state => ({ value: state, label: STEM_STATE_LABELS[state] })),
     filterOperators: isOnlyOperators(),
@@ -240,7 +242,7 @@ export function buildViewDataColumns({
   const stemStatusColumn: GridColDef = {
     field: VIEW_DATA_FIELDS.stemStatus,
     headerName: VIEW_DATA_COLUMN_HEADERS.stemStatus,
-    width: VIEW_DATA_COLUMN_WIDTHS.stemStatus,
+    ...columnSizing(VIEW_DATA_COLUMN_WIDTHS.stemStatus),
     type: 'singleSelect',
     valueOptions: AttributeStatusOptions.map(status => ({ value: status, label: STEM_STATUS_LABELS[status] ?? status })),
     filterOperators: isOnlyOperators(),
