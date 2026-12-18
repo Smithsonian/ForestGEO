@@ -1520,7 +1520,7 @@ function MeasurementsCommonsInner(props: Readonly<ViewDataMeasurementsCommonsPro
       buildViewDataColumns({ dataColumns, actionsColumn: getGridActionsColumn(), canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips }).map(
         column => {
           const width = resizedColumnWidths.current.get(column.field);
-          return width === undefined ? column : { ...column, width };
+          return width === undefined ? column : { ...column, width, flex: undefined };
         }
       ),
     [dataColumns, getGridActionsColumn, canEditRows, canEditSpeciesCode, faultsForRow, attributeTooltips]
