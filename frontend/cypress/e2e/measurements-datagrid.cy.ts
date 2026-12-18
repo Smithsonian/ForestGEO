@@ -64,7 +64,9 @@ describe('Measurements Summary Grid', () => {
   });
 
   it('fills the grid after widening the window and scrolls within the grid on narrow screens', () => {
-    mockMeasurementsSummaryApi({ rows: [buildMeasurementsSummaryRow({ coreMeasurementID: 101, treeTag: 'TREE101' })] });
+    mockMeasurementsSummaryApi({
+      rows: [buildMeasurementsSummaryRow({ coreMeasurementID: 101, treeTag: 'TREE101', measuredDBH: null, stemStatuses: 'alive' })]
+    });
     cy.viewport(1280, 900);
     openMeasurementsSummary();
     cy.contains('[role="row"]', 'TREE101').should('be.visible');
