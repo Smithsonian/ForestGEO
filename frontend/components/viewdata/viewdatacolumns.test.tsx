@@ -42,20 +42,23 @@ function renderCell(column: GridColDef, row: Record<string, unknown>, value: unk
 }
 
 describe('buildViewDataColumns', () => {
-  it('orders, sizes and labels the columns as the spec table, with the hidden ID columns after Description', () => {
+  it('keeps column order and labels, letting data columns grow from their configured widths', () => {
     const columns = build();
     const fields = columns.map(column => column.field);
     console.log('[columns] fields', JSON.stringify(fields));
     expect(fields.slice(0, VIEW_DATA_COLUMN_ORDER.length)).toEqual([...VIEW_DATA_COLUMN_ORDER]);
     expect(fields.slice(VIEW_DATA_COLUMN_ORDER.length)).toEqual(expect.arrayContaining(['coreMeasurementID', 'stemGUID', 'treeID']));
-    for (const column of columns.filter(c => VIEW_DATA_COLUMN_WIDTHS[c.field] !== undefined)) {
-      expect({ field: column.field, width: column.width, flex: column.flex, renderHeader: column.renderHeader }).toEqual({
-        field: column.field,
-        width: VIEW_DATA_COLUMN_WIDTHS[column.field],
-        flex: undefined,
-        renderHeader: undefined
-      });
+    for (const column of columns) {
+      const width = VIEW_DATA_COLUMN_WIDTHS[column.field];
+      if (width === undefined) {
+        expect(column.flex, column.field).toBeUndefined();
+        continue;
+      }
+      expect(column.minWidth, column.field).toBe(width);
+      expect(column.flex, column.field).toBeGreaterThan(0);
+      expect(column.renderHeader, column.field).toBeUndefined();
     }
+    expect(columns[0].width).toBe(ACTIONS_COLUMN.width);
     expect(columns.find(c => c.field === 'measurementStatus')?.headerName).toBe('Validation');
     expect(columns.find(c => c.field === 'attributes')?.headerName).toBe('Codes');
   });
