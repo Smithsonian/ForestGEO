@@ -46,7 +46,15 @@ test('run evidence: registers nothing when TEST_EVIDENCE_FILE is unset and the f
   }
 });
 
-test('run evidence: the four events of a real-shaped run are written with the allow-listed fields only', () => {
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+function withoutTimestamp(line) {
+  const { at: written, ...rest } = line;
+  assert.match(written, ISO_TIMESTAMP, `every line carries an ISO timestamp, got ${written}`);
+  assert.equal(new Date(written).toISOString(), written, 'the timestamp is a real instant');
+  return rest;
+}
+
+test('run evidence: the four events of a real-shaped run are written as exactly the fields the report reads', () => {
   const fake = fakeCypress(makeDirectory());
   registerRunEvidence(fake.on, fake.file);
   const spec = { relative: SPEC_A, name: 'a.cy.ts', absolute: `/abs/${SPEC_A}` };
@@ -77,15 +85,73 @@ test('run evidence: the four events of a real-shaped run are written with the al
     startedTestsAt: at,
     endedTestsAt: at,
     config: { secret: 'must not be written' },
-    runs: [{}]
+    runs: [{}, {}]
   });
   const lines = readLines(fake.file);
-  assert.deepEqual(
-    lines.map(line => line.event),
-    ['before:run', 'before:spec', 'after:spec', 'after:run']
-  );
   assert.equal(JSON.stringify(lines).includes('must not be written'), false, 'after:run writes the allow-list only');
-  assert.equal('status' in lines.at(-1), false);
+  assert.deepEqual(lines.map(withoutTimestamp), [
+    { event: 'before:run', browser: { name: 'chrome', version: '157.0.7' }, cypressVersion: '14.5.4', specs: [SPEC_A] },
+    { event: 'before:spec', spec: SPEC_A },
+    {
+      event: 'after:spec',
+      spec: SPEC_A,
+      stats: { tests: 2, passes: 2, failures: 0, pending: 0, skipped: 0 },
+      states: { total: 2, passed: 2, failed: 0, pending: 0, skipped: 0 },
+      failedTests: [],
+      error: null
+    },
+    {
+      event: 'after:run',
+      totalTests: 2,
+      totalPassed: 2,
+      totalFailed: 0,
+      totalPending: 0,
+      totalSkipped: 0,
+      browserName: 'chrome',
+      browserVersion: '157.0.7',
+      cypressVersion: '14.5.4',
+      runCount: 2
+    }
+  ]);
+});
+
+test('run evidence: pending and skipped tests are counted in their own states and stats are copied as given', () => {
+  const fake = fakeCypress(makeDirectory());
+  registerRunEvidence(fake.on, fake.file);
+  fake.handlers['after:spec'](
+    { relative: SPEC_A },
+    {
+      stats: { tests: 6, passes: 1, failures: 1, pending: 2, skipped: 2 },
+      tests: [
+        { title: ['S', 'ok'], state: 'passed', displayError: null },
+        { title: ['S', 'bad'], state: 'failed', displayError: 'Error: boom' },
+        { title: ['S', 'todo one'], state: 'pending', displayError: null },
+        { title: ['S', 'todo two'], state: 'pending', displayError: null },
+        { title: ['S', 'after a hook failure one'], state: 'skipped', displayError: null },
+        { title: ['S', 'after a hook failure two'], state: 'skipped', displayError: null }
+      ],
+      error: null
+    }
+  );
+  const [line] = readLines(fake.file);
+  assert.deepEqual(line.stats, { tests: 6, passes: 1, failures: 1, pending: 2, skipped: 2 });
+  assert.deepEqual(line.states, { total: 6, passed: 1, failed: 1, pending: 2, skipped: 2 });
+  assert.deepEqual(line.failedTests, [{ title: 'S > bad', message: 'Error: boom' }]);
+});
+
+test('run evidence: a browser the run does not describe is recorded as unknown, not left out', () => {
+  const fake = fakeCypress(makeDirectory());
+  registerRunEvidence(fake.on, fake.file);
+  fake.handlers['before:run']({ cypressVersion: '14.5.4', specs: [{ relative: SPEC_A }] });
+  fake.handlers['before:run']({ browser: {}, cypressVersion: '14.5.4', specs: [] });
+  const lines = readLines(fake.file).map(withoutTimestamp);
+  assert.deepEqual(
+    lines.map(line => line.browser),
+    [
+      { name: 'unknown', version: 'unknown' },
+      { name: 'unknown', version: 'unknown' }
+    ]
+  );
 });
 
 test('run evidence: a failed test keeps its title path and first error line, and the spec error its non-empty lines joined', () => {
