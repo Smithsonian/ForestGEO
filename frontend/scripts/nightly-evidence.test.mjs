@@ -750,6 +750,38 @@ test('coverage: a vitest report that says it did not succeed is failed even with
   assert.deepEqual(result.failedTests, [], 'no individual failing test is named when the report only says success:false');
 });
 
+test('coverage: a vitest report with a malformed testResults entry is incomplete and names the malformed report, never a throw', () => {
+  const malformed = {
+    'a null file entry': [null],
+    'a non-object file entry': [3],
+    'assertionResults that is not a list': [{ name: '/repo/a.test.ts', assertionResults: 5 }],
+    'a null assertion entry': [{ name: '/repo/a.test.ts', assertionResults: [null] }],
+    'a non-object assertion entry': [{ name: '/repo/a.test.ts', assertionResults: ['failed'] }]
+  };
+  for (const [description, testResults] of Object.entries(malformed)) {
+    const report = { ...VITEST_REPORT, testResults };
+    const result = classifyVitest({ report, outcome: 'success' });
+    assert.equal(result.status, STATUS.incomplete, `${description} must make the coverage report incomplete, got ${result.status}: ${result.reason}`);
+    assert.match(result.reason, /malformed vitest report/, `${description}: the reason must name the malformed report, got ${result.reason}`);
+  }
+});
+
+test('coverage record: a malformed testResults entry still writes an incomplete record and exits 0 because coverage is advisory', () => {
+  const root = makeDirectory();
+  const report = join(root, 'coverage-vitest.json');
+  const out = join(root, 'coverage.json');
+  writeFileSync(report, JSON.stringify({ ...VITEST_REPORT, testResults: [null] }));
+  const exitCode = main(['record', '--label', 'coverage', '--outcome', 'success', '--vitest-json', report, '--out', out], {
+    cwd: root,
+    env: {},
+    stdout: () => {}
+  });
+  assert.equal(exitCode, 0, 'an advisory label exits 0 even when its report is malformed');
+  const record = JSON.parse(readFileSync(out, 'utf8'));
+  assert.equal(record.status, STATUS.incomplete, `the record must say incomplete, got ${record.status}: ${record.reason}`);
+  assert.match(record.reason, /malformed vitest report/, 'the record must keep the specific malformed-report diagnostic');
+});
+
 test('markdown values drop backticks, flatten newlines, escape pipes and are cut to 200 characters', () => {
   assert.equal(escapeMarkdown('a | b `c`\nd'), 'a \\| b c d');
   assert.equal(escapeMarkdown('y'.repeat(250)).length, 200);
@@ -999,6 +1031,67 @@ test('summarize: a pipe in a test title cannot break the table', () => {
   const markdown = summaryOf(directory).markdown;
   const row = markdown.split('\n').find(line => line.startsWith('| full-cypress'));
   assert.equal(row.replaceAll('\\|', '').split('|').length, 10, 'eight columns, so nine separators plus the trailing empty cell');
+});
+
+const HOSTILE_TITLE = 'bad\r# Injected Heading\r\n| x | y |\r[x](http://e) <img src=x onerror=alert(1)> **b** _i_ ![p](u) ~~s~~ &amp; \\';
+const HOSTILE_MESSAGE = 'AssertionError: expected\r# Heading\r\nmore [click me](http://evil.example/x) <b>bold</b> **b** | cell';
+const ANY_LINE_BREAK = /\r\n|\r|\n/;
+const ACTIVE_MARKDOWN = /[[\]<>*_!~&#]/;
+
+function hostileFullCypressRecord(directory) {
+  const record = recordFor('full-cypress', {
+    events: completeRun([afterSpec(SPEC_A, { failed: [[HOSTILE_TITLE, HOSTILE_MESSAGE]] }), passing(SPEC_B)]),
+    outcome: 'failure'
+  });
+  mkdirSync(join(directory, 'nightly-evidence-full-cypress'), { recursive: true });
+  writeFileSync(join(directory, 'nightly-evidence-full-cypress', 'full-cypress.json'), JSON.stringify(record));
+  return record;
+}
+
+test('rendered report: hostile failure text stays inside its table row and list items and renders as literal text, while the record keeps the raw text', () => {
+  const directory = directoryWithAllRecords();
+  const record = hostileFullCypressRecord(directory);
+  assert.equal(record.status, STATUS.failed, `the hostile run must record as failed, got ${record.status}: ${record.reason}`);
+  assert.equal(record.failedTests[0].title, HOSTILE_TITLE, 'the record JSON keeps the title exactly as the researcher wrote it');
+  assert.equal(record.failedTests[0].message, HOSTILE_MESSAGE, 'the record JSON keeps the message exactly as the researcher wrote it');
+
+  const { markdown } = summaryOf(directory, { ...allPassedNeeds, 'full-cypress': { result: 'failure' } });
+  const lines = markdown.split(ANY_LINE_BREAK);
+  for (const label of Object.keys(LABELS)) {
+    const rows = lines.filter(line => line.startsWith(`| ${label} |`));
+    assert.equal(rows.length, 1, `the ${label} row must be present once and on its own line, found ${rows.length}`);
+    assert.equal(rows[0].replaceAll('\\|', '').split('|').length, 10, `the ${label} row must keep its eight cells`);
+  }
+  const headings = lines.filter(line => line.startsWith('#'));
+  assert.deepEqual(
+    headings,
+    ['## Nightly regression report', '### full-cypress: failed'],
+    "only the report's own headings may start a line; failure text must not add one"
+  );
+  const untrusted = lines.filter(line => /Injected|evil\.example|Heading/.test(line));
+  assert.ok(untrusted.length >= 3, 'the hostile text must reach the row, the reason and the failure list');
+  for (const line of untrusted) {
+    assert.doesNotMatch(
+      line.replace(/\\[\s\S]/g, ''),
+      ACTIVE_MARKDOWN,
+      `every Markdown or HTML character in failure text must be backslash-escaped so it renders literally: ${line}`
+    );
+  }
+});
+
+test('escapeMarkdown: every line ending becomes one space and the Markdown-active characters are escaped, cut before escaping', () => {
+  assert.equal(escapeMarkdown('a\rb\r\nc\nd'), 'a b c d', 'a bare CR, CRLF and LF each become one space');
+  assert.equal(
+    escapeMarkdown('[x](u) <i> *b* _i_ # ! \\ |'),
+    '\\[x\\](u) \\<i\\> \\*b\\* \\_i\\_ \\# \\! \\\\ \\|',
+    'each active character is escaped by one backslash'
+  );
+  const cutAtBackslash = escapeMarkdown(`${'y'.repeat(199)}\\z`);
+  assert.equal(
+    cutAtBackslash,
+    `${'y'.repeat(199)}\\\\`,
+    'the 200-character cut happens before escaping, so a cut backslash is a whole escaped backslash, never a dangling one'
+  );
 });
 
 function runCli(args, { cwd = FRONTEND_ROOT, env = {} } = {}) {

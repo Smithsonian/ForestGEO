@@ -48,6 +48,7 @@ function parseJobs(text) {
   );
 }
 
+const temporaryDirectories = [];
 const JOBS = parseJobs(WORKFLOW);
 const needsOf = job => [...(/^ {4}needs:(.*(?:\n {6}- .*)*)/m.exec(job.header)?.[1].matchAll(/[a-z][a-z0-9-]+/g) ?? [])].map(match => match[0]);
 const stepsMatching = (job, pattern) => (JOBS[job]?.steps ?? []).filter(step => pattern.test(step));
@@ -170,16 +171,17 @@ test('stress writes its report to a known path and coverage writes vitest JSON, 
   assert.match(JOBS.coverage.header, /continue-on-error: true/, 'coverage must stay advisory');
 });
 
+const RECORDED_LABELS = {
+  'full-cypress': ['full-cypress'],
+  'realdb-full': ['realdb-full'],
+  component: ['component', 'component-responsive'],
+  stress: ['stress'],
+  coverage: ['coverage']
+};
+
 test('each label is recorded after an `if: always()` guard with revisions and outcome, and its record is uploaded', () => {
-  const expectedLabels = {
-    'full-cypress': ['full-cypress'],
-    'realdb-full': ['realdb-full'],
-    component: ['component', 'component-responsive'],
-    stress: ['stress'],
-    coverage: ['coverage']
-  };
   const problems = [];
-  for (const [job, labels] of Object.entries(expectedLabels)) {
+  for (const [job, labels] of Object.entries(RECORDED_LABELS)) {
     const records = stepsMatching(job, /nightly-evidence\.mjs record/);
     for (const label of labels) {
       const record = records.find(step => new RegExp(`--label ${label} `).test(step));
@@ -197,6 +199,101 @@ test('each label is recorded after an `if: always()` guard with revisions and ou
     }
   }
   assert.deepEqual(problems, []);
+});
+
+const stepIdOf = step => /^\s+id: ([a-z0-9-]+)\s*$/m.exec(step)?.[1] ?? null;
+
+test('every label is written, read for its outcome and uploaded under the same name, from the step that ran its tests', () => {
+  const problems = [];
+  for (const [job, labels] of Object.entries(RECORDED_LABELS)) {
+    for (const label of labels) {
+      const evidenceFile = `$RUNNER_TEMP/evidence/${label}.json`;
+      const record = stepsMatching(job, /nightly-evidence\.mjs record/).find(step => new RegExp(`--label ${label} `).test(step));
+      const runSteps = stepsMatching(job, new RegExp(`\\| tee "\\$RUNNER_TEMP/evidence/${escapeRegExp(label)}\\.log"`)).filter(
+        step => !/nightly-evidence\.mjs/.test(step)
+      );
+      const upload = stepsMatching(job, yamlEntry('name', `nightly-evidence-${label}`))[0];
+      if (!record) {
+        problems.push(`${job}: no record step for ${label}`);
+        continue;
+      }
+      if (!record.includes(`--out "${evidenceFile}"\n`))
+        problems.push(`${job}: the ${label} record step must write --out "${evidenceFile}", the file the upload and the summary read`);
+      if (runSteps.length !== 1) {
+        problems.push(`${job}: exactly one step must run the ${label} tests and tee them to evidence/${label}.log, found ${runSteps.length}`);
+      } else {
+        const runId = stepIdOf(runSteps[0]);
+        if (!runId || !record.includes(`RUN_OUTCOME: \${{ steps.${runId}.outcome }}`)) {
+          problems.push(`${job}: the ${label} record step must take RUN_OUTCOME from steps.${runId}.outcome, the step that ran its tests`);
+        }
+      }
+      if (!upload || !upload.includes(`path: \${{ runner.temp }}/evidence/${label}.json\n`)) {
+        problems.push(
+          `${job}: the nightly-evidence-${label} upload must have path: \${{ runner.temp }}/evidence/${label}.json, the file the record step wrote`
+        );
+      }
+    }
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('the workflow token is read-only: one workflow-level permissions block holding contents: read and no write scope', () => {
+  const block = /^permissions:\n((?: {2}.*\n)+)/m.exec(ACTIVE_WORKFLOW)?.[1];
+  assert.ok(block, 'nightly.yml needs a workflow-level permissions block, so no job inherits the repository default token');
+  assert.deepEqual(
+    block.trimEnd().split('\n'),
+    ['  contents: read'],
+    'the workflow token may read contents and nothing else: checkout, fetch and same-run artifacts need no more'
+  );
+  assert.doesNotMatch(ACTIVE_WORKFLOW, /^\s*permissions:\s*write-all/m, 'no job may widen the token to write-all');
+  assert.doesNotMatch(ACTIVE_WORKFLOW, /^\s+[a-z-]+: write\s*$/m, 'no job may grant a write scope');
+});
+
+test('every nightly-evidence upload overwrites, so a re-run attempt replaces the earlier record instead of failing on it', () => {
+  const problems = [];
+  for (const job of Object.values(JOBS)) {
+    for (const step of job.steps.filter(step => /uses: actions\/upload-artifact@v4/.test(step) && /^\s+name: nightly-evidence-/m.test(step))) {
+      if (!yamlEntry('overwrite', 'true').test(step)) problems.push(`${job.name}: "${stepNameOf(step)}" must set overwrite: true`);
+    }
+  }
+  assert.deepEqual(problems, []);
+  const uploads = Object.values(JOBS).flatMap(job => job.steps.filter(step => /^\s+name: nightly-evidence-/m.test(step)));
+  assert.equal(uploads.length, 6, 'expected six nightly-evidence-<label> uploads, one per label');
+});
+
+const runBodyOf = step => {
+  const [, body] = step.split(/^\s+run: \|\n/m);
+  const indent = /^ +/.exec(body)[0].length;
+  return body
+    .split('\n')
+    .map(line => line.slice(indent))
+    .join('\n');
+};
+
+test('the report fallback names the workflow sha and ref, shows a skipped job as not started and still exits 1', () => {
+  const [fallback] = stepsMatching('nightly-report', /name: Report that nothing could be read/);
+  assert.ok(fallback, 'nightly-report must have a "Report that nothing could be read" step');
+  const directory = mkdtempSync(join(tmpdir(), 'forestgeo-nightly-fallback-'));
+  temporaryDirectories.push(directory);
+  const summaryFile = join(directory, 'summary.md');
+  const result = spawnSync('bash', ['-c', runBodyOf(fallback)], {
+    encoding: 'utf8',
+    env: {
+      PATH: process.env.PATH,
+      GITHUB_STEP_SUMMARY: summaryFile,
+      EXPECTED_REVISION: '',
+      WORKFLOW_SHA: 'workflowsha0123',
+      WORKFLOW_REF: 'refs/heads/main',
+      NEEDS_JSON: JSON.stringify({ 'resolve-revision': { result: 'failure' }, 'full-cypress': { result: 'skipped' }, coverage: { result: 'cancelled' } })
+    }
+  });
+  assert.equal(result.status, 1, `the fallback must fail the job, got ${result.status}: ${result.stderr}`);
+  const summary = readFileSync(summaryFile, 'utf8');
+  assert.match(summary, /workflowsha0123/, 'the fallback report must name the workflow sha, so a reader knows which workflow file ran');
+  assert.match(summary, /refs\/heads\/main/, 'the fallback report must name the workflow ref');
+  assert.match(summary, /^\| full-cypress \| not started \(skipped\) \|$/m, 'a skipped test job is not started, with the raw result beside it');
+  assert.match(summary, /^\| coverage \| cancelled \|$/m, 'a result other than skipped is shown as the job reported it');
+  assert.match(summary, /^\| resolve-revision \| failure \|$/m, 'the resolver row is shown as the job reported it');
 });
 
 test('nightly-report needs every job, always runs, and reports even when nothing could be checked out', () => {
@@ -264,7 +361,6 @@ test('what the nightly already did is still there', () => {
   }
 });
 
-const temporaryDirectories = [];
 afterEach(() => {
   for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
