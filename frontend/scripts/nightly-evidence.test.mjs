@@ -88,7 +88,7 @@ test('run evidence: the four events of a real-shaped run are written with the al
   assert.equal('status' in lines.at(-1), false);
 });
 
-test('run evidence: a failed test keeps its title path and first error line, and the spec error its first line', () => {
+test('run evidence: a failed test keeps its title path and first error line, and the spec error its non-empty lines joined', () => {
   const fake = fakeCypress(makeDirectory());
   registerRunEvidence(fake.on, fake.file);
   const spec = { relative: SPEC_A };
@@ -98,12 +98,12 @@ test('run evidence: a failed test keeps its title path and first error line, and
       { title: ['Suite', 'ok'], state: 'passed', displayError: null },
       { title: ['Suite', 'bad'], state: 'failed', displayError: '\nAssertionError: expected 1 to equal 2\n  + expected - actual' }
     ],
-    error: 'Error: bundle failed\n  at x'
+    error: 'Error: bundle failed\n\n  at x\n'
   });
   const [line] = readLines(fake.file);
   assert.deepEqual(line.failedTests, [{ title: 'Suite > bad', message: 'AssertionError: expected 1 to equal 2' }]);
   assert.deepEqual(line.states, { total: 2, passed: 1, failed: 1, pending: 0, skipped: 0 });
-  assert.equal(line.error, 'Error: bundle failed');
+  assert.equal(line.error, 'Error: bundle failed | at x');
 });
 
 test('run evidence: every failed test of a spec is kept, not a sample', () => {
@@ -114,4 +114,24 @@ test('run evidence: every failed test of a spec is kept, not a sample', () => {
   const [line] = readLines(fake.file);
   assert.equal(line.failedTests.length, 25);
   assert.equal(line.failedTests.at(-1).title, 'Suite > bad 24');
+});
+
+test('run evidence: a crashed spec keeps the cause behind the generic first line, cut to 500 characters', () => {
+  const fake = fakeCypress(makeDirectory());
+  registerRunEvidence(fake.on, fake.file);
+  const cause = 'SyntaxError: /tmp/proj/cypress/e2e/syntax.cy.js: Unexpected token, expected "," (1:13)';
+  const crash = `Oops...we found an error preparing this test file:\n\n  > cypress/e2e/syntax.cy.js\n\nThe error was:\n\nError: Webpack Compilation Error\nModule build failed (from babel-loader):\n${cause}\n\n> 1 | describe('x' {\n    |              ^\n  2 |\n    at handle (/cache/webpack-preprocessor/dist/index.js:296:23)\n${'    at frame (/cache/x.js:1:1)\n'.repeat(40)}`;
+  const crashedStats = { tests: 0, passes: 0, failures: 1, pending: 0, skipped: 0 };
+  fake.handlers['after:spec']({ relative: 'cypress/e2e/syntax.cy.js' }, { stats: crashedStats, tests: [], error: crash });
+  fake.handlers['after:spec']({ relative: SPEC_A }, { stats: crashedStats, tests: [], error: 'Oops...\n\n   \nThe error was:\n' });
+  const [long, short] = readLines(fake.file);
+  assert.ok(
+    long.error.startsWith(
+      'Oops...we found an error preparing this test file: | > cypress/e2e/syntax.cy.js | The error was: | Error: Webpack Compilation Error'
+    ),
+    long.error
+  );
+  assert.ok(long.error.includes(cause), `the cause of the crash is kept: ${long.error}`);
+  assert.equal(long.error.length, 500, 'the summary is cut to 500 characters');
+  assert.equal(short.error, 'Oops... | The error was:', 'blank lines are dropped and a short error is not padded');
 });

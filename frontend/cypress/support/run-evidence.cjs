@@ -7,6 +7,8 @@ const path = require('path');
 const TITLE_SEPARATOR = ' > ';
 const STAT_KEYS = ['tests', 'passes', 'failures', 'pending', 'skipped'];
 const TEST_STATES = ['passed', 'failed', 'pending', 'skipped'];
+const ERROR_SEPARATOR = ' | ';
+const ERROR_SUMMARY_LIMIT = 500;
 
 function firstLine(text) {
   if (typeof text !== 'string') return null;
@@ -16,6 +18,17 @@ function firstLine(text) {
       .map(line => line.trim())
       .find(Boolean) ?? null
   );
+}
+
+function errorSummary(text) {
+  if (typeof text !== 'string') return null;
+  const summary = text
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .join(ERROR_SEPARATOR)
+    .slice(0, ERROR_SUMMARY_LIMIT);
+  return summary || null;
 }
 
 function countStates(tests) {
@@ -56,7 +69,7 @@ function registerRunEvidence(on, evidenceFile = process.env.TEST_EVIDENCE_FILE) 
       failedTests: tests
         .filter(test => test.state === 'failed')
         .map(test => ({ title: test.title.join(TITLE_SEPARATOR), message: firstLine(test.displayError) ?? '' })),
-      error: firstLine(results?.error)
+      error: errorSummary(results?.error)
     });
   });
 
