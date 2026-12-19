@@ -41,6 +41,8 @@ const AFTER_RUN_TOTAL_TO_STAT = [
   ['totalPending', 'pending'],
   ['totalSkipped', 'skipped']
 ];
+const LINE_ENDING = /\r\n|\r|\n/g;
+const MARKDOWN_ACTIVE = /[\\*_[\]<>#|!~&]/g;
 const INFRA_PATTERNS = [/^\s*\w*(Error|Exception)\b/, /curl: \(\d+\)/, /ECONN\w+|ETIMEDOUT|Socket closed|is not a valid URL|Timed out waiting|never connected/];
 
 const prefixed = (prefix, paths) => paths.map(path => `${prefix}${path}`);
@@ -86,8 +88,8 @@ function isSpecPath(value) {
 export function escapeMarkdown(value) {
   const flat = String(value ?? '')
     .replaceAll('`', '')
-    .replace(/\r?\n/g, ' ');
-  return cut(flat, MAX_VALUE_LENGTH).replaceAll('|', '\\|');
+    .replace(LINE_ENDING, ' ');
+  return cut(flat, MAX_VALUE_LENGTH).replace(MARKDOWN_ACTIVE, '\\$&');
 }
 
 function eventProblem(event) {
@@ -330,16 +332,21 @@ export function classifyStress({ report, outcome, prerequisiteOutcome = null, ex
   return { status: STATUS.passed, reason: `${report.targets.length} site target(s), ${requests} request(s), no threshold failure`, ...facts };
 }
 
+const isObject = value => value !== null && typeof value === 'object';
+const isVitestFile = file => isObject(file) && Array.isArray(file.assertionResults) && file.assertionResults.every(isObject);
+
+function vitestReportProblem(report) {
+  if (!report) return null;
+  const hasShape =
+    ['numTotalTests', 'numPassedTests', 'numFailedTests', 'numPendingTests', 'numTodoTests'].every(key => isCount(report[key])) &&
+    typeof report.success === 'boolean' &&
+    Array.isArray(report.testResults);
+  if (!hasShape) return 'the vitest report lacks test counts, success or testResults';
+  return report.testResults.every(isVitestFile) ? null : 'the vitest report has a testResults entry that is not a file with a list of assertion results';
+}
+
 export function classifyVitest({ report, outcome, prerequisiteOutcome = null, expectedRevision = null, testedRevision = null }) {
-  const problem =
-    report &&
-    !(
-      ['numTotalTests', 'numPassedTests', 'numFailedTests', 'numPendingTests', 'numTodoTests'].every(key => isCount(report[key])) &&
-      typeof report.success === 'boolean' &&
-      Array.isArray(report.testResults)
-    )
-      ? 'the vitest report lacks test counts, success or testResults'
-      : null;
+  const problem = vitestReportProblem(report);
   const early = earlyVerdict({ missing: !report, problem, outcome, prerequisiteOutcome, expectedRevision, testedRevision, noun: 'vitest report' });
   const tests =
     report && !problem
@@ -354,7 +361,7 @@ export function classifyVitest({ report, outcome, prerequisiteOutcome = null, ex
   const facts = { ...nonCypressFacts, tests, failedTests: [], firstFailure: null };
   if (early) return { status: early[0], reason: early[1], ...facts };
   const failed = report.testResults.flatMap(file =>
-    (file.assertionResults ?? [])
+    file.assertionResults
       .filter(test => test.status === 'failed')
       .map(test => ({
         spec: basename(file.name ?? ''),
