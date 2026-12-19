@@ -4,6 +4,7 @@
 const path = require('path');
 const { defineConfig } = require('cypress');
 const { ProvidePlugin, DefinePlugin } = require('webpack');
+const { registerRunEvidence } = require('./cypress/support/run-evidence.cjs');
 
 module.exports = defineConfig({
   e2e: {
@@ -162,7 +163,11 @@ module.exports = defineConfig({
       }
     },
     supportFile: 'cypress/support/component.ts',
-    specPattern: 'cypress/components/responsive/**/*.cy.{js,ts,jsx,tsx}'
+    specPattern: 'cypress/components/responsive/**/*.cy.{js,ts,jsx,tsx}',
+    setupNodeEvents(on, config) {
+      registerRunEvidence(on);
+      return config;
+    }
   },
 
   // Retries for flaky responsive tests

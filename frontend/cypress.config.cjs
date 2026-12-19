@@ -2,6 +2,7 @@
 const path = require('path');
 const { defineConfig } = require('cypress');
 const { getSharedWebpackConfig, getLogTask } = require('./cypress/support/shared-config.cjs');
+const { registerRunEvidence } = require('./cypress/support/run-evidence.cjs');
 
 module.exports = defineConfig({
   // Retry failed specs in CI only. Several suites here are legitimately
@@ -40,6 +41,7 @@ module.exports = defineConfig({
       on('task', {
         log: getLogTask()
       });
+      registerRunEvidence(on);
 
       // Set environment variable for Next.js dev server during E2E tests
       process.env.NEXT_PUBLIC_E2E_TESTING = 'true';
@@ -57,6 +59,10 @@ module.exports = defineConfig({
     },
     supportFile: 'cypress/support/component.ts',
     specPattern: 'cypress/components/**/*.cy.{js,ts,jsx,tsx}',
-    excludeSpecPattern: 'cypress/components/responsive/**/*'
+    excludeSpecPattern: 'cypress/components/responsive/**/*',
+    setupNodeEvents(on, config) {
+      registerRunEvidence(on);
+      return config;
+    }
   }
 });
