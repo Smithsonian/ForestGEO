@@ -744,6 +744,12 @@ test('coverage: a failed assertion is the first failure and a missing report is 
   assert.equal(classifyVitest({ report: null, outcome: 'failure' }).status, STATUS.incomplete);
 });
 
+test('coverage: a vitest report that says it did not succeed is failed even with no failed test and a successful step', () => {
+  const result = classifyVitest({ report: { ...VITEST_REPORT, success: false }, outcome: 'success' });
+  assert.equal(result.status, STATUS.failed, `success:false with zero failed tests must not pass, got ${result.status}: ${result.reason}`);
+  assert.deepEqual(result.failedTests, [], 'no individual failing test is named when the report only says success:false');
+});
+
 test('markdown values drop backticks, flatten newlines, escape pipes and are cut to 200 characters', () => {
   assert.equal(escapeMarkdown('a | b `c`\nd'), 'a \\| b c d');
   assert.equal(escapeMarkdown('y'.repeat(250)).length, 200);
@@ -1058,6 +1064,37 @@ test('summarize CLI: exits 0 for a green night and 1 for an empty revision', () 
   assert.equal(runCli(['summarize', '--records', records, '--needs', needs, '--expected-revision', REVISION, '--workflow-blob', 'same']).status, 0);
   assert.equal(runCli(['summarize', '--records', records, '--needs', needs, '--expected-revision', '']).status, 1);
   assert.equal(runCli(['summarize', '--records', records, '--needs', needs, '--expected-revision', REVISION, '--workflow-blob', 'maybe']).status, 2);
+});
+
+test('summarize CLI: appends the summary table to GITHUB_STEP_SUMMARY and keeps what was already there', () => {
+  const root = makeDirectory();
+  const needs = join(root, 'needs.json');
+  writeFileSync(needs, JSON.stringify(allPassedNeeds));
+  const records = join(root, 'records');
+  mkdirSync(records);
+  for (const label of Object.keys(LABELS)) writeRecord(records, label);
+  const summaryFile = join(root, 'summary.md');
+  const earlier = '### an earlier job step\n';
+  writeFileSync(summaryFile, earlier);
+  const result = runCli(['summarize', '--records', records, '--needs', needs, '--expected-revision', REVISION, '--workflow-blob', 'same'], {
+    env: { GITHUB_STEP_SUMMARY: summaryFile }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const written = readFileSync(summaryFile, 'utf8');
+  assert.ok(written.startsWith(earlier), 'content already in the step summary is kept, so summarize appends rather than overwrites');
+  assert.match(written, /\| Label \| Kind \| Job \| Status \|/, 'the step summary gets the summary table');
+  assert.match(written, /Result: every required job passed\./, 'the step summary gets the verdict line');
+  assert.equal(written.slice(earlier.length), result.stdout, 'the step summary gets exactly the Markdown printed to stdout');
+});
+
+test('summarize CLI: a --needs file that cannot be read is a usage error (exit 2) that names --needs', () => {
+  const root = makeDirectory();
+  const records = join(root, 'records');
+  mkdirSync(records);
+  const result = runCli(['summarize', '--records', records, '--needs', join(root, 'no-such-needs.json'), '--expected-revision', REVISION]);
+  assert.equal(result.status, 2, `an unreadable --needs file should exit 2 like any usage error, got ${result.status}: ${result.stderr}`);
+  assert.match(result.stderr, /--needs must be a readable JSON file/, 'stderr says which flag was wrong');
+  assert.equal(result.stdout, '', 'no summary is printed when the inputs cannot be read');
 });
 
 test('main returns the exit code instead of exiting', () => {
