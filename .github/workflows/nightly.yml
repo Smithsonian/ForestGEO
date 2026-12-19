@@ -9,10 +9,42 @@ concurrency:
   group: nightly-regression-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  WORKFLOW_SHA: ${{ github.workflow_sha }}
+  WORKFLOW_REF: ${{ github.ref }}
+
 jobs:
+  # The schedule fires on the default branch (main), but the nightly's job is to
+  # regression-test the integration branch where work lands first. Resolve its head
+  # once, so every job below tests the same revision even when dev moves mid-run.
+  resolve-revision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: forestgeo-app-development
+
+      - name: Resolve the revision every job tests
+        id: resolve
+        run: |
+          sha="$(git rev-parse HEAD)"
+          if [ -z "$sha" ]; then
+            echo "::error::git rev-parse HEAD returned nothing; refusing to test an unknown revision."
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Nightly revision: $sha" >> "$GITHUB_STEP_SUMMARY"
+
   full-cypress:
+    needs: resolve-revision
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      EXPECTED_REVISION: ${{ needs.resolve-revision.outputs.sha }}
 
     services:
       mysql:
@@ -28,17 +60,17 @@ jobs:
           --health-retries=10
 
     steps:
-      # The schedule fires on the default branch (main), but the nightly's job is to
-      # regression-test the integration branch where work lands first. Pin every
-      # checkout to forestgeo-app-development so the suite exercises dev, not main.
       - uses: actions/checkout@v4
         with:
-          ref: forestgeo-app-development
+          ref: ${{ needs.resolve-revision.outputs.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24.x"
+
+      - name: Create evidence directory
+        run: mkdir -p "$RUNNER_TEMP/evidence"
 
       # Fail closed on substitutions as well as additions/removals, and recognize
       # every focused/skipped Mocha form used by Cypress.
@@ -77,14 +109,55 @@ jobs:
           TEST_DB_PASSWORD: testpassword
 
       - name: Install Cypress binary
+        id: cypress-install
         run: npx cypress install
         working-directory: frontend
 
+      # Cypress 14.5.4 crashes on Chrome 158 ("* is not a valid URL") when it moves to the
+      # second spec, so the rest never run. Pinned until Cypress supports Chrome 158.
+      - name: Install Chrome 157
+        id: setup-chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: 157
+
       - name: Run full Cypress suite
-        run: npm run test:e2e:ci
+        id: cypress-run
+        shell: bash
+        run: npm run test:e2e:ci 2>&1 | tee "$RUNNER_TEMP/evidence/full-cypress.log"
         working-directory: frontend
         env:
           NEXT_PUBLIC_E2E_TESTING: "true"
+          E2E_BROWSER: ${{ steps.setup-chrome.outputs.chrome-path }}
+          TEST_EVIDENCE_FILE: ${{ runner.temp }}/evidence/full-cypress.ndjson
+
+      - name: Record full Cypress evidence
+        if: always()
+        working-directory: frontend
+        run: |
+          node scripts/nightly-evidence.mjs record \
+            --label full-cypress \
+            --evidence "$RUNNER_TEMP/evidence/full-cypress.ndjson" \
+            --outcome "$RUN_OUTCOME" \
+            --prerequisite-outcome "$PREREQUISITE_OUTCOME" \
+            --log "$RUNNER_TEMP/evidence/full-cypress.log" \
+            --expected-revision "$EXPECTED_REVISION" \
+            --tested-revision "$(git rev-parse HEAD)" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --out "$RUNNER_TEMP/evidence/full-cypress.json"
+        env:
+          RUN_OUTCOME: ${{ steps.cypress-run.outcome }}
+          PREREQUISITE_OUTCOME: ${{ steps.cypress-install.outcome }}
+
+      - name: Upload full Cypress evidence record
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-evidence-full-cypress
+          path: ${{ runner.temp }}/evidence/full-cypress.json
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Upload Cypress screenshots on failure
         uses: actions/upload-artifact@v4
@@ -123,8 +196,11 @@ jobs:
   # the PR realdb-smoke job once that variance is known.
   # ---------------------------------------------------------------------------
   realdb-full:
+    needs: resolve-revision
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      EXPECTED_REVISION: ${{ needs.resolve-revision.outputs.sha }}
 
     services:
       mysql:
@@ -142,12 +218,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: forestgeo-app-development
+          ref: ${{ needs.resolve-revision.outputs.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24.x"
+
+      - name: Create evidence directory
+        run: mkdir -p "$RUNNER_TEMP/evidence"
 
       - name: Create .env for real-DB nightly
         run: |
@@ -206,35 +285,65 @@ jobs:
           TEST_DB_PASSWORD: testpassword
           DEV_SERVER_LOG: ${{ runner.temp }}/next-dev.log
 
+      # shell: bash runs with pipefail, so the step keeps curl's exit status through the tee.
       - name: Wait for Next dev server
+        id: readiness
+        shell: bash
         timeout-minutes: 5
         run: |
           curl --fail --location --silent --show-error --output /dev/null \
             --retry "$DEV_SERVER_READY_TIMEOUT_SECONDS" --retry-delay 1 --retry-all-errors \
-            --retry-max-time "$DEV_SERVER_READY_TIMEOUT_SECONDS" "$DEV_SERVER_URL"
+            --retry-max-time "$DEV_SERVER_READY_TIMEOUT_SECONDS" "$DEV_SERVER_URL" 2>&1 | tee "$RUNNER_TEMP/evidence/realdb-readiness.log"
         env:
           DEV_SERVER_URL: http://localhost:3000
           DEV_SERVER_READY_TIMEOUT_SECONDS: "120"
 
-      # No `spec:` filter — the realdb config's own specPattern runs the whole
+      # No `--spec` filter — the realdb config's own specPattern runs the whole
       # column-mapping-realdb/** directory, so a newly added real-DB spec is
-      # picked up here automatically.
+      # picked up here automatically. Run through the CLI, not the Cypress action:
+      # the action did nothing here beyond `cypress run` (install and start are off).
       - name: Run full real-DB suite
-        uses: cypress-io/github-action@v6
-        with:
-          working-directory: frontend
-          # Dependencies are installed above; the action's own `npm ci` would replace
-          # node_modules under the running dev server.
-          install: false
-          browser: electron
-          headed: false
-          config-file: cypress.realdb.config.cjs
+        id: cypress-run
+        shell: bash
+        run: npx cypress run --e2e --config-file cypress.realdb.config.cjs --browser electron --headless 2>&1 | tee "$RUNNER_TEMP/evidence/realdb-full.log"
+        working-directory: frontend
         env:
           NEXT_PUBLIC_E2E_TESTING: "true"
           TEST_DB_HOST: 127.0.0.1
           TEST_DB_PORT: "3306"
           TEST_DB_USER: root
           TEST_DB_PASSWORD: testpassword
+          TEST_EVIDENCE_FILE: ${{ runner.temp }}/evidence/realdb-full.ndjson
+
+      - name: Record real-DB evidence
+        if: always()
+        working-directory: frontend
+        run: |
+          node scripts/nightly-evidence.mjs record \
+            --label realdb-full \
+            --evidence "$RUNNER_TEMP/evidence/realdb-full.ndjson" \
+            --outcome "$RUN_OUTCOME" \
+            --prerequisite-outcome "$PREREQUISITE_OUTCOME" \
+            --log "$RUNNER_TEMP/evidence/realdb-full.log" \
+            --readiness-log "$RUNNER_TEMP/evidence/realdb-readiness.log" \
+            --server-log "$RUNNER_TEMP/next-dev.log" \
+            --expected-revision "$EXPECTED_REVISION" \
+            --tested-revision "$(git rev-parse HEAD)" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --out "$RUNNER_TEMP/evidence/realdb-full.json"
+        env:
+          RUN_OUTCOME: ${{ steps.cypress-run.outcome }}
+          PREREQUISITE_OUTCOME: ${{ steps.readiness.outcome }}
+
+      - name: Upload real-DB evidence record
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-evidence-realdb-full
+          path: ${{ runner.temp }}/evidence/realdb-full.json
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Show Next dev server log on failure
         if: failure()
@@ -261,30 +370,114 @@ jobs:
           if-no-files-found: ignore
 
   component:
+    needs: resolve-revision
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      EXPECTED_REVISION: ${{ needs.resolve-revision.outputs.sha }}
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: forestgeo-app-development
+          ref: ${{ needs.resolve-revision.outputs.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24.x"
 
+      - name: Create evidence directory
+        run: mkdir -p "$RUNNER_TEMP/evidence"
+
       - name: Install dependencies
         run: npm ci
         working-directory: frontend
 
       - name: Install Cypress binary
+        id: cypress-install
         run: npx cypress install
         working-directory: frontend
 
+      # The two commands of `npm run test:component`, one step each so a failure in the
+      # first does not hide the second. This one stays first: both write screenshots and
+      # videos under cypress/, and a later run clears its own folders.
       - name: Cypress component tests
-        run: npm run test:component
+        id: component-run
+        shell: bash
+        run: npx cypress run --component 2>&1 | tee "$RUNNER_TEMP/evidence/component.log"
         working-directory: frontend
+        env:
+          TEST_EVIDENCE_FILE: ${{ runner.temp }}/evidence/component.ndjson
+
+      # The responsive config sets asset folders only for e2e, so without the override its
+      # component run would clear the first run's videos.
+      - name: Cypress responsive component tests
+        id: component-responsive-run
+        if: ${{ !cancelled() && steps.cypress-install.outcome == 'success' }}
+        shell: bash
+        run: |
+          npx cypress run --component --config-file cypress.responsive.config.cjs \
+            --config screenshotsFolder=cypress/screenshots/responsive-component,videosFolder=cypress/videos/responsive-component \
+            2>&1 | tee "$RUNNER_TEMP/evidence/component-responsive.log"
+        working-directory: frontend
+        env:
+          TEST_EVIDENCE_FILE: ${{ runner.temp }}/evidence/component-responsive.ndjson
+
+      - name: Record component evidence
+        if: always()
+        working-directory: frontend
+        run: |
+          node scripts/nightly-evidence.mjs record \
+            --label component \
+            --evidence "$RUNNER_TEMP/evidence/component.ndjson" \
+            --outcome "$RUN_OUTCOME" \
+            --prerequisite-outcome "$PREREQUISITE_OUTCOME" \
+            --log "$RUNNER_TEMP/evidence/component.log" \
+            --expected-revision "$EXPECTED_REVISION" \
+            --tested-revision "$(git rev-parse HEAD)" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --out "$RUNNER_TEMP/evidence/component.json"
+        env:
+          RUN_OUTCOME: ${{ steps.component-run.outcome }}
+          PREREQUISITE_OUTCOME: ${{ steps.cypress-install.outcome }}
+
+      - name: Record responsive component evidence
+        if: always()
+        working-directory: frontend
+        run: |
+          node scripts/nightly-evidence.mjs record \
+            --label component-responsive \
+            --evidence "$RUNNER_TEMP/evidence/component-responsive.ndjson" \
+            --outcome "$RUN_OUTCOME" \
+            --prerequisite-outcome "$PREREQUISITE_OUTCOME" \
+            --log "$RUNNER_TEMP/evidence/component-responsive.log" \
+            --expected-revision "$EXPECTED_REVISION" \
+            --tested-revision "$(git rev-parse HEAD)" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --out "$RUNNER_TEMP/evidence/component-responsive.json"
+        env:
+          RUN_OUTCOME: ${{ steps.component-responsive-run.outcome }}
+          PREREQUISITE_OUTCOME: ${{ steps.cypress-install.outcome }}
+
+      - name: Upload component evidence record
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-evidence-component
+          path: ${{ runner.temp }}/evidence/component.json
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload responsive component evidence record
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-evidence-component-responsive
+          path: ${{ runner.temp }}/evidence/component-responsive.json
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Upload component screenshots on failure
         uses: actions/upload-artifact@v4
@@ -305,8 +498,11 @@ jobs:
           if-no-files-found: ignore
 
   stress:
+    needs: resolve-revision
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    env:
+      EXPECTED_REVISION: ${{ needs.resolve-revision.outputs.sha }}
 
     services:
       mysql:
@@ -324,12 +520,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: forestgeo-app-development
+          ref: ${{ needs.resolve-revision.outputs.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24.x"
+
+      - name: Create evidence directory
+        run: mkdir -p "$RUNNER_TEMP/evidence"
 
       - name: Create .env for stress testing
         run: |
@@ -351,6 +550,7 @@ jobs:
         working-directory: frontend
 
       - name: Seed E2E database
+        id: seed
         run: npm run db:seed:e2e
         working-directory: frontend
         env:
@@ -360,7 +560,9 @@ jobs:
           TEST_DB_PASSWORD: testpassword
 
       - name: Workshop stress smoke
-        run: npm run stress:workshop:local
+        id: stress-run
+        shell: bash
+        run: npm run stress:workshop:local 2>&1 | tee "$RUNNER_TEMP/evidence/stress.log"
         working-directory: frontend
         env:
           STRESS_DURATION: 15s
@@ -368,6 +570,35 @@ jobs:
           STRESS_MAX_SITES: "2"
           STRESS_MIN_SITES: "1"
           STRESS_PROFILE: smoke
+          STRESS_OUTPUT: test-results/stress/nightly-stress.json
+
+      - name: Record stress evidence
+        if: always()
+        working-directory: frontend
+        run: |
+          node scripts/nightly-evidence.mjs record \
+            --label stress \
+            --stress-report test-results/stress/nightly-stress.json \
+            --outcome "$RUN_OUTCOME" \
+            --prerequisite-outcome "$PREREQUISITE_OUTCOME" \
+            --log "$RUNNER_TEMP/evidence/stress.log" \
+            --expected-revision "$EXPECTED_REVISION" \
+            --tested-revision "$(git rev-parse HEAD)" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --out "$RUNNER_TEMP/evidence/stress.json"
+        env:
+          RUN_OUTCOME: ${{ steps.stress-run.outcome }}
+          PREREQUISITE_OUTCOME: ${{ steps.seed.outcome }}
+
+      - name: Upload stress evidence record
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-evidence-stress
+          path: ${{ runner.temp }}/evidence/stress.json
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Upload stress results
         uses: actions/upload-artifact@v4
@@ -381,27 +612,66 @@ jobs:
           if-no-files-found: ignore
 
   coverage:
+    needs: resolve-revision
     runs-on: ubuntu-latest
     timeout-minutes: 25
     continue-on-error: true
+    env:
+      EXPECTED_REVISION: ${{ needs.resolve-revision.outputs.sha }}
 
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: forestgeo-app-development
+          ref: ${{ needs.resolve-revision.outputs.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "24.x"
 
+      - name: Create evidence directory
+        run: mkdir -p "$RUNNER_TEMP/evidence"
+
       - name: Install dependencies
+        id: install
         run: npm ci
         working-directory: frontend
 
       - name: Coverage snapshot
-        run: npm run test:coverage
+        id: coverage-run
+        shell: bash
+        run: |
+          npm run test:coverage -- --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/evidence/coverage-vitest.json" \
+            2>&1 | tee "$RUNNER_TEMP/evidence/coverage.log"
         working-directory: frontend
+
+      - name: Record coverage evidence
+        if: always()
+        working-directory: frontend
+        run: |
+          node scripts/nightly-evidence.mjs record \
+            --label coverage \
+            --vitest-json "$RUNNER_TEMP/evidence/coverage-vitest.json" \
+            --outcome "$RUN_OUTCOME" \
+            --prerequisite-outcome "$PREREQUISITE_OUTCOME" \
+            --log "$RUNNER_TEMP/evidence/coverage.log" \
+            --expected-revision "$EXPECTED_REVISION" \
+            --tested-revision "$(git rev-parse HEAD)" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --out "$RUNNER_TEMP/evidence/coverage.json"
+        env:
+          RUN_OUTCOME: ${{ steps.coverage-run.outcome }}
+          PREREQUISITE_OUTCOME: ${{ steps.install.outcome }}
+
+      - name: Upload coverage evidence record
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nightly-evidence-coverage
+          path: ${{ runner.temp }}/evidence/coverage.json
+          retention-days: 14
+          if-no-files-found: warn
 
       - name: Upload coverage
         uses: actions/upload-artifact@v4
@@ -411,3 +681,97 @@ jobs:
           path: frontend/coverage
           retention-days: 14
           if-no-files-found: ignore
+
+  # Reads every job's evidence record and fails closed: a required job that did not pass, did
+  # not finish or left no record makes the run red. Runs even when a job or the resolver failed.
+  nightly-report:
+    needs:
+      - resolve-revision
+      - full-cypress
+      - realdb-full
+      - component
+      - stress
+      - coverage
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      EXPECTED_REVISION: ${{ needs.resolve-revision.outputs.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+        id: checkout
+        if: ${{ needs.resolve-revision.outputs.sha != '' }}
+        with:
+          ref: ${{ needs.resolve-revision.outputs.sha }}
+
+      - name: Report that nothing could be read
+        if: ${{ always() && (needs.resolve-revision.outputs.sha == '' || steps.checkout.outcome != 'success') }}
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          {
+            echo "## Nightly regression report"
+            if [ -z "$EXPECTED_REVISION" ]; then
+              echo "Revision not resolved; nothing tested."
+            else
+              echo "Intended revision \`$EXPECTED_REVISION\` could not be checked out, so no evidence was read."
+            fi
+            echo
+            echo "| Job | Result |"
+            echo "|---|---|"
+            printf '%s' "$NEEDS_JSON" | jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Set up Node.js
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.x"
+
+      - name: Download evidence records
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: nightly-evidence-*
+          path: ${{ runner.temp }}/records
+
+      # Informational: the schedule runs the workflow file from the default branch, which can
+      # differ from the nightly.yml of the revision under test.
+      - name: Compare the running workflow file with the tested revision's
+        id: workflow-blob
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          result=unknown
+          if git fetch --depth=1 origin "$WORKFLOW_SHA"; then
+            running_blob="$(git rev-parse "$WORKFLOW_SHA:.github/workflows/nightly.yml" 2>/dev/null || true)"
+            tested_blob="$(git rev-parse "HEAD:.github/workflows/nightly.yml" 2>/dev/null || true)"
+            if [ -n "$running_blob" ] && [ -n "$tested_blob" ]; then
+              if [ "$running_blob" = "$tested_blob" ]; then result=same; else result=differs; fi
+            fi
+          fi
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+
+      - name: Self-test the evidence scripts
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        working-directory: frontend
+        run: node --test scripts/nightly-evidence.test.mjs scripts/nightly-wiring.test.mjs
+
+      - name: Summarize nightly evidence
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        working-directory: frontend
+        run: |
+          printf '%s' "$NEEDS_JSON" > "$RUNNER_TEMP/needs.json"
+          node scripts/nightly-evidence.mjs summarize \
+            --records "$RUNNER_TEMP/records" \
+            --needs "$RUNNER_TEMP/needs.json" \
+            --expected-revision "$EXPECTED_REVISION" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --workflow-blob "${WORKFLOW_BLOB:-unknown}"
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          WORKFLOW_BLOB: ${{ steps.workflow-blob.outputs.result }}
