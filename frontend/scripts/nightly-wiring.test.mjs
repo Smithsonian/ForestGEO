@@ -18,6 +18,11 @@ const withoutComments = text =>
     .filter(line => !line.trim().startsWith('#'))
     .join('\n');
 
+const ACTIVE_WORKFLOW = withoutComments(WORKFLOW);
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// One YAML `key: value` line at any indentation, tolerating a quoted value and a trailing comment.
+const yamlEntry = (key, value) => new RegExp(`^\\s*(?:- )?${escapeRegExp(key)}:\\s*["']?${escapeRegExp(value)}["']?\\s*(?:#.*)?$`, 'm');
+
 function parseJobs(text) {
   const jobs = {};
   let current = null;
@@ -54,7 +59,7 @@ test('one revision is resolved before any test job runs', () => {
   assert.match(resolver.header, /outputs:\n\s+sha: \$\{\{ steps\.resolve\.outputs\.sha \}\}/, 'resolve-revision must expose its sha as a job output');
   assert.match(
     resolver.steps[0],
-    /^ {10}ref: forestgeo-app-development$/m,
+    yamlEntry('ref', 'forestgeo-app-development'),
     'resolve-revision must check out forestgeo-app-development, the branch the nightly tests'
   );
   assert.match(resolver.steps.join('\n'), /git rev-parse HEAD/, 'resolve-revision must read the checked-out head');
@@ -76,8 +81,12 @@ test('every other job needs the resolver and checks out the resolved sha', () =>
 test('full-cypress runs on pinned Chrome 157 selected through E2E_BROWSER', () => {
   const chrome = stepsMatching('full-cypress', /uses: browser-actions\/setup-chrome@v1/);
   assert.equal(chrome.length, 1, 'full-cypress must set up Chrome with browser-actions/setup-chrome@v1');
-  assert.match(chrome[0], /id: setup-chrome/);
-  assert.match(chrome[0], /chrome-version: 157/);
+  assert.match(
+    chrome[0],
+    /id: setup-chrome/,
+    'the Chrome setup step needs id: setup-chrome, because the run step reads steps.setup-chrome.outputs.chrome-path'
+  );
+  assert.match(chrome[0], /chrome-version: 157/, 'Chrome must be pinned to version 157, the version the nightly is verified on');
   const [run] = stepsMatching('full-cypress', /npm run test:e2e:ci/);
   assert.ok(run, 'full-cypress must run npm run test:e2e:ci');
   assert.match(run, /E2E_BROWSER: \$\{\{ steps\.setup-chrome\.outputs\.chrome-path \}\}/, 'the run step must pass the pinned Chrome path as E2E_BROWSER');
@@ -96,7 +105,11 @@ test('the real-DB suite runs through the Cypress CLI with the same config and br
   assert.equal(stepsMatching('realdb-full', /cypress-io\/github-action/).length, 0, 'the Cypress action must not be used');
   const [run] = stepsMatching('realdb-full', /--config-file cypress\.realdb\.config\.cjs/);
   assert.ok(run, 'real-DB must run cypress with --config-file cypress.realdb.config.cjs');
-  assert.match(run, /npx cypress run --e2e --config-file cypress\.realdb\.config\.cjs --browser electron --headless/);
+  assert.match(
+    run,
+    /npx cypress run --e2e --config-file cypress\.realdb\.config\.cjs --browser electron --headless/,
+    'the real-DB run must be the command the Cypress action ran: npx cypress run --e2e --config-file cypress.realdb.config.cjs --browser electron --headless'
+  );
 });
 
 test('every diagnostic step tees its output, and every step that pipes into tee declares shell: bash', () => {
@@ -106,7 +119,7 @@ test('every diagnostic step tees its output, and every step that pipes into tee 
       if (!/\| tee "\$RUNNER_TEMP\/evidence\//.test(step)) problems.push(`${job}: "${stepNameOf(step)}" does not tee its output to the evidence directory`);
     }
     for (const step of stepsMatching(job, /\| tee /)) {
-      if (!/^ {8}shell: bash$/m.test(step)) problems.push(`${job}: "${stepNameOf(step)}" pipes into tee without shell: bash`);
+      if (!yamlEntry('shell', 'bash').test(step)) problems.push(`${job}: "${stepNameOf(step)}" pipes into tee without shell: bash`);
     }
   }
   assert.deepEqual(problems, []);
@@ -115,9 +128,13 @@ test('every diagnostic step tees its output, and every step that pipes into tee 
 test('the real-DB readiness step keeps its retries and curl exit status', () => {
   const [readiness] = stepsMatching('realdb-full', /id: readiness/);
   assert.ok(readiness, 'the real-DB readiness step must have id: readiness');
-  assert.match(readiness, /shell: bash/);
-  assert.match(readiness, /--retry-all-errors/);
-  assert.match(readiness, /\| tee "\$RUNNER_TEMP\/evidence\/realdb-readiness\.log"/);
+  assert.match(readiness, yamlEntry('shell', 'bash'), "the readiness step needs shell: bash, so pipefail keeps curl's exit status through tee");
+  assert.match(readiness, /--retry-all-errors/, 'the readiness step must keep retrying every error until the dev server answers (#543)');
+  assert.match(
+    readiness,
+    /\| tee "\$RUNNER_TEMP\/evidence\/realdb-readiness\.log"/,
+    "the readiness output must be tee'd to realdb-readiness.log for the evidence record"
+  );
 });
 
 test('the component job runs both commands, the responsive one after the standard run and with its own asset folders', () => {
@@ -126,16 +143,30 @@ test('the component job runs both commands, the responsive one after the standar
   const responsive = steps.findIndex(step => /--config-file cypress\.responsive\.config\.cjs/.test(step));
   assert.ok(standard >= 0, 'component must run `npx cypress run --component`');
   assert.ok(responsive > standard, 'the responsive run must come after the standard run');
-  assert.match(steps[responsive], /--component/);
-  assert.match(steps[responsive], /screenshotsFolder=cypress\/screenshots\/responsive-component,videosFolder=cypress\/videos\/responsive-component/);
-  assert.match(steps[responsive], /if: \$\{\{ !cancelled\(\) && steps\.cypress-install\.outcome == 'success' \}\}/);
+  assert.match(steps[responsive], /--component/, 'the responsive command must be a component run');
+  assert.match(
+    steps[responsive],
+    /screenshotsFolder=cypress\/screenshots\/responsive-component,videosFolder=cypress\/videos\/responsive-component/,
+    "the responsive run needs its own screenshot and video folders, or it overwrites the standard run's assets"
+  );
+  assert.match(
+    steps[responsive],
+    /if: \$\{\{ !cancelled\(\) && steps\.cypress-install\.outcome == 'success' \}\}/,
+    'the responsive run must still run after a failed standard run, but not after a cancellation or a failed Cypress install'
+  );
 });
 
 test('stress writes its report to a known path and coverage writes vitest JSON, staying advisory', () => {
   const [stress] = stepsMatching('stress', /stress:workshop:local/);
-  assert.match(stress ?? '', /STRESS_OUTPUT: test-results\/stress\/nightly-stress\.json/, 'stress must set STRESS_OUTPUT');
+  assert.ok(stress, 'stress must have a step running stress:workshop:local');
+  assert.match(stress, /STRESS_OUTPUT: test-results\/stress\/nightly-stress\.json/, 'stress must set STRESS_OUTPUT');
   const [coverage] = stepsMatching('coverage', /test:coverage/);
-  assert.match(coverage ?? '', /--reporter=default --reporter=json --outputFile\.json="\$RUNNER_TEMP\/evidence\/coverage-vitest\.json"/);
+  assert.ok(coverage, 'coverage must have a step running test:coverage');
+  assert.match(
+    coverage,
+    /--reporter=default --reporter=json --outputFile\.json="\$RUNNER_TEMP\/evidence\/coverage-vitest\.json"/,
+    'coverage must write vitest JSON to the evidence directory, because the recorder reads the results from it'
+  );
   assert.match(JOBS.coverage.header, /continue-on-error: true/, 'coverage must stay advisory');
 });
 
@@ -156,12 +187,13 @@ test('each label is recorded after an `if: always()` guard with revisions and ou
         problems.push(`${job}: no record step for ${label}`);
         continue;
       }
-      if (!/^ {8}if: always\(\)$/m.test(record)) problems.push(`${job}: the ${label} record step must use if: always()`);
+      if (!yamlEntry('if', 'always()').test(record)) problems.push(`${job}: the ${label} record step must use if: always()`);
       for (const flag of ['--outcome', '--expected-revision', '--tested-revision', '--workflow-sha', '--out']) {
         if (!record.includes(flag)) problems.push(`${job}: the ${label} record step lacks ${flag}`);
       }
-      const upload = stepsMatching(job, new RegExp(`name: nightly-evidence-${label}\\n`))[0];
-      if (!upload || !/if: always\(\)/.test(upload)) problems.push(`${job}: ${label} record must be uploaded as nightly-evidence-${label} with if: always()`);
+      const upload = stepsMatching(job, yamlEntry('name', `nightly-evidence-${label}`))[0];
+      if (!upload || !yamlEntry('if', 'always()').test(upload))
+        problems.push(`${job}: ${label} record must be uploaded as nightly-evidence-${label} with if: always()`);
     }
   }
   assert.deepEqual(problems, []);
@@ -171,7 +203,7 @@ test('nightly-report needs every job, always runs, and reports even when nothing
   const report = JOBS['nightly-report'];
   assert.ok(report, 'nightly.yml must define a nightly-report job');
   assert.deepEqual(needsOf(report).sort(), ['resolve-revision', ...TEST_JOBS].sort(), 'nightly-report must need the resolver and all five jobs');
-  assert.match(report.header, /^ {4}if: always\(\)$/m, 'nightly-report must use if: always()');
+  assert.match(report.header, yamlEntry('if', 'always()'), 'nightly-report must use if: always()');
   const steps = report.steps.join('\n');
   assert.match(report.steps[0], /id: checkout/, 'the report checkout needs id: checkout');
   assert.match(
@@ -181,11 +213,11 @@ test('nightly-report needs every job, always runs, and reports even when nothing
   );
   assert.match(steps, /jq -r/, 'the fallback lists job results with jq');
   assert.match(steps, /node --test scripts\/nightly-evidence\.test\.mjs scripts\/nightly-wiring\.test\.mjs/, 'the report self-tests the scripts');
-  assert.match(steps, /nightly-evidence\.mjs summarize/);
-  assert.match(steps, /pattern: nightly-evidence-\*/);
+  assert.match(steps, /nightly-evidence\.mjs summarize/, 'the report must render the summary with nightly-evidence.mjs summarize');
+  assert.match(steps, /pattern: nightly-evidence-\*/, 'the report must download every nightly-evidence-* artifact');
   assert.match(
-    WORKFLOW,
-    /^env:\n {2}WORKFLOW_SHA: \$\{\{ github\.workflow_sha \}\}$/m,
+    ACTIVE_WORKFLOW,
+    /^env:\n {2}WORKFLOW_SHA: ["']?\$\{\{ github\.workflow_sha \}\}["']?\s*(?:#.*)?$/m,
     'WORKFLOW_SHA must be github.workflow_sha, the sha of the running workflow file'
   );
   const [compare] = stepsMatching('nightly-report', /id: workflow-blob/);
@@ -197,7 +229,7 @@ test('nightly-report needs every job, always runs, and reports even when nothing
     /merge-multiple: true/,
     'each artifact must stay in its own folder, or two records for one label overwrite each other unseen'
   );
-  assert.match(steps, /--records "\$RUNNER_TEMP\/records"/);
+  assert.match(steps, /--records "\$RUNNER_TEMP\/records"/, 'summarize must read the folder the artifacts were downloaded to');
 });
 
 test('the three Cypress configs register run evidence for the test types the nightly runs', () => {
@@ -213,19 +245,22 @@ test('the three Cypress configs register run evidence for the test types the nig
 });
 
 test('what the nightly already did is still there', () => {
-  assert.match(WORKFLOW, /cron: "0 7 \* \* \*"/);
+  assert.match(ACTIVE_WORKFLOW, /- cron: ["']0 7 \* \* \*["']\s*(?:#.*)?$/m, 'the schedule must stay 0 7 * * *');
   const timeouts = { 'full-cypress': 45, 'realdb-full': 30, component: 30, stress: 35, coverage: 25 };
   for (const [job, minutes] of Object.entries(timeouts)) assert.match(JOBS[job].header, new RegExp(`timeout-minutes: ${minutes}\\b`), `${job} timeout`);
   for (const job of ['full-cypress', 'realdb-full', 'stress']) assert.match(JOBS[job].header, /image: mysql:8\.0\.36/, `${job} keeps its MySQL service`);
   assert.equal(stepsMatching('full-cypress', /assert-default-e2e-suite\.mjs/).length, 1, 'the manifest step stays');
-  assert.equal(stepsMatching('realdb-full', /Required real-DB spec/).length, 1, 'the real-DB discovery guard stays');
-  const names = JOBS['realdb-full'].steps.map(stepNameOf);
-  assert.ok(
-    names.indexOf('Start Next dev server') >= 0 && names.indexOf('Start Next dev server') < names.indexOf('Wait for Next dev server'),
-    'start before wait (#543)'
+  const discoveryGuards = stepsMatching('realdb-full', /find .*-name '\*\.cy\.ts'/).filter(
+    step => /csv-mapping-to-coremeasurements\.cy\.ts/.test(step) && /resolve-and-remove\.cy\.ts/.test(step) && /exit 1/.test(step)
   );
+  assert.equal(discoveryGuards.length, 1, 'the real-DB discovery guard stays: it finds the specs, names both required ones and exits 1 when one is missing');
+  const realdbSteps = JOBS['realdb-full'].steps;
+  const startServer = realdbSteps.findIndex(step => /next dev/.test(step));
+  const waitForServer = realdbSteps.findIndex(step => /\bcurl\b/.test(step));
+  assert.ok(startServer >= 0, 'realdb-full must start the Next dev server itself (#543)');
+  assert.ok(waitForServer > startServer, 'the curl readiness loop must run after the step that starts next dev (#543)');
   for (const artifact of ['nightly-cypress-videos', 'nightly-realdb-videos', 'nightly-component-videos', 'nightly-stress-results', 'nightly-coverage']) {
-    assert.ok(WORKFLOW.includes(`name: ${artifact}\n`), `${artifact} is still uploaded`);
+    assert.match(ACTIVE_WORKFLOW, yamlEntry('name', artifact), `${artifact} is still uploaded`);
   }
 });
 
