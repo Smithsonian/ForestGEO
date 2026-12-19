@@ -270,7 +270,7 @@ const runBodyOf = step => {
     .join('\n');
 };
 
-test('the report fallback names the workflow sha and ref, shows a skipped job as not started and still exits 1', () => {
+const runFallback = workflow => {
   const [fallback] = stepsMatching('nightly-report', /name: Report that nothing could be read/);
   assert.ok(fallback, 'nightly-report must have a "Report that nothing could be read" step');
   const directory = mkdtempSync(join(tmpdir(), 'forestgeo-nightly-fallback-'));
@@ -282,18 +282,32 @@ test('the report fallback names the workflow sha and ref, shows a skipped job as
       PATH: process.env.PATH,
       GITHUB_STEP_SUMMARY: summaryFile,
       EXPECTED_REVISION: '',
-      WORKFLOW_SHA: 'workflowsha0123',
-      WORKFLOW_REF: 'refs/heads/main',
+      WORKFLOW_SHA: workflow.sha,
+      WORKFLOW_REF: workflow.ref,
       NEEDS_JSON: JSON.stringify({ 'resolve-revision': { result: 'failure' }, 'full-cypress': { result: 'skipped' }, coverage: { result: 'cancelled' } })
     }
   });
+  return { result, summary: readFileSync(summaryFile, 'utf8') };
+};
+
+test('the report fallback names the workflow sha and ref, shows a skipped job as not started and still exits 1', () => {
+  const { result, summary } = runFallback({ sha: 'workflowsha0123', ref: 'refs/heads/main' });
   assert.equal(result.status, 1, `the fallback must fail the job, got ${result.status}: ${result.stderr}`);
-  const summary = readFileSync(summaryFile, 'utf8');
   assert.match(summary, /workflowsha0123/, 'the fallback report must name the workflow sha, so a reader knows which workflow file ran');
   assert.match(summary, /refs\/heads\/main/, 'the fallback report must name the workflow ref');
   assert.match(summary, /^\| full-cypress \| not started \(skipped\) \|$/m, 'a skipped test job is not started, with the raw result beside it');
   assert.match(summary, /^\| coverage \| cancelled \|$/m, 'a result other than skipped is shown as the job reported it');
   assert.match(summary, /^\| resolve-revision \| failure \|$/m, 'the resolver row is shown as the job reported it');
+});
+
+test('the report fallback prints a workflow ref and sha with Markdown and HTML characters escaped, on one line', () => {
+  const { summary } = runFallback({ sha: 'abc_def*1', ref: 'refs/heads/fix/a&amp;b<b>*x*[a](b)\n# heading\r| cell' });
+  const line = summary.split('\n').find(entry => entry.startsWith('- Workflow file:'));
+  assert.equal(
+    line,
+    '- Workflow file: abc\\_def\\*1 on refs/heads/fix/a\\&amp;b\\<b\\>\\*x\\*\\[a\\](b) \\# heading \\| cell',
+    'the workflow sha and ref must be backslash-escaped like escapeMarkdown and flattened to one line, so a branch name cannot render as Markdown or HTML'
+  );
 });
 
 test('nightly-report needs every job, always runs, and reports even when nothing could be checked out', () => {

@@ -756,7 +756,9 @@ test('coverage: a vitest report with a malformed testResults entry is incomplete
     'a non-object file entry': [3],
     'assertionResults that is not a list': [{ name: '/repo/a.test.ts', assertionResults: 5 }],
     'a null assertion entry': [{ name: '/repo/a.test.ts', assertionResults: [null] }],
-    'a non-object assertion entry': [{ name: '/repo/a.test.ts', assertionResults: ['failed'] }]
+    'a non-object assertion entry': [{ name: '/repo/a.test.ts', assertionResults: ['failed'] }],
+    'an array file entry': [[]],
+    'an array assertion entry': [{ name: '/repo/a.test.ts', assertionResults: [[]] }]
   };
   for (const [description, testResults] of Object.entries(malformed)) {
     const report = { ...VITEST_REPORT, testResults };
