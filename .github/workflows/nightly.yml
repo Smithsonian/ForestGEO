@@ -719,6 +719,13 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
+          escape_markdown() {
+            local flat="${1//$'\r\n'/ }"
+            flat="${flat//$'\r'/ }"
+            flat="${flat//$'\n'/ }"
+            flat="${flat//\`/}"
+            printf '%s' "$flat" | sed 's/[][\\*_<>#|!~&]/\\&/g'
+          }
           {
             echo "## Nightly regression report"
             if [ -z "$EXPECTED_REVISION" ]; then
@@ -726,7 +733,7 @@ jobs:
             else
               echo "Intended revision \`$EXPECTED_REVISION\` could not be checked out, so no evidence was read."
             fi
-            echo "- Workflow file: $WORKFLOW_SHA on $WORKFLOW_REF"
+            echo "- Workflow file: $(escape_markdown "$WORKFLOW_SHA") on $(escape_markdown "$WORKFLOW_REF")"
             echo
             echo "| Job | Result |"
             echo "|---|---|"

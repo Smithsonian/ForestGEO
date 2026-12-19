@@ -332,7 +332,7 @@ export function classifyStress({ report, outcome, prerequisiteOutcome = null, ex
   return { status: STATUS.passed, reason: `${report.targets.length} site target(s), ${requests} request(s), no threshold failure`, ...facts };
 }
 
-const isObject = value => value !== null && typeof value === 'object';
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isVitestFile = file => isObject(file) && Array.isArray(file.assertionResults) && file.assertionResults.every(isObject);
 
 function vitestReportProblem(report) {
