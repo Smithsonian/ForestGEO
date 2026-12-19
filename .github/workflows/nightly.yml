@@ -9,6 +9,9 @@ concurrency:
   group: nightly-regression-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 env:
   WORKFLOW_SHA: ${{ github.workflow_sha }}
   WORKFLOW_REF: ${{ github.ref }}
@@ -156,6 +159,7 @@ jobs:
         with:
           name: nightly-evidence-full-cypress
           path: ${{ runner.temp }}/evidence/full-cypress.json
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
 
@@ -342,6 +346,7 @@ jobs:
         with:
           name: nightly-evidence-realdb-full
           path: ${{ runner.temp }}/evidence/realdb-full.json
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
 
@@ -467,6 +472,7 @@ jobs:
         with:
           name: nightly-evidence-component
           path: ${{ runner.temp }}/evidence/component.json
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
 
@@ -476,6 +482,7 @@ jobs:
         with:
           name: nightly-evidence-component-responsive
           path: ${{ runner.temp }}/evidence/component-responsive.json
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
 
@@ -597,6 +604,7 @@ jobs:
         with:
           name: nightly-evidence-stress
           path: ${{ runner.temp }}/evidence/stress.json
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
 
@@ -670,6 +678,7 @@ jobs:
         with:
           name: nightly-evidence-coverage
           path: ${{ runner.temp }}/evidence/coverage.json
+          overwrite: true
           retention-days: 14
           if-no-files-found: warn
 
@@ -717,10 +726,11 @@ jobs:
             else
               echo "Intended revision \`$EXPECTED_REVISION\` could not be checked out, so no evidence was read."
             fi
+            echo "- Workflow file: $WORKFLOW_SHA on $WORKFLOW_REF"
             echo
             echo "| Job | Result |"
             echo "|---|---|"
-            printf '%s' "$NEEDS_JSON" | jq -r 'to_entries[] | "| \(.key) | \(.value.result) |"'
+            printf '%s' "$NEEDS_JSON" | jq -r 'to_entries[] | "| \(.key) | \(if .key != "resolve-revision" and .value.result == "skipped" then "not started (skipped)" else .value.result end) |"'
           } >> "$GITHUB_STEP_SUMMARY"
           exit 1
 
