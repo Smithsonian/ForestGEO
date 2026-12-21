@@ -929,6 +929,7 @@ test('summarize: a record is passed only when every positive invariant holds, ot
   const failure = { spec: SPEC_A, title: 't', message: 'm' };
   const notResolved = /not both the resolved revision/;
   const notProjectRelative = /not a project-relative spec path/;
+  const presetSpecs = LABELS['full-cypress'].expectedSpecs(FRONTEND_ROOT);
   const cases = [
     ['a failed run step', 'full-cypress', { runOutcome: 'failure' }, /the run step ended failure, not success/],
     ['a failed prerequisite', 'full-cypress', { prerequisiteOutcome: 'failure' }, /a prerequisite step ended failure/],
@@ -959,7 +960,7 @@ test('summarize: a record is passed only when every positive invariant holds, ot
     [
       'a completed list that differs from the expected list in one member',
       'full-cypress',
-      { completedSpecs: [SPEC_A, 'cypress/e2e/c.cy.ts'] },
+      { completedSpecs: [...presetSpecs.slice(0, -1), 'cypress/e2e/unrelated-spec.cy.ts'] },
       /not the same set/
     ],
     ['duplicates in both lists', 'full-cypress', { expectedSpecs: [SPEC_A, SPEC_A], completedSpecs: [SPEC_A, SPEC_A] }, /more than once/],
