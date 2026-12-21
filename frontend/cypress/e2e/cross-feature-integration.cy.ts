@@ -1,7 +1,7 @@
 /// <reference types="cypress" />
 
 import { buildErrorsExplorerRow } from '../support/errors-explorer-helpers';
-import { buildMeasurementsSummaryRow, buildViewFullTableRow } from '../support/grid-api-helpers';
+import { buildMeasurementsSummaryRow, buildViewFullTableRow, expectMeasurementChoiceOptions } from '../support/grid-api-helpers';
 import { mockMeasurementHubWorkflowApi } from '../support/measurement-hub-workflow-helpers';
 // The leaf module, not measurementscommonsutils: that one reaches config/macros.ts, which imports CSS the e2e bundler can't load.
 import { ROW_UPDATED_MESSAGE } from '@/components/datagrids/rowmutationmessages';
@@ -187,6 +187,27 @@ describe('Cross-Feature Integration', () => {
     // is exercisable.
     cy.setupForestGEOUser('adminUser');
     cy.mockCoreDataValidity();
+  });
+
+  it('offers the seeded quadrat and tags for the selected plot and census', () => {
+    const healthy = buildMeasurementsSummaryRow({ coreMeasurementID: 101, censusID: 5, treeTag: 'TREE101', stemTag: '001' });
+    const otherPlot = buildMeasurementsSummaryRow({ coreMeasurementID: 102, censusID: 5, plotID: 2, quadratName: 'Q0202', treeTag: 'TREE102', stemTag: '002' });
+    mockMeasurementHubWorkflowApi({ summaryRows: [healthy, otherPlot] });
+    selectDefaultCensusContext();
+    cy.openCensusHubLink('View Data');
+
+    cy.wait('@scopedquadrats').its('request.url').should('include', '/quadrats/1/0?');
+    for (const list of ['trees', 'stems']) {
+      cy.wait(`@scoped${list}`).its('request.url').should('include', `/${list}/1/5?`).and('include', 'censusID=5');
+    }
+    const row = '[role="row"][data-id="101"]';
+    cy.get(`${row} [data-field="treeTag"]`).dblclick();
+    expectMeasurementChoiceOptions(row, 'quadratName', 'Q0101', 'Q0202');
+    expectMeasurementChoiceOptions(row, 'treeTag', 'TREE101', 'TREE102');
+    expectMeasurementChoiceOptions(row, 'stemTag', '001', '002');
+    cy.get(`${row} button[aria-label="Cancel your changes"]`).click();
+    cy.get(`${row} input[role="combobox"]`).should('not.exist');
+    cy.get(`${row} button[aria-label="Edit this row"]`).should('be.visible');
   });
 
   it('preserves the active census context across View Data, View Errors, and View All Historical Data', () => {

@@ -7,6 +7,8 @@ import { FileRow } from '@/config/macros/formdetails';
 import { useBackgroundValidation } from '@/app/hooks/usebackgroundvalidation';
 import { useOrgCensusContext, usePlotContext } from '@/app/contexts/compat-hooks';
 import { invalidateAfter } from '@/lib/query';
+import { invalidateChoices, tagChoicesForDiff } from '@/lib/query/selectOptions';
+import ailogger from '@/ailogger';
 import { BulkEditPlan } from '@/config/editplan/types';
 import RevisionApplyCounts from './revisionapplycounts';
 import {
@@ -14,13 +16,15 @@ import {
   RevisionApplyNewRow,
   RevisionApplyResponse,
   RevisionDuplicateToDelete,
-  RevisionInvalidRow
+  RevisionInvalidRow,
+  RevisionMatchedRow
 } from '@/config/revisionuploadtypes';
 
 const TRANSITION_DELAY_MS = 2000;
 
 interface UploadRevisionApplyProps {
   matchedRows: RevisionApplyMatchedRow[];
+  matchedRowChanges?: readonly RevisionMatchedRow['changes'][];
   newRows: RevisionApplyNewRow[];
   invalidRows: RevisionInvalidRow[];
   confirmNewRows: boolean;
@@ -96,6 +100,7 @@ function toRevisionApplyOutcomeCounts(result: RevisionApplyResponse, hasDuplicat
 export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyProps>) {
   const {
     matchedRows,
+    matchedRowChanges = [],
     newRows,
     invalidRows,
     confirmNewRows,
@@ -124,15 +129,17 @@ export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyP
   const startedAttemptsRef = useRef<Set<number>>(new Set());
   const transitionTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasDuplicateCleanupOnlyRows = hasDuplicateCleanupOnlyMatchedRows(matchedRows);
-  const requestPayloadRef = useRef({
+  const applyInputRef = useRef({
     matchedRows,
+    matchedRowChanges,
     newRows,
     invalidRows,
     confirmNewRows
   });
 
-  requestPayloadRef.current = {
+  applyInputRef.current = {
     matchedRows,
+    matchedRowChanges,
     newRows,
     invalidRows,
     confirmNewRows
@@ -164,7 +171,7 @@ export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyP
 
     startedAttemptsRef.current.add(applyAttempt);
 
-    const currentRequestPayload = requestPayloadRef.current;
+    const currentRequestPayload = applyInputRef.current;
     const duplicateMeasurementIDsToDelete = buildDuplicateDeletionHints(currentRequestPayload.matchedRows);
 
     async function runApply() {
@@ -209,7 +216,17 @@ export default function UploadRevisionApply(props: Readonly<UploadRevisionApplyP
         setApplyStatus('success');
         setIsDataUnsaved(false);
 
-        await invalidateAfter('save-edit-plan', { siteSchema: schema, plotID, censusID });
+        const scope = { siteSchema: schema, plotID, censusID };
+        const tagLists =
+          result.insertedCount > 0
+            ? (['trees', 'stems'] as const)
+            : result.updatedCount > 0
+              ? currentRequestPayload.matchedRowChanges.flatMap(tagChoicesForDiff)
+              : [];
+        if (tagLists.length) {
+          await invalidateChoices(scope, tagLists).catch(error => ailogger.error('Revision tag choices eviction failed:', error));
+        }
+        await invalidateAfter('save-edit-plan', scope).catch(error => ailogger.error('Revision grid refresh failed:', error));
 
         if (result.validationPending && schema && plotID && censusID) {
           setValidationRequested(true);

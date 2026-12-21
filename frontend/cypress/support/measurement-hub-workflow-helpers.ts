@@ -8,7 +8,7 @@ import {
   deriveErrorTypes,
   MOCK_ACTIVE_MEASUREMENTS
 } from './errors-explorer-helpers';
-import { withViewDataStatus, type MeasurementValidationFailure } from './grid-api-helpers';
+import { mockMeasurementChoiceLookups, withViewDataStatus, type MeasurementValidationFailure } from './grid-api-helpers';
 import { canonicalDiffToRowPatch, mockEditPlanFlow } from './edit-plan-helpers';
 
 type GenericRow = Record<string, any>;
@@ -347,20 +347,7 @@ export function mockMeasurementHubWorkflowApi({
     }))
   });
 
-  cy.intercept('GET', '**/api/fetchall/trees/**', {
-    statusCode: 200,
-    body: buildLookupRows(state.summaryRows, 'treeTag', 'TreeTag')
-  });
-
-  cy.intercept('GET', '**/api/fetchall/stems/**', {
-    statusCode: 200,
-    body: buildLookupRows(state.summaryRows, 'stemTag', 'StemTag')
-  });
-
-  cy.intercept('GET', '**/api/fetchall/quadrats/**', {
-    statusCode: 200,
-    body: buildLookupRows(state.summaryRows, 'quadratName', 'QuadratName')
-  });
+  mockMeasurementChoiceLookups(() => state.summaryRows);
 
   cy.intercept('GET', '**/api/fetchall/species/**', {
     statusCode: 200,

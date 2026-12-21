@@ -44,9 +44,6 @@ vi.mock('@/app/contexts/compat-hooks', () => ({
 vi.mock('next-auth/react', () => ({
   useSession: () => ({ data: { user: { userStatus: 'global' } } })
 }));
-vi.mock('@/components/client/clientmacros', () => ({
-  loadSelectableOptions: vi.fn(async () => undefined)
-}));
 vi.mock('@/components/errors/contradictioncomparisonpanel', () => ({ default: () => null }));
 vi.mock('@/config/styleddatagrid', async () => (await import('@/tests/fixtures/errorsexplorer/grid-capture')).styledDataGridCaptureModule());
 // The page imports the real column builder for its default visibility, which needs the real operator helpers.
@@ -161,6 +158,7 @@ describe('ErrorsExplorer deep links (#547)', () => {
     explorerState.census = { dateRanges: [{ censusID: FIRST_CENSUS_ID }] };
     fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes('/api/fetchall/attributes/')) return Response.json([]);
       if (url.includes(QUERY_ENDPOINT)) {
         return {
           ok: true,

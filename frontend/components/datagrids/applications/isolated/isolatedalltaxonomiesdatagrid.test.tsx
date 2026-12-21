@@ -46,7 +46,6 @@ vi.mock('@/app/contexts/compat-hooks', () => ({
 vi.mock('@/components/client/clientmacros', () => ({
   standardizeGridColumns: (columns: GridColDef[]) => columns,
   selectableAutocomplete: () => <div>Mock Autocomplete</div>,
-  loadSelectableOptions: vi.fn(),
   selectableOptionKeyForField: (field: string) => field
 }));
 vi.mock('@/components/uploadsystemhelpers/uploadparentmodal', () => ({ default: () => null }));

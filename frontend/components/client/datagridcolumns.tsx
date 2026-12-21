@@ -1,7 +1,7 @@
 import { HEADER_ALIGN } from '@/config/macros';
 import { Autocomplete, Box, Chip, IconButton, Stack, Typography } from '@mui/joy';
 import { GridColDef, GridPreProcessEditCellProps, GridRenderEditCellParams } from '@mui/x-data-grid';
-import React, { Dispatch, SetStateAction, useState } from 'react';
+import React, { useState } from 'react';
 import { AttributeStatusEditorOptions } from '@/lib/db/definitions/core';
 import { renderAttributeStatusCell } from '@/components/client/attributestatuscell';
 import { standardizeGridColumns } from '@/components/client/clientmacros';
@@ -506,22 +506,13 @@ export const StemTaxonomiesViewGridColumns: GridColDef[] = standardizeGridColumn
 // export const renderStemYCell = (params: any) => renderValueCell(params, 'localStemY', '');
 // export const renderEditStemYCell = (params: any) => renderEditValueCell(params, 'localStemY', '', 'Stem Local Y Coordinates');\
 
-export function InputChip({
-  params,
-  selectable,
-  reload
-}: {
-  params: GridRenderEditCellParams;
-  selectable: string[];
-  reload: Dispatch<SetStateAction<boolean>>;
-}) {
+export function InputChip({ params, selectable }: { params: GridRenderEditCellParams; selectable: string[] }) {
   const [selectedValues, setSelectedValues] = useState<string[]>(params.value?.replace(/\s+/g, '').split(';') ?? []);
 
   const handleDelete = (valueToRemove: string) => {
     const updatedValues = selectedValues.filter(value => value !== valueToRemove);
     setSelectedValues(updatedValues);
     params.api.setEditCellValue({ id: params.id, field: 'attributes', value: updatedValues.join(';') });
-    reload(true);
   };
 
   return (
@@ -537,7 +528,6 @@ export function InputChip({
         onChange={(_, newValues) => {
           setSelectedValues(newValues);
           params.api.setEditCellValue({ id: params.id, field: 'attributes', value: newValues.join(';') });
-          reload(true);
         }}
         onKeyDown={event => {
           // Enter picks the highlighted option only while the list is open; otherwise it belongs to the grid's Enter navigation.

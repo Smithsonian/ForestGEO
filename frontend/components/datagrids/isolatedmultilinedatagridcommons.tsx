@@ -28,8 +28,11 @@ import { FileRow, FileRowSet, FormType, RequiredTableHeadersByFormType } from '@
 import { validateAttributesRow } from '@/lib/db/definitions/core';
 import { describeBulkcrudSubmitFailure } from '@/components/datagrids/bulkcrudsubmitfailure';
 import { readResponsePayload } from '@/components/uploadsystemhelpers/uploadsessionconflicts';
+import { invalidateChoices, type ChoiceList } from '@/lib/query/selectOptions';
+import ailogger from '@/ailogger';
 import {
   BULKCRUD_SAVE_UNCONFIRMED_MESSAGE,
+  BULKCRUD_SUCCESS_MESSAGE,
   EDIT_EXISTING_ENTRIES_SENTENCE,
   describeSkippedRows,
   readBulkcrudSubmitOutcome,
@@ -325,6 +328,9 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
     }
 
     const fileRowSet: FileRowSet = convertRowsToFileRowSet(rows);
+    const scope = { siteSchema: currentSite?.schemaName, plotID: currentPlot?.plotID, censusID: currentCensus?.dateRanges?.[0]?.censusID };
+    const refreshChoices = (lists: ChoiceList[]) =>
+      void invalidateChoices(scope, lists).catch(error => ailogger.error('Manual entry choices refresh failed:', error));
     setSubmitReport(null);
     setFormMessage('');
     markSubmitting(true);
@@ -355,6 +361,15 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
         return;
       }
       if (!reportsSkippedRows(gridType)) {
+        if (gridType === FormType.species) {
+          const outcome = readBulkcrudSubmitOutcome(await readResponsePayload(response), Object.keys(fileRowSet));
+          if (outcome && outcome.savedRowCount > 0) refreshChoices(['species']);
+        } else if (gridType === FormType.measurements) {
+          const payload = await readResponsePayload(response);
+          if (payload && typeof payload === 'object' && 'message' in payload && payload.message === BULKCRUD_SUCCESS_MESSAGE) {
+            refreshChoices(['trees', 'stems']);
+          }
+        }
         setChangesSubmitted(true);
         return;
       }
@@ -365,6 +380,7 @@ export default function IsolatedMultilineDataGridCommons(props: Readonly<Isolate
         onRowsSavedFormStaysOpen?.();
         return;
       }
+      if (outcome.savedRowCount > 0 && (gridType === FormType.attributes || gridType === FormType.quadrats)) refreshChoices([gridType]);
       if (outcome.skippedRows.length === 0 && outcome.overlapSummary === null) {
         setChangesSubmitted(true);
         return;

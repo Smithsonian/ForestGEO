@@ -12,7 +12,8 @@ import ReportProblemOutlinedIcon from '@mui/icons-material/ReportProblemOutlined
 import type { GridColumnVisibilityModel, GridFilterModel, GridSortModel } from '@mui/x-data-grid';
 import { useOrgCensusContext, useOrgCensusListContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
 import { getDateRangeCensusIDs } from '@/lib/censusscope';
-import { loadSelectableOptions } from '@/components/client/clientmacros';
+import { ChoiceNotices } from '@/components/client/choicenotices';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
 import PreviewDialog from '@/components/editplan/previewdialog';
 import UndoToast from '@/components/editplan/undotoast';
 import { isFieldEditableByRole } from '@/config/editplan/fieldpolicy';
@@ -88,6 +89,7 @@ function groupGridKey(facet: ErrorTypeFacet): string {
 // MUI reads a new filterModel object as a filter change and jumps to page 1, so a default must keep one identity.
 const NO_SORT: GridSortModel = [];
 const NO_COLUMN_FILTERS: GridFilterModel = { items: [] };
+const EMPTY_CODE_OPTIONS: string[] = [];
 
 function emptyModels(columnVisibilityModel: GridColumnVisibilityModel): ErrorsExplorerGridModels {
   return { sortModel: NO_SORT, filterModel: NO_COLUMN_FILTERS, columnVisibilityModel };
@@ -213,8 +215,8 @@ export default function ErrorsExplorer() {
   const [groupMode, setGroupMode] = useState<ErrorsExplorerGroupMode>('byType');
   const [pageAlert, setPageAlert] = useState<string | null>(null);
   const [exportingKey, setExportingKey] = useState<string | null>(null);
-  const [selectableOpts, setSelectableOpts] = useState<{ codes: string[] }>({ codes: [] });
-  const codeOptions = selectableOpts.codes;
+  const choices = useSelectOptions(currentSite, currentPlot, currentCensus, 'codes');
+  const codeOptions = choices.attributes.stale ? EMPTY_CODE_OPTIONS : choices.attributes.options;
   const [clearState, setClearState] = useState<ClearOperationState | null>(null);
   const defaultGroupModelsFor = useDefaultGroupModels();
   const gridsRef = useRef(new Map<string, ErrorsExplorerGridHandle>());
@@ -288,13 +290,6 @@ export default function ErrorsExplorer() {
     const isUnfilteredCensus = readStoredFilters(storageKey) === null && serialized === DEFAULT_STORED_FILTERS;
     if (!isUnfilteredCensus) writeStoredFilters(storageKey, serialized);
   }, [filters, filtersRestored, storageKey]);
-
-  useEffect(() => {
-    if (!currentSite?.schemaName) return;
-    const controller = new AbortController();
-    loadSelectableOptions(currentSite, currentPlot, currentCensus, setSelectableOpts, controller.signal).catch(() => undefined);
-    return () => controller.abort();
-  }, [currentSite, currentPlot, currentCensus]);
 
   const facets = useErrorsExplorerRequest<ErrorExplorerFacetsResponse>({
     requestKey: readScope && filtersRestored ? `facets|${readScopeKey}|${JSON.stringify(filters)}` : null,
@@ -494,6 +489,7 @@ export default function ErrorsExplorer() {
 
   return (
     <Stack spacing={2} sx={{ width: '100%' }}>
+      <ChoiceNotices choices={choices} lists={['attributes']} />
       <Stack direction={{ xs: 'column', md: 'row' }} spacing={1} justifyContent="space-between" alignItems={{ xs: 'stretch', md: 'flex-start' }}>
         <Stack spacing={0.5}>
           <Typography level="h1" data-testid="errors-explorer-title">

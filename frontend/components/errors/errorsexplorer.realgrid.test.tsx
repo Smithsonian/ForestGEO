@@ -1,6 +1,7 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent, { PointerEventsCheckLevel } from '@testing-library/user-event';
+import { mutate } from 'swr';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DETAILS_SHEET_TEXT,
@@ -24,6 +25,8 @@ import {
   installPageFetch,
   jsonResponse,
   PAGE_ACTIVE_MEASUREMENTS,
+  PAGE_PLOT_ID,
+  PAGE_SCHEMA,
   ROUTES,
   SECOND_CENSUS_ID,
   type FetchRoute,
@@ -37,10 +40,16 @@ const page = vi.hoisted(() => ({
   censusList: [] as unknown[]
 }));
 
+const site = { schemaName: PAGE_SCHEMA };
+const plot = { plotID: PAGE_PLOT_ID };
+
 vi.mock('@/app/contexts/compat-hooks', () => ({
-  useSiteContext: () => ({ schemaName: 'forestgeo_testing' }),
-  usePlotContext: () => ({ plotID: 22 }),
-  useOrgCensusContext: () => ({ dateRanges: page.censusIDs.map(censusID => ({ censusID })) }),
+  useSiteContext: () => site,
+  usePlotContext: () => plot,
+  useOrgCensusContext: () => {
+    const ids = page.censusIDs;
+    return React.useMemo(() => ({ plotCensusNumber: 2, dateRanges: ids.map(censusID => ({ censusID })) }), [ids]);
+  },
   useOrgCensusListContext: () => page.censusList
 }));
 vi.mock('next-auth/react', () => ({ useSession: () => ({ data: { user: { userStatus: page.userStatus } } }) }));
@@ -49,11 +58,10 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   usePathname: () => '/measurementshub/errors'
 }));
-vi.mock('@/components/client/clientmacros', () => ({ loadSelectableOptions: vi.fn(async () => undefined) }));
+vi.mock('@/config/datamapper', async importOriginal => importOriginal());
 vi.mock('@/ailogger', () => ({ default: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), event: vi.fn() } }));
 
 import ErrorsExplorer from './errorsexplorer';
-import { loadSelectableOptions } from '@/components/client/clientmacros';
 
 const VALIDATION_ROW = explorerRow(101, {
   errorCodes: ['14'],
@@ -89,6 +97,15 @@ function rowsQuery() {
   return jsonResponse({ rows, totalRows: rows.length });
 }
 
+const SELECT_LIST = /\/api\/fetchall\/(\w+)\//;
+
+function attributeOptions(...codes: string[]): FetchRoute {
+  return {
+    match: /\/api\/fetchall\/attributes\//,
+    respond: () => jsonResponse(codes.map(code => ({ code, description: 'Live', status: 'alive' })))
+  };
+}
+
 function defaultRoutes(overrides: Partial<Record<keyof typeof ROUTES, FetchRoute['respond']>> = {}): FetchRoute[] {
   const respond: Record<keyof typeof ROUTES, FetchRoute['respond']> = {
     facets: () => jsonResponse(facetsResponse([VALIDATION_FACET], { affectedMeasurements: 2, errorTypeCount: 1 })),
@@ -109,7 +126,10 @@ function defaultRoutes(overrides: Partial<Record<keyof typeof ROUTES, FetchRoute
     clear: () => jsonResponse({ clearedErrorCount: 1 }),
     ...overrides
   };
-  return (Object.keys(ROUTES) as Array<keyof typeof ROUTES>).map(key => ({ match: ROUTES[key], respond: respond[key] }));
+  return [
+    ...(Object.keys(ROUTES) as Array<keyof typeof ROUTES>).map(key => ({ match: ROUTES[key], respond: respond[key] })),
+    { match: SELECT_LIST, respond: () => jsonResponse([]) }
+  ];
 }
 
 beforeEach(() => {
@@ -120,7 +140,11 @@ beforeEach(() => {
   installMemoryStorage();
 });
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(async () => {
+  cleanup();
+  await mutate(() => true, undefined, { revalidate: true });
+  vi.unstubAllGlobals();
+});
 
 function PageWithSidebarStandIn() {
   const [, force] = React.useReducer((count: number) => count + 1, 0);
@@ -315,6 +339,44 @@ function groupFooter(grid: HTMLElement): HTMLElement {
 function groupToggle(headingName: RegExp): HTMLElement {
   return within(screen.getByRole('heading', { level: 2, name: headingName })).getByRole('button');
 }
+
+describe('2a regression', () => {
+  it('offers fetched codes in View Errors with only an attributes request', async () => {
+    const user = userEvent.setup();
+    const network = installPageFetch([attributeOptions('M'), ...defaultRoutes()]);
+    render(<ErrorsExplorer />);
+    const grid = await findLoadedGrid(GROUP_LABEL);
+    await startEdit(user, grid, 101);
+    const input = within(grid).getByRole('combobox');
+    await user.click(input);
+    expect(await screen.findByRole('option', { name: 'M' })).toBeVisible();
+    expect(network.requests.flatMap(request => SELECT_LIST.exec(request.url)?.[1] ?? [])).toEqual(['attributes']);
+  });
+
+  it('applies and undoes a free code with the original measurement and census while lookup fails', async () => {
+    const user = userEvent.setup();
+    const network = installPageFetch([
+      { ...attributeOptions(), respond: () => jsonResponse({ error: 'Unavailable' }, 503) },
+      ...defaultRoutes({ preview: () => jsonResponse({ ...WARN_PLAN, targetID: 102, fieldChanges: [{ field: 'Attributes', from: 'L', to: 'L;FIELD' }] }) })
+    ]);
+    render(<ErrorsExplorer />);
+    const grid = await findLoadedGrid(GROUP_LABEL);
+    expect(await screen.findByRole('button', { name: 'Retry code choices' })).toBeVisible();
+    await startEdit(user, grid, 102);
+    const input = within(grid).getByRole('combobox');
+    await user.type(input, 'FIELD{Enter}');
+    await user.click(await screen.findByTestId('edit-preview-apply'));
+    await waitFor(() => expect(network.bodiesFor(ROUTES.apply)).toHaveLength(1));
+    expect(network.bodiesFor(ROUTES.preview)).toEqual([
+      expect.objectContaining({ targetID: 102, censusID: SECOND_CENSUS_ID, newRow: { Attributes: 'L;FIELD' } })
+    ]);
+    await user.click(await screen.findByTestId('undo-toast-undo'));
+    await waitFor(() =>
+      expect(network.bodiesFor(ROUTES.revert)).toEqual([expect.objectContaining({ editOperationID: APPLY_RESULT.editOperationID, censusID: SECOND_CENSUS_ID })])
+    );
+    expect(network.requests.flatMap(request => SELECT_LIST.exec(request.url)?.[1] ?? [])).toEqual(['attributes']);
+  });
+});
 
 describe('the page edit lock with the real grid (D-g, D-i, P2-4, P2-8, P2-13)', () => {
   it('disables every control that would remove the edited row, with its tooltip, and leaves the sidebar enabled (D-g, D-i)', async () => {
@@ -1519,27 +1581,14 @@ describe('a code correction that resolves its row (#514)', () => {
     return grid.querySelector(`[data-id="${rowID}"] [data-field="attributes"] input`);
   }
 
-  // One object for every load: the page reloads its options on each render here, and a new
-  // object each time would re-render it forever.
-  const CODE_OPTIONS = { codes: [CORRECTED_CODE, INVALID_CODE] };
-
-  beforeEach(() => {
-    vi.mocked(loadSelectableOptions).mockImplementation(async (_site, _plot, _census, setSelectableOpts) => {
-      setSelectableOpts(CODE_OPTIONS);
-    });
-  });
-
-  afterEach(() => {
-    vi.mocked(loadSelectableOptions).mockImplementation(async () => undefined);
-  });
-
   it('lists the same rows in the grid as the group count and the facts line report once the save has refreshed', async () => {
     const user = userEvent.setup();
     const resolvedIDs = new Set<number>();
     let previewedID: number | null = null;
     const unresolvedRows = () => INVALID_CODE_ROWS.filter(row => !resolvedIDs.has(Number(row.coreMeasurementID)));
-    const network = installPageFetch(
-      defaultRoutes({
+    const network = installPageFetch([
+      attributeOptions(CORRECTED_CODE, INVALID_CODE),
+      ...defaultRoutes({
         facets: () => {
           const remaining = unresolvedRows().length;
           return jsonResponse(facetsResponse([facetOf(INVALID_CODE_ROWS[0], remaining)], { affectedMeasurements: remaining, errorTypeCount: 1 }));
@@ -1557,7 +1606,7 @@ describe('a code correction that resolves its row (#514)', () => {
           return jsonResponse({ ...APPLY_RESULT, updatedIDs: { coremeasurements: previewedID } });
         }
       })
-    );
+    ]);
     render(<ErrorsExplorer />);
     const grid = await findLoadedGrid(INVALID_CODE_GRID_LABEL);
     await waitFor(() => expect(grid.querySelectorAll('[role="row"][data-id]')).toHaveLength(INVALID_CODE_ROW_COUNT));
@@ -1568,6 +1617,7 @@ describe('a code correction that resolves its row (#514)', () => {
     await user.click(input);
     await user.keyboard('{Backspace}');
     await user.click(await screen.findByRole('option', { name: CORRECTED_CODE }));
+    expect(network.requests.filter(request => SELECT_LIST.exec(request.url)?.[1] === 'attributes')).toHaveLength(1);
     await user.click(rowAction(grid, CORRECTED_ROW_ID, 'Save'));
     await waitFor(() => expect(network.bodiesFor(ROUTES.apply)).toHaveLength(1));
     await waitFor(() => expect(showButtons()[0], 'every read after the save has settled').toBeEnabled());
