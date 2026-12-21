@@ -693,7 +693,7 @@ test('every failed test stays in the record while the rendered section lists the
   const section = renderRecordSection(record);
   assert.match(section, /- Failed tests: 25\n/);
   assert.equal(section.split('\n').filter(line => line.startsWith('  - ')).length, 11, 'ten failures and the +K more line');
-  assert.match(section, /  - cypress\/e2e\/a\.cy\.ts: t9: AssertionError: no 9\n/);
+  assert.match(section, /  - cypress\/e2e\/a\.cy\.ts: t9\n    - AssertionError: no 9\n/);
   assert.doesNotMatch(section, /AssertionError: no 10\b/);
   assert.match(section, /  - \+15 more in the record JSON/);
 });
@@ -793,6 +793,7 @@ test('markdown values drop backticks, flatten newlines, escape pipes and are cut
 function fullRecord(label, overrides = {}) {
   const { kind } = LABELS[label];
   const cypress = kind === 'cypress';
+  const presetSpecs = cypress ? LABELS[label].expectedSpecs(FRONTEND_ROOT) : [];
   return {
     label,
     kind,
@@ -806,8 +807,8 @@ function fullRecord(label, overrides = {}) {
     testedRevision: REVISION,
     browser: cypress ? { name: 'chrome', version: '157.0.7' } : null,
     cypressVersion: cypress ? '14.5.4' : null,
-    expectedSpecs: cypress ? [SPEC_A, SPEC_B] : [],
-    completedSpecs: cypress ? [SPEC_B, SPEC_A] : [],
+    expectedSpecs: presetSpecs,
+    completedSpecs: [...presetSpecs].reverse(),
     firstSpecNotCompleted: null,
     tests: { total: kind === 'stress' ? 0 : 4, passed: kind === 'stress' ? 0 : 4, failed: 0, pending: 0, skipped: 0 },
     failedTests: [],
@@ -823,7 +824,8 @@ function writeRecord(directory, label, overrides = {}, artifact = `nightly-evide
   return record;
 }
 const allPassedNeeds = Object.fromEntries(['full-cypress', 'realdb-full', 'component', 'stress', 'coverage'].map(job => [job, { result: 'success' }]));
-const summaryOf = (directory, needs = allPassedNeeds, extra = {}) => summarize({ recordsDir: directory, needs, expectedRevision: REVISION, ...extra });
+const summaryOf = (directory, needs = allPassedNeeds, extra = {}) =>
+  summarize({ recordsDir: directory, needs, expectedRevision: REVISION, root: FRONTEND_ROOT, ...extra });
 function directoryWithAllRecords() {
   const directory = makeDirectory();
   for (const label of Object.keys(LABELS)) writeRecord(directory, label);
@@ -996,15 +998,16 @@ test('summarize: a record is passed only when every positive invariant holds, ot
 test('record never writes a passed record that summarize would reject', () => {
   const root = makeDirectory();
   const evidence = join(root, 'e.ndjson');
+  const presetSpecs = LABELS['full-cypress'].expectedSpecs();
   writeFileSync(
     evidence,
-    completeRun([passing(SPEC_A), passing(SPEC_B)])
+    completeRun(presetSpecs.map(passing))
       .map(event => JSON.stringify(event))
       .join('\n')
   );
   const identity = { workflowSha: REVISION, workflowRef: 'refs/heads/main', expectedRevision: REVISION, testedRevision: REVISION };
-  const options = { label: 'full-cypress', outcome: 'success', evidence, expected: [SPEC_A, SPEC_B] };
-  const good = buildRecord({ ...options, ...identity }, { root });
+  const options = { label: 'full-cypress', outcome: 'success', evidence, expected: [] };
+  const good = buildRecord({ ...options, ...identity }, { root: FRONTEND_ROOT });
   assert.equal(good.status, STATUS.passed, good.reason);
   const directory = directoryWithAllRecords();
   mkdirSync(join(directory, 'nightly-evidence-full-cypress'), { recursive: true });
@@ -1018,7 +1021,7 @@ test('record never writes a passed record that summarize would reject', () => {
     ['a prerequisite that failed while the evidence is complete', { prerequisiteOutcome: 'failure' }, /a prerequisite step ended failure/]
   ];
   for (const [name, overrides, pattern] of cases) {
-    const record = buildRecord({ ...options, ...identity, ...overrides }, { root });
+    const record = buildRecord({ ...options, ...identity, ...overrides }, { root: FRONTEND_ROOT });
     assert.equal(record.status, STATUS.incomplete, name);
     assert.match(record.reason, pattern, name);
   }
@@ -1223,4 +1226,199 @@ test('run evidence: events written by the plugin parse and classify as passed', 
   const parsed = parseEvidence(readFileSync(fake.file, 'utf8'));
   assert.deepEqual(parsed.problems, []);
   assert.equal(classifyCypress({ ...parsed, expectedSpecs: [SPEC_A], outcome: 'success' }).status, STATUS.passed);
+});
+
+function recordFromPluginRun(beforeRunDetails) {
+  const fake = fakeCypress(makeDirectory());
+  registerRunEvidence(fake.on, fake.file);
+  const spec = { relative: SPEC_A };
+  fake.handlers['before:run']({ ...beforeRunDetails, cypressVersion: '14.5.4', specs: [spec] });
+  fake.handlers['before:spec'](spec);
+  fake.handlers['after:spec'](spec, {
+    stats: { tests: 1, passes: 1, failures: 0, pending: 0, skipped: 0 },
+    tests: [{ title: ['Suite', 'one'], state: 'passed', displayError: null }],
+    error: null
+  });
+  fake.handlers['after:run']({
+    totalTests: 1,
+    totalPassed: 1,
+    totalFailed: 0,
+    totalPending: 0,
+    totalSkipped: 0,
+    browserName: 'chrome',
+    browserVersion: '157.0.7',
+    cypressVersion: '14.5.4',
+    runs: [{}]
+  });
+  return buildRecord(
+    {
+      label: 'full-cypress',
+      outcome: 'success',
+      evidence: fake.file,
+      expected: [SPEC_A],
+      workflowSha: REVISION,
+      workflowRef: 'refs/heads/main',
+      expectedRevision: REVISION,
+      testedRevision: REVISION
+    },
+    { root: FRONTEND_ROOT }
+  );
+}
+
+test('browser identity: a before:run the plugin could not name a browser for is incomplete, never a passed record with browser unknown', () => {
+  const cases = {
+    'no browser at all': {},
+    'a browser with a name and no version': { browser: { name: 'chrome' } },
+    'a browser with a version and no name': { browser: { version: '157.0.7' } }
+  };
+  for (const [description, details] of Object.entries(cases)) {
+    const record = recordFromPluginRun(details);
+    assert.equal(
+      record.status,
+      STATUS.incomplete,
+      `${description}: the plugin writes the placeholder unknown, which is no browser identity, so the record must not pass; got ${record.status} with browser ${JSON.stringify(record.browser)}`
+    );
+    assert.match(
+      record.reason,
+      /browser\.name and browser\.version/,
+      `${description}: the reason must name the missing browser identity, got ${record.reason}`
+    );
+  }
+  const named = recordFromPluginRun({ browser: { name: 'chrome', version: '157.0.7' } });
+  assert.equal(named.status, STATUS.passed, `a named browser with a version still passes, got ${named.status}: ${named.reason}`);
+});
+
+test('browser identity: summarize does not accept a passed Cypress record whose browser is the unknown placeholder', () => {
+  const cases = {
+    'unknown name and version': { name: 'unknown', version: 'unknown' },
+    'unknown version': { name: 'chrome', version: 'unknown' },
+    'unknown name': { name: 'unknown', version: '157.0.7' }
+  };
+  for (const [description, browser] of Object.entries(cases)) {
+    const directory = directoryWithAllRecords();
+    writeRecord(directory, 'full-cypress', { browser });
+    const result = summaryOf(directory);
+    const row = result.rows.find(entry => entry.label === 'full-cypress');
+    assert.equal(row.status, STATUS.incomplete, `${description}: a passed record without a real browser must be incomplete, got ${row.status}`);
+    assert.match(row.detail, /browser\.name and browser\.version/, `${description}: the detail must name the browser identity, got ${row.detail}`);
+    assert.equal(result.exitCode, 1, `${description}: the night is not green`);
+  }
+});
+
+// A vitest 3.2.4 JSON report for two passing tests, one it.skip and one it.todo.
+const REAL_SHAPED_VITEST_REPORT = {
+  success: true,
+  numTotalTests: 4,
+  numPassedTests: 2,
+  numFailedTests: 0,
+  numPendingTests: 1,
+  numTodoTests: 1,
+  testResults: [
+    {
+      name: '/repo/lib/toy.test.ts',
+      assertionResults: [
+        { status: 'passed', title: 'passes', fullName: 'passes', failureMessages: [] },
+        { status: 'passed', title: 'passes2', fullName: 'passes2', failureMessages: [] },
+        { status: 'skipped', title: 'skipped', fullName: 'skipped', failureMessages: [] },
+        { status: 'todo', title: 'todoed', fullName: 'todoed', failureMessages: [] }
+      ]
+    }
+  ]
+};
+
+test('coverage: skipped and todo tests are pending (declared, not run) and the reason does not claim every test passed', () => {
+  const result = classifyVitest({ report: REAL_SHAPED_VITEST_REPORT, outcome: 'success' });
+  assert.equal(result.status, STATUS.passed, `pending vitest tests do not fail the advisory coverage run, got ${result.status}: ${result.reason}`);
+  assert.deepEqual(
+    result.tests,
+    { total: 4, passed: 2, failed: 0, pending: 2, skipped: 0 },
+    'it.skip and it.todo are declared but not run, so both count as pending, as in a Cypress record, and none as skipped'
+  );
+  assert.doesNotMatch(result.reason, /^4 tests passed/, `2 of 4 tests passed; the reason must not say all 4 did, got ${result.reason}`);
+  assert.match(result.reason, /2 of 4 tests passed; 2 pending/, `the reason must give the real counts, got ${result.reason}`);
+  assert.equal(classifyVitest({ report: VITEST_REPORT, outcome: 'success' }).reason, '3 tests passed', 'a run with nothing pending keeps the plain reason');
+});
+
+test('summarize: a passed full-cypress record that lists fewer specs than the nightly preset is incomplete, and a full list stays passed', () => {
+  for (const label of ['full-cypress', 'realdb-full', 'component', 'component-responsive']) {
+    const preset = LABELS[label].expectedSpecs(FRONTEND_ROOT);
+    assert.ok(preset.length > 1, `${label} needs a preset of at least two specs for this check`);
+    const narrowed = preset.slice(0, -1);
+    const missing = preset.at(-1);
+    const directory = directoryWithAllRecords();
+    writeRecord(directory, label, { expectedSpecs: narrowed, completedSpecs: narrowed });
+    const result = summaryOf(directory);
+    const row = result.rows.find(entry => entry.label === label);
+    assert.equal(
+      row.status,
+      STATUS.incomplete,
+      `${label}: a record that expected ${narrowed.length} of ${preset.length} preset specs must not count as passed, got ${row.status}`
+    );
+    assert.ok(row.detail.includes(missing), `${label}: the detail must name the first missing preset spec ${missing}, got ${row.detail}`);
+    assert.equal(result.exitCode, 1, `${label}: the night is not green`);
+    assert.doesNotMatch(result.markdown, /every required job passed/);
+  }
+  const full = summaryOf(directoryWithAllRecords());
+  assert.equal(full.exitCode, 0, full.markdown);
+});
+
+test('coverage: a numeric or non-text name, title or failure message in the vitest report is malformed evidence, never a throw', () => {
+  const failedTest = overrides => ({ status: 'failed', title: 't', fullName: 'a t', failureMessages: ['AssertionError: no'], ...overrides });
+  const base = { ...VITEST_REPORT, success: false, numFailedTests: 1, numPassedTests: 2 };
+  const malformed = {
+    'a numeric file name': [{ name: 12, assertionResults: [failedTest({})] }],
+    'a null file name': [{ name: null, assertionResults: [failedTest({})] }],
+    'a numeric fullName': [{ name: '/repo/a.test.ts', assertionResults: [failedTest({ fullName: 5 })] }],
+    'an object title': [{ name: '/repo/a.test.ts', assertionResults: [failedTest({ fullName: undefined, title: {} })] }],
+    'failureMessages that is not a list': [{ name: '/repo/a.test.ts', assertionResults: [failedTest({ failureMessages: 'boom' })] }],
+    'a failure message that is not text': [{ name: '/repo/a.test.ts', assertionResults: [failedTest({ failureMessages: [7] })] }]
+  };
+  for (const [description, testResults] of Object.entries(malformed)) {
+    let result;
+    assert.doesNotThrow(() => {
+      result = classifyVitest({ report: { ...base, testResults }, outcome: 'failure' });
+    }, `${description} must not make the classifier throw`);
+    assert.equal(result.status, STATUS.incomplete, `${description} must make the coverage report incomplete, got ${result.status}: ${result.reason}`);
+    assert.match(result.reason, /malformed vitest report/, `${description}: the reason must name the malformed report, got ${result.reason}`);
+  }
+  const root = makeDirectory();
+  const report = join(root, 'coverage-vitest.json');
+  const out = join(root, 'coverage.json');
+  writeFileSync(report, JSON.stringify({ ...base, testResults: malformed['a numeric file name'] }));
+  const exitCode = main(['record', '--label', 'coverage', '--outcome', 'failure', '--vitest-json', report, '--out', out], {
+    cwd: root,
+    env: {},
+    stdout: () => {}
+  });
+  assert.equal(exitCode, 0, 'the advisory label exits 0');
+  assert.equal(JSON.parse(readFileSync(out, 'utf8')).status, STATUS.incomplete, 'the record is written and incomplete');
+});
+
+const REVISION_UPLOAD_SPEC = 'cypress/e2e/revision-upload.cy.ts';
+const REVISION_UPLOAD_TITLE = 'Revision Upload Browser Flow > normalizes a View Data export row and sends stemid-based revisions to the match API';
+const REVISION_UPLOAD_MESSAGE =
+  "AssertionError: Timed out retrying after 4000ms: Expected to find content: '/^Upload$/' within the selector: 'button' but never did.";
+const CAUSE = 'Expected to find content';
+
+test('rendered report: a long failing-test title does not push the start of the failure message out of the Detail cell or the section', () => {
+  const record = recordFor('full-cypress', {
+    events: completeRun([afterSpec(REVISION_UPLOAD_SPEC, { passed: 1, failed: [[REVISION_UPLOAD_TITLE, REVISION_UPLOAD_MESSAGE]] })], {
+      planned: [REVISION_UPLOAD_SPEC]
+    }),
+    outcome: 'failure',
+    expected: [REVISION_UPLOAD_SPEC]
+  });
+  assert.equal(record.status, STATUS.failed, `the run must record as failed, got ${record.status}: ${record.reason}`);
+  const directory = directoryWithAllRecords();
+  writeRecord(directory, 'full-cypress', record);
+  const { markdown } = summaryOf(directory, { ...allPassedNeeds, 'full-cypress': { result: 'failure' } });
+  const row = markdown.split('\n').find(line => line.startsWith('| full-cypress'));
+  assert.ok(row.includes(CAUSE), `the table Detail cell must carry the start of the message (${CAUSE}), got ${row}`);
+  assert.equal(row.replaceAll('\\|', '').split('|').length, 10, 'the row keeps its eight cells');
+
+  const section = renderRecordSection(record);
+  const messageLine = section.split('\n').find(line => line.includes(CAUSE));
+  assert.ok(messageLine, `the section must show the start of the message, got ${section}`);
+  assert.ok(!messageLine.includes(REVISION_UPLOAD_SPEC), `the message sits on its own line, apart from the spec and title, got ${messageLine}`);
+  assert.ok(section.includes(REVISION_UPLOAD_SPEC), 'the section still names the failing spec');
 });
