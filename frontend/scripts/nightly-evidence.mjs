@@ -26,6 +26,8 @@ const SERVER_LOG_TAIL_LINES = 40;
 
 // What cypress/support/run-evidence.cjs writes when Cypress names no browser.
 const UNKNOWN_BROWSER = 'unknown';
+// The status values vitest 3's JSON reporter writes per assertion; todo and pending both count as pending.
+const VITEST_STATUSES = ['passed', 'failed', 'skipped', 'pending', 'todo'];
 
 const E2E_PREFIX = 'cypress/e2e/';
 const REALDB_PREFIX = 'cypress/e2e/column-mapping-realdb/';
@@ -74,6 +76,8 @@ class UsageError extends Error {}
 
 const isCount = value => Number.isInteger(value) && value >= 0;
 const isText = value => typeof value === 'string';
+const isFilled = value => isText(value) && value !== '';
+const isRealBrowser = browser => [browser?.name, browser?.version].every(value => isFilled(value) && value !== UNKNOWN_BROWSER);
 const allCounts = (object, keys) => object !== null && typeof object === 'object' && keys.every(key => isCount(object[key]));
 const unique = list => [...new Set(list)];
 const cut = (text, length) => (text.length > length ? text.slice(0, length) : text);
@@ -228,8 +232,11 @@ export function classifyCypress({ events, problems, expectedSpecs, outcome, prer
   const sumState = key => specResults.reduce((acc, result) => acc + result.states[key], 0);
   const failedCount = sumState('failed');
   const failedTests = specResults.flatMap(result => result.failedTests.map(test => ({ spec: result.spec, title: test.title, message: test.message })));
+  const plannedBrowser = beforeRun ? { name: beforeRun.browser.name, version: beforeRun.browser.version } : null;
+  const reportedBrowser = afterRuns.length === 1 ? { name: afterRuns[0].browserName, version: afterRuns[0].browserVersion } : null;
+  const browser = plannedBrowser && !isRealBrowser(plannedBrowser) && isRealBrowser(reportedBrowser) ? reportedBrowser : plannedBrowser;
   const facts = {
-    browser: beforeRun ? { name: beforeRun.browser.name, version: beforeRun.browser.version } : null,
+    browser,
     cypressVersion: beforeRun?.cypressVersion ?? null,
     expectedSpecs: expected,
     completedSpecs: [...completed.keys()],
@@ -267,6 +274,13 @@ export function classifyCypress({ events, problems, expectedSpecs, outcome, prer
   if (afterRuns.length > 0) {
     const terminal = terminalProblems(afterRuns, specResults);
     if (terminal.length > 0) gaps.push(`terminal evidence malformed: ${terminal.join('; ')}`);
+    if (
+      isRealBrowser(plannedBrowser) &&
+      isRealBrowser(reportedBrowser) &&
+      !(plannedBrowser.name === reportedBrowser.name && plannedBrowser.version === reportedBrowser.version)
+    ) {
+      gaps.push(`before:run named browser ${describeBrowser(plannedBrowser)} but after:run named ${describeBrowser(reportedBrowser)}`);
+    }
   }
   for (const spec of expectedCompleted) {
     const { stats, error, states } = completed.get(spec);
@@ -346,6 +360,15 @@ const isVitestAssertion = test =>
 const isVitestFile = file =>
   isObject(file) && isTextWhenPresent(file.name) && Array.isArray(file.assertionResults) && file.assertionResults.every(isVitestAssertion);
 
+function vitestStatusCounts(report) {
+  const counts = Object.fromEntries(VITEST_STATUSES.map(status => [status, 0]));
+  for (const { status } of report.testResults.flatMap(file => file.assertionResults)) {
+    if (!VITEST_STATUSES.includes(status)) return null;
+    counts[status] += 1;
+  }
+  return counts;
+}
+
 function vitestReportProblem(report) {
   if (!report) return null;
   const hasShape =
@@ -353,24 +376,35 @@ function vitestReportProblem(report) {
     typeof report.success === 'boolean' &&
     Array.isArray(report.testResults);
   if (!hasShape) return 'the vitest report lacks test counts, success or testResults';
-  return report.testResults.every(isVitestFile)
-    ? null
-    : 'the vitest report has a testResults entry that is not a file with a text name and a list of assertion results with text titles and failure messages';
+  if (!report.testResults.every(isVitestFile)) {
+    return 'the vitest report has a testResults entry that is not a file with a text name and a list of assertion results with text titles and failure messages';
+  }
+  const counts = vitestStatusCounts(report);
+  if (!counts) return `the vitest report has an assertion whose status is not one of ${VITEST_STATUSES.join(', ')}`;
+  const disagreement = [
+    ['numTotalTests', report.numTotalTests, VITEST_STATUSES.reduce((sum, status) => sum + counts[status], 0)],
+    ['numPassedTests', report.numPassedTests, counts.passed],
+    ['numFailedTests', report.numFailedTests, counts.failed],
+    ['numPendingTests', report.numPendingTests, counts.skipped + counts.pending],
+    ['numTodoTests', report.numTodoTests, counts.todo]
+  ].find(([, reported, counted]) => reported !== counted);
+  return disagreement ? `${disagreement[0]} is ${disagreement[1]} but the assertion statuses add up to ${disagreement[2]}` : null;
+}
+
+function vitestTests(counts) {
+  return {
+    total: VITEST_STATUSES.reduce((sum, status) => sum + counts[status], 0),
+    passed: counts.passed,
+    failed: counts.failed,
+    pending: counts.pending + counts.todo,
+    skipped: counts.skipped
+  };
 }
 
 export function classifyVitest({ report, outcome, prerequisiteOutcome = null, expectedRevision = null, testedRevision = null }) {
   const problem = vitestReportProblem(report);
   const early = earlyVerdict({ missing: !report, problem, outcome, prerequisiteOutcome, expectedRevision, testedRevision, noun: 'vitest report' });
-  const tests =
-    report && !problem
-      ? {
-          total: report.numTotalTests,
-          passed: report.numPassedTests,
-          failed: report.numFailedTests,
-          pending: report.numPendingTests + report.numTodoTests,
-          skipped: 0
-        }
-      : noTests();
+  const tests = report && !problem ? vitestTests(vitestStatusCounts(report)) : noTests();
   const facts = { ...nonCypressFacts, tests, failedTests: [], firstFailure: null };
   if (early) return { status: early[0], reason: early[1], ...facts };
   const failed = report.testResults.flatMap(file =>
@@ -393,7 +427,14 @@ export function classifyVitest({ report, outcome, prerequisiteOutcome = null, ex
   }
   if (outcome === 'failure') return { status: STATUS.failed, reason: 'coverage command failed (thresholds or collection)', ...facts };
   if (outcome !== 'success') return { status: STATUS.incomplete, reason: `the run step ended ${outcome}`, ...facts };
-  const reason = tests.pending > 0 ? `${tests.passed} of ${tests.total} tests passed; ${tests.pending} pending` : `${tests.total} tests passed`;
+  const notPassed = [
+    [tests.skipped, 'skipped'],
+    [tests.pending, 'pending']
+  ].filter(([count]) => count > 0);
+  const reason =
+    notPassed.length > 0
+      ? [`${tests.passed} of ${tests.total} tests passed`, ...notPassed.map(([count, name]) => `${count} ${name}`)].join('; ')
+      : `${tests.total} tests passed`;
   return { status: STATUS.passed, reason, ...facts };
 }
 
@@ -454,8 +495,6 @@ function listExpectedSpecs(label, root, explicit) {
   }
 }
 
-const isFilled = value => isText(value) && value !== '';
-
 function specListProblem(name, list) {
   const invalid = list.find(spec => !isSpecPath(spec));
   if (invalid !== undefined) return `${name} has ${JSON.stringify(invalid)}, which is not a project-relative spec path`;
@@ -480,10 +519,7 @@ function passedRecordProblem(record, resolvedRevision) {
   ];
   if (cypress) {
     checks.push(
-      [
-        [record.browser?.name, record.browser?.version].every(value => isFilled(value) && value !== UNKNOWN_BROWSER),
-        `a passed Cypress record needs a real browser.name and browser.version, not ${UNKNOWN_BROWSER}`
-      ],
+      [isRealBrowser(record.browser), `a passed Cypress record needs a real browser.name and browser.version, not ${UNKNOWN_BROWSER}`],
       [isFilled(record.cypressVersion), 'a passed Cypress record needs cypressVersion'],
       [tests.passed === tests.total && tests.pending === 0 && tests.skipped === 0, 'a passed Cypress record has pending or skipped tests'],
       [record.failedTests.length === 0 && record.firstFailure === null, 'a passed record lists failed tests'],
