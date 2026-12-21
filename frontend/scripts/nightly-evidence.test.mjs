@@ -720,7 +720,18 @@ test('stress: a successful report with no targets or no requests did no work and
   }
 });
 
-const VITEST_REPORT = { success: true, numTotalTests: 3, numPassedTests: 3, numFailedTests: 0, numPendingTests: 0, numTodoTests: 0, testResults: [] };
+const vitestAssertions = statuses =>
+  statuses.map((status, index) => ({ status, title: `t${index}`, fullName: `t${index}`, failureMessages: status === 'failed' ? ['AssertionError: no'] : [] }));
+const vitestFile = statuses => ({ name: '/repo/lib/a.test.ts', assertionResults: vitestAssertions(statuses) });
+const VITEST_REPORT = {
+  success: true,
+  numTotalTests: 3,
+  numPassedTests: 3,
+  numFailedTests: 0,
+  numPendingTests: 0,
+  numTodoTests: 0,
+  testResults: [vitestFile(['passed', 'passed', 'passed'])]
+};
 
 test('coverage: a passing report with a failed step is failed (thresholds or collection)', () => {
   assert.equal(classifyVitest({ report: VITEST_REPORT, outcome: 'success' }).status, STATUS.passed);
@@ -736,7 +747,14 @@ test('coverage: a failed assertion is the first failure and a missing report is 
     numFailedTests: 1,
     numPassedTests: 2,
     testResults: [
-      { name: '/repo/lib/a.test.ts', assertionResults: [{ status: 'failed', fullName: 'a works', failureMessages: ['AssertionError: no\n  at x'] }] }
+      {
+        name: '/repo/lib/a.test.ts',
+        assertionResults: [
+          { status: 'passed', fullName: 'b works', failureMessages: [] },
+          { status: 'passed', fullName: 'c works', failureMessages: [] },
+          { status: 'failed', fullName: 'a works', failureMessages: ['AssertionError: no\n  at x'] }
+        ]
+      }
     ]
   };
   const result = classifyVitest({ report, outcome: 'failure' });
@@ -1229,7 +1247,7 @@ test('run evidence: events written by the plugin parse and classify as passed', 
   assert.equal(classifyCypress({ ...parsed, expectedSpecs: [SPEC_A], outcome: 'success' }).status, STATUS.passed);
 });
 
-function recordFromPluginRun(beforeRunDetails) {
+function recordFromPluginRun(beforeRunDetails, afterRunBrowser = { browserName: 'chrome', browserVersion: '157.0.7' }) {
   const fake = fakeCypress(makeDirectory());
   registerRunEvidence(fake.on, fake.file);
   const spec = { relative: SPEC_A };
@@ -1246,8 +1264,7 @@ function recordFromPluginRun(beforeRunDetails) {
     totalFailed: 0,
     totalPending: 0,
     totalSkipped: 0,
-    browserName: 'chrome',
-    browserVersion: '157.0.7',
+    ...afterRunBrowser,
     cypressVersion: '14.5.4',
     runs: [{}]
   });
@@ -1266,24 +1283,32 @@ function recordFromPluginRun(beforeRunDetails) {
   );
 }
 
-test('browser identity: a before:run the plugin could not name a browser for is incomplete, never a passed record with browser unknown', () => {
+test('browser identity: a run no event names a browser for is incomplete, never a passed record with browser unknown', () => {
   const cases = {
     'no browser at all': {},
     'a browser with a name and no version': { browser: { name: 'chrome' } },
     'a browser with a version and no name': { browser: { version: '157.0.7' } }
   };
+  const unresolvedAfterRun = { browserName: 'unknown', browserVersion: 'unknown' };
   for (const [description, details] of Object.entries(cases)) {
-    const record = recordFromPluginRun(details);
+    const record = recordFromPluginRun(details, unresolvedAfterRun);
     assert.equal(
       record.status,
       STATUS.incomplete,
-      `${description}: the plugin writes the placeholder unknown, which is no browser identity, so the record must not pass; got ${record.status} with browser ${JSON.stringify(record.browser)}`
+      `${description}: the plugin writes the placeholder unknown and after:run names no browser either, so the record must not pass; got ${record.status} with browser ${JSON.stringify(record.browser)}`
     );
     assert.match(
       record.reason,
       /browser\.name and browser\.version/,
       `${description}: the reason must name the missing browser identity, got ${record.reason}`
     );
+    const resolved = recordFromPluginRun(details);
+    assert.equal(
+      resolved.status,
+      STATUS.passed,
+      `${description}: after:run names chrome 157.0.7, which resolves the identity before:run could not give; got ${resolved.status}: ${resolved.reason}`
+    );
+    assert.deepEqual(resolved.browser, { name: 'chrome', version: '157.0.7' }, `${description}: the record takes the after:run identity`);
   }
   const named = recordFromPluginRun({ browser: { name: 'chrome', version: '157.0.7' } });
   assert.equal(named.status, STATUS.passed, `a named browser with a version still passes, got ${named.status}: ${named.reason}`);
@@ -1304,6 +1329,98 @@ test('browser identity: summarize does not accept a passed Cypress record whose 
     assert.match(row.detail, /browser\.name and browser\.version/, `${description}: the detail must name the browser identity, got ${row.detail}`);
     assert.equal(result.exitCode, 1, `${description}: the night is not green`);
   }
+});
+
+// The events of the live check-4b run: Chrome for Testing 157.0.8103.78, two specs, 41 tests.
+const LIVE_CHROME_157_NDJSON = [
+  '{"at":"2026-12-21T22:33:23.252Z","event":"before:run","browser":{"name":"chrome-for-testing","version":"157.0.8103.78"},"cypressVersion":"14.5.4","specs":["cypress/e2e/a11y-responsive.cy.ts","cypress/e2e/accessibility-audit.cy.ts"]}',
+  '{"at":"2026-12-21T22:33:24.313Z","event":"before:spec","spec":"cypress/e2e/a11y-responsive.cy.ts"}',
+  '{"at":"2026-12-21T22:33:35.456Z","event":"after:spec","spec":"cypress/e2e/a11y-responsive.cy.ts","stats":{"tests":2,"passes":2,"failures":0,"pending":0,"skipped":0},"states":{"total":2,"passed":2,"failed":0,"pending":0,"skipped":0},"failedTests":[],"error":null}',
+  '{"at":"2026-12-21T22:33:35.908Z","event":"before:spec","spec":"cypress/e2e/accessibility-audit.cy.ts"}',
+  '{"at":"2026-12-21T22:34:02.101Z","event":"after:spec","spec":"cypress/e2e/accessibility-audit.cy.ts","stats":{"tests":39,"passes":39,"failures":0,"pending":0,"skipped":0},"states":{"total":39,"passed":39,"failed":0,"pending":0,"skipped":0},"failedTests":[],"error":null}',
+  '{"at":"2026-12-21T22:34:02.105Z","event":"after:run","totalTests":41,"totalPassed":41,"totalFailed":0,"totalPending":0,"totalSkipped":0,"browserName":"chrome-for-testing","browserVersion":"157.0.8103.78","cypressVersion":"14.5.4","runCount":2}'
+];
+
+function classifyLiveChrome157({ before = {}, after = {} } = {}) {
+  const lines = LIVE_CHROME_157_NDJSON.map(line => JSON.parse(line));
+  lines[0] = { ...lines[0], ...(before.browser === undefined ? {} : { browser: before.browser }) };
+  lines[5] = { ...lines[5], ...after };
+  const { events, problems } = parseEvidence(lines.map(line => JSON.stringify(line)).join('\n'));
+  return classifyCypress({ events, problems, expectedSpecs: lines[0].specs, outcome: 'success' });
+}
+
+test('browser identity: the live Chrome for Testing 157 run, with its two events agreeing, is passed with that browser', () => {
+  const result = classifyLiveChrome157();
+  assert.equal(result.status, STATUS.passed, `before:run and after:run agree, got ${result.status}: ${result.reason}`);
+  assert.deepEqual(result.browser, { name: 'chrome-for-testing', version: '157.0.8103.78' }, 'the record carries the browser both events named');
+});
+
+test('browser identity: an after:run that names another browser or version than before:run is incomplete and the reason names both identities', () => {
+  const cases = {
+    'another browser and version': { browserName: 'electron', browserVersion: '130.0.6723.137' },
+    'the same name and another version': { browserVersion: '130.0.6723.137' },
+    'another name and the same version': { browserName: 'electron' }
+  };
+  for (const [description, after] of Object.entries(cases)) {
+    const result = classifyLiveChrome157({ after });
+    assert.equal(
+      result.status,
+      STATUS.incomplete,
+      `${description}: the run cannot be both chrome-for-testing 157.0.8103.78 and what after:run says, so it must not pass; got ${result.status}: ${result.reason}`
+    );
+    assert.match(result.reason, /chrome-for-testing 157\.0\.8103\.78/, `${description}: the reason must name the before:run identity, got ${result.reason}`);
+    assert.match(
+      result.reason,
+      new RegExp(`${after.browserName ?? 'chrome-for-testing'} ${(after.browserVersion ?? '157.0.8103.78').replaceAll('.', '\\.')}`),
+      `${description}: the reason must name the after:run identity, got ${result.reason}`
+    );
+  }
+});
+
+test('browser identity: an unresolved before:run browser takes the real after:run identity, and no real identity at all stays unresolved', () => {
+  const unresolved = { name: 'unknown', version: 'unknown' };
+  const fromAfter = classifyLiveChrome157({ before: { browser: unresolved } });
+  assert.equal(fromAfter.status, STATUS.passed, `after:run names the browser, got ${fromAfter.status}: ${fromAfter.reason}`);
+  assert.deepEqual(fromAfter.browser, { name: 'chrome-for-testing', version: '157.0.8103.78' }, 'the record takes the browser from after:run');
+  const partial = classifyLiveChrome157({ before: { browser: { name: 'chrome-for-testing', version: 'unknown' } } });
+  assert.deepEqual(
+    partial.browser,
+    { name: 'chrome-for-testing', version: '157.0.8103.78' },
+    'a before:run with only a name is unresolved, so after:run supplies both'
+  );
+  const neither = classifyLiveChrome157({ before: { browser: unresolved }, after: { browserName: 'unknown', browserVersion: 'unknown' } });
+  assert.deepEqual(neither.browser, unresolved, 'with no real identity the placeholder is kept');
+  const unresolvedAfter = classifyLiveChrome157({ after: { browserName: 'unknown', browserVersion: 'unknown' } });
+  assert.equal(
+    unresolvedAfter.status,
+    STATUS.passed,
+    `an after:run that names no browser cannot contradict before:run, got ${unresolvedAfter.status}: ${unresolvedAfter.reason}`
+  );
+});
+
+test('browser identity: a passed record with no real identity in either event is not passed once recorded', () => {
+  const root = makeDirectory();
+  const evidence = join(root, 'full-cypress.ndjson');
+  const lines = LIVE_CHROME_157_NDJSON.map(line => JSON.parse(line));
+  lines[0].browser = { name: 'unknown', version: 'unknown' };
+  lines[5].browserName = 'unknown';
+  lines[5].browserVersion = 'unknown';
+  writeFileSync(evidence, lines.map(line => JSON.stringify(line)).join('\n'));
+  const record = buildRecord(
+    {
+      label: 'full-cypress',
+      outcome: 'success',
+      evidence,
+      expected: lines[0].specs,
+      workflowSha: REVISION,
+      workflowRef: 'refs/heads/main',
+      expectedRevision: REVISION,
+      testedRevision: REVISION
+    },
+    { root: FRONTEND_ROOT }
+  );
+  assert.equal(record.status, STATUS.incomplete, `neither event names a browser, got ${record.status}: ${record.reason}`);
+  assert.match(record.reason, /browser\.name and browser\.version/, `the reason must name the browser identity, got ${record.reason}`);
 });
 
 // A vitest 3.2.4 JSON report for two passing tests, one it.skip and one it.todo.
@@ -1327,17 +1444,105 @@ const REAL_SHAPED_VITEST_REPORT = {
   ]
 };
 
-test('coverage: skipped and todo tests are pending (declared, not run) and the reason does not claim every test passed', () => {
+test('coverage: an it.skip is skipped and an it.todo is pending, and the reason gives the real counts', () => {
   const result = classifyVitest({ report: REAL_SHAPED_VITEST_REPORT, outcome: 'success' });
-  assert.equal(result.status, STATUS.passed, `pending vitest tests do not fail the advisory coverage run, got ${result.status}: ${result.reason}`);
+  assert.equal(result.status, STATUS.passed, `skipped and todo vitest tests do not fail the advisory coverage run, got ${result.status}: ${result.reason}`);
   assert.deepEqual(
     result.tests,
-    { total: 4, passed: 2, failed: 0, pending: 2, skipped: 0 },
-    'it.skip and it.todo are declared but not run, so both count as pending, as in a Cypress record, and none as skipped'
+    { total: 4, passed: 2, failed: 0, pending: 1, skipped: 1 },
+    'the report says passed, passed, skipped, todo: the explicit skip is skipped and only the todo is pending'
   );
   assert.doesNotMatch(result.reason, /^4 tests passed/, `2 of 4 tests passed; the reason must not say all 4 did, got ${result.reason}`);
-  assert.match(result.reason, /2 of 4 tests passed; 2 pending/, `the reason must give the real counts, got ${result.reason}`);
-  assert.equal(classifyVitest({ report: VITEST_REPORT, outcome: 'success' }).reason, '3 tests passed', 'a run with nothing pending keeps the plain reason');
+  assert.match(result.reason, /2 of 4 tests passed; 1 skipped; 1 pending/, `the reason must give the real counts, got ${result.reason}`);
+  assert.equal(
+    classifyVitest({ report: VITEST_REPORT, outcome: 'success' }).reason,
+    '3 tests passed',
+    'a run with nothing skipped or pending keeps the plain reason'
+  );
+});
+
+const NON_SYMMETRIC_STATUSES = ['passed', 'passed', 'passed', 'skipped', 'skipped', 'skipped', 'todo'];
+const NON_SYMMETRIC_REPORT = {
+  success: true,
+  numTotalTests: 7,
+  numPassedTests: 3,
+  numFailedTests: 0,
+  numPendingTests: 3,
+  numTodoTests: 1,
+  testResults: [vitestFile(NON_SYMMETRIC_STATUSES)]
+};
+
+test('coverage: three skipped and one todo are counted as 3 skipped and 1 pending, not swapped or merged', () => {
+  const result = classifyVitest({ report: NON_SYMMETRIC_REPORT, outcome: 'success' });
+  assert.equal(result.status, STATUS.passed, `skips and a todo do not fail the advisory run, got ${result.status}: ${result.reason}`);
+  assert.deepEqual(
+    result.tests,
+    { total: 7, passed: 3, failed: 0, pending: 1, skipped: 3 },
+    'three tests the report calls skipped are skipped (3), the one todo is pending (1); a symmetric case could hide a swap'
+  );
+  assert.match(result.reason, /3 of 7 tests passed/, `the reason must say 3 of 7 passed, got ${result.reason}`);
+  assert.match(result.reason, /3 skipped/, `the reason must say 3 skipped, got ${result.reason}`);
+  assert.match(result.reason, /1 pending/, `the reason must say 1 pending, got ${result.reason}`);
+});
+
+test('coverage: a pending-status assertion (only, run or queued) is pending and counted with numPendingTests', () => {
+  const report = {
+    ...VITEST_REPORT,
+    numTotalTests: 4,
+    numPassedTests: 2,
+    numPendingTests: 2,
+    testResults: [vitestFile(['passed', 'passed', 'pending', 'skipped'])]
+  };
+  const result = classifyVitest({ report, outcome: 'success' });
+  assert.equal(result.status, STATUS.passed, `got ${result.status}: ${result.reason}`);
+  assert.deepEqual(result.tests, { total: 4, passed: 2, failed: 0, pending: 1, skipped: 1 }, 'a pending status is pending and a skipped status is skipped');
+});
+
+test('coverage: a failed assertion beside skips and a todo is failed and keeps every count', () => {
+  const report = {
+    ...NON_SYMMETRIC_REPORT,
+    success: false,
+    numTotalTests: 8,
+    numFailedTests: 1,
+    testResults: [vitestFile([...NON_SYMMETRIC_STATUSES, 'failed'])]
+  };
+  const result = classifyVitest({ report, outcome: 'failure' });
+  assert.equal(result.status, STATUS.failed, `a failed assertion makes the coverage run failed, got ${result.status}: ${result.reason}`);
+  assert.deepEqual(result.tests, { total: 8, passed: 3, failed: 1, pending: 1, skipped: 3 }, 'the failed run keeps the skipped and pending counts as well');
+});
+
+test('coverage: report numbers that disagree with the assertion statuses, or an unknown status, are a malformed report that still writes a record', () => {
+  const disagreements = {
+    'numPendingTests 1 with three skipped statuses': { ...NON_SYMMETRIC_REPORT, numPendingTests: 1 },
+    'numTodoTests 0 with one todo status': { ...NON_SYMMETRIC_REPORT, numTodoTests: 0 },
+    'numPassedTests 4 with three passed statuses': { ...NON_SYMMETRIC_REPORT, numPassedTests: 4 },
+    'numFailedTests 1 with no failed status': { ...NON_SYMMETRIC_REPORT, numFailedTests: 1 },
+    'numTotalTests 8 with seven statuses': { ...NON_SYMMETRIC_REPORT, numTotalTests: 8 },
+    'a status vitest does not write': {
+      ...NON_SYMMETRIC_REPORT,
+      testResults: [vitestFile(['passed', 'passed', 'passed', 'skipped', 'skipped', 'skipped', 'maybe'])]
+    },
+    'an assertion with no status': {
+      ...NON_SYMMETRIC_REPORT,
+      testResults: [{ name: '/repo/lib/a.test.ts', assertionResults: [{ title: 'no status', failureMessages: [] }] }]
+    }
+  };
+  const root = makeDirectory();
+  for (const [description, report] of Object.entries(disagreements)) {
+    const result = classifyVitest({ report, outcome: 'success' });
+    assert.equal(result.status, STATUS.incomplete, `${description} must make the report incomplete, got ${result.status}: ${result.reason}`);
+    assert.match(result.reason, /malformed vitest report/, `${description}: the reason must name the malformed report, got ${result.reason}`);
+    const file = join(root, 'coverage-vitest.json');
+    const out = join(root, 'coverage.json');
+    writeFileSync(file, JSON.stringify(report));
+    const exitCode = main(['record', '--label', 'coverage', '--outcome', 'success', '--vitest-json', file, '--out', out], {
+      cwd: root,
+      env: {},
+      stdout: () => {}
+    });
+    assert.equal(exitCode, 0, `${description}: coverage is advisory, so the exit code stays 0`);
+    assert.equal(JSON.parse(readFileSync(out, 'utf8')).status, STATUS.incomplete, `${description}: the record is written and incomplete`);
+  }
 });
 
 test('summarize: a passed full-cypress record that lists fewer specs than the nightly preset is incomplete, and a full list stays passed', () => {
