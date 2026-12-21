@@ -135,12 +135,20 @@ async function getHandler(
         break;
       case 'attributes':
       case 'species':
-      case 'quadrats':
         paginatedQuery = `
             SELECT SQL_CALC_FOUND_ROWS dt.*
               FROM ??.${params.dataType} dt
             ORDER BY dt.${demappedGridID} ASC LIMIT ?, ?;`;
         queryParams.push(page * pageSize, pageSize);
+        break;
+      case 'quadrats':
+        // Attributes and species are site-wide; quadrats belong to a plot.
+        paginatedQuery = `
+            SELECT SQL_CALC_FOUND_ROWS q.*
+              FROM ??.quadrats q
+             WHERE q.PlotID = ?
+            ORDER BY q.${demappedGridID} ASC LIMIT ?, ?;`;
+        queryParams.push(plotID, page * pageSize, pageSize);
         break;
       case 'personnel':
         if (plotCensusNumber !== undefined && plotID !== undefined) {
