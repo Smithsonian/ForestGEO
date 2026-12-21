@@ -19,9 +19,13 @@ const EXIT_OK = 0;
 const EXIT_NOT_PASSED = 1;
 const EXIT_USAGE = 2;
 const MAX_VALUE_LENGTH = 200;
+const MAX_FAILURE_LOCATION_LENGTH = 80;
 const MAX_INFRA_LENGTH = 300;
 const MAX_RENDERED_FAILURES = 10;
 const SERVER_LOG_TAIL_LINES = 40;
+
+// What cypress/support/run-evidence.cjs writes when Cypress names no browser.
+const UNKNOWN_BROWSER = 'unknown';
 
 const E2E_PREFIX = 'cypress/e2e/';
 const REALDB_PREFIX = 'cypress/e2e/column-mapping-realdb/';
@@ -85,11 +89,11 @@ function isSpecPath(value) {
   return path !== '' && !path.startsWith('/') && !/^[A-Za-z]:/.test(path) && !path.split('/').includes('..');
 }
 
-export function escapeMarkdown(value) {
+export function escapeMarkdown(value, limit = MAX_VALUE_LENGTH) {
   const flat = String(value ?? '')
     .replaceAll('`', '')
     .replace(LINE_ENDING, ' ');
-  return cut(flat, MAX_VALUE_LENGTH).replace(MARKDOWN_ACTIVE, '\\$&');
+  return cut(flat, limit).replace(MARKDOWN_ACTIVE, '\\$&');
 }
 
 function eventProblem(event) {
@@ -333,7 +337,14 @@ export function classifyStress({ report, outcome, prerequisiteOutcome = null, ex
 }
 
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-const isVitestFile = file => isObject(file) && Array.isArray(file.assertionResults) && file.assertionResults.every(isObject);
+const isTextWhenPresent = value => value === undefined || isText(value);
+const isVitestAssertion = test =>
+  isObject(test) &&
+  isTextWhenPresent(test.title) &&
+  isTextWhenPresent(test.fullName) &&
+  (test.failureMessages === undefined || isTextList(test.failureMessages));
+const isVitestFile = file =>
+  isObject(file) && isTextWhenPresent(file.name) && Array.isArray(file.assertionResults) && file.assertionResults.every(isVitestAssertion);
 
 function vitestReportProblem(report) {
   if (!report) return null;
@@ -342,7 +353,9 @@ function vitestReportProblem(report) {
     typeof report.success === 'boolean' &&
     Array.isArray(report.testResults);
   if (!hasShape) return 'the vitest report lacks test counts, success or testResults';
-  return report.testResults.every(isVitestFile) ? null : 'the vitest report has a testResults entry that is not a file with a list of assertion results';
+  return report.testResults.every(isVitestFile)
+    ? null
+    : 'the vitest report has a testResults entry that is not a file with a text name and a list of assertion results with text titles and failure messages';
 }
 
 export function classifyVitest({ report, outcome, prerequisiteOutcome = null, expectedRevision = null, testedRevision = null }) {
@@ -354,8 +367,8 @@ export function classifyVitest({ report, outcome, prerequisiteOutcome = null, ex
           total: report.numTotalTests,
           passed: report.numPassedTests,
           failed: report.numFailedTests,
-          pending: report.numPendingTests,
-          skipped: report.numTodoTests
+          pending: report.numPendingTests + report.numTodoTests,
+          skipped: 0
         }
       : noTests();
   const facts = { ...nonCypressFacts, tests, failedTests: [], firstFailure: null };
@@ -380,7 +393,8 @@ export function classifyVitest({ report, outcome, prerequisiteOutcome = null, ex
   }
   if (outcome === 'failure') return { status: STATUS.failed, reason: 'coverage command failed (thresholds or collection)', ...facts };
   if (outcome !== 'success') return { status: STATUS.incomplete, reason: `the run step ended ${outcome}`, ...facts };
-  return { status: STATUS.passed, reason: `${tests.total} tests passed`, ...facts };
+  const reason = tests.pending > 0 ? `${tests.passed} of ${tests.total} tests passed; ${tests.pending} pending` : `${tests.total} tests passed`;
+  return { status: STATUS.passed, reason, ...facts };
 }
 
 export function findInfraError({ logs, failureMessages }) {
@@ -466,7 +480,10 @@ function passedRecordProblem(record, resolvedRevision) {
   ];
   if (cypress) {
     checks.push(
-      [isFilled(record.browser?.name) && isFilled(record.browser?.version), 'a passed Cypress record needs browser.name and browser.version'],
+      [
+        [record.browser?.name, record.browser?.version].every(value => isFilled(value) && value !== UNKNOWN_BROWSER),
+        `a passed Cypress record needs a real browser.name and browser.version, not ${UNKNOWN_BROWSER}`
+      ],
       [isFilled(record.cypressVersion), 'a passed Cypress record needs cypressVersion'],
       [tests.passed === tests.total && tests.pending === 0 && tests.skipped === 0, 'a passed Cypress record has pending or skipped tests'],
       [record.failedTests.length === 0 && record.firstFailure === null, 'a passed record lists failed tests'],
@@ -538,13 +555,19 @@ export function buildRecord(options, { root = process.cwd() } = {}) {
 
 const describeBrowser = browser => (browser ? `${browser.name} ${browser.version}` : 'n/a');
 const describeTests = tests => `${tests.passed} passed, ${tests.failed} failed, ${tests.pending} pending, ${tests.skipped} skipped of ${tests.total}`;
+const failureLocation = failure => escapeMarkdown(`${failure.spec ?? 'n/a'}: ${failure.title}`, MAX_FAILURE_LOCATION_LENGTH);
 const describeFailure = failure => (failure ? `${failure.spec ?? 'n/a'}: ${failure.title}: ${failure.message}` : 'none');
+const describeFailureMarkdown = failure => (failure ? `${failureLocation(failure)}: ${escapeMarkdown(failure.message)}` : 'none');
 
 function renderFailedTests(failedTests) {
   if (failedTests.length === 0) return ['- Failed tests: none'];
-  const shown = failedTests.slice(0, MAX_RENDERED_FAILURES).map(failure => `  - ${escapeMarkdown(describeFailure(failure))}`);
+  const shown = failedTests.slice(0, MAX_RENDERED_FAILURES);
   const hidden = failedTests.length - shown.length;
-  return [`- Failed tests: ${failedTests.length}`, ...shown, ...(hidden > 0 ? [`  - +${hidden} more in the record JSON`] : [])];
+  return [
+    `- Failed tests: ${failedTests.length}`,
+    ...shown.flatMap(failure => [`  - ${failureLocation(failure)}`, `    - ${escapeMarkdown(failure.message)}`]),
+    ...(hidden > 0 ? [`  - +${hidden} more in the record JSON`] : [])
+  ];
 }
 
 export function renderRecordSection(record) {
@@ -631,7 +654,14 @@ const isFailure = value => value !== null && typeof value === 'object' && isText
 const isTextList = value => Array.isArray(value) && value.every(isText);
 const OPTIONAL_TEXT_KEYS = ['workflowSha', 'workflowRef', 'expectedRevision', 'testedRevision', 'cypressVersion', 'firstSpecNotCompleted', 'infraError'];
 
-function validateRecord(record, label, expectedRevision) {
+function presetProblem(record, label, root) {
+  if (record.kind !== 'cypress') return null;
+  const listed = new Set(record.expectedSpecs.map(normalizeSpecPath));
+  const missing = listExpectedSpecs(label, root, []).find(spec => !listed.has(spec));
+  return missing === undefined ? null : `expectedSpecs lacks ${missing}, which ${label} requires; a passed record must expect every spec of its preset`;
+}
+
+function validateRecord(record, label, expectedRevision, root) {
   if (record === null || typeof record !== 'object' || Array.isArray(record)) return 'the record is not an object';
   const { kind } = LABELS[label];
   if (record.label !== label) return `record identity mismatch: the file is ${label}.json but the record says ${JSON.stringify(record.label)}`;
@@ -652,7 +682,7 @@ function validateRecord(record, label, expectedRevision) {
   if (!cypress && (record.browser !== null || record.cypressVersion !== null || record.expectedSpecs.length > 0 || record.completedSpecs.length > 0)) {
     return `a ${kind} record carries Cypress fields`;
   }
-  return record.status === STATUS.passed ? passedRecordProblem(record, expectedRevision) : null;
+  return record.status === STATUS.passed ? (passedRecordProblem(record, expectedRevision) ?? presetProblem(record, label, root)) : null;
 }
 
 function collectRecordFiles(recordsDir) {
@@ -679,7 +709,7 @@ function collectRecordFiles(recordsDir) {
   return { found, unexpected };
 }
 
-export function summarize({ recordsDir, needs, expectedRevision, workflowSha = null, workflowRef = null, workflowBlob = 'unknown' }) {
+export function summarize({ recordsDir, needs, expectedRevision, workflowSha = null, workflowRef = null, workflowBlob = 'unknown', root = process.cwd() }) {
   const header = [
     '## Nightly regression report',
     `- Tested revision: ${expectedRevision ? `\`${escapeMarkdown(expectedRevision)}\`` : 'not resolved'}`,
@@ -714,7 +744,7 @@ export function summarize({ recordsDir, needs, expectedRevision, workflowSha = n
       let problem = null;
       try {
         parsed = JSON.parse(readFileSync(join(recordsDir, paths[0]), 'utf8'));
-        problem = validateRecord(parsed, label, expectedRevision);
+        problem = validateRecord(parsed, label, expectedRevision, root);
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         problem = 'the record is not valid JSON';
@@ -736,6 +766,7 @@ export function summarize({ recordsDir, needs, expectedRevision, workflowSha = n
       job,
       status,
       detail,
+      cell: record?.firstFailure ? describeFailureMarkdown(record.firstFailure) : escapeMarkdown(detail),
       record,
       jobNote: status === STATUS.passed && jobFailed ? `record passed but job ${job}` : null,
       ok
@@ -746,8 +777,8 @@ export function summarize({ recordsDir, needs, expectedRevision, workflowSha = n
     const record = row.record;
     const specs = record?.kind === 'cypress' ? `${record.completedSpecs.length}/${record.expectedSpecs.length}` : 'n/a';
     const tests = record ? `${record.tests.passed}/${record.tests.failed}/${record.tests.pending}/${record.tests.skipped}` : 'n/a';
-    const note = row.jobNote ? `${row.jobNote}; ${row.detail}` : row.detail;
-    return `| ${escapeMarkdown(row.label)} | ${row.required ? 'required' : 'advisory'} | ${escapeMarkdown(row.job)} | ${escapeMarkdown(row.status)} | ${specs} | ${tests} | ${escapeMarkdown(describeBrowser(record?.browser))} | ${escapeMarkdown(note)} |`;
+    const note = row.jobNote ? `${escapeMarkdown(row.jobNote)}; ${row.cell}` : row.cell;
+    return `| ${escapeMarkdown(row.label)} | ${row.required ? 'required' : 'advisory'} | ${escapeMarkdown(row.job)} | ${escapeMarkdown(row.status)} | ${specs} | ${tests} | ${escapeMarkdown(describeBrowser(record?.browser))} | ${note} |`;
   });
   const extras = unexpectedFiles.map(name => `- Unexpected record file: ${escapeMarkdown(name)}`);
   const failing = rows.filter(row => row.required && !row.ok).map(row => row.label);
@@ -789,7 +820,8 @@ function runSummarize(args, { cwd, env, stdout }) {
     expectedRevision: options.expectedRevision,
     workflowSha: options.workflowSha,
     workflowRef: options.workflowRef,
-    workflowBlob: options.workflowBlob
+    workflowBlob: options.workflowBlob,
+    root: cwd
   });
   stdout(markdown);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, markdown);
