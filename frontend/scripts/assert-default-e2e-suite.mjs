@@ -32,7 +32,8 @@ export const EXPECTED_DEFAULT_SPECS = Object.freeze([
   'selection-persistence.cy.ts',
   'upload-file-management.cy.ts',
   'validation-invalid-codes.cy.ts',
-  'validations-management.cy.ts'
+  'validations-management.cy.ts',
+  'view-data-species-availability.cy.ts'
 ]);
 
 const SPEC_PATTERN = /\.cy\.(?:js|ts|jsx|tsx)$/;
