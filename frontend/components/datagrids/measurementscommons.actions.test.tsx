@@ -48,7 +48,7 @@ const stableHarnessContext = vi.hoisted(() => {
   const noop = () => undefined;
   return {
     plot: { plotID: 1, plotName: 'Test Plot' },
-    census: { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] },
+    census: { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] },
     site: { schemaName: 'testschema', siteName: 'Test Site' },
     censusList: [{ plotCensusNumber: 1, censusIDs: [1] }],
     loading: { setLoading: noop },
@@ -84,11 +84,6 @@ vi.mock('@/lib/db/definitions/validations', async importOriginal => importOrigin
 vi.mock('@/lib/db/definitions/admin', async importOriginal => importOriginal());
 vi.mock('@/components/client/datagridelements', () => ({ EditToolbar: () => <div>Toolbar</div> }));
 // Plain functions, not vi.fn: the unit config sets mockReset, which would make a vi.fn return undefined.
-vi.mock('@/components/client/clientmacros', async importOriginal => ({
-  ...(await importOriginal<typeof import('@/components/client/clientmacros')>()),
-  loadSelectableOptions: async () => undefined,
-  getSelectableOptionsForField: () => []
-}));
 vi.mock('@/app/hooks/useEditPreviewFlow', async importOriginal => ({
   ...(await importOriginal<typeof import('@/app/hooks/useEditPreviewFlow')>()),
   useEditPreviewFlow: () => stableHarnessContext.editPreviewFlow
@@ -168,6 +163,7 @@ function routeMeasurementsFetch(input: RequestInfo | URL): Promise<Response> {
   }
   if (url.startsWith(VALIDATION_ERRORS_URL_PREFIX)) return Promise.resolve(jsonResponse({ failed: [] }));
   if (url === QUERY_URL) return Promise.resolve(jsonResponse([{}]));
+  if (url.startsWith('/api/fetchall/')) return Promise.resolve(jsonResponse([]));
   return Promise.resolve(jsonResponse({}));
 }
 

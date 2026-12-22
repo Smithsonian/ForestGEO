@@ -26,7 +26,7 @@ const ctx = vi.hoisted(() => {
   const noop = () => undefined;
   return {
     plot: { plotID: 1, plotName: 'Test Plot' },
-    census: { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] },
+    census: { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] },
     site: { schemaName: 'testschema', siteName: 'Test Site' },
     loading: { setLoading: noop },
     session: { data: { user: { userStatus: 'field crew' } }, status: 'authenticated' },
@@ -62,11 +62,6 @@ vi.mock('@/lib/db/definitions/taxonomies', async importOriginal => importOrigina
 vi.mock('@/lib/db/definitions/timekeeping', async importOriginal => importOriginal());
 vi.mock('@/lib/db/definitions/validations', async importOriginal => importOriginal());
 vi.mock('@/lib/db/definitions/admin', async importOriginal => importOriginal());
-vi.mock('@/components/client/clientmacros', async importOriginal => ({
-  ...(await importOriginal<typeof import('@/components/client/clientmacros')>()),
-  loadSelectableOptions: async () => undefined,
-  getSelectableOptionsForField: () => []
-}));
 vi.mock('@/app/hooks/useEditPreviewFlow', async importOriginal => {
   const actual = await importOriginal<typeof import('@/app/hooks/useEditPreviewFlow')>();
   return {
@@ -189,6 +184,7 @@ function route(input: RequestInfo | URL, init?: RequestInit): Promise<Response> 
   if (url.startsWith(GRID_URL_PREFIX)) return Promise.resolve(respond({ output: [ROW], totalCount: 1 }));
   if (url === QUERY_URL) return Promise.resolve(respond(String(init?.body ?? '').includes(COUNTS_MARKER) ? [countsRow] : []));
   if (url.startsWith('/api/validations/validationerrordisplay')) return Promise.resolve(respond({ failed: [] }));
+  if (url.startsWith('/api/fetchall/')) return Promise.resolve(respond([]));
   return Promise.resolve(respond({}));
 }
 
@@ -454,14 +450,14 @@ describe('MeasurementsCommons View Data details sheet', () => {
     ctx.sheetProps = null;
     // Until Task 20 the Actions column still renders only for global / db admin sessions.
     ctx.session.data.user.userStatus = 'global';
-    ctx.census = { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] };
+    ctx.census = { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] };
     fetchMock.mockImplementation(route);
     vi.stubGlobal('fetch', fetchMock);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    ctx.census = { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] };
+    ctx.census = { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] };
     ctx.editPreviewFlow = {
       ...ctx.editPreviewFlow,
       beginEdit: async () => undefined,
@@ -889,7 +885,7 @@ describe('MeasurementsCommons View Data details sheet', () => {
   });
 
   function switchCensus(rerender: (ui: React.ReactElement) => void, rows: Array<Record<string, unknown>> = [ROW]) {
-    ctx.census = { plotCensusNumber: NEW_CENSUS_ID, dateRanges: [{ censusID: NEW_CENSUS_ID }] };
+    ctx.census = { plotID: 1, plotCensusNumber: NEW_CENSUS_ID, censusIDs: [NEW_CENSUS_ID], dateRanges: [{ censusID: NEW_CENSUS_ID }] };
     rerender(<MeasurementsGridHarness initialRows={rows} gridColumns={GRID_COLUMNS} renderAboveGrid={renderAboveGrid} />);
   }
 
@@ -1368,7 +1364,7 @@ describe('MeasurementsCommons View Data details sheet', () => {
       await user.click(screen.getByRole('button', { name: 'Confirm save' }));
 
       holdNewCensusInfiniteReads = true;
-      ctx.census = { plotCensusNumber: NEW_CENSUS_ID, dateRanges: [{ censusID: NEW_CENSUS_ID }] };
+      ctx.census = { plotID: 1, plotCensusNumber: NEW_CENSUS_ID, censusIDs: [NEW_CENSUS_ID], dateRanges: [{ censusID: NEW_CENSUS_ID }] };
       view.rerender(<MeasurementsGridHarness initialRows={[CENSUS_B_ROW]} gridColumns={GRID_COLUMNS} renderAboveGrid={renderAboveGrid} enableInfiniteScroll />);
       await saveSettled;
       await act(async () => {
@@ -1722,6 +1718,8 @@ describe('MeasurementsCommons View Data details sheet', () => {
       applyAnswer = async () => editJson(APPLY_RESULT);
       fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
+        if (url.startsWith(GRID_URL_PREFIX) && url.endsWith(`/${PLOT_ID}/${NEW_CENSUS_ID}`))
+          return Promise.resolve(respond({ output: [CENSUS_B_ROW], totalCount: 1 }));
         if (url === PREVIEW_URL) return previewAnswer(init);
         if (url === APPLY_URL) return applyAnswer(init);
         return route(input, init);
@@ -1927,7 +1925,7 @@ describe('MeasurementsCommons View Data grid configuration', () => {
     countsRow = COUNTS_ROW;
     ctx.grid = null;
     ctx.session.data.user.userStatus = 'field crew';
-    ctx.census = { plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] };
+    ctx.census = { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }] };
     fetchMock.mockImplementation(route);
     vi.stubGlobal('fetch', fetchMock);
   });

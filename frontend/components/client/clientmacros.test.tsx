@@ -1,75 +1,14 @@
 import React from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { GridColDef } from '@mui/x-data-grid';
-import { loadSelectableOptions, selectableAutocomplete } from './clientmacros';
+import { selectableAutocomplete as renderChoice, selectableOptionKeyForField } from './clientmacros';
 
-const { getMapperSpy } = vi.hoisted(() => ({
-  getMapperSpy: vi.fn(() => ({
-    mapData: (rows: any[]) => rows
-  }))
-}));
-
-vi.mock('@/config/datamapper', () => ({
-  default: { getMapper: getMapperSpy }
-}));
-
-describe('loadSelectableOptions', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  afterEach(() => vi.unstubAllGlobals());
-
-  it('dedupes selectable option strings before storing autocomplete options', async () => {
-    const fetchMock = vi.fn(async (endpoint: string) => {
-      let rows: any[] = [];
-      if (endpoint.includes('/api/fetchall/attributes/')) {
-        rows = [{ code: 'A1' }, { code: 'A1' }];
-      } else if (endpoint.includes('/api/fetchall/trees/')) {
-        rows = [{ treeTag: 'T1' }, { treeTag: 'T1' }];
-      } else if (endpoint.includes('/api/fetchall/stems/')) {
-        rows = [{ stemTag: 'S1' }, { stemTag: 'S1' }];
-      } else if (endpoint.includes('/api/fetchall/quadrats/')) {
-        rows = [{ quadratName: 'Q1' }, { quadratName: 'Q1' }];
-      } else if (endpoint.includes('/api/fetchall/species/')) {
-        rows = [{ speciesCode: 'CRATSN' }, { speciesCode: 'CRATSN' }, { speciesCode: 'RUBI04' }];
-      }
-      return new Response(JSON.stringify(rows), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' }
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const previousOptions = { treeTag: [], stemTag: [], quadratName: [], speciesCode: [], codes: [] };
-    let nextOptions = previousOptions;
-    const setSelectableOpts = vi.fn((updater: (prev: typeof previousOptions) => typeof previousOptions) => {
-      nextOptions = updater(previousOptions);
-    });
-
-    const onStatus = vi.fn();
-    const onPublish = vi.fn((_options: string[]) => {
-      throw new Error('observer');
-    });
-    await loadSelectableOptions({ schemaName: 'myschema' } as any, { plotID: 42 } as any, { plotCensusNumber: 3 } as any, setSelectableOpts, undefined, {
-      onStatus,
-      onPublish
-    });
-
-    expect(onStatus).toHaveBeenCalledExactlyOnceWith('ready');
-    expect(onPublish.mock.calls).toHaveLength(1);
-    expect(onPublish.mock.calls[0][0]).toBe(nextOptions.speciesCode);
-    expect(onPublish.mock.invocationCallOrder[0]).toBeLessThan(setSelectableOpts.mock.invocationCallOrder[0]);
-    expect(nextOptions).toMatchObject({
-      treeTag: ['T1'],
-      stemTag: ['S1'],
-      quadratName: ['Q1'],
-      speciesCode: ['CRATSN', 'RUBI04'],
-      codes: ['A1']
-    });
-  });
-});
+const focus = vi.fn();
+function selectableAutocomplete(params: Parameters<typeof renderChoice>[0], column: GridColDef, options: Record<string, string[]>) {
+  return renderChoice(params, column, { options: options[selectableOptionKeyForField(column.field)], focus, stale: false });
+}
 
 // #481 follow-up (Opus review finding A3): the autocomplete editor's onChange used to
 // only commit truthy values, so clearing a cell (clear indicator, or emptying a
@@ -92,6 +31,26 @@ describe('selectableAutocomplete', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  describe('2a regression', () => {
+    it.each(['179', '1794'])('commits the typed tree tag %s when clicking away with a different suggestion highlighted', async typed => {
+      const user = userEvent.setup();
+      const { params, setEditCellValue } = buildParams({ field: 'tag', value: '' });
+      render(
+        <>
+          {selectableAutocomplete(params, { field: 'tag' }, { treeTag: ['11794', '1794'] })}
+          <button type="button">Leave editor</button>
+        </>
+      );
+      const input = screen.getByRole('combobox');
+      await user.type(input, typed);
+      expect(input).toHaveValue(typed);
+      expect(await screen.findByRole('option', { name: '11794' })).toBeVisible();
+      expect(setEditCellValue).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: 'Leave editor' }));
+      expect(setEditCellValue.mock.lastCall?.[0]?.value, `clicking away should keep tag ${typed}`).toBe(typed);
+    });
   });
 
   describe('single-value freeSolo field (e.g. spCode)', () => {
@@ -119,11 +78,8 @@ describe('selectableAutocomplete', () => {
 
       fireEvent.change(input, { target: { value: 'DEMO26X' } });
       fireEvent.change(input, { target: { value: '' } });
-      // Model the grid's controlled value flow: the row's editing state (and so
-      // `params.value`) only updates once the grid re-renders the editor with the
-      // just-committed value, before the field is blurred.
-      rerender(selectableAutocomplete({ ...params, value: '' }, column, selectableOpts));
       fireEvent.blur(input);
+      rerender(selectableAutocomplete({ ...params, value: '' }, column, selectableOpts));
 
       expect(setEditCellValue).not.toHaveBeenCalledWith({ id: 1, field: 'spCode', value: 'DEMO26X' });
       // The FINAL commit, not merely any commit in the sequence, must be '' - a later
@@ -147,9 +103,8 @@ describe('selectableAutocomplete', () => {
       // the sole option; a plain `fireEvent.change` alone never opens it.
       fireEvent.mouseDown(input);
       fireEvent.change(input, { target: { value: '' } });
-      // Model the grid's controlled value flow, exactly like the previous test.
-      rerender(selectableAutocomplete({ ...params, value: '' }, column, singleOptionOpts));
       fireEvent.blur(input);
+      rerender(selectableAutocomplete({ ...params, value: '' }, column, singleOptionOpts));
 
       expect(setEditCellValue).toHaveBeenLastCalledWith({ id: 1, field: 'spCode', value: '' });
       expect(setEditCellValue).not.toHaveBeenLastCalledWith({ id: 1, field: 'spCode', value: 'DEMO26' });
@@ -277,6 +232,51 @@ describe('selectableAutocomplete', () => {
     const column = { field: 'codes' } as GridColDef;
     const selectableOpts = { codes: ['A', 'B', 'C'] };
 
+    it.each([
+      { typed: 'A', option: 'A', keys: '{Enter}' },
+      { typed: 'B', option: 'BC', keys: '{ArrowDown}{Tab}' }
+    ])('adds the $option chip with $keys after typing $typed', async ({ typed, option, keys }) => {
+      const user = userEvent.setup();
+      const commit = vi.fn();
+
+      function Harness() {
+        const [value, setValue] = React.useState('C');
+        const params = {
+          id: 1,
+          field: 'codes',
+          value,
+          api: {
+            setEditCellValue: ({ value: next }: { value: string }) => {
+              commit(next);
+              setValue(next);
+            }
+          }
+        };
+        return selectableAutocomplete(params, column, { codes: ['A', 'BC', 'C'] });
+      }
+
+      render(<Harness />);
+      await user.type(screen.getByRole('combobox'), typed);
+      expect(screen.getByRole('option', { name: option })).toBeVisible();
+      expect(commit).not.toHaveBeenCalled();
+      await user.keyboard(keys);
+
+      expect(commit.mock.calls, 'the keyboard selection should add exactly one code without removing the original').toEqual([[`C;${option}`]]);
+      expect(screen.getByText(option, { exact: true })).toBeVisible();
+      expect(screen.getByText('C', { exact: true })).toBeVisible();
+    });
+
+    it('calls the code choices focus callback when the input receives focus with no options', async () => {
+      const { params } = buildParams({ field: 'codes', value: 'C' });
+      render(selectableAutocomplete(params, column, { codes: [] }));
+      const input = screen.getByRole('combobox');
+
+      await userEvent.click(input);
+
+      expect(input).toHaveFocus();
+      expect(focus).toHaveBeenCalledTimes(1);
+    });
+
     it('commits the remaining ";"-joined string when a chip is removed, and "" when the last chip is removed', () => {
       const { params, setEditCellValue } = buildParams({ field: 'codes', value: 'A;B' });
       const { rerender } = render(selectableAutocomplete(params, column, selectableOpts));
@@ -295,14 +295,54 @@ describe('selectableAutocomplete', () => {
       expect(setEditCellValue).toHaveBeenLastCalledWith({ id: 1, field: 'codes', value: '' });
     });
 
-    it('never commits a partial search string typed into the codes input', () => {
-      const { params, setEditCellValue } = buildParams({ field: 'codes', value: 'A' });
-      render(selectableAutocomplete(params, column, selectableOpts));
+    it.each([
+      { exit: 'Tab', typed: 'B', value: 'A', options: ['A', 'BC'], substringMatch: 'BC', committed: null },
+      { exit: 'click away', typed: 'B', value: 'A', options: ['A', 'BC'], substringMatch: 'BC', committed: null },
+      { exit: 'Tab', typed: 'M', value: 'A', options: ['AM', 'M', 'A'], substringMatch: 'AM', committed: 'A;M' },
+      { exit: 'click away', typed: 'M', value: 'A', options: ['AM', 'M', 'A'], substringMatch: 'AM', committed: 'A;M' },
+      { exit: 'Tab', typed: 'M', value: 'A;M', options: ['AM', 'M', 'A'], substringMatch: 'AM', committed: null },
+      { exit: 'click away', typed: 'M', value: 'A;M', options: ['AM', 'M', 'A'], substringMatch: 'AM', committed: null }
+    ])('resolves code "$typed" on $exit with existing codes "$value"', async ({ exit, typed, value, options, substringMatch, committed }) => {
+      const user = userEvent.setup();
+      const { params, setEditCellValue } = buildParams({ field: 'codes', value });
+      render(
+        <>
+          {selectableAutocomplete(params, column, { codes: options })}
+          <button type="button">Leave editor</button>
+        </>
+      );
       const input = screen.getByRole('combobox');
 
-      fireEvent.change(input, { target: { value: 'B' } });
-
+      await user.type(input, typed);
+      expect(screen.getByRole('option', { name: substringMatch })).toBeVisible();
       expect(setEditCellValue).not.toHaveBeenCalled();
+      const leave = screen.getByRole('button', { name: 'Leave editor' });
+      if (exit === 'Tab') await user.tab();
+      else await user.click(leave);
+      expect(leave).toHaveFocus();
+      const expected = committed === null ? [] : [[{ id: 1, field: 'codes', value: committed }]];
+      expect(setEditCellValue.mock.calls, 'only a complete new code should be committed, exactly once').toEqual(expected);
+    });
+
+    it('keeps the original code when Escape dismisses a complete code before Tab', async () => {
+      const user = userEvent.setup();
+      const { params, setEditCellValue } = buildParams({ field: 'codes', value: 'A' });
+      render(
+        <>
+          {selectableAutocomplete(params, column, { codes: ['AM', 'M', 'A'] })}
+          <button type="button">Leave editor</button>
+        </>
+      );
+
+      await user.type(screen.getByRole('combobox'), 'M');
+      expect(screen.getByRole('option', { name: 'M' })).toBeVisible();
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+
+      await user.tab();
+      expect(screen.getByRole('button', { name: 'Leave editor' })).toHaveFocus();
+      expect(setEditCellValue, 'Tab should leave the dismissed code uncommitted').not.toHaveBeenCalled();
+      expect(screen.getByText('A', { exact: true })).toBeVisible();
     });
   });
 });

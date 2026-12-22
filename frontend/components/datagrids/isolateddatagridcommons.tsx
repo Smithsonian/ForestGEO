@@ -34,7 +34,7 @@ import {
   useGridApiRef
 } from '@mui/x-data-grid';
 import { Alert, AlertProps, Snackbar } from '@mui/material';
-import React, { ForwardedRef, forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import React, { ForwardedRef, forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useOrgCensusContext, usePlotContext, useQuadratContext, useSiteContext } from '@/app/contexts/compat-hooks';
 import { useDataValidityContext } from '@/app/contexts/datavalidityprovider';
 import { useSession } from 'next-auth/react';
@@ -57,7 +57,8 @@ import moment from 'moment/moment';
 import { EditToolbar } from '@/components/client/datagridelements';
 import ResetViewModal from '@/components/client/modals/resetviewmodal';
 import ailogger from '@/ailogger';
-import { useForestQuery, queryKey, QueryNamespace, QueryScope, defaultFetcher, QueryError, invalidateAfter, MutationKind } from '@/lib/query';
+import { useForestQuery, queryKey, QueryNamespace, QueryScope, defaultFetcher, QueryError, invalidateAfter } from '@/lib/query';
+import { invalidateChoices } from '@/lib/query/selectOptions';
 import { LoadingBar, ContentSkeleton } from '@/components/loading';
 import { areGridFilterModelsEqual, hasServerFilter, toServerFilterModel } from '@/lib/datagrid/filterModel';
 import { useDebouncedFilterModel } from '@/lib/datagrid/useDebouncedFilterModel';
@@ -353,7 +354,13 @@ function arePaginationModelsEqual(left: GridPaginationModel, right: GridPaginati
   return left.page === right.page && left.pageSize === right.pageSize;
 }
 
-function resolveDeleteMutationKind(gridType: string): MutationKind | null {
+const choiceListByDeleteKind = {
+  'delete-quadrat': 'quadrats',
+  'delete-attribute': 'attributes',
+  'delete-taxonomy': 'species'
+} as const;
+
+function resolveDeleteMutationKind(gridType: string): keyof typeof choiceListByDeleteKind | null {
   if (QUADRAT_GRID_TYPES.has(gridType)) return 'delete-quadrat';
   if (gridType === 'attributes') return 'delete-attribute';
   if (TAXONOMY_GRID_TYPES.has(gridType)) return 'delete-taxonomy';
@@ -379,6 +386,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
     onDataUpdate,
     onDataLoaded,
     editFlowOverride,
+    guardRowSave,
     enablePageJump = false,
     enableInfiniteScroll = false
   } = props;
@@ -514,6 +522,13 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         filterModel
       })
     : null;
+
+  const deleteMutationKind = resolveDeleteMutationKind(gridType);
+  const refreshChoices = useCallback(() => {
+    if (deleteMutationKind) {
+      void invalidateChoices(queryScope, [choiceListByDeleteKind[deleteMutationKind]]).catch(error => ailogger.error('Grid choices refresh failed:', error));
+    }
+  }, [deleteMutationKind, queryScope]);
 
   const filterBodyFetcher = React.useCallback(
     async (u: string): Promise<{ output: any[]; totalCount: number; finishedQuery?: string }> => {
@@ -1031,7 +1046,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
   );
 
   const finishPersistedSave = useCallback(
-    async (updatedRow: GridRowModel, oldRow: GridRowModel): Promise<Error | undefined> => {
+    async (updatedRow: GridRowModel, oldRow: GridRowModel, changed?: boolean): Promise<Error | undefined> => {
       // Commit the authoritative saved row locally before any refresh can fail.
       // This keeps a partial-success edit visible and gives a retry the right old row.
       if (isInfiniteOn) {
@@ -1045,6 +1060,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
           return nextRows;
         });
       }
+      if (changed !== false) refreshChoices();
       try {
         if (isInfiniteOn) await infinite.refresh();
         if (onDataUpdate) await onDataUpdate(updatedRow, oldRow);
@@ -1055,7 +1071,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
       }
       return undefined;
     },
-    [isInfiniteOn, infinite, setRows, onDataUpdate, triggerRefresh, gridType, refetchAndReplaceRows]
+    [isInfiniteOn, infinite, setRows, onDataUpdate, triggerRefresh, gridType, refetchAndReplaceRows, refreshChoices]
   );
 
   const performSaveAction = useCallback(
@@ -1109,7 +1125,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
           pending.settled = true;
           pending.resolve(updatedRow);
         }
-        const followUpError = await finishPersistedSave(updatedRow, pending.oldRow);
+        const followUpError = await finishPersistedSave(updatedRow, pending.oldRow, changed);
         return { row: updatedRow, changed, partialError, followUpError, infoMessage };
       } catch (error: unknown) {
         if (!pending.settled) {
@@ -1165,9 +1181,9 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
             children: ROW_DELETED_MESSAGE,
             severity: 'success'
           });
+          refreshChoices();
           triggerRefresh([gridType as keyof UnifiedValidityFlags]);
           await refetch();
-          const deleteMutationKind = resolveDeleteMutationKind(gridType);
           if (deleteMutationKind) {
             await invalidateAfter(deleteMutationKind, queryScope);
           } else {
@@ -1182,7 +1198,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         });
       }
     },
-    [locked, gridRows, currentSite, gridType, setSnackbar, triggerRefresh, adminEmail, refetch, queryScope, infinite]
+    [locked, gridRows, currentSite, gridType, setSnackbar, triggerRefresh, adminEmail, refetch, queryScope, infinite, deleteMutationKind, refreshChoices]
   );
 
   const handleConfirmAction = useCallback(
@@ -1243,6 +1259,11 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
       const updatedRow = localApiRef.current?.getRowWithUpdatedValues(id, 'anyField');
 
       if (oldRow && updatedRow && !pendingSaveRef.current) {
+        const reason = guardRowSave?.(updatedRow, oldRow);
+        if (reason) {
+          setSnackbar({ children: reason, severity: 'warning' });
+          return;
+        }
         const pending: PendingSave = {
           resolve: (_value: GridRowModel) => {},
           reject: (_reason?: unknown) => {},
@@ -1259,7 +1280,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         }
       }
     },
-    [locked, rowModesModel, gridRows, localApiRef, openConfirmationDialog, setSnackbar]
+    [locked, rowModesModel, gridRows, localApiRef, guardRowSave, openConfirmationDialog, setSnackbar]
   );
 
   const handleDeleteClick = useCallback(
@@ -1355,7 +1376,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
       try {
         const persisted = await persistRow(newRow, oldRow);
         const updatedRow = persisted.row;
-        const followUpError = await finishPersistedSave(updatedRow, oldRow);
+        const followUpError = await finishPersistedSave(updatedRow, oldRow, persisted.changed);
         const outcome: SaveOutcome = { row: updatedRow, changed: persisted.changed, followUpError, infoMessage: persisted.infoMessage };
         // The isExplicitNewRow(oldRow) branch above already returns early, so an explicit new
         // row never reaches this point - isNewRow is always false here.
@@ -1408,15 +1429,45 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
 
   const handleCloseSnackbar = useCallback(() => setSnackbar(null), []);
 
-  const handleRowEditStop = useCallback<GridEventListener<'rowEditStop'>>((params, event) => {
-    if (isSavingRef.current) {
+  const cancelPendingExit = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => cancelPendingExit.current?.(), [localApiRef, fetchUrl, filterModel, queryScope, locked]);
+
+  const handleRowEditStop = useCallback<GridEventListener<'rowEditStop'>>(
+    (params, event) => {
+      if (isSavingRef.current || params.reason === GridRowEditStopReasons.rowFocusOut) {
+        event.defaultMuiPrevented = true;
+        return;
+      }
+      const api = localApiRef.current;
+      if (!api || !guardRowSave || params.reason === GridRowEditStopReasons.escapeKeyDown) return;
+      const { id, field, row } = params;
+      cancelPendingExit.current?.();
+      if (Object.values(api.state.editRows[id] ?? {}).some(cell => cell.isProcessingProps)) {
+        event.defaultMuiPrevented = true;
+        const unsubscribe = api.subscribeEvent('stateChange', () => {
+          if (Object.values(api.state.editRows[id] ?? {}).some(cell => cell.isProcessingProps)) return;
+          // Replay after MUI publishes the final validation state to its store.
+          queueMicrotask(() => {
+            if (cancelPendingExit.current !== cancel) return;
+            cancel();
+            if (pendingSaveRef.current || api.getRow(id) !== row || api.getRowMode(id) !== GridRowModes.Edit) return;
+            if (!Object.values(api.state.editRows[id]).some(cell => cell.error)) api.publishEvent('rowEditStop', params);
+          });
+        });
+        const cancel = () => {
+          unsubscribe();
+          cancelPendingExit.current = null;
+        };
+        cancelPendingExit.current = cancel;
+        return;
+      }
+      const reason = guardRowSave(api.getRowWithUpdatedValues(id, field ?? ''), row);
+      if (!reason) return;
       event.defaultMuiPrevented = true;
-      return;
-    }
-    if (params.reason === GridRowEditStopReasons.rowFocusOut) {
-      event.defaultMuiPrevented = true;
-    }
-  }, []);
+      setSnackbar({ children: reason, severity: 'warning' });
+    },
+    [guardRowSave, localApiRef, setSnackbar]
+  );
 
   const handleEditClick = useCallback(
     (id: GridRowId, actionRow?: GridRowModel) => () => {
@@ -1444,6 +1495,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
   const handleCancelClick = useCallback(
     (id: GridRowId, event?: React.MouseEvent | React.KeyboardEvent) => {
       if (locked || isSavingRef.current || saveInFlightRef.current.has(rowKey(id))) return;
+      cancelPendingExit.current?.();
       markCancelled(id);
       event?.preventDefault();
 
@@ -1503,6 +1555,7 @@ const IsolatedDataGridCommonsInner = forwardRef(function IsolatedDataGridCommons
         event.defaultMuiPrevented = true;
       }
       if (event.key === 'Escape') {
+        cancelPendingExit.current?.();
         event.defaultMuiPrevented = true;
       }
     },

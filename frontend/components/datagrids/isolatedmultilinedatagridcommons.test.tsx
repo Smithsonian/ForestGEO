@@ -1,10 +1,17 @@
 import React from 'react';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import MultilineAttributesDataGrid from '@/components/datagrids/applications/multiline/multilineattributesdatagrid';
 import MultilineModal from '@/components/datagrids/applications/multiline/multilinemodal';
+import IsolatedMultilineDataGridCommons from './isolatedmultilinedatagridcommons';
+import type { ChoiceList } from '@/lib/query/selectOptions';
 import type { QuadratOverlapSummary } from '@/lib/provisioning/quadrat-collection-validation';
+
+import { mutate } from 'swr';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
+
+vi.unmock('@/config/datamapper');
 
 vi.mock('@/lib/db/definitions/views', () => ({
   getAllTaxonomiesViewHCs: () => ({}),
@@ -35,7 +42,7 @@ vi.mock('@/app/contexts/datavalidityprovider', () => ({
 }));
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => ({ plotID: 1, plotName: 'Test Plot' }),
-  useOrgCensusContext: () => ({ plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] }),
+  useOrgCensusContext: () => ({ plotID: 1, plotCensusNumber: 1, dateRanges: [{ censusID: 1 }] }),
   useSiteContext: () => ({ schemaName: 'testschema', siteName: 'Test Site' })
 }));
 
@@ -321,7 +328,7 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
       return Promise.resolve(jsonResponse(HTTP_STATUS_OK, {}));
     });
     handleCloseManualEntryForm = vi.fn<() => void>();
-    render(<MultilineModal isManualEntryFormOpen handleCloseManualEntryForm={handleCloseManualEntryForm} formType={formType} />);
+    return render(<MultilineModal isManualEntryFormOpen handleCloseManualEntryForm={handleCloseManualEntryForm} formType={formType} />);
   }
 
   function bulkcrudCallCount(): number {
@@ -443,6 +450,146 @@ describe('Manual Input Form after Finalize Changes: existing entries and overlap
   function skipExistingCodeReply(): Response {
     return jsonResponse(HTTP_STATUS_OK, completeOutcome({ skippedRows: [{ rowID: rowIDOf(ATTRIBUTES_NAME_FIELD, EXISTING_CODE), name: EXISTING_CODE }] }));
   }
+
+  it.each([
+    ['partial', false],
+    ['saved', true],
+    ['all skipped', false],
+    ['unknown', true],
+    ['rejected', false]
+  ])('2a choices: %s manual code definitions, detached=%s', async (outcome, detached) => {
+    const user = userEvent.setup();
+    const writer = renderManualForm('attributes');
+    const submit = fetchSpy.getMockImplementation()!;
+    let values = [EXISTING_CODE];
+    const read = vi.fn((schema: string) => Response.json((schema === 'testschema' ? values : ['OTHER']).map(code => ({ code, speciesCode: 'SP' }))));
+    fetchSpy.mockImplementation((input, init) => {
+      const url = new URL(String(input), 'http://localhost');
+      return url.pathname.startsWith('/api/fetchall/') ? Promise.resolve(read(url.searchParams.get('schema') ?? '')) : submit(input, init);
+    });
+    const useChoices = (schemaName: string) => useSelectOptions({ schemaName }, undefined, undefined, 'all');
+    const other = renderHook(() => useChoices('other'));
+    let target = renderHook(() => useChoices('testschema'));
+    const changed = outcome === 'partial' || outcome === 'saved';
+    try {
+      await waitFor(() => expect(target.result.current.attributes.options).toEqual([EXISTING_CODE]));
+      expect(other.result.current.attributes.options).toEqual(['OTHER']);
+      expect(read).toHaveBeenCalledTimes(4);
+      await enterRows(user, ATTRIBUTES_NAME_FIELD, [EXISTING_CODE, SAVED_CODE]);
+      await saveAndFinalize(user);
+      if (detached) target.unmount();
+      if (changed) values = [EXISTING_CODE, SAVED_CODE];
+      const response =
+        outcome === 'partial'
+          ? skipExistingCodeReply()
+          : outcome === 'saved'
+            ? jsonResponse(HTTP_STATUS_OK, completeOutcome())
+            : outcome === 'all skipped'
+              ? jsonResponse(HTTP_STATUS_CONFLICT, {
+                  error: ALL_STEM_CODES_EXIST_ERROR,
+                  code: ALL_ROWS_ALREADY_EXIST_CODE,
+                  skippedRows: [EXISTING_CODE, SAVED_CODE].map(name => ({ rowID: rowIDOf(ATTRIBUTES_NAME_FIELD, name), name }))
+                })
+              : outcome === 'unknown'
+                ? jsonResponse(HTTP_STATUS_OK, { success: true })
+                : jsonResponse(400, { error: 'Write refused' });
+      await releaseReply(response);
+      expect(bulkcrudCallCount()).toBe(1);
+      if (outcome === 'partial') expect(rowTexts()).toEqual([EXISTING_CODE]);
+      if (outcome === 'saved') expect(handleCloseManualEntryForm).toHaveBeenCalledTimes(1);
+      if (detached) {
+        expect(read).toHaveBeenCalledTimes(4);
+        target = renderHook(() => useChoices('testschema'));
+        await act(async () => {});
+      }
+      expect(other.result.current.attributes.options).toEqual(['OTHER']);
+      expect(target.result.current.species.options).toEqual(['SP']);
+      expect(target.result.current.attributes.options, 'code definitions after Finalize').toEqual(values);
+      expect(read).toHaveBeenCalledTimes(changed ? 5 : 4);
+    } finally {
+      await act(async () => deferredBulkcrud.resolveResponse(jsonResponse(400, {})));
+      writer.unmount();
+      other.unmount();
+      target.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
+  });
+
+  it.each([
+    {
+      form: 'measurements',
+      lists: ['trees', 'stems'],
+      values: { tag: 'NEW', stemtag: 'NEW', spcode: 'SP', quadrat: 'Q', lx: '1', ly: '1', date: '2020-01-01' }
+    },
+    { form: 'species', lists: ['species'], values: { spcode: 'NEW', species: 'alba' } },
+    { form: 'quadrats', lists: ['quadrats'], values: { quadrat: 'NEW', startx: '0', starty: '0', dimx: '2', dimy: '2', area: '4' } },
+    { form: 'personnel', lists: [], values: { firstname: 'Ada', lastname: 'Lovelace', role: 'Recorder' } }
+  ] as const)('2a choices: successful manual $form submission', async ({ form, lists, values }) => {
+    const user = userEvent.setup();
+    const submitted = vi.fn();
+    const reply = createDeferredResponse();
+    const affected: readonly ChoiceList[] = lists;
+    const read = vi.fn((url: URL) => {
+      const value =
+        url.searchParams.get('schema') !== 'testschema' ? 'OTHER' : saved && affected.some(list => url.pathname.includes('/' + list + '/')) ? 'NEW' : 'OLD';
+      return Response.json([{ code: value, speciesCode: value, quadratName: value, treeTag: value, stemTag: value, plotID: 1, isActive: true, censusID: 1 }]);
+    });
+    let saved = false;
+    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(input => {
+      const url = new URL(String(input), 'http://localhost');
+      return url.pathname === BULKCRUD_ENDPOINT ? reply.promise : Promise.resolve(read(url));
+    });
+    const useChoices = (schemaName: string) =>
+      useSelectOptions(
+        { schemaName },
+        { plotID: 1 },
+        { plotID: 1, plotCensusNumber: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }], description: '', isActive: true },
+        'all'
+      );
+    const other = renderHook(() => useChoices('other'));
+    let target = renderHook(() => useChoices('testschema'));
+    const detached = form === 'quadrats';
+    const writer = render(
+      <IsolatedMultilineDataGridCommons
+        gridType={form}
+        initialRow={values}
+        gridColumns={Object.keys(values).map(field => ({ field, editable: false }))}
+        refresh={false}
+        setRefresh={vi.fn()}
+        setChangesSubmitted={submitted}
+        setIsSubmittingChanges={vi.fn()}
+      />
+    );
+    try {
+      await waitFor(() => expect(target.result.current.attributes.options).toEqual(['OLD']));
+      expect(target.result.current.trees.options).toEqual(['OLD']);
+      expect(other.result.current.trees.options).toEqual(['OTHER']);
+      expect(read).toHaveBeenCalledTimes(10);
+      if (detached) target.unmount();
+      await user.click(screen.getByRole('button', { name: /New Row/ }));
+      await user.click(screen.getByRole('button', { name: /^Save$/ }));
+      await user.click(screen.getByRole('button', { name: /Finalize Changes/ }));
+      expect(bulkcrudCallCount()).toBe(1);
+      saved = true;
+      await act(async () =>
+        reply.resolveResponse(jsonResponse(HTTP_STATUS_OK, { message: BULKCRUD_SUCCESS_MESSAGE, savedRowCount: 1, skippedRows: [], overlapSummary: null }))
+      );
+      expect(submitted).toHaveBeenCalledWith(true);
+      if (detached || form === 'measurements') expect(read).toHaveBeenCalledTimes(10);
+      if (detached) target = renderHook(() => useChoices('testschema'));
+      await act(async () => affected.forEach(list => target.result.current[list].focus()));
+      expect(target.result.current.attributes.options).toEqual(['OLD']);
+      expect(other.result.current[affected[0] ?? 'trees'].options).toEqual(['OTHER']);
+      for (const list of affected) expect(target.result.current[list].options, `${list} after Finalize`).toEqual(['NEW']);
+      expect(read).toHaveBeenCalledTimes(10 + affected.length);
+    } finally {
+      await act(async () => reply.resolveResponse(jsonResponse(400, {})));
+      writer.unmount();
+      target.unmount();
+      other.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
+  });
 
   it('stays open and lists the skipped code when one of two rows already exists', async () => {
     const user = userEvent.setup();

@@ -905,6 +905,7 @@ function UploadParentInner(props: UploadParentProps) {
               csvRow: row.csvRow,
               duplicateMeasurementIDsToDelete: row.duplicateMeasurementIDsToDelete ?? []
             }))}
+            matchedRowChanges={revisionMatchResult?.matchedRows.map(row => row.changes)}
             newRows={(revisionMatchResult?.newRows ?? []).map(row => ({ csvRow: row.csvRow, csvIndex: row.csvIndex }))}
             invalidRows={revisionMatchResult?.invalidRows ?? []}
             confirmNewRows={revisionConfirmNewRows}

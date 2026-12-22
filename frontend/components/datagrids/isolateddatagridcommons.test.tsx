@@ -1,7 +1,7 @@
 import React from 'react';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SWRConfig } from 'swr';
+import { mutate, SWRConfig } from 'swr';
 import userEvent from '@testing-library/user-event';
 import IsolatedDataGridCommons, {
   FILTER_APPLY_DEBOUNCE_MS,
@@ -19,6 +19,10 @@ import { LOADING_BAR_VISIBLE_DELAY_MS } from '@/components/loading';
 import { HTTPResponses } from '@/config/macros';
 import UploadJobStatusBadge from '@/components/client/uploadjobstatusbadge';
 import { registerSubmittedUploadJob, resetUploadJobCompletionTrackerForTests } from '@/components/uploadsystemhelpers/uploadjobcompletiontracker';
+
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
+
+vi.unmock('@/config/datamapper');
 
 const mockFetch = vi.fn();
 const mockGetRowWithUpdatedValues = vi.fn();
@@ -63,7 +67,7 @@ vi.mock('@/lib/db/definitions/taxonomies', () => ({
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => ({ plotID: 1, plotName: 'Test Plot' }),
-  useOrgCensusContext: () => ({ plotCensusNumber: 1, dateRanges: [{ censusID: 7 }] }),
+  useOrgCensusContext: () => ({ plotID: 1, plotCensusNumber: 1, dateRanges: [{ censusID: 7 }] }),
   useQuadratContext: () => ({ quadratID: undefined }),
   // Vitest hoists vi.mock() factories above module-scope const declarations, so this
   // literal cannot reference the TEST_SCHEMA constant used later in the file.
@@ -324,6 +328,103 @@ describe('IsolatedDataGridCommons', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each([
+    { method: 'POST', gridType: 'quadrats', list: 'quadrats', detached: true, changed: true },
+    { method: 'PATCH', gridType: 'attributes', list: 'attributes', detached: false, changed: true },
+    { method: 'DELETE', gridType: 'taxonomies', list: 'species', detached: false, changed: true },
+    { method: 'PATCH', gridType: 'attributes', list: 'attributes', detached: false, changed: false },
+    { method: 'DELETE', gridType: 'attributes', list: 'attributes', detached: true, changed: false }
+  ] as const)('2a choices: $method $gridType (changed=$changed, detached=$detached)', async ({ method, gridType, list, detached, changed }) => {
+    const before = { id: 1, quadratID: 1, quadratName: 'old', code: 'old', spCode: 'old', description: 'old' };
+    const after = { ...before, description: 'edited' };
+    let committed = false;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const write = vi.fn(async () => {
+      await pending;
+      committed = changed;
+      return Response.json({ changed, createdIDs: { quadrats: 2 }, message: 'Write refused' }, { status: method === 'DELETE' && !changed ? 400 : 200 });
+    });
+    const read = vi.fn((input: string) => {
+      const url = new URL(input, 'http://localhost');
+      const plotID = Number(url.searchParams.get('plotID'));
+      const target = url.searchParams.get('schema') === TEST_SCHEMA && url.pathname.includes('/' + list + '/') && (list !== 'quadrats' || plotID === 1);
+      const value = target ? 'old' : 'control';
+      const rows = [{ code: value, speciesCode: value, quadratName: value, plotID, isActive: true, description: committed && target ? 'edited' : 'original' }];
+      if (target && committed && method === 'POST') rows.push({ ...rows[0], quadratName: 'new' });
+      return Response.json(target && committed && method === 'DELETE' ? [] : rows);
+    });
+    mockFetch.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.startsWith('/api/fetchall/')) return read(path);
+      if (init?.method === method) return write();
+      if (method === 'PATCH' && committed) return Response.json({ error: 'Ancillary grid reread failed' }, { status: 503 });
+      return Response.json({ output: [before], totalCount: 1, finishedQuery: 'SELECT 1' });
+    });
+    const useChoices = (schemaName: string, plotID = 1) => useSelectOptions({ schemaName }, { plotID }, undefined, 'all');
+    const other = renderHook(() => useChoices(list === 'quadrats' ? TEST_SCHEMA : 'other', list === 'quadrats' ? 2 : 1));
+    let target = renderHook(() => useChoices(TEST_SCHEMA));
+    mockGetRowWithUpdatedValues.mockReturnValue(after);
+    const writer = render(
+      <IsolatedDataGridCommons
+        gridType={gridType}
+        gridColumns={[{ field: 'description', editable: true }]}
+        initialRow={{ ...before, quadratName: 'new' }}
+        refresh={false}
+        setRefresh={vi.fn()}
+        dynamicButtons={[]}
+      />
+    );
+    try {
+      await waitFor(() => expect(target.result.current[list].options).toEqual(['old']));
+      expect(other.result.current[list].options).toEqual(['control']);
+      const initialReads = list === 'quadrats' ? 4 : 6;
+      expect(read).toHaveBeenCalledTimes(initialReads);
+      if (detached) target.unmount();
+      await screen.findByRole('button', { name: 'Delete' });
+      if (method === 'DELETE') {
+        fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+      } else if (method === 'POST') {
+        fireEvent.click(screen.getByRole('button', { name: 'Test Add New Row' }));
+        await waitFor(() => expect(screen.getByTestId('row-state')).toHaveTextContent('"isNew":true'));
+        fireEvent.click(screen.getByRole('button', { name: 'Test Process New Row' }));
+        fireEvent.click(await screen.findByRole('button', { name: 'Save Changes' }));
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: 'Test Process Row' }));
+      }
+      await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+      if (method === 'POST') writer.unmount();
+      await act(async () => release());
+      if (method === 'PATCH' && changed) expect(await screen.findByText(/Changes were saved, but the grid could not refresh/)).toBeInTheDocument();
+      if (method === 'DELETE' && !changed) expect(await screen.findByRole('alert')).toHaveTextContent('Write refused');
+      if (detached) {
+        expect(read).toHaveBeenCalledTimes(initialReads);
+        target = renderHook(() => useChoices(TEST_SCHEMA));
+        await act(async () => {});
+      }
+      expect(other.result.current[list].options).toEqual(['control']);
+      expect(target.result.current[list === 'species' ? 'attributes' : 'species'].options).toEqual(['control']);
+      const expected = changed && method === 'DELETE' ? [] : changed && method === 'POST' ? ['new', 'old'] : ['old'];
+      expect(target.result.current[list].options, 'selected choices after confirmed write or rejection').toEqual(expected);
+      if (method === 'PATCH') {
+        expect(target.result.current.attributes.metadata.get('old')?.description, 'saved code definition after the grid reread failed').toBe(
+          changed ? 'edited' : 'original'
+        );
+      }
+      expect(read).toHaveBeenCalledTimes(initialReads + Number(changed));
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => release());
+      writer.unmount();
+      other.unmount();
+      target.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
   });
 
   it('refetches from the server after a confirmed save, bypassing the SWR cache', async () => {

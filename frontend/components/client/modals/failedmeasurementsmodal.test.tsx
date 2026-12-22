@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { mutate } from 'swr';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
 import FailedMeasurementsModal from './failedmeasurementsmodal';
 
 const { sessionState, failedMeasurementsGridMock } = vi.hoisted(() => ({
@@ -15,7 +17,7 @@ vi.mock('next-auth/react', () => ({
 // Mock dependencies - must match actual import path in component
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => ({ plotID: 1, plotName: 'Test Plot' }),
-  useOrgCensusContext: () => ({ dateRanges: [{ censusID: 1, startDate: '2024-01-01', endDate: '2024-12-31' }], plotCensusNumber: 1 }),
+  useOrgCensusContext: () => ({ plotID: 1, censusIDs: [1], dateRanges: [{ censusID: 1 }], plotCensusNumber: 1 }),
   useSiteContext: () => ({ schemaName: 'testschema', siteName: 'Test Site' })
 }));
 
@@ -29,6 +31,7 @@ vi.mock('@/components/datagrids/applications/isolated/isolatedfailedmeasurements
 vi.mock('@/ailogger', () => ({
   default: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
+vi.mock('@/config/datamapper', async importOriginal => importOriginal());
 
 describe('FailedMeasurementsModal', () => {
   const mockHandleCloseModal = vi.fn();
@@ -148,56 +151,55 @@ describe('FailedMeasurementsModal', () => {
 
     it('should set reingested flag when Reingest All Rows is executed', async () => {
       const user = userEvent.setup();
-
-      // Provide a fallback response in case an additional count refresh occurs.
-      (global.fetch as any).mockResolvedValue({
-        ok: true,
-        json: async () => ({ recordCount: 0 })
+      let reingested = false;
+      const fetchMock = vi.mocked(fetch);
+      fetchMock.mockImplementation(async input => {
+        const url = String(input);
+        if (url.includes('/api/reingest/')) {
+          reingested = true;
+          return Response.json({ rowsMoved: 5 });
+        }
+        if (url.includes('/api/fetchall/trees/')) return Response.json([{ treeTag: reingested ? '0002' : '0001', censusID: 1 }]);
+        if (url.includes('/api/fetchall/stems/')) return Response.json([{ stemTag: reingested ? '002' : '001', censusID: 1 }]);
+        if (url.includes('/api/fetchall/')) return Response.json([]);
+        return Response.json({ recordCount: 5 });
       });
-
-      // Mock successful reingest
-      (global.fetch as any)
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({ recordCount: 5 })
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({ recordCount: 2 })
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({ rowsMoved: 5, fileID: 'test.csv', batchID: 'batch-123' })
-        });
-
-      render(<FailedMeasurementsModal {...defaultProps} />);
-
-      // Wait for record counts to load first (failedCount = 5)
-      await waitFor(
-        () => {
-          expect(screen.getByRole('button', { name: /Clear Failed/i })).toHaveTextContent('5');
-        },
-        { timeout: 3000 }
+      const lists = ['trees', 'stems'] as const;
+      const reads = () => lists.map(list => fetchMock.mock.calls.filter(([url]) => String(url).includes(`/api/fetchall/${list}/`)).length);
+      const choices = renderHook(() =>
+        useSelectOptions(
+          { schemaName: 'testschema' },
+          { plotID: 1 },
+          {
+            plotID: 1,
+            censusIDs: [1],
+            dateRanges: [{ censusID: 1 }],
+            plotCensusNumber: 1,
+            description: 'Test census',
+            isActive: true
+          },
+          'all'
+        )
       );
-
-      // Now the reingest button should be enabled and clickable
-      const reingestButton = screen.getByRole('button', { name: /Reingest All Rows/i });
-      expect(reingestButton).not.toBeDisabled();
-      await user.click(reingestButton);
-
-      await waitFor(() => {
-        expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/reingest/testschema/1/1'), { method: 'GET' });
-      });
-
-      // Wait for the reingestion process to complete
-      await waitFor(
-        () => {
-          expect(mockHandleCloseModal).toHaveBeenCalledWith({ dataChanged: true });
-        },
-        { timeout: 15000 } // Increased timeout for async operations
-      );
-
-      expect(mockHandleCloseModal).toHaveBeenCalled();
+      const options = () => lists.map(list => choices.result.current[list].options);
+      const modal = render(<FailedMeasurementsModal {...defaultProps} />);
+      try {
+        await waitFor(() => expect(options()).toEqual([['0001'], ['001']]));
+        expect(reads()).toEqual([1, 1]);
+        await waitFor(() => expect(screen.getByRole('button', { name: /Clear Failed/i })).toHaveTextContent('5'));
+        await user.click(screen.getByRole('button', { name: /Reingest All Rows/i }));
+        await waitFor(() => expect(mockHandleCloseModal).toHaveBeenCalledWith({ dataChanged: true }));
+        expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('/api/reingest/testschema/1/1'), { method: 'GET' });
+        expect(options()).toEqual([[], []]);
+        expect(reads()).toEqual([1, 1]);
+        act(() => lists.forEach(list => choices.result.current[list].focus()));
+        await waitFor(() => expect(options()).toEqual([['0002'], ['002']]));
+        expect(reads()).toEqual([2, 2]);
+      } finally {
+        modal.unmount();
+        choices.unmount();
+        await mutate(() => true, undefined, { revalidate: true });
+      }
     });
   });
 

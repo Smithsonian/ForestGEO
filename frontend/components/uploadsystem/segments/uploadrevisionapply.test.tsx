@@ -1,17 +1,25 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps } from 'react';
 import UploadRevisionApply from './uploadrevisionapply';
 import { ReviewStates } from '@/config/macros/uploadsystemmacros';
 import { RevisionApplyMatchedRow } from '@/config/revisionuploadtypes';
+import type { FileRow } from '@/config/macros/formdetails';
 import { BulkEditPlan } from '@/config/editplan/types';
+
+import { mutate } from 'swr';
+import * as choices from '@/lib/query/selectOptions';
+import * as gridRefresh from '@/lib/query/invalidateAfter';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
+
+vi.unmock('@/config/datamapper');
 
 const startValidation = vi.fn();
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => ({ plotID: 1 }),
-  useOrgCensusContext: () => ({ dateRanges: [{ censusID: 2 }] })
+  useOrgCensusContext: () => ({ plotID: 1, dateRanges: [{ censusID: 2 }] })
 }));
 
 vi.mock('@/app/hooks/usebackgroundvalidation', () => ({
@@ -62,7 +70,110 @@ describe('UploadRevisionApply', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it.each<{
+    name: string;
+    changes?: FileRow[];
+    expected?: string[];
+    insert?: boolean;
+    conflict?: boolean;
+  }>([
+    { name: 'inserted row', insert: true, expected: ['new', 'new'] },
+    { name: 'tree retag', changes: [{ tag: 'new' }], expected: ['new', 'old'] },
+    { name: 'stem retag', changes: [{ stemtag: 'new' }], expected: ['old', 'new'] },
+    { name: 'mixed retags across matched rows', changes: [{ tag: 'new' }, { StemTag: 'new' }], expected: ['new', 'new'] },
+    { name: 'unchanged tag' },
+    { name: 'code association and measurement fields', changes: [{ codes: 'CODE', dbh: '9', hom: '1', date: '2020-01-01', comments: 'edited' }] },
+    { name: 'plan conflict', changes: [{ tag: 'new' }], conflict: true }
+  ])('2a choices: $name', async ({ changes = [], expected = ['old', 'old'], insert = false, conflict = false }) => {
+    const schema = 'forestgeo_testing';
+    const plotID = 1;
+    const detached = insert || conflict;
+    const insertedCount = Number(insert);
+    const updatedCount = conflict ? 0 : changes.length;
+    let tags = ['old', 'old'];
+    const { promise: apply, resolve: reply } = Promise.withResolvers<Response>();
+    const read = vi.fn((url: URL) => {
+      const censusID = Number(url.searchParams.get('censusID'));
+      const [treeTag, stemTag] = censusID === 2 ? tags : ['other', 'other'];
+      return Response.json([{ treeTag, stemTag, censusID, code: 'CODE', speciesCode: 'SP', quadratName: 'Q', plotID, isActive: true }]);
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      return url.pathname === '/api/revisionupload/apply' ? apply : read(url);
+    });
+    const useChoices = (censusID: number) =>
+      useSelectOptions(
+        { schemaName: schema },
+        { plotID },
+        { plotID, plotCensusNumber: censusID, censusIDs: [censusID], dateRanges: [{ censusID }], description: '', isActive: true },
+        'all'
+      );
+    const other = renderHook(() => useChoices(3));
+    let target = renderHook(() => useChoices(2));
+    const matchedRows = Array.from({ length: insert ? 0 : Math.max(changes.length, 1) }, (_, index) => ({
+      coreMeasurementID: 101 + index,
+      csvRow: { tag: 'old', stemtag: 'old', ...Object.fromEntries(Object.entries(changes[index] ?? {}).map(([key, value]) => [key.toLowerCase(), value])) }
+    }));
+    const tagOptions = () => [target.result.current.trees.options, target.result.current.stems.options];
+    const writer = renderComponent({
+      matchedRows,
+      matchedRowChanges: changes.map(row => Object.fromEntries(Object.entries(row).map(([field, to]) => [field, { from: 'old', to }]))),
+      newRows: insert ? [{ csvIndex: 0, csvRow: { tag: 'new', stemtag: 'new', spcode: 'SP', quadrat: 'Q' } }] : [],
+      confirmNewRows: insert
+    });
+    try {
+      await waitFor(() => expect([...tagOptions(), other.result.current.trees.options]).toEqual([['old'], ['old'], ['other']]));
+      expect(read).toHaveBeenCalledTimes(7);
+      expect(fetchMock).toHaveBeenCalledWith('/api/revisionupload/apply', expect.objectContaining({ method: 'POST' }));
+      const applyBody = JSON.parse(fetchMock.mock.calls.find(([input]) => input === '/api/revisionupload/apply')?.[1].body);
+      expect(applyBody.matchedRows).toEqual(matchedRows);
+      expect(applyBody).not.toHaveProperty('matchedRowChanges');
+      if (detached) {
+        target.unmount();
+        writer.unmount();
+      }
+      if (!conflict) tags = expected;
+      const body = conflict
+        ? {
+            freshPlan: {
+              dataType: 'measurementssummary',
+              rowCount: 1,
+              rowPlans: [],
+              aggregateEffects: [],
+              maxSeverity: 'warn',
+              planHash: 'fresh-hash',
+              generatedAt: '2026-04-21T00:00:00Z',
+              duplicateDeletions: []
+            } satisfies BulkEditPlan,
+            freshInvalidRows: [],
+            freshInvalidRowsIntegrityHash: DEFAULT_INVALID_ROWS_INTEGRITY_HASH
+          }
+        : { updatedCount, insertedCount, skippedCount: 0, deletedDuplicateCount: 0, failedRowCount: 0, applyErrors: [], validationPending: false };
+      await act(async () => reply(Response.json(body, { status: conflict ? 409 : 200 })));
+      if (conflict) expect(onPlanConflict).toHaveBeenCalledTimes(1);
+      else expect(setUploadOutcome).toHaveBeenLastCalledWith(expect.objectContaining({ insertedCount, updatedCount }));
+      expect(read, 'revision response must not eagerly reload choices').toHaveBeenCalledTimes(7);
+      if (detached) target = renderHook(() => useChoices(2));
+      await act(async () => {
+        target.result.current.trees.focus();
+        target.result.current.stems.focus();
+      });
+      expect(other.result.current.trees.options).toEqual(['other']);
+      expect(target.result.current.attributes.options).toEqual(['CODE']);
+      expect(tagOptions(), 'tag options after apply and demand').toEqual(expected.map(value => [value]));
+      expect(read).toHaveBeenCalledTimes(7 + expected.filter(value => value === 'new').length);
+      expect(fetchMock.mock.calls.filter(([input]) => input === '/api/revisionupload/apply')).toHaveLength(1);
+    } finally {
+      reply(Response.json({}, { status: 500 }));
+      writer.unmount();
+      target.unmount();
+      other.unmount();
+      await mutate(() => true, undefined, { revalidate: true });
+    }
   });
 
   it('sends duplicate deletion hints with the apply request', async () => {
@@ -247,7 +358,9 @@ describe('UploadRevisionApply', () => {
     expect(setReviewState).not.toHaveBeenCalledWith(ReviewStates.REVISION_MATCH);
   });
 
-  it('asks for validation, setting the request before starting it, when the apply leaves validation pending (#611)', async () => {
+  it('asks for pending validation in order and never offers Retry Apply after post-commit refresh errors (#611)', async () => {
+    const evict = vi.spyOn(choices, 'invalidateChoices').mockRejectedValueOnce(new Error('Choice refresh failed'));
+    const refresh = vi.spyOn(gridRefresh, 'invalidateAfter').mockRejectedValueOnce(new Error('Grid refresh failed'));
     fetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({
@@ -261,7 +374,10 @@ describe('UploadRevisionApply', () => {
       })
     });
 
-    renderComponent({ matchedRows: [{ coreMeasurementID: 101, csvRow: { dbh: '12.3' } }] });
+    renderComponent({
+      matchedRows: [{ coreMeasurementID: 101, csvRow: { dbh: '12.3', tag: 'new' } }],
+      matchedRowChanges: [{ tag: { from: 'old', to: 'new' } }]
+    });
 
     await waitFor(() => expect(startValidation).toHaveBeenCalledTimes(1));
     console.log(
@@ -271,6 +387,10 @@ describe('UploadRevisionApply', () => {
     expect(setValidationRequested).toHaveBeenCalledTimes(1);
     expect(setValidationRequested).toHaveBeenCalledWith(true);
     expect(setValidationRequested.mock.invocationCallOrder[0]).toBeLessThan(startValidation.mock.invocationCallOrder[0]);
+    expect(evict).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Revisions Applied')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry Apply' })).not.toBeInTheDocument();
   });
 
   it('reports duplicate cleanup separately from field updates on success', async () => {

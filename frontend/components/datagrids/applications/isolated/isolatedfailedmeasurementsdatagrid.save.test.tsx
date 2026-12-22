@@ -1,8 +1,8 @@
 import React from 'react';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { SWRConfig } from 'swr';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mutate, SWRConfig } from 'swr';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocalizationProvider } from '@mui/x-date-pickers';
 import { AdapterMoment } from '@mui/x-date-pickers/AdapterMoment';
 import IsolatedFailedMeasurementsDataGrid from './isolatedfailedmeasurementsdatagrid';
@@ -35,7 +35,12 @@ const originalBoundingRectDescriptor = Object.getOwnPropertyDescriptor(HTMLEleme
 
 vi.mock('@/app/contexts/compat-hooks', () => ({
   usePlotContext: () => ({ plotID: 26, plotName: 'Rehearsal Plot' }),
-  useOrgCensusContext: () => ({ plotCensusNumber: 7, dateRanges: [{ censusID: 19, startDate: '2020-01-01', endDate: '2020-12-31' }] }),
+  useOrgCensusContext: () => ({
+    plotID: 26,
+    censusIDs: [19],
+    plotCensusNumber: 7,
+    dateRanges: [{ censusID: 19, startDate: '2020-01-01', endDate: '2020-12-31' }]
+  }),
   useSiteContext: () => ({ schemaName: 'forestgeo_testing', siteName: 'Test Site' }),
   useQuadratContext: () => undefined
 }));
@@ -214,9 +219,13 @@ function installNetwork({
       return response({ message: 'reingested' });
     }
     if (url.includes('/api/fetchall/attributes/')) return response([{ code: 'M' }]);
-    if (url.includes('/api/fetchall/trees/')) return response([{ treeTag: row.tag }]);
-    if (url.includes('/api/fetchall/stems/')) return response([{ stemTag: row.stemTag }]);
-    if (url.includes('/api/fetchall/quadrats/')) return response([{ quadratName: '0101' }, { quadratName: '0202' }]);
+    if (url.includes('/api/fetchall/trees/')) return response([{ treeTag: row.tag, censusID: 19 }]);
+    if (url.includes('/api/fetchall/stems/')) return response([{ stemTag: row.stemTag, censusID: 19 }]);
+    if (url.includes('/api/fetchall/quadrats/'))
+      return response([
+        { quadratName: '0101', plotID: 26, isActive: 1 },
+        { quadratName: '0202', plotID: 26, isActive: 1 }
+      ]);
     if (url.includes('/api/fetchall/species/')) return response([{ speciesCode: 'DEMO26' }]);
     if (url.includes('/api/fixeddata/failedmeasurements/') && method === 'GET') {
       if (removeOnReingest && reingested) return response({ output: [], totalCount: 0, finishedQuery: 'SELECT no remaining failed rows' });
@@ -239,7 +248,7 @@ function renderGrid(network?: Parameters<typeof installNetwork>[0], componentPro
   // install the scenario after those hooks have completed, immediately before mount.
   const handle = installNetwork(network);
   render(
-    <SWRConfig value={{ provider: () => new Map(), revalidateOnFocus: false, dedupingInterval: 0 }}>
+    <SWRConfig value={{ revalidateOnFocus: false, dedupingInterval: 0 }}>
       <LocalizationProvider dateAdapter={AdapterMoment}>
         <div style={{ width: 4200, height: 720 }}>
           <IsolatedFailedMeasurementsDataGrid {...componentProps} />
@@ -340,6 +349,11 @@ afterAll(() => {
   restoreDescriptor(HTMLElement.prototype, 'getBoundingClientRect', originalBoundingRectDescriptor);
   if (mocks.originalE2ETesting === undefined) delete process.env.NEXT_PUBLIC_E2E_TESTING;
   else process.env.NEXT_PUBLIC_E2E_TESTING = mocks.originalE2ETesting;
+});
+
+afterEach(async () => {
+  cleanup();
+  await mutate(() => true, undefined, { revalidate: true });
 });
 
 beforeEach(() => {

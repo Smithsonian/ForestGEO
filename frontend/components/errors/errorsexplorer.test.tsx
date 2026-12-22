@@ -246,10 +246,6 @@ vi.mock('next-auth/react', () => ({
   useSession: () => ({ data: { user: { userStatus: mockSessionUserStatus } } })
 }));
 
-vi.mock('@/components/client/clientmacros', () => ({
-  loadSelectableOptions: vi.fn(async () => undefined)
-}));
-
 vi.mock('@/components/errors/contradictioncomparisonpanel', () => ({
   default: () => <div data-testid="contradiction-panel" />
 }));
@@ -384,6 +380,7 @@ function explorerFetch({ rows, totals, respond }: ExplorerFetchOptions = {}) {
     const url = urlOf(input);
     const override = respond?.(url, init);
     if (override) return override;
+    if (url.includes('/api/fetchall/attributes/')) return jsonResponse([]);
     const servedRows = rows ?? queryRows;
     if (ROUTES.query.test(url)) return jsonResponse({ rows: servedRows, totalRows: servedRows.length });
     if (ROUTES.facets.test(url)) {
@@ -484,9 +481,6 @@ describe('ErrorsExplorer — row edit via shared preview flow', () => {
     censusScope.census = { dateRanges: [{ censusID: TEST_CENSUS_ID }] };
     paginationCapture.latest = null;
     mockCancelPendingOperation.mockReturnValue('none');
-
-    const { loadSelectableOptions } = await import('@/components/client/clientmacros');
-    vi.mocked(loadSelectableOptions).mockImplementation(async () => undefined);
 
     installMemoryStorage();
     serveExplorerFetch();

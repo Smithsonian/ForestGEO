@@ -42,7 +42,14 @@ function deferred() {
 function harness() {
   const hook = renderHook(
     ({ scope }) => {
-      const timing = useSpeciesTiming({ scope, speciesOptions: [], strategy: 'paginated', total: 1, filtered: false, allowed: true });
+      const timing = useSpeciesTiming({
+        scope,
+        speciesChoice: { status: undefined, stale: false },
+        strategy: 'paginated',
+        total: 1,
+        filtered: false,
+        allowed: true
+      });
       const flow = useEditPreviewFlow({ schema: 'testing', plotID: 1, censusID: Number(scope), dataType: 'measurementssummary' });
       return { timing, flow };
     },
@@ -385,4 +392,18 @@ it('starts keyboard retry at Save from the canonical species diff and leaves a r
   recovered.fail();
   expect(records.map(record => record.outcome)).toEqual(['blocked', 'failed']);
   expect(records[1].marks).toMatchObject({ save: 0, confirm: 20 });
+});
+
+it('detects a changed species intent missing from the actual save decision', () => {
+  const { result, input } = harness();
+  const { timing } = result.current;
+  timing.input(ROW_ID, 'A', 'B', false, input);
+  timing.save(ROW_ID, false, true);
+  const save = timing.bindSave(ROW_ID, false)!;
+  save.confirm();
+  save.decision({ kind: 'unchanged', roundedNoOpFields: [] });
+  save.reserveReads();
+  save.validation('completed');
+  save.grid('completed');
+  expect(records).toMatchObject([{ outcome: 'lost-input', write: 'none', observations: { lostInput: true, speciesInDiff: false } }]);
 });

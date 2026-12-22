@@ -1,19 +1,19 @@
 'use client';
 
 // multiline measurements datagrid
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import IsolatedMultilineDataGridCommons from '@/components/datagrids/isolatedmultilinedatagridcommons';
 import { MeasurementsFormGridColumns } from '@/components/client/formcolumns';
 import { DataGridSignals, FormType } from '@/config/macros/formdetails';
 import { Box } from '@mui/joy';
 import RenderFormExplanations from '@/components/client/renderformexplanations';
 import { useOrgCensusContext, usePlotContext, useSiteContext } from '@/app/contexts/compat-hooks';
-import { GridColDef } from '@mui/x-data-grid';
+import { GridColDef, GridRenderEditCellParams } from '@mui/x-data-grid';
 import { DatePicker } from '@mui/x-date-pickers';
 import moment from 'moment';
-import CircularProgress from '@mui/joy/CircularProgress';
-import { getSelectableOptionsForField, loadSelectableOptions, selectableAutocomplete, selectableOptionKeyForField } from '@/components/client/clientmacros';
-import ailogger from '@/ailogger';
+import { FORM_CHOICE_LISTS, FormChoiceEditCell, FormChoicesContext, formChoiceList } from '@/components/client/clientmacros';
+import { ChoiceNotices } from '@/components/client/choicenotices';
+import { useSelectOptions } from '@/lib/query/useSelectOptions';
 
 export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
   const { setChangesSubmitted, setIsSubmittingChanges } = props;
@@ -35,30 +35,20 @@ export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
   const currentSite = useSiteContext();
   const currentPlot = usePlotContext();
   const currentCensus = useOrgCensusContext();
-  const [selectableOpts, setSelectableOpts] = useState<{ [optName: string]: string[] }>({
-    treeTag: [],
-    stemTag: [],
-    quadratName: [],
-    speciesCode: [],
-    codes: []
-  });
-
-  useEffect(() => {
-    loadSelectableOptions(currentSite, currentPlot, currentCensus, setSelectableOpts).catch(ailogger.error);
-  }, [currentSite, currentPlot, currentCensus]);
+  const choices = useSelectOptions(currentSite, currentPlot, currentCensus, 'all');
 
   const gridColumns: GridColDef[] = useMemo(() => {
     return [
       ...MeasurementsFormGridColumns.map((column: GridColDef) => {
-        const hasPickList = Object.prototype.hasOwnProperty.call(selectableOpts, selectableOptionKeyForField(column.field));
+        const hasPickList = formChoiceList(column.field);
         if (!hasPickList && column.field !== 'date') return column;
         return {
           ...column,
-          renderEditCell: (params: any) => {
+          renderEditCell: (params: GridRenderEditCellParams) => {
             if (hasPickList) {
               return (
                 <Box sx={{ display: 'flex', flex: 1, flexDirection: 'column', width: '100%', height: '100%' }}>
-                  {selectableAutocomplete(params, column, selectableOpts)}
+                  <FormChoiceEditCell params={params} column={column} />
                 </Box>
               );
             } else if (column.field === 'date') {
@@ -93,11 +83,9 @@ export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
         };
       })
     ];
-  }, [selectableOpts]);
+  }, []);
 
-  return Object.keys(selectableOpts)
-    .filter(i => !['treeTag', 'stemTag'].includes(i))
-    .every(key => selectableOpts[key].length > 0) ? (
+  return (
     <Box
       sx={{
         '& .MuiDataGrid-columnHeaderTitle': { whiteSpace: 'normal', lineHeight: 1.25 },
@@ -111,17 +99,18 @@ export default function MultilineMeasurementsDataGrid(props: DataGridSignals) {
       }}
     >
       {RenderFormExplanations(FormType.measurements)}
-      <IsolatedMultilineDataGridCommons
-        gridType="measurements"
-        gridColumns={gridColumns}
-        refresh={refresh}
-        setRefresh={setRefresh}
-        initialRow={initialMeasurementsFormRow}
-        setChangesSubmitted={setChangesSubmitted}
-        setIsSubmittingChanges={setIsSubmittingChanges}
-      />
+      <ChoiceNotices choices={choices} lists={FORM_CHOICE_LISTS} />
+      <FormChoicesContext.Provider value={choices}>
+        <IsolatedMultilineDataGridCommons
+          gridType="measurements"
+          gridColumns={gridColumns}
+          refresh={refresh}
+          setRefresh={setRefresh}
+          initialRow={initialMeasurementsFormRow}
+          setChangesSubmitted={setChangesSubmitted}
+          setIsSubmittingChanges={setIsSubmittingChanges}
+        />
+      </FormChoicesContext.Provider>
     </Box>
-  ) : (
-    <CircularProgress />
   );
 }

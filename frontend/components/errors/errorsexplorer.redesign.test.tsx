@@ -79,7 +79,6 @@ vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   usePathname: () => '/measurementshub/errors'
 }));
-vi.mock('@/components/client/clientmacros', () => ({ loadSelectableOptions: vi.fn(async () => undefined) }));
 vi.mock('@/config/styleddatagrid', async () => (await import('@/tests/fixtures/errorsexplorer/grid-capture')).styledDataGridCaptureModule());
 vi.mock('@mui/x-data-grid', async importOriginal => ({
   ...(await importOriginal<typeof import('@mui/x-data-grid')>()),
@@ -160,7 +159,10 @@ function defaultRoutes(overrides: Partial<Record<keyof typeof ROUTES, FetchRoute
     clear: () => jsonResponse({ clearedErrorCount: 1 }),
     ...overrides
   };
-  return (Object.keys(ROUTES) as Array<keyof typeof ROUTES>).map(key => ({ match: ROUTES[key], respond: respond[key] }));
+  return [
+    ...(Object.keys(ROUTES) as Array<keyof typeof ROUTES>).map(key => ({ match: ROUTES[key], respond: respond[key] })),
+    { match: /\/api\/fetchall\/attributes\//, respond: () => jsonResponse([]) }
+  ];
 }
 
 /** A save that stays open on the preview dialog: processRowUpdate runs outside act, so the dialog can render while the save is pending. */

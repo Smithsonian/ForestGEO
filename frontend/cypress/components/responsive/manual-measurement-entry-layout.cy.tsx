@@ -33,13 +33,14 @@ function openMeasurementsForm({ width, height }: { width: number; height: number
   cy.viewport(width, height);
   cy.intercept('**/api/**', { body: {} });
   cy.intercept('**/api/fetchall/attributes/**', { body: [{ Code: 'A' }] });
-  cy.intercept('**/api/fetchall/trees/**', { body: [] });
-  cy.intercept('**/api/fetchall/stems/**', { body: [] });
-  cy.intercept('**/api/fetchall/quadrats/**', { body: [{ QuadratName: 'Q01' }] });
+  cy.intercept('**/api/fetchall/trees/**', { body: [{ TreeTag: 'WE0001', CensusID: 3 }] });
+  cy.intercept('**/api/fetchall/stems/**', { body: [{ StemTag: '1', CensusID: 3 }] });
+  cy.intercept('**/api/fetchall/quadrats/**', { body: [{ QuadratName: 'Q01', PlotID: 1, IsActive: 1 }] });
   cy.intercept('**/api/fetchall/species/**', { body: [{ SpeciesCode: 'ACERRU' }] });
   useAppStore.setState({
     currentSite: { siteID: 1, siteName: 'Layout Site', schemaName: 'forestgeo_layout' },
-    currentPlot: { id: 1, plotID: 1, plotName: 'Layout Plot', numQuadrats: 1 }
+    currentPlot: { id: 1, plotID: 1, plotName: 'Layout Plot', numQuadrats: 1 },
+    currentCensus: { plotID: 1, plotCensusNumber: 1, censusIDs: [3], dateRanges: [{ censusID: 3 }], description: 'Layout census', isActive: true }
   });
   mountInAppTheme(
     <LocalizationProvider dateAdapter={AdapterMoment}>
@@ -104,6 +105,15 @@ function expectReadableHeaders($titles: JQuery<HTMLElement>) {
 }
 
 describe('Manual measurement entry layout (#639)', () => {
+  it('offers the matching active quadrat in the entry form', () => {
+    openMeasurementsForm(DESKTOP);
+    const cell = `${DIALOG} [role="row"][data-id] [data-field="quadrat"]`;
+    cy.get(cell).dblclick();
+    cy.get(`${cell} input`).type('Q');
+    cy.contains('[role="option"]', 'Q01').click();
+    cy.get(`${cell} input`).should('have.value', 'Q01');
+  });
+
   it('keeps the last column inside the grid with two classic scrollbars and many rows at 1280px', () => {
     forceClassicScrollbars();
     openMeasurementsForm(SHORT_DESKTOP);

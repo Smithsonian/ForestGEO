@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GridRowModel, GridRowModesModel } from '@mui/x-data-grid';
-import { EditOperationCancelledError, useEditPreviewFlow } from '@/app/hooks/useEditPreviewFlow';
+import { EditOperationCancelledError, useEditPreviewFlow, type EditApplyResult } from '@/app/hooks/useEditPreviewFlow';
 import { buildEditableFieldsDiffWithMetaForSurface, revertEditAndRefresh } from '@/components/datagrids/measurementscommonsutils';
 import type { UndoRevertOutcome } from '@/components/editplan/undotoast';
 import type { RefreshOptions } from '@/components/datagrids/hooks/useinfinitegridrows';
@@ -27,7 +27,8 @@ import {
   scopeOverlapsRead
 } from '@/lib/errorsexplorer/viewrebuilds';
 import { EDIT_LOCK_TOOLTIPS, VIEW_ERRORS_ALERTS, type ErrorExplorerRow, type ErrorsExplorerReadScope, type RowMutationScope } from '@/config/errorsexplorer';
-import type { ApplyResult } from '@/config/editplan/types';
+import { invalidateChoices, tagChoicesForDiff, type ChoiceList } from '@/lib/query/selectOptions';
+import type { QueryScope } from '@/lib/query/queryKey';
 import ailogger from '@/ailogger';
 
 const DEFAULT_DATA_TYPE = 'measurementssummary';
@@ -39,6 +40,8 @@ export interface ErrorsExplorerUndoState {
   mutationScope: RowMutationScope;
   /** The edited row: the undo rebuilds its stored views (r3.1, R4). */
   coreMeasurementID: number;
+  choiceScope: QueryScope;
+  tagChoices: ChoiceList[];
 }
 
 /** An Undo or a Clear that owns the page until its rebuild and read refresh settle (P2-3). */
@@ -47,6 +50,7 @@ export type PageMutationKind = 'undo' | 'clear';
 /** The lock plus the edit operation it belongs to: one counter value per edit entry, not the ledger's editOperationID (r3, P2-7). */
 export interface RowEditLock extends EditLock {
   operationID: number;
+  choiceScope: QueryScope;
 }
 
 /** The operation whose completion may still patch rows or enter `refreshing`; a census change ends it for good (r3, P2-7). */
@@ -167,6 +171,7 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
           rowID: resolution.rowID,
           phase: 'editing',
           mutationScope: { schema: scope.schema, plotID: scope.plotID, censusID: Number(row.censusID) },
+          choiceScope: { siteSchema: scope.schema, plotID: scope.plotID, censusID: scope.censusID },
           readScopeKey: readScopeKeyRef.current,
           treeTag: row.treeTag ?? UNKNOWN_TAG,
           stemTag: row.stemTag ?? UNKNOWN_TAG,
@@ -194,7 +199,8 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
   );
 
   const completeCommittedSave = useCallback(
-    async (savingLock: RowEditLock, editedRow: ErrorExplorerRow, originalRow: ErrorExplorerRow, applyResult: ApplyResult): Promise<GridRowModel> => {
+    async (savingLock: RowEditLock, editedRow: ErrorExplorerRow, originalRow: ErrorExplorerRow, applyResult: EditApplyResult): Promise<GridRowModel> => {
+      const tagChoices = tagChoicesForDiff(applyResult.appliedFields ?? {});
       const updatedRow: ErrorExplorerRow = {
         ...editedRow,
         rawCodes: editedRow.attributes !== originalRow.attributes ? editedRow.attributes : editedRow.rawCodes
@@ -204,11 +210,18 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
       const holdsLock = () => isSameOperation(lockRef.current, lockAtSave);
       if (holdsLock()) setLock(lockAtSave);
       if (isMountedRef.current && applyResult.editOperationID !== null) {
-        setUndo({ editOperationID: applyResult.editOperationID, mutationScope: lockAtSave.mutationScope, coreMeasurementID: editedMeasurementID });
+        setUndo({
+          editOperationID: applyResult.editOperationID,
+          mutationScope: lockAtSave.mutationScope,
+          coreMeasurementID: editedMeasurementID,
+          choiceScope: lockAtSave.choiceScope,
+          tagChoices
+        });
       }
       if (ownsPageContinuation(lockAtSave)) patchRowEverywhereRef.current(updatedRow);
 
       try {
+        if (tagChoices.length) await invalidateChoices(lockAtSave.choiceScope, tagChoices);
         await requestMeasurementViewRebuilds(lockAtSave.mutationScope, [editedMeasurementID]);
       } catch (error: unknown) {
         if (isMountedRef.current) {
@@ -251,11 +264,12 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
 
         const lockAtSave: RowEditLock = { ...current, phase: 'saving' };
         setLock(lockAtSave);
-        let applyResult: ApplyResult;
+        let applyResult: EditApplyResult;
         try {
           applyResult = await editFlow.beginEdit(Number(originalRow.coreMeasurementID), diff, {
             dataType: surface,
-            censusID: lockAtSave.mutationScope.censusID
+            censusID: lockAtSave.mutationScope.censusID,
+            ...(originalRow.isFailedRow ? {} : { includeAppliedFields: true })
           });
         } catch (error: unknown) {
           const stillLocked = isSameOperation(lockRef.current, lockAtSave);
@@ -343,6 +357,7 @@ export function useErrorsExplorerRowEdit({ readScope, readScopeKey, refreshAllRe
           {
             refreshAfterRevert: async () => {
               try {
+                if (current.tagChoices.length) await invalidateChoices(current.choiceScope, current.tagChoices);
                 await requestMeasurementViewRebuilds(current.mutationScope, [current.coreMeasurementID]);
               } catch (error: unknown) {
                 recordPendingRebuild(current.mutationScope);

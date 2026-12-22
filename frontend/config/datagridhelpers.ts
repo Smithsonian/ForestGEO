@@ -223,6 +223,7 @@ export interface IsolatedDataGridCommonProps {
   apiRef?: RefObject<GridApiCommunity>;
   adminEmail?: string;
   editFlowOverride?: (newRow: GridRowModel, oldRow: GridRowModel) => Promise<EditFlowPersistResult>;
+  guardRowSave?: (newRow: GridRowModel, oldRow: GridRowModel) => string | undefined;
   enablePageJump?: boolean;
   enableInfiniteScroll?: boolean;
 }
