@@ -15,6 +15,7 @@
 // stub — `npm run test:e2e:realdb` and the nightly job both wire it.
 const { defineConfig } = require('cypress');
 const { getSharedWebpackConfig, getLogTask } = require('./cypress/support/shared-config.cjs');
+const { registerRunEvidence } = require('./cypress/support/run-evidence.cjs');
 const mysql = require('mysql2/promise');
 
 // The shared DB-setup module is TypeScript. Cypress runs this config in a plain
@@ -112,6 +113,7 @@ module.exports = defineConfig({
       realdbSchema: REALDB_SCHEMA
     },
     setupNodeEvents(on, config) {
+      registerRunEvidence(on);
       on('task', {
         log: getLogTask(),
 
