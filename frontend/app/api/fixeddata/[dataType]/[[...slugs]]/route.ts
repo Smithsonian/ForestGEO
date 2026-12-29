@@ -135,12 +135,20 @@ async function getHandler(
         break;
       case 'attributes':
       case 'species':
-      case 'quadrats':
         paginatedQuery = `
             SELECT SQL_CALC_FOUND_ROWS dt.*
               FROM ??.${params.dataType} dt
             ORDER BY dt.${demappedGridID} ASC LIMIT ?, ?;`;
         queryParams.push(page * pageSize, pageSize);
+        break;
+      case 'quadrats':
+        // Attributes and species are site-wide; quadrats belong to a plot.
+        paginatedQuery = `
+            SELECT q.*
+              FROM ??.quadrats q
+             WHERE q.PlotID = ?
+            ORDER BY q.${demappedGridID} ASC LIMIT ?, ?;`;
+        queryParams.push(plotID, page * pageSize, pageSize);
         break;
       case 'personnel':
         if (plotCensusNumber !== undefined && plotID !== undefined) {
@@ -209,7 +217,10 @@ async function getHandler(
       }
     });
 
-    const totalRowsQuery = 'SELECT FOUND_ROWS() as totalRows';
+    const totalRowsQuery =
+      params.dataType === 'quadrats'
+        ? format(safeFormatQuery(schema, 'SELECT COUNT(*) AS totalRows FROM ??.quadrats q WHERE q.PlotID = ?'), [plotID])
+        : 'SELECT FOUND_ROWS() as totalRows';
     const totalRowsResult = await connectionManager.executeQuery(totalRowsQuery);
     const totalRows = totalRowsResult[0]?.totalRows ?? 0;
 

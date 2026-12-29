@@ -3,7 +3,7 @@ import ConnectionManager from '@/lib/db/connectionmanager';
 import { AllTaxonomiesViewQueryConfig, handleUpsertForSlices } from '@/components/processors/processorhelperfunctions';
 import MapperFactory from '@/config/datamapper';
 import { handleUpsert, type UpsertOperation } from '@/config/utils';
-import { format } from 'mysql2/promise';
+import { format, type ResultSetHeader } from 'mysql2/promise';
 import { HTTPResponses } from '@/config/macros';
 import { handleError } from '@/lib/errorhandler';
 import { FamilyResult, GenusResult, SpeciesResult } from '@/lib/db/definitions/taxonomies';
@@ -25,7 +25,7 @@ import { FORM_DIMENSION_LABELS, fractionalQuadratDimensionError } from '@/lib/in
 import { copyActivePersonnelFromPreviousCensus } from '@/lib/census/censuspersonnelrollover';
 import { countMeasurementsLinkedTo, describeLinkedMeasurements, MeasurementOwnerKind } from '@/lib/census/linkedmeasurements';
 import { toCalendarDayString, type CalendarDayInput } from '@/config/dateformats';
-import { FOREIGN_KEY_CONFLICT_MESSAGE } from '@/lib/errorhelpers';
+import { FOREIGN_KEY_CONFLICT_MESSAGE, hasErrorCode } from '@/lib/errorhelpers';
 
 // Mapping from dataType to primary key column name
 const PRIMARY_KEY_MAP: Record<string, string> = {
@@ -87,6 +87,7 @@ const MUTABLE_METADATA_DATA_TYPES = new Set([
 const POST_DATA_TYPES = new Set([...MUTABLE_METADATA_DATA_TYPES, 'failedmeasurements', 'measurementssummary']);
 const DELETE_DATA_TYPES = new Set([...MUTABLE_METADATA_DATA_TYPES, 'failedmeasurements', 'measurementssummary']);
 const MYSQL_SIGNED_INT_MAX = 2_147_483_647;
+const QUADRAT_IDENTITY_COLUMNS = ['PlotID', PRIMARY_KEY_MAP.quadrats, 'QuadratName'];
 
 // Rows whose delete would remove, or leave dangling, the measurements that use them.
 const MEASUREMENT_OWNER_KIND_BY_DATA_TYPE: Record<string, MeasurementOwnerKind> = {
@@ -168,6 +169,36 @@ function refuseFractionalQuadratDimensions(quadrat: Record<string, unknown>): vo
     FORM_DIMENSION_LABELS
   );
   if (message) throw new MutationRequestError(message);
+}
+
+function refuseBooleanQuadratPlotID(row: Record<string, unknown>): void {
+  if (Object.entries(row).some(([key, value]) => key.toLowerCase() === 'plotid' && typeof value === 'boolean')) {
+    throw new MutationRequestError('Quadrat plot ID must be a positive integer');
+  }
+}
+
+function validateQuadratWrite(quadrat: Record<string, unknown>): void {
+  const invalidFields = Object.keys(quadrat).some(
+    key => !/^[A-Za-z0-9_]+$/.test(key) || QUADRAT_IDENTITY_COLUMNS.some(column => key !== column && key.toLowerCase() === column.toLowerCase())
+  );
+  if (invalidFields) throw new MutationRequestError('Invalid quadrat fields');
+
+  const { PlotID, QuadratName } = quadrat;
+  if (typeof PlotID !== 'number' && typeof PlotID !== 'string') {
+    throw new MutationRequestError('Quadrat plot ID must be a positive integer');
+  }
+  parseOptionalPositiveInt(String(PlotID), 'Quadrat plot ID');
+  if (typeof QuadratName !== 'string' || !QuadratName.trim()) throw new MutationRequestError('Quadrat name cannot be blank');
+  refuseFractionalQuadratDimensions(quadrat);
+}
+
+async function executeQuadratWrite(tx: TxExecutor, sql: string): Promise<ResultSetHeader> {
+  try {
+    return await tx.query<ResultSetHeader>(sql);
+  } catch (error) {
+    if (hasErrorCode(error, 'ER_NO_REFERENCED_ROW_2')) throw new MutationRequestError('Quadrat plot does not exist');
+    throw error;
+  }
 }
 
 function mutationRefusalFrom(error: unknown): MutationRequestError | undefined {
@@ -480,6 +511,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         beforeLookup.push({ column: 'IsActive', value: oldRowData.IsActive });
       }
       const persistedBefore = await loadSinglePersistedRow(tx, schema, dataType, beforeLookup, { forUpdate: true });
+      if (dataType === 'quadrats') refuseBooleanQuadratPlotID(newRow);
       const rawRequestedChanges = mapper.demapData([newRow])[0];
       const requestedChanges = trimReferenceTextFields(dataType, rawRequestedChanges);
       if (dataType === 'attributes') {
@@ -506,7 +538,6 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
         const overlapError = getCensusOverlapError({ startDate: newRowData.StartDate as string, endDate: newRowData.EndDate as string | null }, neighbours);
         if (overlapError) throw new MutationRequestError(overlapError);
       }
-      if (dataType === 'quadrats') refuseFractionalQuadratDimensions(newRowData);
       const { [demappedGridID]: updatedGridIDKey, ...remainingProperties } = newRowData;
 
       let dataToUpdate;
@@ -534,6 +565,7 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
       } else if (['quadrats', 'species'].includes(dataType)) {
         const { CensusID, ...specTrimmed } = newRowData;
         dataToUpdate = specTrimmed;
+        if (dataType === 'quadrats') validateQuadratWrite(dataToUpdate);
       } else if (dataType === 'personnel') {
         const personnelTrimmed = { ...newRowData };
         delete personnelTrimmed.CensusActive;
@@ -604,7 +636,8 @@ export async function PATCH(request: NextRequest, props: { params: Promise<{ dat
 
       const updatePredicate = buildLookupPredicate(beforeLookup);
       const updateSQL = safeFormatQuery(schema, `UPDATE ??.${safeEscapeId(dataType)} SET ? WHERE ${updatePredicate.sql}`);
-      const updateResult = await tx.query(format(updateSQL, [dataToUpdate, ...updatePredicate.values]));
+      const updateQuery = format(updateSQL, [dataToUpdate, ...updatePredicate.values]);
+      const updateResult = dataType === 'quadrats' ? await executeQuadratWrite(tx, updateQuery) : await tx.query(updateQuery);
 
       // A zero-row UPDATE must never be reported as success. The pool uses mysql2's
       // default connection flags, which include FOUND_ROWS (connection_config.js
@@ -688,6 +721,11 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
     assertMutableDataType('POST', params.dataType);
     const censusID = parseOptionalPositiveInt(censusIDParam, 'Census ID');
     const { newRow } = await readMutationBody(request, 'POST');
+    const demappedGridID = gridID.charAt(0).toUpperCase() + gridID.substring(1);
+    if (params.dataType === 'quadrats') {
+      if (demappedGridID !== PRIMARY_KEY_MAP.quadrats) throw new MutationRequestError('Invalid quadrat fields');
+      refuseBooleanQuadratPlotID(newRow);
+    }
     const changedBy = await changelogChangedBy();
 
     const insertIDs = await connectionManager.withTransaction(async tx => {
@@ -703,8 +741,6 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
       if (params.dataType === 'attributes' && typeof newRowData.Code === 'string' && newRowData.Code === '') {
         throw new MutationRequestError('Attribute code cannot be blank');
       }
-      const demappedGridID = gridID.charAt(0).toUpperCase() + gridID.substring(1);
-
       if (params.dataType === 'alltaxonomiesview') {
         const { Family } = newRowData;
         const { Genus, GenusAuthority } = newRowData;
@@ -782,10 +818,10 @@ export async function POST(request: NextRequest, props: { params: Promise<{ data
             });
           }
         } else {
-          if (params.dataType === 'quadrats') refuseFractionalQuadratDimensions(newRowData);
           const { [demappedGridID]: _demappedIDValue, ...remaining } = newRowData;
+          if (params.dataType === 'quadrats') validateQuadratWrite(remaining);
           const insertQuery = format(`INSERT INTO ?? SET ?`, [`${schema}.${params.dataType}`, remaining]);
-          const results = await tx.query(insertQuery);
+          const results = params.dataType === 'quadrats' ? await executeQuadratWrite(tx, insertQuery) : await tx.query(insertQuery);
           createdIDs[params.dataType] = results.insertId;
           createdRows.push({
             tableName: params.dataType,
