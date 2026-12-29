@@ -169,9 +169,9 @@ describe('POST /api/refreshviews/[view]/[schema]', () => {
   });
 
   it.each([
-    ['measurementssummary', 'tx-ids-ms'],
-    ['viewfulltable', 'tx-ids-vft']
-  ] as const)('%s with coreMeasurementIDs rebuilds only those rows, in one transaction (R4)', async (view, transactionID) => {
+    ['measurementssummary', 'tx-ids-ms', 3],
+    ['viewfulltable', 'tx-ids-vft', 2]
+  ] as const)('%s with coreMeasurementIDs rebuilds only those rows, in one transaction (R4)', async (view, transactionID, idListCopies) => {
     const cm = (ConnectionManager as any).getInstance();
     const begin = vi.spyOn(cm, 'beginTransaction').mockResolvedValueOnce(transactionID);
     const exec = vi.spyOn(cm, 'executeQuery').mockResolvedValue(undefined);
@@ -190,7 +190,8 @@ describe('POST /api/refreshviews/[view]/[schema]', () => {
     expect(begin).toHaveBeenCalledTimes(1);
     expect(exec).toHaveBeenCalledTimes(2);
     expect(exec).toHaveBeenNthCalledWith(1, `DELETE FROM \`myschema\`.${view} WHERE CoreMeasurementID IN (?, ?)`, [7, 31], transactionID);
-    expect(exec).toHaveBeenNthCalledWith(2, expect.stringContaining(`INSERT IGNORE INTO \`myschema\`.${view}`), [7, 31], transactionID);
+    const insertParams = Array.from({ length: idListCopies }, () => [7, 31]).flat();
+    expect(exec).toHaveBeenNthCalledWith(2, expect.stringContaining(`INSERT IGNORE INTO \`myschema\`.${view}`), insertParams, transactionID);
     expect(String(exec.mock.calls[1]?.[0])).toContain('cm.CoreMeasurementID IN (?, ?)');
     expect(String(exec.mock.calls[1]?.[0]), 'no plot-census filter').not.toContain('c.PlotID = ?');
     expect(

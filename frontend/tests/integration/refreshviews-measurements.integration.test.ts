@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Connection, RowDataPacket } from 'mysql2/promise';
 import {
+  createAdditionalCensus,
   getFailedMeasurements,
+  insertDirectMeasurements,
   insertTestMeasurements,
   runBulkIngestion,
   setupTestDatabase,
@@ -24,14 +26,14 @@ vi.mock('@/auth', () => ({
   auth: vi.fn(async () => ({ user: { email: AUTH_USER_EMAIL, userStatus: 'global', sites: [] } }))
 }));
 
-vi.mock('@/lib/db/connectionmanager', () => {
+vi.mock('@/lib/db/connectionmanager', async () => {
+  const { runQueryDispatch } = await vi.importActual<typeof import('../setup/runquerydispatch')>('../setup/runquerydispatch');
   const executeQuery = vi.fn(async (query: string, params?: unknown[], transactionID?: string) => {
     if (!sharedState.connection) throw new Error('Test DB connection not initialized');
     if (transactionID && transactionID !== sharedState.activeTransactionID) {
       throw new Error(`ConnectionManager mock: transactionID mismatch (got "${transactionID}", active "${sharedState.activeTransactionID}")`);
     }
-    const [rows] = await sharedState.connection.query(query, (params as unknown[]) ?? []);
-    return rows;
+    return runQueryDispatch(sharedState.connection, query, params);
   });
   const manager = {
     executeQuery,
@@ -280,6 +282,71 @@ describe('POST /api/refreshviews/[view]/[schema] with coreMeasurementIDs (#544 r
     expect(Number(fullTable?.MeasuredDBH)).toBeCloseTo(FAILED_ROW_EDITED_DBH, DBH_DECIMALS);
     await refreshMeasurementViewsForScope(ConnectionManager.getInstance(), schema, plotID, censusID);
     expect(afterRequests, 'the failed row equals a whole-scope rebuild of it').toEqual(await snapshot([failedID]));
+  });
+
+  it('rebuilds several named rows of two censuses as a whole-scope rebuild does, and no other row', async () => {
+    const second = await createAdditionalCensus(connection, testData, { plotCensusNumber: 2, startDate: '2029-01-01', endDate: '2029-12-31' });
+    const quadratName = testData.quadrats[0].QuadratName;
+    const speciesCode = testData.species[0].SpeciesCode;
+    const seeded = { speciesCode, quadratName, hom: SEEDED_HOM, date: MEASUREMENT_DATE };
+    const {
+      coreMeasurementIDs: [reversedCodesID, mixedErrorsID, neitherID, firstCensusBystanderID]
+    } = await insertDirectMeasurements(connection, testData, censusID, [
+      { ...seeded, treeTag: 'R4CODES', stemTag: FIRST_STEM_TAG, x: 2, y: 2, dbh: 41, codes: 'R;A' },
+      { ...seeded, treeTag: 'R4ERRS', stemTag: FIRST_STEM_TAG, x: 4, y: 4, dbh: 42 },
+      { ...seeded, treeTag: 'R4NONE', stemTag: FIRST_STEM_TAG, x: 6, y: 6, dbh: 43 },
+      { ...seeded, treeTag: 'R4KEEP', stemTag: FIRST_STEM_TAG, x: 8, y: 8, dbh: 44, codes: 'A' }
+    ]);
+    const {
+      coreMeasurementIDs: [firstStemID, secondStemID, secondCensusBystanderID]
+    } = await insertDirectMeasurements(connection, testData, second.censusID, [
+      { ...seeded, treeTag: 'R4MULTI', stemTag: FIRST_STEM_TAG, x: 2, y: 2, dbh: 45, codes: 'R;A' },
+      { ...seeded, treeTag: 'R4MULTI', stemTag: SECOND_STEM_TAG, x: 2, y: 2.5, dbh: 46, codes: 'A' },
+      { ...seeded, treeTag: 'R4KEEP', stemTag: FIRST_STEM_TAG, x: 8, y: 8, dbh: 47, codes: 'A' }
+    ]);
+
+    const [errors] = await connection.query<RowDataPacket[]>(
+      `SELECT me.ErrorID, vp.ProcedureName
+         FROM measurement_errors me
+         JOIN sitespecificvalidations vp ON me.ErrorCode = CAST(vp.ValidationID AS CHAR) COLLATE utf8mb4_0900_ai_ci
+        WHERE me.ErrorSource = 'validation'
+        ORDER BY vp.ValidationID
+        LIMIT 2`
+    );
+    const [resolved, unresolved] = errors;
+    await connection.query('INSERT INTO measurement_error_log (MeasurementID, ErrorID, IsResolved) VALUES (?, ?, 1), (?, ?, 0)', [
+      mixedErrorsID,
+      resolved.ErrorID,
+      mixedErrorsID,
+      unresolved.ErrorID
+    ]);
+
+    const named = [reversedCodesID, mixedErrorsID, neitherID, firstStemID, secondStemID];
+    const unnamed = [firstCensusBystanderID, secondCensusBystanderID];
+    const rebuildBothCensuses = async () => {
+      await refreshMeasurementViewsForScope(ConnectionManager.getInstance(), schema, plotID, censusID);
+      await refreshMeasurementViewsForScope(ConnectionManager.getInstance(), schema, plotID, second.censusID);
+    };
+    await rebuildBothCensuses();
+    const wholeScope = {
+      measurementssummary: await storedRows('measurementssummary', named),
+      viewfulltable: await storedRows('viewfulltable', named)
+    };
+    for (const id of [...named, ...unnamed]) await markStale(id);
+    const unnamedStale = await snapshot(unnamed);
+
+    await requestMeasurementRebuilds(named);
+
+    for (const view of REFRESHED_VIEWS) {
+      expect(await storedRows(view, named), `${view}: every column of every named row equals the whole-scope rebuild`).toEqual(wholeScope[view]);
+    }
+    expect(await snapshot(unnamed), 'rows that were not named keep what they held, in both censuses').toEqual(unnamedStale);
+
+    const summaryByID = new Map(wholeScope.measurementssummary.map(row => [Number(row.CoreMeasurementID), row]));
+    expect(String(summaryByID.get(reversedCodesID)?.Attributes).split('; ').sort(), 'both codes are stored').toEqual(['A', 'R']);
+    expect(summaryByID.get(mixedErrorsID)?.Errors).toContain(unresolved.ProcedureName);
+    expect(summaryByID.get(mixedErrorsID)?.Errors).not.toContain(resolved.ProcedureName);
+    expect(summaryByID.get(neitherID)).toMatchObject({ Attributes: null, Errors: null });
   });
 
   it('denies an out-of-scope schema with 403 for a coreMeasurementIDs body and runs no SQL', async () => {
