@@ -1,6 +1,8 @@
 import type ConnectionManager from '@/lib/db/connectionmanager';
 import { safeFormatQuery } from '@/lib/db/sqlsecurity';
 
+const TARGETED_REFRESH_BATCH_SIZE = 1000;
+
 function normalizeCoreMeasurementIDs(coreMeasurementIDs: readonly number[]): number[] {
   const unique = new Set<number>();
   for (const value of coreMeasurementIDs) {
@@ -14,7 +16,21 @@ function buildPlaceholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(', ');
 }
 
-function buildMeasurementsSummaryInsertSelect(whereClause: string): string {
+// Each targeted INSERT binds its batch up to three times, and MySQL refuses more than 65,535 placeholders in one statement.
+function batchCoreMeasurementIDs(coreMeasurementIDs: readonly number[]): number[][] {
+  const normalizedIDs = normalizeCoreMeasurementIDs(coreMeasurementIDs);
+  const batches: number[][] = [];
+  for (let start = 0; start < normalizedIDs.length; start += TARGETED_REFRESH_BATCH_SIZE) {
+    batches.push(normalizedIDs.slice(start, start + TARGETED_REFRESH_BATCH_SIZE));
+  }
+  return batches;
+}
+
+// MySQL does not push the outer join condition into a grouped derived table, so a targeted refresh repeats its row IDs inside
+// each aggregate. A scope refresh passes no placeholders.
+function buildMeasurementsSummaryInsertSelect(whereClause: string, rowPlaceholders?: string): string {
+  const attributeFilter = rowPlaceholders ? `\n                  WHERE ca.CoreMeasurementID IN (${rowPlaceholders})` : '';
+  const errorFilter = rowPlaceholders ? `\n                    AND mel.MeasurementID IN (${rowPlaceholders})` : '';
   return `INSERT IGNORE INTO ??.measurementssummary (CoreMeasurementID,
                                                 StemGUID,
                                                 TreeID,
@@ -80,7 +96,7 @@ function buildMeasurementsSummaryInsertSelect(whereClause: string): string {
                   SELECT ca.CoreMeasurementID,
                          GROUP_CONCAT(DISTINCT a.Code SEPARATOR '; ') AS Attributes
                   FROM ??.cmattributes ca
-                           LEFT JOIN ??.attributes a ON a.Code = ca.Code
+                           LEFT JOIN ??.attributes a ON a.Code = ca.Code${attributeFilter}
                   GROUP BY ca.CoreMeasurementID
               ) attr_summary ON attr_summary.CoreMeasurementID = cm.CoreMeasurementID
               LEFT JOIN (
@@ -96,13 +112,14 @@ function buildMeasurementsSummaryInsertSelect(whereClause: string): string {
                            JOIN ??.measurement_errors me ON me.ErrorID = mel.ErrorID
                            LEFT JOIN ??.sitespecificvalidations vp
                                   ON me.ErrorCode = CAST(vp.ValidationID AS CHAR) COLLATE utf8mb4_0900_ai_ci
-                  WHERE mel.IsResolved = FALSE
+                  WHERE mel.IsResolved = FALSE${errorFilter}
                   GROUP BY mel.MeasurementID
               ) validation_errors ON validation_errors.MeasurementID = cm.CoreMeasurementID
      WHERE ${whereClause}`;
 }
 
-function buildViewFullTableInsertSelect(whereClause: string): string {
+function buildViewFullTableInsertSelect(whereClause: string, rowPlaceholders?: string): string {
+  const attributeFilter = rowPlaceholders ? `\n                  WHERE ca.CoreMeasurementID IN (${rowPlaceholders})` : '';
   return `INSERT IGNORE INTO ??.viewfulltable (CoreMeasurementID,
                                           MeasurementDate,
                                           MeasuredDBH,
@@ -236,7 +253,7 @@ function buildViewFullTableInsertSelect(whereClause: string): string {
               LEFT JOIN (
                   SELECT ca.CoreMeasurementID,
                          GROUP_CONCAT(ca.Code SEPARATOR '; ') AS Attributes
-                  FROM ??.cmattributes ca
+                  FROM ??.cmattributes ca${attributeFilter}
                   GROUP BY ca.CoreMeasurementID
               ) view_attrs ON view_attrs.CoreMeasurementID = cm.CoreMeasurementID
      WHERE ${whereClause}`;
@@ -262,15 +279,14 @@ export async function refreshMeasurementsSummaryForCoreMeasurements(
   coreMeasurementIDs: readonly number[],
   transactionID?: string
 ): Promise<void> {
-  const normalizedIDs = normalizeCoreMeasurementIDs(coreMeasurementIDs);
-  if (normalizedIDs.length === 0) return;
+  for (const batch of batchCoreMeasurementIDs(coreMeasurementIDs)) {
+    const placeholders = buildPlaceholders(batch.length);
+    const deleteQuery = safeFormatQuery(schema, `DELETE FROM ??.measurementssummary WHERE CoreMeasurementID IN (${placeholders})`);
+    await connectionManager.executeQuery(deleteQuery, batch, transactionID);
 
-  const placeholders = buildPlaceholders(normalizedIDs.length);
-  const deleteQuery = safeFormatQuery(schema, `DELETE FROM ??.measurementssummary WHERE CoreMeasurementID IN (${placeholders})`);
-  await connectionManager.executeQuery(deleteQuery, normalizedIDs, transactionID);
-
-  const insertQuery = safeFormatQuery(schema, buildMeasurementsSummaryInsertSelect(`cm.CoreMeasurementID IN (${placeholders})`));
-  await connectionManager.executeQuery(insertQuery, normalizedIDs, transactionID);
+    const insertQuery = safeFormatQuery(schema, buildMeasurementsSummaryInsertSelect(`cm.CoreMeasurementID IN (${placeholders})`, placeholders));
+    await connectionManager.executeQuery(insertQuery, [...batch, ...batch, ...batch], transactionID);
+  }
 }
 
 export async function refreshViewFullTableForScope(
@@ -293,15 +309,14 @@ export async function refreshViewFullTableForCoreMeasurements(
   coreMeasurementIDs: readonly number[],
   transactionID?: string
 ): Promise<void> {
-  const normalizedIDs = normalizeCoreMeasurementIDs(coreMeasurementIDs);
-  if (normalizedIDs.length === 0) return;
+  for (const batch of batchCoreMeasurementIDs(coreMeasurementIDs)) {
+    const placeholders = buildPlaceholders(batch.length);
+    const deleteQuery = safeFormatQuery(schema, `DELETE FROM ??.viewfulltable WHERE CoreMeasurementID IN (${placeholders})`);
+    await connectionManager.executeQuery(deleteQuery, batch, transactionID);
 
-  const placeholders = buildPlaceholders(normalizedIDs.length);
-  const deleteQuery = safeFormatQuery(schema, `DELETE FROM ??.viewfulltable WHERE CoreMeasurementID IN (${placeholders})`);
-  await connectionManager.executeQuery(deleteQuery, normalizedIDs, transactionID);
-
-  const insertQuery = safeFormatQuery(schema, buildViewFullTableInsertSelect(`cm.CoreMeasurementID IN (${placeholders})`));
-  await connectionManager.executeQuery(insertQuery, normalizedIDs, transactionID);
+    const insertQuery = safeFormatQuery(schema, buildViewFullTableInsertSelect(`cm.CoreMeasurementID IN (${placeholders})`, placeholders));
+    await connectionManager.executeQuery(insertQuery, [...batch, ...batch], transactionID);
+  }
 }
 
 export async function refreshMeasurementViewsForScope(
