@@ -81,12 +81,16 @@ function normalizeDate(value: unknown): string | null {
     throw new InvalidFieldValueError('MeasurementDate', value, 'Field "MeasurementDate" must be a valid date');
   }
 
-  const normalized = parsed.toISOString().slice(0, 10);
-  if (datePrefix && datePrefix !== normalized) {
-    throw new InvalidFieldValueError('MeasurementDate', value, 'Field "MeasurementDate" must be a valid date');
+  if (datePrefix) {
+    const [year, month, day] = datePrefix.split('-').map(Number);
+    const calendar = new Date(Date.UTC(year, month - 1, day));
+    if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() + 1 !== month || calendar.getUTCDate() !== day) {
+      throw new InvalidFieldValueError('MeasurementDate', value, 'Field "MeasurementDate" must be a valid date');
+    }
+    return datePrefix;
   }
 
-  return datePrefix ?? normalized;
+  return parsed.toISOString().slice(0, 10);
 }
 
 function normalizeDecimal(field: string, value: unknown, precision: number): number | null {
