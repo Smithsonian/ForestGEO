@@ -212,11 +212,15 @@ function normalizeDateValue(field: string, value: unknown): string {
   if (Number.isNaN(parsed.getTime())) {
     throw new InvalidFieldValueError(field, value, `Field "${field}" must be a valid date`);
   }
-  const normalized = parsed.toISOString().slice(0, 10);
-  if (datePrefix && datePrefix !== normalized) {
-    throw new InvalidFieldValueError(field, value, `Field "${field}" must be a valid date`);
+  if (datePrefix) {
+    const [year, month, day] = datePrefix.split('-').map(Number);
+    const calendar = new Date(Date.UTC(year, month - 1, day));
+    if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() + 1 !== month || calendar.getUTCDate() !== day) {
+      throw new InvalidFieldValueError(field, value, `Field "${field}" must be a valid date`);
+    }
+    return datePrefix;
   }
-  return datePrefix ?? normalized;
+  return parsed.toISOString().slice(0, 10);
 }
 
 export function normalizeFieldValue(field: string, value: unknown): unknown {
